@@ -837,22 +837,21 @@ impl ServerRepo {
         Ok(())
     }
 
-    pub(super) fn scrub_private_details_tx(
+    pub(super) fn scrub_private_row_tx(
         tx: &Connection,
-        wid: Option<WorkshopId>,
+        wid_i64: i64,
         update_index: bool,
-    ) -> anyhow::Result<()> {
-        if let Some(wid) = wid {
-            // Fast O(log N) primary-key / child-index path for single-item private tombstones.
-            let wid_i64 = workshop_id_to_i64(wid)?;
-            tx.prepare_cached(
+    ) -> anyhow::Result<bool> {
+        let deps_cleared = tx
+            .prepare_cached(
                 "UPDATE workshop_item_dependencies
                  SET dep_title = NULL
                  WHERE dep_workshop_id = ?1 AND dep_title IS NOT NULL",
             )?
             .execute(params![wid_i64])?;
 
-            tx.prepare_cached(
+        let deps_deleted = tx
+            .prepare_cached(
                 "DELETE FROM workshop_item_dependencies
                  WHERE parent_workshop_id = ?1
                    AND EXISTS (
@@ -864,21 +863,22 @@ impl ServerRepo {
             )?
             .execute(params![wid_i64])?;
 
-            let needs_fts_scrub = if update_index {
-                tx.prepare_cached(
-                    "SELECT 1 FROM workshop_items
-                     WHERE workshop_id = ?1
-                       AND status = 'private_or_unavailable'
-                       AND is_admin_override = 0
-                       AND (title IS NOT 'Workshop #' || workshop_id
-                            OR description IS NOT NULL OR creator_name IS NOT NULL)",
-                )?
-                .exists(params![wid_i64])?
-            } else {
-                false
-            };
-
+        let needs_fts_scrub = if update_index {
             tx.prepare_cached(
+                "SELECT 1 FROM workshop_items
+                 WHERE workshop_id = ?1
+                   AND status = 'private_or_unavailable'
+                   AND is_admin_override = 0
+                   AND (title IS NOT 'Workshop #' || workshop_id
+                        OR description IS NOT NULL OR creator_name IS NOT NULL)",
+            )?
+            .exists(params![wid_i64])?
+        } else {
+            false
+        };
+
+        let row_updated = tx
+            .prepare_cached(
                 "UPDATE workshop_items
                  SET title = 'Workshop #' || workshop_id, description = NULL,
                      creator_steam_id = NULL, creator_name = NULL, preview_url = NULL,
@@ -888,77 +888,46 @@ impl ServerRepo {
                      visibility_verified_epoch = NULL
                  WHERE workshop_id = ?1
                    AND status = 'private_or_unavailable'
-                   AND is_admin_override = 0",
+                   AND is_admin_override = 0
+                   AND (title IS NOT 'Workshop #' || workshop_id
+                        OR description IS NOT NULL
+                        OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
+                        OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
+                        OR file_url IS NOT NULL OR file_size IS NOT NULL
+                        OR time_created IS NOT NULL OR time_updated IS NOT NULL
+                        OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
+                        OR subscriptions IS NOT NULL OR favorites IS NOT NULL
+                        OR visibility_verified_epoch IS NOT NULL)",
             )?
             .execute(params![wid_i64])?;
 
-            if needs_fts_scrub {
-                Self::upsert_search_index_tx(
-                    tx,
-                    wid_i64,
-                    &format!("Workshop #{wid_i64}"),
-                    None,
-                    None,
-                )?;
-            }
+        if needs_fts_scrub {
+            Self::upsert_search_index_tx(tx, wid_i64, &format!("Workshop #{wid_i64}"), None, None)?;
+        }
+        Ok(deps_cleared > 0 || deps_deleted > 0 || row_updated > 0 || needs_fts_scrub)
+    }
+
+    pub(super) fn scrub_private_details_tx(
+        tx: &Connection,
+        wid: Option<WorkshopId>,
+        update_index: bool,
+    ) -> anyhow::Result<()> {
+        if let Some(wid) = wid {
+            // Fast O(log N) primary-key / child-index path for single-item private tombstones.
+            let wid_i64 = workshop_id_to_i64(wid)?;
+            Self::scrub_private_row_tx(tx, wid_i64, update_index)?;
             return Ok(());
         }
 
-        // One-time migration sweep for legacy databases.
-        tx.execute(
-            "UPDATE workshop_item_dependencies SET dep_title = NULL
-             WHERE dep_title IS NOT NULL AND dep_workshop_id IN (
-                 SELECT workshop_id FROM workshop_items
-                 WHERE status = 'private_or_unavailable'
-             )",
-            [],
+        let mut stmt = tx.prepare(
+            "SELECT workshop_id FROM workshop_items WHERE status = 'private_or_unavailable'",
         )?;
-        tx.execute(
-            "DELETE FROM workshop_item_dependencies WHERE parent_workshop_id IN (
-                SELECT workshop_id FROM workshop_items
-                WHERE status = 'private_or_unavailable' AND is_admin_override = 0
-            )",
-            [],
-        )?;
-        let mut changed_ids = Vec::new();
-        if update_index {
-            let mut stmt = tx.prepare(
-                "SELECT workshop_id FROM workshop_items
-                 WHERE status = 'private_or_unavailable' AND is_admin_override = 0
-                   AND (title IS NOT 'Workshop #' || workshop_id
-                        OR description IS NOT NULL OR creator_name IS NOT NULL)",
-            )?;
-            let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-            changed_ids = rows.collect::<Result<Vec<_>, _>>()?;
-        }
-        tx.execute(
-            "UPDATE workshop_items
-             SET title = 'Workshop #' || workshop_id, description = NULL,
-                 creator_steam_id = NULL, creator_name = NULL, preview_url = NULL,
-                 previews_json = '[]', file_url = NULL, file_size = NULL,
-                 time_created = NULL, time_updated = NULL, tags_json = '[]',
-                 collection_children_json = '[]', subscriptions = NULL, favorites = NULL,
-                 visibility_verified_epoch = NULL
-             WHERE status = 'private_or_unavailable' AND is_admin_override = 0
-               AND (title IS NOT 'Workshop #' || workshop_id
-                    OR description IS NOT NULL
-                    OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
-                    OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
-                    OR file_url IS NOT NULL OR file_size IS NOT NULL
-                    OR time_created IS NOT NULL OR time_updated IS NOT NULL
-                    OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
-                    OR subscriptions IS NOT NULL OR favorites IS NOT NULL
-                    OR visibility_verified_epoch IS NOT NULL)",
-            [],
-        )?;
-        for scrub_wid in changed_ids {
-            Self::upsert_search_index_tx(
-                tx,
-                scrub_wid,
-                &format!("Workshop #{scrub_wid}"),
-                None,
-                None,
-            )?;
+        let ids: Vec<i64> = stmt
+            .query_map([], |r| r.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        for wid_i64 in ids {
+            Self::scrub_private_row_tx(tx, wid_i64, update_index)?;
         }
         Ok(())
     }

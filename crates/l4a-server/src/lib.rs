@@ -28,6 +28,43 @@ pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
     &*c"narenas:2,retain:false,dirty_decay_ms:5000,muzzy_decay_ms:5000,tcache_max:4096".as_ptr()
 });
 
+#[cfg(target_os = "linux")]
+pub(crate) fn purge_allocator_pages() {
+    use std::ffi::{c_char, c_int, c_void};
+
+    unsafe extern "C" {
+        fn mallctl(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    // Flush the current thread's tcache and purge unused pages across all arenas
+    // (`MALLCTL_ARENAS_ALL == 4096`) after heavy one-off operations like SQLite migration.
+    unsafe {
+        let _ = mallctl(
+            c"thread.tcache.flush".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+        let _ = mallctl(
+            c"arena.4096.purge".as_ptr(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn purge_allocator_pages() {}
+
 use auth::AdminAuthManager;
 use config::{CatalogConfig, CatalogConfigStore};
 use db::ServerRepo;

@@ -71,9 +71,15 @@ async fn serve() -> anyhow::Result<()> {
             let initial_user = cfg.admin.username.clone();
             let initial_pass = cfg.admin.password.clone();
             let store = std::sync::Arc::new(l4a_server::config::CatalogConfigStore::new(
-                Some(config_path),
+                Some(config_path.clone()),
                 cfg,
             ));
+            tracing::info!(
+                config = %config_path.display(),
+                db = %db_path.display(),
+                read_pool_size = pool_size,
+                "Opening catalog database"
+            );
             let repo = std::sync::Arc::new(l4a_server::db::ServerRepo::open_with_pool_size(
                 &db_path, pool_size,
             )?);
