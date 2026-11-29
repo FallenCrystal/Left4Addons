@@ -87,10 +87,9 @@ export function OverviewPanel({
 
   const handleSaveConfig = async () => {
     const savedForm = syncForm;
-    const committedSync = candidateSync;
     setSavingSync(true);
     try {
-      await updateSyncConfig(committedSync);
+      await updateSyncConfig(candidateSync);
       await onRefresh();
       setSyncForm((curr) => {
         if (curr === savedForm) {
@@ -98,12 +97,7 @@ export function OverviewPanel({
         }
         const recheckInput =
           curr.recheckInput === savedForm.recheckInput ? null : curr.recheckInput;
-        const draft =
-          curr.draft === savedForm.draft
-            ? null
-            : curr.draft && recheckInput === null
-              ? { ...curr.draft, listingRecheckTtlSecs: committedSync.listingRecheckTtlSecs }
-              : curr.draft;
+        const draft = curr.draft === savedForm.draft ? null : curr.draft;
         return { draft, recheckInput };
       });
       onNotify('同步策略已保存并写入 catalog.toml');

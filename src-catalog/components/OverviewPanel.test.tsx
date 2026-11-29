@@ -95,7 +95,7 @@ it('keeps the recheck TTL editable and normalizes it on blur and save', async ()
   expect(input.value).toBe('86400');
 });
 
-it('preserves concurrent sync draft edits made while a save is in flight', async () => {
+it.each([false, true])('preserves concurrent TTL edits while saving with blur set to %s', async (blurred) => {
   const overview: CatalogOverviewResponse = {
     stats: {
       totalItems: 0,
@@ -162,11 +162,13 @@ it('preserves concurrent sync draft edits made while a save is in flight', async
     name: '目录可见性复查周期 (秒)',
   });
   fireEvent.change(input, { target: { value: '3600' } });
+  if (blurred) fireEvent.blur(input);
   fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
   expect(resolveSave).not.toBeNull();
 
   // Edit again while the first PATCH request is still pending.
   fireEvent.change(input, { target: { value: '7200' } });
+  if (blurred) fireEvent.blur(input);
   expect(input.value).toBe('7200');
 
   await act(async () => {

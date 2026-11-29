@@ -1,6 +1,7 @@
 mod admin_sync;
 mod items;
 mod schema;
+mod search_index;
 mod search_query;
 mod upstream_apply;
 
@@ -16,6 +17,7 @@ use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 pub const DEFAULT_READER_POOL_SIZE: usize = crate::config::DEFAULT_DB_READ_POOL_SIZE;
@@ -23,18 +25,14 @@ const WRITER_CACHE_KIB: i64 = -2048;
 const READER_CACHE_KIB: i64 = -1024;
 const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 const STMT_CACHE_CAPACITY: usize = 32;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) const MAX_NEGATIVE_CACHE_ENTRIES: usize = 4096;
 pub(crate) const STATE_INCREMENTAL_SCAN: &str = "incremental_scan";
 pub(crate) const STATE_BACKFILL_CURSOR: &str = "backfill_cursor";
 pub(crate) const STATE_BACKFILL_SYNCED_TOTAL: &str = "backfill_synced_total";
 pub(crate) const STATE_REMOTE_WORKSHOP_TOTAL: &str = "remote_workshop_total";
-const STATE_SEARCH_INDEX_VERSION: &str = "search_index_version";
 const STATE_DATA_MIGRATION_VERSION: &str = "data_migration_version";
-const INSERT_SEARCH_DOCUMENT: &str = "
-    INSERT INTO workshop_items_fts (
-        rowid, title_tokens, title_compact, title_pinyin, creator_tokens, desc_tokens, desc_aliases
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum QueryAbortedError {
@@ -543,7 +541,7 @@ impl ServerRepo {
     pub fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", WRITER_CACHE_KIB)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
@@ -875,8 +873,10 @@ fn has_writable_sqlite_temp_dir() -> bool {
 
 fn open_configured_conn(path: &Path, is_writer: bool) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    if is_writer {
+        enable_wal(&conn)?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON")?;
     // Prefer FILE temp_store so SQLite preserves its statement-subjournal spill threshold (64 KiB)
     // and sorter spill budget (`mxPmaSize`) instead of buffering entire large updates/indexes in RAM.
@@ -903,6 +903,23 @@ fn open_configured_conn(path: &Path, is_writer: bool) -> anyhow::Result<Connecti
     }
     conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     Ok(conn)
+}
+
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && started.elapsed() < SQLITE_BUSY_TIMEOUT =>
+            {
+                // A journal mode change can fail immediately during a lock upgrade,
+                // even when the connection has a busy timeout.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -1241,6 +1258,49 @@ mod tests {
         assert!(ext.is_none());
         assert!(cached.is_none());
         assert_eq!(stats.total_items, 0);
+    }
+
+    #[test]
+    fn wal_setup_retries_an_immediate_busy_error() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let mut reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("CREATE TABLE sample (id INTEGER);")
+            .unwrap();
+        let snapshot = reader.transaction().unwrap();
+        snapshot
+            .query_row("SELECT COUNT(*) FROM sample", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        let (busy_tx, busy_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            let err = conn.pragma_update(None, "journal_mode", "WAL").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            busy_tx.send(()).unwrap();
+            result_tx.send(enable_wal(&conn)).unwrap();
+        });
+
+        busy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let before_release = result_rx.recv_timeout(Duration::from_millis(60));
+        drop(snapshot);
+        assert!(matches!(
+            before_release,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
     }
 
     #[test]

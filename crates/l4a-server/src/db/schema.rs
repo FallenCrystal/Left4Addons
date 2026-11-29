@@ -1,22 +1,20 @@
 use super::{
-    has_column, has_index, has_table, ServerRepo, INSERT_SEARCH_DOCUMENT, STATE_BACKFILL_CURSOR,
+    has_column, has_index, has_table, ServerRepo, STATE_BACKFILL_CURSOR,
     STATE_BACKFILL_SYNCED_TOTAL, STATE_DATA_MIGRATION_VERSION, STATE_INCREMENTAL_SCAN,
-    STATE_SEARCH_INDEX_VERSION,
 };
-use crate::search::{self, SEARCH_INDEX_VERSION};
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::time::Instant;
 
-const CURRENT_DATA_MIGRATION_VERSION: &str = "3";
+const CURRENT_DATA_MIGRATION_VERSION: &str = "4";
 const STATE_LEGACY_BACKFILL_VISIBILITY_AT: &str = "migration_backfill_visibility_verified_at";
 const STATE_LEGACY_BACKFILL_STEAM_VERSION: &str = "migration_backfill_steam_version";
+const V2_STATUS_INDEX: &str = "idx_workshop_items_status_updated";
 
 const MIGRATION_CHUNK_ROWS: i64 = 2_000;
 const MIGRATION_SCAN_CHUNK_ROWS: i64 = 5_000;
 const MIGRATION_SCRUB_BATCH: usize = 500;
-const MIGRATION_FTS_CHUNK_ROWS: i64 = 1_000;
-const CHECKPOINT_EVERY_CHUNKS: usize = 8;
-const LOG_PROGRESS_EVERY_ROWS: u64 = 20_000;
+pub(super) const CHECKPOINT_EVERY_CHUNKS: usize = 8;
+pub(super) const LOG_PROGRESS_EVERY_ROWS: u64 = 20_000;
 
 const BASE_TABLES: [&str; 5] = [
     "workshop_items",
@@ -39,7 +37,7 @@ const REQUIRED_WORKSHOP_ITEM_COLUMNS: [&str; 8] = [
 
 const OBSOLETE_INDEXES: [&str; 4] = [
     "idx_workshop_items_catalog_public",
-    "idx_workshop_items_status_updated",
+    V2_STATUS_INDEX,
     "idx_workshop_items_listed_updated_v1",
     "idx_workshop_items_listed_newest_v1",
 ];
@@ -193,7 +191,7 @@ fn is_wal_mode(conn: &Connection) -> bool {
         .unwrap_or(false)
 }
 
-fn checkpoint_and_shrink(conn: &Connection, is_wal: bool) {
+pub(super) fn checkpoint_and_shrink(conn: &Connection, is_wal: bool) {
     if is_wal {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
@@ -280,15 +278,18 @@ impl ServerRepo {
         if data_migration_needed {
             Self::ensure_indexes(guard.conn_mut(), &PRE_SCRUB_INDEXES, is_wal, announce)?;
             Self::fix_admin_override_flags_chunked(guard.conn_mut(), is_wal)?;
-            Self::scrub_private_details_chunked(guard.conn_mut(), index_current, is_wal, announce)?;
+            Self::scrub_private_details_chunked(guard.conn_mut(), is_wal, announce)?;
             Self::backfill_visibility_verified_epoch_chunked(guard.conn_mut(), is_wal, announce)?;
         }
 
         Self::ensure_indexes(guard.conn_mut(), &REQUIRED_INDEXES, is_wal, announce)?;
 
-        if !index_current {
-            Self::rebuild_search_index_chunked(guard.conn_mut(), is_wal, announce)?;
-        }
+        Self::ensure_search_index_chunked(
+            guard.conn_mut(),
+            data_migration_needed,
+            is_wal,
+            announce,
+        )?;
 
         if data_migration_needed {
             let tx = guard
@@ -341,7 +342,7 @@ impl ServerRepo {
         {
             return Ok(false);
         }
-        if !Self::search_index_is_current(conn)? {
+        if Self::search_index_rebuild_pending(conn)? || !Self::search_index_is_current(conn)? {
             return Ok(false);
         }
         for name in OBSOLETE_INDEXES {
@@ -674,6 +675,14 @@ impl ServerRepo {
                 tracing::info!(index = name, "Dropping obsolete catalog SQLite index");
             }
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if name == V2_STATUS_INDEX && has_index(&tx, name)? {
+                // v2 recreates this index on open and writes without maintaining the epoch.
+                // Persist the need to backfill in the same commit that removes the signal.
+                tx.execute(
+                    "DELETE FROM sync_state WHERE key = ?1",
+                    params![STATE_DATA_MIGRATION_VERSION],
+                )?;
+            }
             tx.execute(&format!("DROP INDEX IF EXISTS {name}"), [])?;
             tx.commit()?;
             dropped_any = true;
@@ -734,7 +743,6 @@ impl ServerRepo {
 
     fn scrub_private_details_chunked(
         conn: &mut Connection,
-        update_index: bool,
         is_wal: bool,
         announce: bool,
     ) -> anyhow::Result<()> {
@@ -754,6 +762,7 @@ impl ServerRepo {
         let mut dirty_batches = 0usize;
         for (idx, chunk) in private_ids.chunks(MIGRATION_SCRUB_BATCH).enumerate() {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let update_index = Self::search_index_is_current(&tx)?;
             let mut batch_changed = 0u64;
             for &wid_i64 in chunk {
                 if Self::scrub_private_row_tx(&tx, wid_i64, update_index)? {
@@ -897,175 +906,51 @@ impl ServerRepo {
         }
         Ok(())
     }
+}
 
-    fn search_index_is_current(conn: &Connection) -> anyhow::Result<bool> {
-        let current_version = read_sync_state(conn, STATE_SEARCH_INDEX_VERSION)?;
-        Ok(current_version.as_deref() == Some(SEARCH_INDEX_VERSION)
-            && has_table(conn, "workshop_items_fts")?)
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use l4a_protocol::WorkshopId;
 
-    fn rebuild_search_index_chunked(
-        conn: &mut Connection,
-        is_wal: bool,
-        announce: bool,
-    ) -> anyhow::Result<()> {
-        let started = Instant::now();
-        if announce {
-            tracing::info!("Rebuilding catalog FTS5 search index in chunks...");
-        }
-        {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "DELETE FROM sync_state WHERE key = ?1",
-                params![STATE_SEARCH_INDEX_VERSION],
-            )?;
-            tx.execute_batch(
-                r#"
-                DROP TABLE IF EXISTS workshop_items_fts;
-                CREATE VIRTUAL TABLE workshop_items_fts USING fts5(
-                    title_tokens,
-                    title_compact,
-                    title_pinyin,
-                    creator_tokens,
-                    desc_tokens,
-                    desc_aliases,
-                    tokenize = 'unicode61 remove_diacritics 0'
-                );
-                "#,
-            )?;
-            tx.commit()?;
-        }
-        checkpoint_and_shrink(conn, is_wal);
+    #[test]
+    fn reupgrade_backfills_visibility_after_v2_writes_even_if_index_removal_was_committed() {
+        for interrupted in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("catalog.db");
+            drop(ServerRepo::open(&path).unwrap());
 
-        let mut after: Option<i64> = None;
-        let mut chunks = 0usize;
-        let mut indexed_rows = 0u64;
-        let mut next_log_at = LOG_PROGRESS_EVERY_ROWS;
+            let mut legacy = Connection::open(&path).unwrap();
+            legacy
+                .execute_batch(
+                    "CREATE INDEX idx_workshop_items_status_updated
+                     ON workshop_items(status, time_updated DESC);
+                 INSERT INTO workshop_items
+                     (workshop_id, file_type, status, title, source, fetched_at, last_verified_at,
+                      catalog_indexed, is_listed)
+                 VALUES (1, 'item', 'active', 'Listed map', 'steam_kit',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 1),
+                        (2, 'item', 'active', 'Unlisted map', 'steam_kit',
+                         '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 1, 0);
+                 UPDATE workshop_items SET visibility_verified_epoch = 0 WHERE workshop_id = 2;",
+                )
+                .unwrap();
+            ServerRepo::upsert_search_index_tx(&legacy, 1, "Listed map", None, None).unwrap();
+            ServerRepo::upsert_search_index_tx(&legacy, 2, "Unlisted map", None, None).unwrap();
 
-        loop {
-            let batch: Vec<(i64, String, Option<String>, Option<String>)> = match after {
-                Some(prev) => {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT workshop_id, title, creator_name, description
-                         FROM workshop_items
-                         WHERE workshop_id > ?1
-                         ORDER BY workshop_id ASC
-                         LIMIT ?2",
-                    )?;
-                    let rows = stmt.query_map(params![prev, MIGRATION_FTS_CHUNK_ROWS], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                        ))
-                    })?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-                None => {
-                    let mut stmt = conn.prepare_cached(
-                        "SELECT workshop_id, title, creator_name, description
-                         FROM workshop_items
-                         ORDER BY workshop_id ASC
-                         LIMIT ?1",
-                    )?;
-                    let rows = stmt.query_map(params![MIGRATION_FTS_CHUNK_ROWS], |r| {
-                        Ok((
-                            r.get::<_, i64>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, Option<String>>(2)?,
-                            r.get::<_, Option<String>>(3)?,
-                        ))
-                    })?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                }
-            };
-
-            if batch.is_empty() {
-                break;
+            if interrupted {
+                // Simulate a stop after the obsolete index was removed and before the backfill.
+                ServerRepo::drop_obsolete_indexes(&mut legacy, true, false).unwrap();
+                assert!(!has_index(&legacy, V2_STATUS_INDEX).unwrap());
             }
-            let last_wid = batch.last().map(|(wid, _, _, _)| *wid);
-            let batch_len = batch.len() as u64;
+            drop(legacy);
 
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            {
-                let mut insert_stmt = tx.prepare_cached(INSERT_SEARCH_DOCUMENT)?;
-                for (wid, title, creator_name, description) in batch {
-                    let doc = search::build_indexed_document(
-                        &title,
-                        creator_name.as_deref(),
-                        description.as_deref(),
-                    );
-                    insert_stmt.execute(params![
-                        wid,
-                        doc.title_tokens,
-                        doc.title_compact,
-                        doc.title_pinyin,
-                        doc.creator_tokens,
-                        doc.desc_tokens,
-                        doc.desc_aliases,
-                    ])?;
-                }
-            }
-            tx.commit()?;
-
-            after = last_wid;
-            chunks += 1;
-            indexed_rows += batch_len;
-            if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) {
-                checkpoint_and_shrink(conn, is_wal);
-                crate::purge_allocator_pages();
-            }
-            if announce && indexed_rows >= next_log_at {
-                tracing::info!(
-                    indexed_rows,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "Rebuilding catalog FTS5 search index..."
-                );
-                next_log_at += LOG_PROGRESS_EVERY_ROWS;
-            }
-        }
-
-        {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            tx.execute(
-                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![STATE_SEARCH_INDEX_VERSION, SEARCH_INDEX_VERSION],
-            )?;
-            tx.commit()?;
-        }
-        checkpoint_and_shrink(conn, is_wal);
-        crate::purge_allocator_pages();
-        if announce {
-            tracing::info!(
-                indexed_rows,
-                elapsed_ms = started.elapsed().as_millis() as u64,
-                "Finished catalog FTS5 search index rebuild"
+            let repo = ServerRepo::open(&path).unwrap();
+            let cutoff = 1_767_225_600;
+            assert_eq!(
+                repo.listing_recheck_ids(None, cutoff, 100).unwrap(),
+                vec![(cutoff, WorkshopId(1))]
             );
         }
-        Ok(())
-    }
-
-    pub(super) fn upsert_search_index_tx(
-        tx: &Connection,
-        wid: i64,
-        title: &str,
-        creator_name: Option<&str>,
-        description: Option<&str>,
-    ) -> anyhow::Result<()> {
-        let doc = search::build_indexed_document(title, creator_name, description);
-        tx.prepare_cached("DELETE FROM workshop_items_fts WHERE rowid = ?1")?
-            .execute(params![wid])?;
-        tx.prepare_cached(INSERT_SEARCH_DOCUMENT)?.execute(params![
-            wid,
-            doc.title_tokens,
-            doc.title_compact,
-            doc.title_pinyin,
-            doc.creator_tokens,
-            doc.desc_tokens,
-            doc.desc_aliases,
-        ])?;
-        Ok(())
     }
 }

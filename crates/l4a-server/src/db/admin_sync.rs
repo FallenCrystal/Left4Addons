@@ -309,7 +309,14 @@ impl ServerRepo {
     }
 
     pub fn total_items_count(&self) -> anyhow::Result<u64> {
-        Ok(self.load_or_compute_counts()?.stats.total_items)
+        if let Some(total) = self.try_cached_total_items() {
+            return Ok(total);
+        }
+        let conn = self.lock_reader()?;
+        let total = conn
+            .prepare_cached("SELECT COUNT(*) FROM workshop_items")?
+            .query_row([], |row| row.get(0))?;
+        Ok(total)
     }
 
     pub fn stats(&self) -> anyhow::Result<CatalogStats> {
@@ -447,5 +454,41 @@ impl ServerRepo {
             .max(0) as u64;
 
         Ok(counts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+
+    #[test]
+    fn total_item_count_skips_full_stats_on_cache_miss_and_during_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ServerRepo::open_with_pool_size(&dir.path().join("catalog.db"), 1).unwrap();
+        repo.with_transaction(|tx| {
+            tx.execute(
+                "INSERT INTO workshop_items
+                     (workshop_id, file_type, status, title, source, fetched_at, last_verified_at)
+                 VALUES (1, 'item', 'active', 'Test map', 'steam_kit', '2026-01-01', '2026-01-01')",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let reader = repo.lock_reader().unwrap();
+        reader.authorizer(Some(|ctx: AuthContext<'_>| match ctx.action {
+            AuthAction::Read { table_name, .. } if table_name != "workshop_items" => {
+                Authorization::Deny
+            }
+            _ => Authorization::Allow,
+        }));
+        drop(reader);
+
+        assert_eq!(repo.total_items_count().unwrap(), 1);
+        assert!(repo.try_cached_stats().is_none());
+        let _writer = repo.lock_writer().unwrap();
+        assert_eq!(repo.total_items_count().unwrap(), 1);
     }
 }
