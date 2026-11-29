@@ -268,7 +268,7 @@ impl ResilientDownloader {
             partial_path,
             req.workshop_id,
             dest_name,
-            &resolved.url,
+            &resolved,
         );
         let mut purpose = if resume.is_some() {
             "workshop.download.resume"

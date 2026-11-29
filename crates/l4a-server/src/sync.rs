@@ -471,7 +471,12 @@ impl CatalogSyncCoordinator {
         let verified_before = Utc::now().timestamp().saturating_sub(recheck_age);
         let entries = self
             .db_call(move |repo| {
-                repo.listing_recheck_ids(after, verified_before, DETAILS_BATCH_SIZE)
+                let mut rows =
+                    repo.listing_recheck_ids(after, verified_before, DETAILS_BATCH_SIZE)?;
+                if rows.is_empty() && after.is_some() {
+                    rows = repo.listing_recheck_ids(None, verified_before, DETAILS_BATCH_SIZE)?;
+                }
+                Ok(rows)
             })
             .await?;
         // Continue past failures so one inaccessible item never starves the rest of the cache.
@@ -758,7 +763,13 @@ impl CatalogSyncCoordinator {
             .await?;
 
         let mut m = self.metrics.lock().unwrap();
-        if snapshot.version.is_some() {
+        if snapshot.version.is_some_and(|version| {
+            version.write_seq() == self.repo.write_seq()
+                && m.cached_state
+                    .as_ref()
+                    .and_then(|cur| cur.version)
+                    .is_none_or(|cur| version.write_seq() >= cur.write_seq())
+        }) {
             m.cached_state = Some(snapshot.clone());
         }
         Ok(CatalogSyncStatus {
@@ -960,5 +971,56 @@ mod tests {
             .unwrap()
             .last_sync_error
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn listing_recheck_wraps_cursor_within_a_single_tick_after_exact_batch_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        let old_time = Utc::now() - chrono::TimeDelta::hours(48);
+        let item = WorkshopItemRecord {
+            workshop_id: WorkshopId(10),
+            file_type: WorkshopFileType::Item,
+            status: l4a_protocol::WorkshopItemStatus::Active,
+            title: "Needs Recheck".into(),
+            description: None,
+            creator_steam_id: None,
+            creator_name: None,
+            preview_url: None,
+            previews: Vec::new(),
+            file_url: None,
+            file_size: None,
+            time_created: Some(100),
+            time_updated: Some(200),
+            tags: Vec::new(),
+            dependencies: Vec::new(),
+            collection_children: Vec::new(),
+            subscriptions: Some(1),
+            favorites: None,
+            source: MetadataSource::SteamKit,
+            fetched_at: old_time,
+        };
+        repo.upsert_item(&item, false, true).unwrap();
+        let mut refreshed = item.clone();
+        refreshed.fetched_at = Utc::now();
+        upstream.insert_outcome(
+            WorkshopId(10),
+            WorkshopFetchOutcome::Found { item: refreshed },
+        );
+
+        let coordinator = CatalogSyncCoordinator::new(
+            Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+            Arc::clone(&repo),
+            upstream.clone(),
+        );
+        // Simulate cursor sitting past all remaining stale items after an exact DETAILS_BATCH_SIZE batch.
+        let mut cursor = Some((old_time.timestamp() + 10, WorkshopId(999)));
+        coordinator
+            .recheck_listings(&mut cursor, 86_400)
+            .await
+            .unwrap();
+        assert_eq!(cursor, None);
+        assert_eq!(upstream.fetch_count(WorkshopId(10)), 1);
     }
 }

@@ -23,8 +23,9 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 #[cfg(target_os = "linux")]
 #[allow(non_upper_case_globals)]
 #[export_name = "malloc_conf"]
-pub static malloc_conf: &[u8] =
-    b"narenas:2,retain:false,dirty_decay_ms:5000,muzzy_decay_ms:5000,tcache_max:4096\0";
+pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
+    &*c"narenas:2,retain:false,dirty_decay_ms:5000,muzzy_decay_ms:5000,tcache_max:4096".as_ptr()
+});
 
 use auth::AdminAuthManager;
 use config::{CatalogConfig, CatalogConfigStore};
@@ -122,4 +123,66 @@ impl ServerState {
 
 pub fn build_router(state: ServerState) -> axum::Router {
     routes::router(state)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::malloc_conf;
+    use std::ffi::{c_char, c_int, c_void, CStr};
+
+    unsafe extern "C" {
+        fn mallctl(
+            name: *const c_char,
+            oldp: *mut c_void,
+            oldlenp: *mut usize,
+            newp: *mut c_void,
+            newlen: usize,
+        ) -> c_int;
+    }
+
+    unsafe fn read_mallctl<T: Copy + Default>(name: &CStr) -> T {
+        let mut val = T::default();
+        let mut len = std::mem::size_of::<T>();
+        let rc = unsafe {
+            mallctl(
+                name.as_ptr(),
+                (&raw mut val).cast::<c_void>(),
+                &raw mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "mallctl({name:?}) failed with rc={rc}");
+        assert_eq!(len, std::mem::size_of::<T>());
+        val
+    }
+
+    #[test]
+    fn jemalloc_malloc_conf_matches_c_pointer_abi_and_applies_tuning() {
+        assert_eq!(
+            std::mem::size_of_val(&malloc_conf),
+            std::mem::size_of::<*const libc::c_char>()
+        );
+        let raw_ptr = malloc_conf.expect("malloc_conf must be non-null") as *const libc::c_char;
+        let conf_str = unsafe { CStr::from_ptr(raw_ptr) }.to_str().unwrap();
+        assert!(conf_str.contains("narenas:2"));
+
+        if std::env::var_os("MALLOC_CONF").is_none()
+            && !std::path::Path::new("/etc/malloc.conf").exists()
+        {
+            unsafe {
+                let narenas: u32 = read_mallctl(c"opt.narenas");
+                let retain: bool = read_mallctl(c"opt.retain");
+                let dirty_decay_ms: isize = read_mallctl(c"opt.dirty_decay_ms");
+                let muzzy_decay_ms: isize = read_mallctl(c"opt.muzzy_decay_ms");
+                let tcache_max: usize = read_mallctl(c"opt.tcache_max");
+
+                assert_eq!(narenas, 2);
+                assert!(!retain);
+                assert_eq!(dirty_decay_ms, 5000);
+                assert_eq!(muzzy_decay_ms, 5000);
+                assert_eq!(tcache_max, 4096);
+            }
+        }
+    }
 }

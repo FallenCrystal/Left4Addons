@@ -16,7 +16,7 @@ impl ServerRepo {
         actor: &str,
         req: AdminItemOverrideRequest,
     ) -> anyhow::Result<WorkshopItemRecord> {
-        self.with_write_tx(|tx, delta| {
+        self.with_item_write_tx(wid, |tx, delta| {
             let existing = Self::get_item_tx(tx, wid)?;
             let replace_deps = req.dependencies.is_some();
             let now = Utc::now();

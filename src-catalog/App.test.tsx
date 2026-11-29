@@ -697,3 +697,97 @@ it('resumes overview polling after a stalled request reaches its deadline', asyn
   expect(stalledSignal?.aborted).toBe(true);
   expect(overviewCalls).toBe(3);
 });
+
+it('starts a fresh overview poll when an in-flight poll is superseded by a config update', async () => {
+  vi.useFakeTimers();
+  let overviewCalls = 0;
+  let resolveStaleOverview: ((res: Response) => void) | null = null;
+  const baseFilter = {
+    config: {
+      enabled: false,
+      backend: 'managed_python',
+      cacheTtlSecs: 3600,
+      params: {
+        threads: 4,
+        enableText: true,
+        enableImage: true,
+        maxImages: 2,
+        galleryAggregation: 'max',
+        goreWeight: 1.0,
+        nsfwWeight: 1.0,
+        temperature: 1.0,
+        bias: 0.0,
+      },
+    },
+    ready: false,
+    totalRequests: 0,
+    cacheHits: 0,
+    failedRequests: 0,
+  };
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((path: string, init?: RequestInit) => {
+      if (path.endsWith('/auth/me')) {
+        return Promise.resolve(
+          Response.json({ authenticated: true, username: 'admin', csrfToken: 'csrf-tok' }),
+        );
+      }
+      if (path.endsWith('/overview')) {
+        overviewCalls += 1;
+        if (overviewCalls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleOverview = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            steam: { connectionState: 'connected', mode: 'anonymous' },
+            filter: baseFilter,
+          }),
+        );
+      }
+      if (path.endsWith('/admin/config/filter') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        return Promise.resolve(Response.json({ ...baseFilter, config: body }));
+      }
+      throw new Error(`Unexpected request ${path}`);
+    }),
+  );
+
+  await act(async () => {
+    render(<App />);
+  });
+  expect(overviewCalls).toBe(1);
+
+  // Start poll #2 at t = 8s (remains pending).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(overviewCalls).toBe(2);
+  expect(resolveStaleOverview).not.toBeNull();
+
+  // Supersede poll #2 via FilterPanel config save (`handleFilterUpdated` advances overviewEpochRef).
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '内容过滤模型' }));
+  });
+  fireEvent.click(screen.getByLabelText('启用内容过滤概率接口'));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  });
+
+  // Next 8s tick must NOT wait on superseded poll #2.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(overviewCalls).toBe(3);
+
+  await act(async () => {
+    resolveStaleOverview?.(
+      Response.json({
+        steam: { connectionState: 'disconnected', mode: 'anonymous' },
+        filter: baseFilter,
+      }),
+    );
+  });
+});

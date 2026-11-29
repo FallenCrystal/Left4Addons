@@ -540,43 +540,49 @@ async fn admin_change_password(
     Json(req): Json<AdminChangePasswordRequest>,
 ) -> ApiResult<Value> {
     let actor = state.require_admin(&headers)?;
-    let auth = state.server.auth.clone();
-    let config_store = state.server.config_store.clone();
-    tokio::task::spawn_blocking(move || {
-        auth.change_password(
-            &req.current_password,
-            &req.new_password,
-            &headers,
-            |password| {
-                config_store
-                    .update(|cfg| cfg.admin.password = password.to_owned())
-                    .map(|_| ())
-                    .map_err(|err| {
-                        tracing::error!(error = %err, "Failed to save admin password");
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "无法保存管理员密码".into(),
-                        )
-                    })
-            },
-        )
-    })
-    .await
-    .map_err(|err| internal_err(err.into()))?
-    .map_err(|(c, m)| err_resp(c, m))?;
-
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "password_change",
-                "管理员更新控制台密码并持久化至配置文件",
-                None,
-                None,
+    tokio::spawn(async move {
+        let auth = state.server.auth.clone();
+        let config_store = state.server.config_store.clone();
+        tokio::task::spawn_blocking(move || {
+            auth.change_password(
+                &req.current_password,
+                &req.new_password,
+                &headers,
+                |password| {
+                    config_store
+                        .update(|cfg| cfg.admin.password = password.to_owned())
+                        .map(|_| ())
+                        .map_err(|err| {
+                            tracing::error!(error = %err, "Failed to save admin password");
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "无法保存管理员密码".into(),
+                            )
+                        })
+                },
             )
         })
-        .await;
+        .await
+        .map_err(|err| internal_err(err.into()))?
+        .map_err(|(c, m)| err_resp(c, m))?;
+
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "password_change",
+                    "管理员更新控制台密码并持久化至配置文件",
+                    None,
+                    None,
+                )
+            })
+            .await;
+
+        Ok::<_, (StatusCode, Json<Value>)>(())
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -649,36 +655,47 @@ async fn admin_update_sync_config(
     Json(patch): Json<CatalogSyncConfigPatch>,
 ) -> ApiResult<CatalogSyncStatus> {
     let actor = state.require_admin(&headers)?;
-    let applied = state
+    let state_for_status = state.clone();
+    tokio::spawn(async move {
+        let applied = state
+            .server
+            .config_store
+            .update_async(move |cfg| cfg.sync.apply_patch(&patch))
+            .await?
+            .sync;
+        state.server.sync.notify_config_changed();
+
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "sync_config_updated",
+                    &format!(
+                        "更新同步策略: read_through={}, ttl={}s, recheck={}s, incremental={}, backfill={}",
+                        applied.enable_read_through,
+                        applied.item_ttl_secs,
+                        applied.listing_recheck_ttl_secs,
+                        applied.enable_incremental_sync,
+                        applied.enable_backfill
+                    ),
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(internal_err)?;
+
+    let status = state_for_status
         .server
-        .config_store
-        .update_async(move |cfg| cfg.sync.apply_patch(&patch))
+        .sync
+        .status()
         .await
-        .map_err(internal_err)?
-        .sync;
-    state.server.sync.notify_config_changed();
-
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "sync_config_updated",
-                &format!(
-                    "更新同步策略: read_through={}, ttl={}s, recheck={}s, incremental={}, backfill={}",
-                    applied.enable_read_through,
-                    applied.item_ttl_secs,
-                    applied.listing_recheck_ttl_secs,
-                    applied.enable_incremental_sync,
-                    applied.enable_backfill
-                ),
-                None,
-                None,
-            )
-        })
-        .await;
-
-    let status = state.server.sync.status().await.map_err(internal_err)?;
+        .map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -702,25 +719,32 @@ async fn admin_reset_backfill_cursor(
     headers: HeaderMap,
 ) -> ApiResult<CatalogSyncStatus> {
     let actor = state.require_admin(&headers)?;
-    state
+    let state_for_status = state.clone();
+    tokio::spawn(async move {
+        state.server.sync.reset_backfill_cursor().await?;
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "backfill_reset",
+                    "重置全量创意工坊游标为 *",
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(internal_err)?;
+    let status = state_for_status
         .server
         .sync
-        .reset_backfill_cursor()
+        .status()
         .await
         .map_err(internal_err)?;
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "backfill_reset",
-                "重置全量创意工坊游标为 *",
-                None,
-                None,
-            )
-        })
-        .await;
-    let status = state.server.sync.status().await.map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -818,25 +842,30 @@ async fn admin_steam_set_token(
 ) -> ApiResult<CatalogSteamStatus> {
     let actor = state.require_admin(&headers)?;
     let account = req.account_name.trim().to_string();
-    let status = state
-        .server
-        .upstream
-        .set_refresh_token(req.account_name, req.refresh_token)
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .upstream
+            .set_refresh_token(req.account_name, req.refresh_token)
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "steam_auth_token",
-                &format!("绑定 Steam 账号 {account} Refresh Token"),
-                None,
-                None,
-            )
-        })
-        .await;
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "steam_auth_token",
+                    &format!("绑定 Steam 账号 {account} Refresh Token"),
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
     Ok(Json(status))
 }
 
@@ -845,25 +874,30 @@ async fn admin_steam_switch_anonymous(
     headers: HeaderMap,
 ) -> ApiResult<CatalogSteamStatus> {
     let actor = state.require_admin(&headers)?;
-    let status = state
-        .server
-        .upstream
-        .switch_anonymous()
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .upstream
+            .switch_anonymous()
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "steam_auth_anonymous",
-                "切换回匿名 SteamKit CM 会话",
-                None,
-                None,
-            )
-        })
-        .await;
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "steam_auth_anonymous",
+                    "切换回匿名 SteamKit CM 会话",
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
     Ok(Json(status))
 }
 
@@ -1295,5 +1329,120 @@ mod tests {
         );
         let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
         assert_eq!(persisted.filter.cache_ttl_secs, 420);
+    }
+
+    #[tokio::test]
+    async fn cancelled_sync_config_and_password_requests_finish_notify_and_audit() {
+        use crate::config::{CatalogConfig, CatalogConfigStore};
+        use crate::upstream::MockWorkshopUpstream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.toml");
+        let mut config = CatalogConfig::default();
+        config.admin.password = "fixture-admin-password".into();
+        let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
+        let state = RouteState {
+            server: ServerState::with_components(
+                store.clone(),
+                Arc::new(ServerRepo::open_in_memory().unwrap()),
+                Arc::new(MockWorkshopUpstream::new()),
+            ),
+        };
+
+        // 1. Cancelled sync config update still wakes background workers and appends audit log.
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let hold_store = store.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            hold_store.update(|_| {
+                editing.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+            })
+        });
+        wait_for_edit.await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("fixture-admin-password"),
+        );
+        let patch = CatalogSyncConfigPatch {
+            enable_read_through: false,
+            item_ttl_secs: 600,
+            listing_recheck_ttl_secs: Some(3600),
+            enable_incremental_sync: true,
+            incremental_interval_secs: 90,
+            incremental_pages_per_tick: 3,
+            enable_backfill: false,
+            backfill_interval_secs: 15,
+            backfill_batch_size: 50,
+        };
+        let mut sync_req = Box::pin(admin_update_sync_config(
+            State(state.clone()),
+            headers.clone(),
+            Json(patch),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(sync_req.as_mut().poll(cx).is_pending())).await);
+        drop(sync_req);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
+                if entries
+                    .iter()
+                    .any(|entry| entry.action == "sync_config_updated")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.server.config_store.get().sync.item_ttl_secs, 600);
+
+        // 2. Cancelled password change still records the security audit log entry.
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let hold_store = store.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            hold_store.update(|_| {
+                editing.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+            })
+        });
+        wait_for_edit.await.unwrap();
+
+        let mut pw_req = Box::pin(admin_change_password(
+            State(state.clone()),
+            headers,
+            Json(AdminChangePasswordRequest {
+                current_password: "fixture-admin-password".into(),
+                new_password: "updated-secure-password-123".into(),
+            }),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(pw_req.as_mut().poll(cx).is_pending())).await);
+        drop(pw_req);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
+                if entries
+                    .iter()
+                    .any(|entry| entry.action == "password_change")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
+        assert_eq!(persisted.admin.password, "updated-secure-password-123");
     }
 }

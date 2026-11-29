@@ -50,16 +50,20 @@ export function OverviewPanel({
 
   const effectiveSync = syncDraft ?? sync.config;
   const recheckTtl = effectiveSync.listingRecheckTtlSecs ?? 86_400;
-  const parsedRecheckTtl = recheckTtlInput ? Number(recheckTtlInput) : NaN;
+  const trimmedRecheckTtl = recheckTtlInput?.trim() ?? '';
+  const parsedRecheckTtl = trimmedRecheckTtl ? Number(trimmedRecheckTtl) : NaN;
   const nextRecheckTtl = Number.isFinite(parsedRecheckTtl)
     ? Math.min(MAX_LISTING_RECHECK_TTL, Math.max(MIN_LISTING_RECHECK_TTL, Math.trunc(parsedRecheckTtl)))
     : recheckTtl;
+  const candidateSync: CatalogSyncConfigDto = {
+    ...effectiveSync,
+    listingRecheckTtlSecs: nextRecheckTtl,
+  };
   const updateDraft = (updater: (curr: CatalogSyncConfigDto) => CatalogSyncConfigDto) => {
     setSyncDraft((prev) => updater(prev ?? sync.config));
   };
 
-  const dirty = nextRecheckTtl !== recheckTtl
-    || (syncDraft !== null && JSON.stringify(syncDraft) !== JSON.stringify(sync.config));
+  const dirty = JSON.stringify(candidateSync) !== JSON.stringify(sync.config);
 
   const backfillPercent =
     sync.remoteWorkshopTotal && sync.remoteWorkshopTotal > 0
@@ -67,12 +71,14 @@ export function OverviewPanel({
       : 0;
 
   const handleSaveConfig = async () => {
+    const savedDraft = syncDraft;
+    const savedRecheckInput = recheckTtlInput;
     setSavingSync(true);
     try {
-      await updateSyncConfig({ ...effectiveSync, listingRecheckTtlSecs: nextRecheckTtl });
-      setSyncDraft(null);
-      setRecheckTtlInput(null);
+      await updateSyncConfig(candidateSync);
       await onRefresh();
+      setSyncDraft((curr) => (curr === savedDraft ? null : curr));
+      setRecheckTtlInput((curr) => (curr === savedRecheckInput ? null : curr));
       onNotify('同步策略已保存并写入 catalog.toml');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');

@@ -43,7 +43,7 @@ pub(super) fn load_resume_state(
     partial_path: &Path,
     workshop_id: WorkshopId,
     dest_name: &str,
-    resolved_url: &str,
+    resolved: &ResolvedRequest,
 ) -> Option<(u64, ResumeMetadata)> {
     let stored_meta = fs::read(meta_path)
         .ok()
@@ -53,7 +53,7 @@ pub(super) fn load_resume_state(
                 && meta.dest_file_name == dest_name
                 && meta.resource_fingerprint.is_some()
                 && meta.strong_etag().is_some()
-                && same_download_entry(&meta.resolved_url, resolved_url)
+                && same_download_entry(&meta.resolved_url, resolved)
         })?;
     let offset = fs::metadata(partial_path).ok()?.len();
     (offset > 0).then_some((offset, stored_meta))
@@ -111,17 +111,27 @@ pub(super) fn response_lengths(
     Ok((Some(total), Some(end_exclusive)))
 }
 
-fn same_download_entry(previous: &str, current: &str) -> bool {
-    previous == current
-        || url_without_signature_values(previous)
-            .is_some_and(|previous| Some(previous) == url_without_signature_values(current))
+fn strip_fragment(url: &str) -> &str {
+    url.split_once('#').map_or(url, |(url, _)| url)
+}
+
+fn allows_signature_rotation(resolved: &ResolvedRequest) -> bool {
+    !resolved.matched_rule
+        && !resolved.insecure_tls
+        && resolved.original_host.is_none()
+        && resolved.headers.is_empty()
+}
+
+fn same_download_entry(previous: &str, current: &ResolvedRequest) -> bool {
+    strip_fragment(previous) == strip_fragment(&current.url)
+        || (allows_signature_rotation(current)
+            && url_without_signature_values(previous).is_some_and(|previous| {
+                Some(previous) == url_without_signature_values(&current.url)
+            }))
 }
 
 pub(super) fn resource_fingerprints(resolved: &ResolvedRequest) -> (String, Option<String>) {
-    let url = resolved
-        .url
-        .split_once('#')
-        .map_or(resolved.url.as_str(), |(url, _)| url);
+    let url = strip_fragment(&resolved.url);
     let headers: BTreeMap<_, _> = resolved.headers.iter().collect();
     // The effective route may contain a signed URL or credentials in its headers.
     let hash_url = |url: &str| {
@@ -129,10 +139,7 @@ pub(super) fn resource_fingerprints(resolved: &ResolvedRequest) -> (String, Opti
             .expect("download resource is serializable");
         format!("{:x}", Sha256::digest(resource))
     };
-    let signed = if resolved.insecure_tls
-        || resolved.original_host.is_some()
-        || !resolved.headers.is_empty()
-    {
+    let signed = if !allows_signature_rotation(resolved) {
         None
     } else {
         url_without_signature_values(url)
@@ -143,9 +150,9 @@ pub(super) fn resource_fingerprints(resolved: &ResolvedRequest) -> (String, Opti
 }
 
 fn url_without_signature_values(url: &str) -> Option<String> {
-    let url = url.split_once('#').map_or(url, |(url, _)| url);
+    let url = strip_fragment(url);
     let (base, query) = url.split_once('?')?;
-    if query.contains(';') {
+    if query.is_empty() || query.contains(';') {
         return None;
     }
     let parsed = Url::parse(base).ok()?;
@@ -157,36 +164,60 @@ fn url_without_signature_values(url: &str) -> Option<String> {
         return None;
     }
     let host = parsed.host_str()?;
-    let volatile_fields = if is_s3_endpoint(host)
-        && single_query_value(query, "X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
-    {
-        ["X-Amz-Signature", "X-Amz-Date", "X-Amz-Expires"]
-    } else if (host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com"))
-        && matches!(
-            single_query_value(query, "X-Goog-Algorithm"),
-            Some("GOOG4-RSA-SHA256" | "GOOG4-HMAC-SHA256")
-        )
-    {
-        ["X-Goog-Signature", "X-Goog-Date", "X-Goog-Expires"]
-    } else {
-        return None;
-    };
-    if volatile_fields
+    let (algo_field, required_fields, optional_fields): (&str, &[&str], &[&str]) =
+        if is_s3_endpoint(host)
+            && single_query_value(query, "X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
+        {
+            (
+                "X-Amz-Algorithm",
+                &["X-Amz-Signature", "X-Amz-Date", "X-Amz-Expires"],
+                &[
+                    "X-Amz-Credential",
+                    "X-Amz-Security-Token",
+                    "X-Amz-SignedHeaders",
+                ],
+            )
+        } else if (host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com"))
+            && matches!(
+                single_query_value(query, "X-Goog-Algorithm"),
+                Some("GOOG4-RSA-SHA256" | "GOOG4-HMAC-SHA256")
+            )
+        {
+            (
+                "X-Goog-Algorithm",
+                &["X-Goog-Signature", "X-Goog-Date", "X-Goog-Expires"],
+                &[
+                    "X-Goog-Credential",
+                    "X-Goog-Security-Token",
+                    "X-Goog-SignedHeaders",
+                ],
+            )
+        } else {
+            return None;
+        };
+    if required_fields
         .iter()
         .any(|name| single_query_value(query, name).is_none())
+        || optional_fields
+            .iter()
+            .any(|name| !optional_query_value_valid(query, name))
     {
         return None;
     }
-    // These providers identify objects by host, path and any version query parameter.
-    let query = query
+    // These providers identify objects by host, path and any non-signing query parameters
+    // (such as `versionId`, `generation`, `partNumber`, or `response-*` overrides).
+    let non_signing: Vec<&str> = query
         .split('&')
-        .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if volatile_fields.contains(&key) => &pair[..key.len() + 1],
-            _ => pair,
+        .filter(|pair| {
+            let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
+            key != algo_field && !required_fields.contains(&key) && !optional_fields.contains(&key)
         })
-        .collect::<Vec<_>>()
-        .join("&");
-    Some(format!("{base}?{query}"))
+        .collect();
+    if non_signing.is_empty() {
+        Some(parsed.as_str().to_owned())
+    } else {
+        Some(format!("{}?{}", parsed.as_str(), non_signing.join("&")))
+    }
 }
 
 fn is_s3_endpoint(host: &str) -> bool {
@@ -196,23 +227,47 @@ fn is_s3_endpoint(host: &str) -> bool {
     let mut labels = endpoint.rsplit('.');
     match (labels.next(), labels.next()) {
         (Some("s3"), _) => true,
-        (Some(region), Some("s3")) => region.rsplit_once('-').is_some_and(|(prefix, index)| {
-            prefix.contains('-')
-                && !index.is_empty()
-                && index.bytes().all(|byte| byte.is_ascii_digit())
-        }),
+        (Some(region), Some("s3")) => is_aws_region(region),
+        (Some(region), Some("dualstack")) => is_aws_region(region) && labels.next() == Some("s3"),
         _ => false,
     }
 }
 
+fn is_aws_region(region: &str) -> bool {
+    region.rsplit_once('-').is_some_and(|(prefix, index)| {
+        prefix.contains('-')
+            && !prefix.starts_with('-')
+            && !prefix.ends_with('-')
+            && !index.is_empty()
+            && index.bytes().all(|byte| byte.is_ascii_digit())
+    })
+}
+
 fn single_query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
-    let mut values = query
+    let mut matches = query
         .split('&')
-        .filter_map(|pair| pair.split_once('='))
-        .filter_map(|(key, value)| (key == name).then_some(value));
-    values
-        .next()
-        .filter(|value| !value.is_empty() && values.next().is_none())
+        .filter_map(|pair| match pair.split_once('=') {
+            Some((key, value)) if key == name => Some(Some(value)),
+            None if pair == name => Some(None),
+            _ => None,
+        });
+    let first = matches.next()??;
+    (!first.is_empty() && matches.next().is_none()).then_some(first)
+}
+
+fn optional_query_value_valid(query: &str, name: &str) -> bool {
+    let mut matches = query
+        .split('&')
+        .filter_map(|pair| match pair.split_once('=') {
+            Some((key, value)) if key == name => Some(Some(value)),
+            None if pair == name => Some(None),
+            _ => None,
+        });
+    match matches.next() {
+        None => true,
+        Some(Some(value)) => !value.is_empty() && matches.next().is_none(),
+        Some(None) => false,
+    }
 }
 
 fn is_strong_etag(etag: &str) -> bool {
@@ -296,8 +351,94 @@ mod tests {
             "https://mirror.example.test/addon.vpk?version=1&signature=old&expires=100",
             "https://mirror.example.test/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=old&X-Amz-Date=old&X-Amz-Expires=60",
             "https://bucket.s3.us-west-2.amazonaws.com/addon.vpk?X-Amz-Signature=old",
+            "https://bucket.s3.--2.amazonaws.com/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=old&X-Amz-Expires=60&X-Amz-Signature=old",
+            "https://bucket.s3.us-west-2.amazonaws.com/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=old&X-Amz-Date&X-Amz-Expires=60&X-Amz-Signature=old",
+            "https://bucket.s3.us-west-2.amazonaws.com/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=&X-Amz-Date=old&X-Amz-Expires=60&X-Amz-Signature=old",
+            "https://bucket.s3.us-west-2.amazonaws.com/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=a&X-Amz-Credential=b&X-Amz-Date=old&X-Amz-Expires=60&X-Amz-Signature=old",
         ] {
-            assert!(url_without_signature_values(url).is_none());
+            assert!(url_without_signature_values(url).is_none(), "expected None for {url}");
         }
+    }
+
+    #[test]
+    fn signed_urls_resume_across_sts_credential_rollover_dualstack_and_reject_mirror_overrides() {
+        let s3_day1 = "https://bucket.s3.dualstack.us-west-2.amazonaws.com/addon.vpk?versionId=7&X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIAOLD%2F20261129%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261129T235900Z&X-Amz-Expires=300&X-Amz-SignedHeaders=host&X-Amz-Security-Token=tok-old&X-Amz-Signature=sig-old";
+        let s3_day2 = "https://bucket.s3.dualstack.us-west-2.amazonaws.com/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=ASIANEW%2F20261130%2Fus-west-2%2Fs3%2Faws4_request&X-Amz-Date=20261130T000100Z&X-Amz-Expires=600&X-Amz-Security-Token=tok-new&X-Amz-SignedHeaders=host&versionId=7&X-Amz-Signature=sig-new";
+        let s3_new_ver = s3_day2.replace("versionId=7", "versionId=8");
+
+        let gcs_day1 = "https://storage.googleapis.com/bucket/addon.vpk?generation=42&X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261129%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261129T235900Z&X-Goog-Expires=300&X-Goog-SignedHeaders=host&X-Goog-Signature=sig1";
+        let gcs_day2 = "https://storage.googleapis.com/bucket/addon.vpk?X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Credential=svc%40proj.iam.gserviceaccount.com%2F20261130%2Fauto%2Fstorage%2Fgoog4_request&X-Goog-Date=20261130T000200Z&X-Goog-Expires=600&X-Goog-SignedHeaders=host&X-Goog-Security-Token=sts2&generation=42&X-Goog-Signature=sig2";
+
+        assert_eq!(
+            url_without_signature_values(s3_day1),
+            url_without_signature_values(s3_day2)
+        );
+        assert_ne!(
+            url_without_signature_values(s3_day1),
+            url_without_signature_values(&s3_new_ver)
+        );
+        assert_eq!(
+            url_without_signature_values(gcs_day1),
+            url_without_signature_values(gcs_day2)
+        );
+
+        let plain_req = |url: &str| ResolvedRequest {
+            url: url.to_string(),
+            original_host: None,
+            headers: Default::default(),
+            insecure_tls: false,
+            matched_rule: false,
+        };
+        let fp1 = resource_fingerprints(&plain_req(s3_day1));
+        let fp2 = resource_fingerprints(&plain_req(s3_day2));
+        let dir = tempfile::tempdir().unwrap();
+        let meta_path = dir.path().join("1.part.meta.json");
+        let part_path = dir.path().join("1.vpk.part");
+        let meta = ResumeMetadata {
+            workshop_id: WorkshopId(1),
+            resolved_url: s3_day1.to_string(),
+            resource_fingerprint: Some(fp1.0),
+            signed_resource_fingerprint: fp1.1,
+            dest_file_name: "addon.vpk".into(),
+            total_size: Some(6),
+            etag: Some("\"etag-v1\"".into()),
+        };
+        fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        fs::write(&part_path, b"abc").unwrap();
+
+        let loaded = load_resume_state(
+            &meta_path,
+            &part_path,
+            WorkshopId(1),
+            "addon.vpk",
+            &plain_req(s3_day2),
+        );
+        assert!(loaded.is_some());
+        assert!(meta.matches_resource(&fp2.0, fp2.1.as_deref()));
+
+        // Mirror route overrides must not speculate a Range request on a rotated signature.
+        let mut mirrored = plain_req(s3_day2);
+        mirrored.original_host = Some("mirror.example.test".into());
+        assert!(resource_fingerprints(&mirrored).1.is_none());
+        assert!(load_resume_state(
+            &meta_path,
+            &part_path,
+            WorkshopId(1),
+            "addon.vpk",
+            &mirrored,
+        )
+        .is_none());
+
+        let mut rewritten = plain_req(s3_day2);
+        rewritten.matched_rule = true;
+        assert!(resource_fingerprints(&rewritten).1.is_none());
+        assert!(load_resume_state(
+            &meta_path,
+            &part_path,
+            WorkshopId(1),
+            "addon.vpk",
+            &rewritten,
+        )
+        .is_none());
     }
 }

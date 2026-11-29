@@ -81,4 +81,96 @@ it('keeps the recheck TTL editable and normalizes it on blur and save', async ()
   expect(input.value).toBe('3');
   fireEvent.blur(input);
   expect(input.value).toBe('60');
+
+  // Whitespace-only input falls back to current TTL instead of clamping `Number('   ') === 0` to 60.
+  const saveBtn = screen.getByRole<HTMLButtonElement>('button', { name: '保存策略' });
+  fireEvent.change(input, { target: { value: '86400' } });
+  expect(saveBtn.disabled).toBe(true);
+  fireEvent.blur(input);
+  expect(input.value).toBe('86400');
+
+  fireEvent.change(input, { target: { value: '   ' } });
+  expect(saveBtn.disabled).toBe(true);
+  fireEvent.blur(input);
+  expect(input.value).toBe('86400');
+});
+
+it('preserves concurrent sync draft edits made while a save is in flight', async () => {
+  const overview: CatalogOverviewResponse = {
+    stats: {
+      totalItems: 0,
+      activeItems: 0,
+      removedItems: 0,
+      privateItems: 0,
+      collectionsCount: 0,
+      overriddenItems: 0,
+      revisionsCount: 0,
+      auditLogsCount: 0,
+    },
+    steam: {
+      providerName: 'fixture',
+      mode: 'anonymous',
+      connectionState: 'connected',
+      totalRequests: 0,
+      failedRequests: 0,
+    },
+    sync: {
+      config: {
+        enableReadThrough: true,
+        itemTtlSecs: 900,
+        listingRecheckTtlSecs: 86_400,
+        enableIncrementalSync: true,
+        incrementalIntervalSecs: 180,
+        incrementalPagesPerTick: 2,
+        enableBackfill: false,
+        backfillIntervalSecs: 15,
+        backfillBatchSize: 50,
+      },
+      incrementalRunning: false,
+      lastIncrementalUpserted: 0,
+      backfillRunning: false,
+      backfillSyncedTotal: 0,
+    },
+    filter: DEFAULT_FILTER_STATUS,
+    configPath: null,
+    bindAddr: '127.0.0.1:8787',
+    dbPath: ':memory:',
+  };
+
+  let resolveSave: ((res: Response) => void) | null = null;
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        }),
+    ),
+  );
+
+  render(
+    <OverviewPanel
+      overview={overview}
+      onRefresh={vi.fn(async () => {})}
+      onInspectItem={vi.fn()}
+      onOpenSteamAuth={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  );
+
+  const input = screen.getByRole<HTMLInputElement>('spinbutton', {
+    name: '目录可见性复查周期 (秒)',
+  });
+  fireEvent.change(input, { target: { value: '3600' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
+  expect(resolveSave).not.toBeNull();
+
+  // Edit again while the first PATCH request is still pending.
+  fireEvent.change(input, { target: { value: '7200' } });
+  expect(input.value).toBe('7200');
+
+  await act(async () => {
+    resolveSave?.(Response.json(overview.sync));
+  });
+  expect(input.value).toBe('7200');
 });

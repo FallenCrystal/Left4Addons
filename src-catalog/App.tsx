@@ -42,7 +42,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [overview, setOverview] = useState<CatalogOverviewResponse | null>(null);
   const overviewEpochRef = useRef(0);
-  const overviewInFlightRef = useRef(0);
+  const inFlightOverviewEpochRef = useRef<number | null>(null);
   const [inspectId, setInspectId] = useState<string | null>(null);
   const closeInspector = useCallback(() => setInspectId(null), []);
   const [toast, setToast] = useState<{ msg: string; tone: 'default' | 'error' } | null>(null);
@@ -64,7 +64,7 @@ export function App() {
 
   const refreshOverview = useCallback(async () => {
     const reqEpoch = ++overviewEpochRef.current;
-    overviewInFlightRef.current += 1;
+    inFlightOverviewEpochRef.current = reqEpoch;
     try {
       const data = await getOverview();
       if (reqEpoch !== overviewEpochRef.current) {
@@ -83,7 +83,9 @@ export function App() {
       }
       notify(err instanceof Error ? err.message : String(err), 'error');
     } finally {
-      overviewInFlightRef.current = Math.max(0, overviewInFlightRef.current - 1);
+      if (inFlightOverviewEpochRef.current === reqEpoch) {
+        inFlightOverviewEpochRef.current = null;
+      }
     }
   }, [notify]);
 
@@ -106,7 +108,10 @@ export function App() {
   useEffect(() => {
     if (!username) return;
     const pollIfActive = () => {
-      if (document.visibilityState === 'hidden' || overviewInFlightRef.current > 0) {
+      const currentInFlight =
+        inFlightOverviewEpochRef.current !== null &&
+        inFlightOverviewEpochRef.current === overviewEpochRef.current;
+      if (document.visibilityState === 'hidden' || currentInFlight) {
         return;
       }
       void refreshOverview();

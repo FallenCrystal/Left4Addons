@@ -8068,3 +8068,190 @@ async fn external_writes_invalidate_cached_sync_status() {
     assert_eq!(updated.remote_workshop_total, Some(50));
     assert_eq!(state.sync.status().await.unwrap(), updated);
 }
+
+#[test]
+fn concurrent_readers_keep_cached_counts_warm_and_external_write_before_local_write_invalidates_delta(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let repo = Arc::new(ServerRepo::open(&path).unwrap());
+    let other = ServerRepo::open(&path).unwrap();
+
+    repo.upsert_item(&sample_item(9911, "First item", 100, None), false, true)
+        .unwrap();
+    assert_eq!(repo.stats().unwrap().total_items, 1);
+
+    // 1. Concurrent reader threads must serialize `PRAGMA data_version` probes cleanly
+    //    without colliding on `writer.try_lock()` and causing spurious `None` cache misses.
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            let repo = Arc::clone(&repo);
+            scope.spawn(move || {
+                for _ in 0..40 {
+                    assert_eq!(
+                        repo.try_cached_stats()
+                            .expect("concurrent readers must not knock out cached_counts")
+                            .total_items,
+                        1
+                    );
+                }
+            });
+        }
+    });
+
+    // 2. External commit followed immediately by a local write (with NO `stats()` read in between)
+    //    must detect the external `data_version` advance before `BEGIN IMMEDIATE` and invalidate
+    //    `cached_counts` instead of applying `+1` onto the stale count of `1`.
+    other
+        .upsert_item(
+            &sample_item(9912, "External second item", 200, None),
+            false,
+            true,
+        )
+        .unwrap();
+    repo.upsert_item(
+        &sample_item(9913, "Local third item", 300, None),
+        false,
+        true,
+    )
+    .unwrap();
+
+    assert!(
+        repo.try_cached_stats().is_none(),
+        "local write after external commit must invalidate stale cached_counts"
+    );
+    assert_eq!(repo.stats().unwrap().total_items, 3);
+    assert_eq!(repo.try_cached_stats().unwrap().total_items, 3);
+}
+
+#[tokio::test]
+async fn stale_public_feed_on_unlisted_cache_and_overridden_negative_markers_leave_writer_idle() {
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let state =
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    let app = build_router(state.clone());
+
+    // 1. Cache a newer unlisted revision (time_updated = 500) via Read-Through (`CacheOnly`).
+    let mut newer_unlisted = sample_item(9950, "Author Unlisted v2", 500, None);
+    let initial_time = newer_unlisted.fetched_at;
+    upstream.insert_outcome(
+        WorkshopId(9950),
+        WorkshopObservation {
+            outcome: WorkshopFetchOutcome::Found {
+                item: newer_unlisted.clone(),
+            },
+            listed: false,
+            consumer_appid: Some(550),
+        },
+    );
+    let (status, _) = json_request(&app, "GET", "/api/v1/items/9950", vec![], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .repo
+            .get_item(WorkshopId(9950))
+            .unwrap()
+            .unwrap()
+            .is_listed,
+        Some(false)
+    );
+
+    // 2. Record a `negative_cache` marker for unknown item #9951, then lock an admin override on #9951.
+    upstream.insert_outcome(
+        WorkshopId(9951),
+        WorkshopFetchOutcome::PrivateOrUnavailable {
+            workshop_id: WorkshopId(9951),
+            source: MetadataSource::SteamKit,
+            observed_at: initial_time,
+            reason: Some("restricted".into()),
+        },
+    );
+    let (status, _) = json_request(&app, "GET", "/api/v1/items/9951", vec![], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/api/v1/admin/items/9951/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        Some(json!({ "status": "active", "title": "Pinned Item", "reason": "rescue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Seed incremental feed past checkpoint with:
+    //    - #9950 at an OLDER Steam version (time_updated = 400 < 500) but NEWER `observed_at` and `listed = true`,
+    //    - #9951 (overridden, formerly in `negative_cache`).
+    state
+        .repo
+        .set_sync_state("incremental_scan", r#"{"checkpoint":450,"pending":null}"#)
+        .unwrap();
+    newer_unlisted.time_updated = Some(400);
+    newer_unlisted.fetched_at = initial_time + chrono::TimeDelta::seconds(30);
+    let mut feed_9951 = sample_item(9951, "Upstream Pinned", 350, None);
+    feed_9951.fetched_at = initial_time + chrono::TimeDelta::seconds(30);
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 0,
+            next_cursor: None,
+            outcomes: vec![
+                WorkshopFetchOutcome::Found {
+                    item: newer_unlisted,
+                }
+                .into(),
+                WorkshopFetchOutcome::Found { item: feed_9951 }.into(),
+            ],
+        },
+    );
+
+    let seq_before = state.repo.write_seq();
+    let upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(upserted, 0);
+    assert_eq!(
+        state.repo.write_seq(),
+        seq_before,
+        "stale public feed on unlisted cache and overridden former-negative item must skip SQLite writer"
+    );
+    let stored_9950 = state.repo.get_item(WorkshopId(9950)).unwrap().unwrap();
+    assert_eq!(stored_9950.is_listed, Some(false));
+
+    // 4. Unlock #9951 (`source = 'catalog_server'`) and refresh with identical upstream metadata:
+    //    `source` must transition back to `SteamKit`.
+    let mut identical_upstream = sample_item(9951, "Pinned Item", 0, None);
+    identical_upstream.time_updated = state
+        .repo
+        .get_item(WorkshopId(9951))
+        .unwrap()
+        .unwrap()
+        .record
+        .time_updated;
+    identical_upstream.fetched_at = Utc::now() + chrono::TimeDelta::seconds(5);
+    upstream.insert_outcome(
+        WorkshopId(9951),
+        WorkshopFetchOutcome::Found {
+            item: identical_upstream,
+        },
+    );
+    let (status, _) = json_request(
+        &app,
+        "DELETE",
+        "/api/v1/admin/items/9951/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .repo
+            .get_item(WorkshopId(9951))
+            .unwrap()
+            .unwrap()
+            .record
+            .source,
+        MetadataSource::SteamKit
+    );
+}

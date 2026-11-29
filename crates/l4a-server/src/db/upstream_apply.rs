@@ -113,8 +113,7 @@ impl ServerRepo {
         self.with_read_snapshot(|conn| {
             let mut lookup = conn.prepare_cached(
                 "SELECT is_admin_override, catalog_indexed, status = 'active',
-                        COALESCE(is_listed, 0), last_verified_at,
-                        COALESCE(visibility_verified_at, last_verified_at), steam_version
+                        COALESCE(is_listed, 0), last_verified_at, steam_version
                  FROM workshop_items WHERE workshop_id = ?1",
             )?;
             for observation in observations {
@@ -133,8 +132,7 @@ impl ServerRepo {
                             row.get::<_, bool>(2)?,
                             row.get::<_, bool>(3)?,
                             row.get::<_, String>(4)?,
-                            row.get::<_, String>(5)?,
-                            row.get::<_, Option<i64>>(6)?,
+                            row.get::<_, Option<i64>>(5)?,
                         ))
                     })
                     .optional()?;
@@ -144,7 +142,6 @@ impl ServerRepo {
                     active,
                     listed,
                     last_verified_at,
-                    visibility_verified_at,
                     steam_version,
                 )) = prior
                 else {
@@ -177,11 +174,7 @@ impl ServerRepo {
                     && item.status == WorkshopItemStatus::Active
                     && !catalog_indexed
                     && active
-                    && (listed
-                        || observed_at
-                            > visibility_verified_at
-                                .parse()
-                                .unwrap_or(DateTime::UNIX_EPOCH))
+                    && listed
                 {
                     return Ok(false);
                 }
@@ -526,8 +519,7 @@ impl ServerRepo {
                     && existing.as_ref().is_some_and(|prev| {
                         !prev.catalog_indexed
                             && prev.record.status == WorkshopItemStatus::Active
-                            && (observed_at > prev.visibility_verified_at
-                                || prev.is_listed == Some(true))
+                            && prev.is_listed == Some(true)
                     });
                 let promoted = if can_promote_existing {
                     let prev = existing.as_ref().expect("checked above");

@@ -260,6 +260,12 @@ pub(crate) struct DbSnapshotVersion {
     data_version: i64,
 }
 
+impl DbSnapshotVersion {
+    pub(crate) fn write_seq(self) -> u64 {
+        self.write_seq
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ItemCountBucket {
     pub status: WorkshopItemStatus,
@@ -384,6 +390,7 @@ impl CountsDelta {
 
 pub struct ServerRepo {
     writer: Mutex<Connection>,
+    data_version_probe_lock: Mutex<()>,
     readers: Option<ReaderPool>,
     read_gate: Arc<Semaphore>,
     write_gate: Arc<Semaphore>,
@@ -507,6 +514,7 @@ impl ServerRepo {
         let writer = open_configured_conn(path, true)?;
         let mut repo = Self {
             writer: Mutex::new(writer),
+            data_version_probe_lock: Mutex::new(()),
             readers: None,
             read_gate: Arc::new(Semaphore::new(pool_size)),
             write_gate: Arc::new(Semaphore::new(1)),
@@ -536,6 +544,7 @@ impl ServerRepo {
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         let repo = Self {
             writer: Mutex::new(conn),
+            data_version_probe_lock: Mutex::new(()),
             readers: None,
             read_gate: Arc::new(Semaphore::new(1)),
             write_gate: Arc::new(Semaphore::new(1)),
@@ -603,6 +612,18 @@ impl ServerRepo {
             .map_err(|_| anyhow::anyhow!("数据库写入锁状态异常"))?;
         // Transition from even (idle) to odd (writer active).
         self.write_seq.fetch_add(1, Ordering::AcqRel);
+        if self.readers.is_some() {
+            let expected_version = self
+                .cached_counts
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .map(|entry| entry.data_version);
+            if let Some(expected) = expected_version {
+                if query_data_version(&conn) != Some(expected) {
+                    self.invalidate_counts_cache();
+                }
+            }
+        }
         Ok(WriterGuard {
             conn,
             write_seq: &self.write_seq,
@@ -620,6 +641,14 @@ impl ServerRepo {
                 Ok(ReaderGuard::Writer(conn))
             }
         }
+    }
+
+    pub(super) fn clear_negative_marker(&self, wid: WorkshopId) {
+        let mut negatives = match self.negative_cache.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        negatives.remove(&wid);
     }
 
     pub(super) fn apply_counts_delta(&self, delta: CountsDelta) {
@@ -644,11 +673,29 @@ impl ServerRepo {
         if self.readers.is_none() {
             return Some(0);
         }
-        // data_version is connection-local and excludes commits made by that connection.
-        // Compare versions on the writer, whose own commits already apply count deltas.
-        let conn = self.writer.try_lock().ok()?;
-        let mut statement = conn.prepare_cached("PRAGMA data_version").ok()?;
-        statement.query_row([], |row| row.get(0)).ok()
+        // Serialize reader probes so concurrent reads do not fail `writer.try_lock()` against each
+        // other, and tolerate the 1-instruction `write_seq` transition inside `lock_writer`/`Drop`.
+        let _probe = match self.data_version_probe_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seq = self.write_seq();
+        if seq & 1 != 0 {
+            return None;
+        }
+        let conn = loop {
+            if let Ok(conn) = self.writer.try_lock() {
+                break conn;
+            }
+            if self.write_seq() != seq {
+                return None;
+            }
+            std::thread::yield_now();
+        };
+        if self.write_seq() != seq {
+            return None;
+        }
+        query_data_version(&conn)
     }
 
     pub(crate) fn snapshot_version(&self) -> Option<DbSnapshotVersion> {
@@ -741,6 +788,21 @@ impl ServerRepo {
         Ok(result)
     }
 
+    pub(super) fn with_item_write_tx<T>(
+        &self,
+        wid: WorkshopId,
+        f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut delta = CountsDelta::default();
+        let result = f(&tx, &mut delta)?;
+        tx.commit()?;
+        self.apply_counts_delta(delta);
+        self.clear_negative_marker(wid);
+        Ok(result)
+    }
+
     pub fn with_transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
@@ -752,6 +814,11 @@ impl ServerRepo {
         self.invalidate_counts_cache();
         Ok(result)
     }
+}
+
+fn query_data_version(conn: &Connection) -> Option<i64> {
+    let mut statement = conn.prepare_cached("PRAGMA data_version").ok()?;
+    statement.query_row([], |row| row.get(0)).ok()
 }
 
 fn is_sqlite_interrupted(err: &anyhow::Error) -> bool {

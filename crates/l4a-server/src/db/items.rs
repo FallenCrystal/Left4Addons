@@ -248,7 +248,7 @@ impl ServerRepo {
         is_admin_override: bool,
         replace_deps: bool,
     ) -> anyhow::Result<()> {
-        self.with_write_tx(|tx, delta| {
+        self.with_item_write_tx(record.workshop_id, |tx, delta| {
             Self::upsert_item_tx(
                 tx,
                 record,
@@ -289,6 +289,8 @@ impl ServerRepo {
 
         prev.record.file_type == item.file_type
             && prev.record.status == item.status
+            && prev.record.source == item.source
+            && (item.status != WorkshopItemStatus::Active || prev.removed_at.is_none())
             && prev.record.title == item.title
             && (item.description.is_none() || item.description == prev.record.description)
             && (item.creator_steam_id.is_none()
@@ -357,7 +359,7 @@ impl ServerRepo {
                      consumer_appid = COALESCE(?5, consumer_appid),
                      visibility_verified_epoch = CASE
                          WHEN ?6 = 2 THEN 0
-                         WHEN ?6 = 1 THEN COALESCE(?7, visibility_verified_epoch, ?8)
+                         WHEN ?6 = 1 THEN COALESCE(?7, visibility_verified_epoch, unixepoch(visibility_verified_at), ?8)
                          ELSE NULL
                      END
                  WHERE workshop_id = ?1",
@@ -391,7 +393,7 @@ impl ServerRepo {
                               AND (COALESCE(?4, is_listed) IS NULL OR COALESCE(?4, is_listed) = 1)
                              THEN CASE
                                  WHEN COALESCE(?4, is_listed) IS NULL THEN 0
-                                 ELSE COALESCE(?8, visibility_verified_epoch, ?9)
+                                 ELSE COALESCE(?8, visibility_verified_epoch, unixepoch(visibility_verified_at), ?9)
                              END
                              ELSE NULL
                          END
@@ -504,14 +506,14 @@ impl ServerRepo {
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, COALESCE(?25, ?20),
-                COALESCE(?22, ?18), ?23, COALESCE(?24, ?18), ?26,
+                COALESCE(?22, CASE WHEN ?18 = 1 THEN 1 END), ?23, COALESCE(?24, ?18), ?26,
                 CASE
                     WHEN COALESCE(?24, ?18) = 1
                      AND ?3 = 'active'
                      AND ?18 = 0
-                     AND (COALESCE(?22, ?18) IS NULL OR COALESCE(?22, ?18) = 1)
+                     AND (?22 IS NULL OR ?22 = 1)
                     THEN CASE
-                        WHEN COALESCE(?22, ?18) IS NULL THEN 0
+                        WHEN ?22 IS NULL THEN 0
                         ELSE COALESCE(?27, ?28)
                     END
                     ELSE NULL
@@ -554,7 +556,7 @@ impl ServerRepo {
                      AND (COALESCE(?22, workshop_items.is_listed) IS NULL OR COALESCE(?22, workshop_items.is_listed) = 1)
                     THEN CASE
                         WHEN COALESCE(?22, workshop_items.is_listed) IS NULL THEN 0
-                        ELSE COALESCE(?27, workshop_items.visibility_verified_epoch, ?28)
+                        ELSE COALESCE(?27, workshop_items.visibility_verified_epoch, unixepoch(workshop_items.visibility_verified_at), ?28)
                     END
                     ELSE NULL
                 END
