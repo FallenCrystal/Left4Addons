@@ -1,6 +1,6 @@
 use super::{
-    parse_json_enum, parse_rfc3339_or_now, serialize_json_enum, CachedCounts, CountsDelta,
-    ItemCountBucket, ServerRepo,
+    parse_json_enum, parse_rfc3339_or_now, serialize_json_enum, CachedCounts, CountsCacheEntry,
+    CountsDelta, ItemCountBucket, ServerRepo,
 };
 use chrono::Utc;
 use l4a_protocol::{
@@ -143,6 +143,9 @@ impl ServerRepo {
                 )
                 .optional()?;
             if let Some(after_bucket) = after {
+                if after_bucket.status == WorkshopItemStatus::PrivateOrUnavailable {
+                    Self::scrub_private_details_tx(tx, Some(wid), true)?;
+                }
                 delta.record_item_change(before, Some(after_bucket));
                 Self::append_audit_log_tx(
                     tx,
@@ -285,11 +288,11 @@ impl ServerRepo {
     }
 
     pub fn try_cached_total_items(&self) -> Option<u64> {
-        self.try_cached_counts().map(|c| c.stats.total_items)
+        self.try_cached_counts().map(|c| c.counts.stats.total_items)
     }
 
     pub fn try_cached_stats(&self) -> Option<CatalogStats> {
-        self.try_cached_counts().map(|c| c.stats)
+        self.try_cached_counts().map(|c| c.counts.stats)
     }
 
     pub fn total_items_count(&self) -> anyhow::Result<u64> {
@@ -323,19 +326,26 @@ impl ServerRepo {
 
     fn load_or_compute_counts(&self) -> anyhow::Result<CachedCounts> {
         if let Some(cached) = self.try_cached_counts() {
-            return Ok(cached);
+            return Ok(cached.counts);
         }
         let seq_before = self.write_seq();
+        let version_before = self.external_data_version();
         let computed = self.with_read_snapshot(Self::compute_counts_tx)?;
-        let seq_after = self.write_seq();
-        if seq_before & 1 == 0 && seq_before == seq_after {
+        if let Some(data_version) = version_before.filter(|&version| {
+            seq_before & 1 == 0
+                && seq_before == self.write_seq()
+                && self.external_data_version() == Some(version)
+        }) {
             let mut guard = match self.cached_counts.write() {
                 Ok(g) => g,
                 Err(poisoned) => poisoned.into_inner(),
             };
             // Re-verify under `cached_counts` write lock so we never clobber a concurrent writer delta.
             if self.write_seq() == seq_before {
-                *guard = Some(computed);
+                *guard = Some(CountsCacheEntry {
+                    data_version,
+                    counts: computed,
+                });
             }
         }
         Ok(computed)

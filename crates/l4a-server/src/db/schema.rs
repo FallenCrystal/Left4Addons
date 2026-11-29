@@ -6,7 +6,7 @@ use super::{
 use crate::search::{self, SEARCH_INDEX_VERSION};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
-const CURRENT_DATA_MIGRATION_VERSION: &str = "2";
+const CURRENT_DATA_MIGRATION_VERSION: &str = "3";
 
 impl ServerRepo {
     pub(super) fn migrate(&self) -> anyhow::Result<()> {
@@ -145,7 +145,8 @@ impl ServerRepo {
                 [],
             )?;
             conn.execute(
-                "UPDATE workshop_items SET steam_version = time_updated WHERE is_admin_override = 0",
+                "UPDATE workshop_items SET steam_version = time_updated
+                 WHERE is_admin_override = 0 AND source != 'admin_override'",
                 [],
             )?;
             legacy_schema_altered = true;
@@ -238,26 +239,26 @@ impl ServerRepo {
             r#"
             DROP INDEX IF EXISTS idx_workshop_items_catalog_public;
             DROP INDEX IF EXISTS idx_workshop_items_status_updated;
+            DROP INDEX IF EXISTS idx_workshop_items_listed_updated_v1;
+            DROP INDEX IF EXISTS idx_workshop_items_listed_newest_v1;
             CREATE INDEX IF NOT EXISTS idx_workshop_items_status_updated_v2
                 ON workshop_items(status, COALESCE(time_updated, 0) DESC, workshop_id DESC);
             CREATE INDEX IF NOT EXISTS idx_workshop_items_admin_updated_v1
                 ON workshop_items(COALESCE(time_updated, 0) DESC, workshop_id DESC);
             CREATE INDEX IF NOT EXISTS idx_workshop_items_status_ftype_v1
                 ON workshop_items(status, file_type);
-            CREATE INDEX IF NOT EXISTS idx_workshop_items_listed_updated_v1
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_listed_updated_v2
                 ON workshop_items(
-                    is_listed,
                     file_type,
                     COALESCE(time_updated, 0) DESC,
                     workshop_id DESC
-                );
-            CREATE INDEX IF NOT EXISTS idx_workshop_items_listed_newest_v1
+                ) WHERE catalog_indexed = 1 AND is_listed = 1;
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_listed_newest_v2
                 ON workshop_items(
-                    is_listed,
                     file_type,
                     COALESCE(time_created, 0) DESC,
                     workshop_id DESC
-                );
+                ) WHERE catalog_indexed = 1 AND is_listed = 1;
             CREATE INDEX IF NOT EXISTS idx_workshop_items_listing_recheck_v1
                 ON workshop_items(visibility_verified_epoch ASC, workshop_id ASC)
                 WHERE visibility_verified_epoch IS NOT NULL;

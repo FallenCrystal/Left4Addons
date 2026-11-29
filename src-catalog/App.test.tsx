@@ -661,3 +661,39 @@ it('pauses overview polling while hidden, refreshes on visibility restore, and s
     });
   }
 });
+
+it('resumes overview polling after a stalled request reaches its deadline', async () => {
+  vi.useFakeTimers();
+  let overviewCalls = 0;
+  let stalledSignal: AbortSignal | null | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/auth/me')) {
+      return Response.json({ authenticated: true, username: 'admin' });
+    }
+    if (path.endsWith('/overview')) {
+      if (++overviewCalls === 2) {
+        stalledSignal = init?.signal;
+        return new Promise<Response>((_, reject) => {
+          stalledSignal?.addEventListener('abort', () => reject(stalledSignal?.reason), { once: true });
+        });
+      }
+      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
+    }
+    throw new Error(`Unexpected request ${path}`);
+  }));
+
+  await act(async () => {
+    render(<App />);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(24_000);
+  });
+  expect(overviewCalls).toBe(2);
+  expect(stalledSignal?.aborted).toBe(false);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(stalledSignal?.aborted).toBe(true);
+  expect(overviewCalls).toBe(3);
+});

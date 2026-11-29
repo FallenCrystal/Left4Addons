@@ -12,10 +12,6 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBe
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 
-/// Feed scans (incremental sync, backfill, search warm) skip touching `last_verified_at` when an
-/// item is materially identical and was already verified within this window.
-const FEED_NOOP_VERIFY_WINDOW_SECS: i64 = 300;
-
 impl ServerRepo {
     /// 将 SteamKit CM 上游拉取结果原子写入缓存库（默认纳入公开目录索引）。
     pub fn apply_upstream_outcomes(
@@ -38,44 +34,14 @@ impl ServerRepo {
         if observations.is_empty() {
             return Ok(UpstreamApplySummary::default());
         }
-        self.apply_upstream_batch(observations, index_policy, false, None, |_, summary| {
-            Ok(summary)
-        })
+        self.apply_upstream_batch(observations, index_policy, None, |_, summary| Ok(summary))
     }
 
-    pub(crate) fn try_skip_unchanged_incremental_page(
+    pub(crate) fn can_skip_incremental_page(
         &self,
         observations: &[WorkshopObservation],
     ) -> anyhow::Result<bool> {
-        if observations.is_empty() {
-            return Ok(true);
-        }
-        Ok(self
-            .try_skip_unchanged_feed_batch(observations, CatalogIndexPolicy::IndexInCatalog, None)?
-            .is_some())
-    }
-
-    pub(crate) fn apply_incremental_feed_page(
-        &self,
-        observations: &[WorkshopObservation],
-    ) -> anyhow::Result<UpstreamApplySummary> {
-        if observations.is_empty() {
-            return Ok(UpstreamApplySummary::default());
-        }
-        if let Some(noop_summary) = self.try_skip_unchanged_feed_batch(
-            observations,
-            CatalogIndexPolicy::IndexInCatalog,
-            None,
-        )? {
-            return Ok(noop_summary);
-        }
-        self.apply_upstream_batch(
-            observations,
-            CatalogIndexPolicy::IndexInCatalog,
-            true,
-            None,
-            |_, summary| Ok(summary),
-        )
+        self.can_skip_feed_batch(observations, CatalogIndexPolicy::IndexInCatalog, None)
     }
 
     pub(crate) fn warm_search_results(
@@ -87,20 +53,12 @@ impl ServerRepo {
         if observations.is_empty() {
             return Ok(());
         }
-        if self
-            .try_skip_unchanged_feed_batch(
-                observations,
-                index_policy,
-                Some(restriction_generation),
-            )?
-            .is_some()
-        {
+        if self.can_skip_feed_batch(observations, index_policy, Some(restriction_generation))? {
             return Ok(());
         }
         self.apply_upstream_batch(
             observations,
             index_policy,
-            true,
             Some(restriction_generation),
             |_, _| Ok(()),
         )
@@ -124,91 +82,63 @@ impl ServerRepo {
         out
     }
 
-    /// Pre-checks feed/warm batches on a reader snapshot so 100% unchanged or skipped batches
-    /// return without acquiring the writer lock or dirtying WAL pages.
-    fn try_skip_unchanged_feed_batch(
+    /// Skip the writer only when every observation is stale or excluded by policy.
+    fn can_skip_feed_batch(
         &self,
         observations: &[WorkshopObservation],
         index_policy: CatalogIndexPolicy,
         expected_search_generation: Option<u64>,
-    ) -> anyhow::Result<Option<UpstreamApplySummary>> {
+    ) -> anyhow::Result<bool> {
         if expected_search_generation
             .is_some_and(|generation| generation != self.search_restriction_generation())
         {
-            return Ok(Some(UpstreamApplySummary::default()));
+            return Ok(true);
         }
         let promote_catalog = index_policy == CatalogIndexPolicy::IndexInCatalog;
         let negatives = self.snapshot_negatives_for(observations);
 
         self.with_read_snapshot(|conn| {
-            let mut summary = UpstreamApplySummary::default();
             for observation in observations {
                 let wid = observation.outcome.workshop_id();
                 if negatives.contains_key(&wid) {
-                    return Ok(None);
+                    return Ok(false);
                 }
                 let observed_at = observation.observed_at();
                 let Some(prev) = Self::get_item_with_conn(conn, wid)? else {
-                    return Ok(None);
+                    return Ok(false);
                 };
-                if index_policy == CatalogIndexPolicy::InsertOnlyCache
+                if prev.is_admin_override
+                    || index_policy == CatalogIndexPolicy::InsertOnlyCache
                     || (index_policy == CatalogIndexPolicy::RefreshUnindexedCache
                         && prev.catalog_indexed)
                 {
-                    summary.skipped_stale += 1;
                     continue;
                 }
-                if prev.is_admin_override {
-                    summary.skipped_overrides += 1;
-                    continue;
-                }
-                let incoming_version = match &observation.outcome {
+                let item = match &observation.outcome {
                     WorkshopFetchOutcome::Found { item }
                         if item.status != WorkshopItemStatus::PrivateOrUnavailable =>
                     {
-                        item.time_updated
+                        item
                     }
-                    _ => return Ok(None),
+                    _ => return Ok(false),
                 };
-                if observed_at <= prev.last_verified_at
-                    || is_stale_steam_version(prev.steam_version, incoming_version)
+                // Even an identical result must advance the observation timestamps.
+                if observed_at > prev.last_verified_at
+                    && !is_stale_steam_version(prev.steam_version, item.time_updated)
                 {
-                    let would_promote = promote_catalog
-                        && observation.listed
-                        && matches!(
-                            &observation.outcome,
-                            WorkshopFetchOutcome::Found { item }
-                                if item.status == WorkshopItemStatus::Active
-                        )
-                        && !prev.catalog_indexed
-                        && prev.record.status == WorkshopItemStatus::Active
-                        && (observed_at > prev.visibility_verified_at
-                            || prev.is_listed == Some(true));
-                    if would_promote {
-                        return Ok(None);
-                    }
-                    summary.skipped_stale += 1;
-                    continue;
+                    return Ok(false);
                 }
-
-                let WorkshopFetchOutcome::Found { item } = &observation.outcome else {
-                    return Ok(None);
-                };
-                let visibility_fresh = observed_at <= prev.visibility_verified_at
-                    || (prev.is_listed == Some(observation.listed)
-                        && (!promote_catalog || !observation.listed || prev.catalog_indexed));
-                let verified_recently = (observed_at - prev.last_verified_at).num_seconds()
-                    < FEED_NOOP_VERIFY_WINDOW_SECS;
-                if visibility_fresh
-                    && verified_recently
-                    && Self::item_materially_unchanged(&prev, item, observation.consumer_appid)
+                if promote_catalog
+                    && observation.listed
+                    && item.status == WorkshopItemStatus::Active
+                    && !prev.catalog_indexed
+                    && prev.record.status == WorkshopItemStatus::Active
+                    && (observed_at > prev.visibility_verified_at || prev.is_listed == Some(true))
                 {
-                    summary.skipped_stale += 1;
-                } else {
-                    return Ok(None);
+                    return Ok(false);
                 }
             }
-            Ok(Some(summary))
+            Ok(true)
         })
     }
 
@@ -445,7 +375,6 @@ impl ServerRepo {
         self.apply_upstream_batch(
             observations,
             CatalogIndexPolicy::IndexInCatalog,
-            false,
             None,
             |tx, summary| {
                 let count = summary.active_written();
@@ -477,7 +406,6 @@ impl ServerRepo {
         &self,
         observations: &[WorkshopObservation],
         index_policy: CatalogIndexPolicy,
-        allow_noop_skip: bool,
         expected_search_generation: Option<u64>,
         finish: impl FnOnce(&Transaction<'_>, UpstreamApplySummary) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
@@ -652,46 +580,26 @@ impl ServerRepo {
                             )
                         };
 
-                    let mut handled_without_full_upsert = false;
-                    if !changed {
-                        if let Some(prev) = existing.as_ref() {
-                            if Self::item_materially_unchanged(
+                    if let Some(prev) = existing.as_ref().filter(|prev| {
+                        !changed
+                            && Self::item_materially_unchanged(
                                 prev,
                                 item,
                                 observation.consumer_appid,
-                            ) {
-                                let membership_unchanged = (next_listed.is_none()
-                                    || next_listed == prev.is_listed)
-                                    && (next_indexed != Some(true) || prev.catalog_indexed);
-                                let verified_recently = (observed_at - prev.last_verified_at)
-                                    .num_seconds()
-                                    < FEED_NOOP_VERIFY_WINDOW_SECS;
-                                if allow_noop_skip && membership_unchanged && verified_recently {
-                                    if latest_negative.is_some()
-                                        || pending_negatives.contains_key(&wid)
-                                    {
-                                        pending_negatives.insert(wid, None);
-                                    }
-                                    summary.skipped_stale += 1;
-                                    continue;
-                                }
-                                Self::touch_unchanged_item_tx(
-                                    &tx,
-                                    prev,
-                                    item.fetched_at,
-                                    next_listed,
-                                    next_vis_at,
-                                    next_steam_ver,
-                                    next_indexed,
-                                    observation.consumer_appid,
-                                    &mut delta,
-                                )?;
-                                handled_without_full_upsert = true;
-                            }
-                        }
-                    }
-
-                    if !handled_without_full_upsert {
+                            )
+                    }) {
+                        Self::touch_unchanged_item_tx(
+                            &tx,
+                            prev,
+                            observed_at,
+                            next_listed,
+                            next_vis_at,
+                            next_steam_ver,
+                            next_indexed,
+                            observation.consumer_appid,
+                            &mut delta,
+                        )?;
+                    } else {
                         Self::upsert_item_tx(
                             &tx,
                             item,
@@ -993,10 +901,14 @@ impl ServerRepo {
                  visibility_verified_epoch = NULL
              WHERE status = 'private_or_unavailable' AND is_admin_override = 0
                AND (title IS NOT 'Workshop #' || workshop_id
-                    OR description IS NOT NULL OR creator_name IS NOT NULL
-                    OR preview_url IS NOT NULL OR file_url IS NOT NULL
-                    OR previews_json != '[]' OR tags_json != '[]'
-                    OR collection_children_json != '[]')",
+                    OR description IS NOT NULL
+                    OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
+                    OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
+                    OR file_url IS NOT NULL OR file_size IS NOT NULL
+                    OR time_created IS NOT NULL OR time_updated IS NOT NULL
+                    OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
+                    OR subscriptions IS NOT NULL OR favorites IS NOT NULL
+                    OR visibility_verified_epoch IS NOT NULL)",
             [],
         )?;
         for scrub_wid in changed_ids {

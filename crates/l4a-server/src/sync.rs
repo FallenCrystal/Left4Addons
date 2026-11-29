@@ -25,7 +25,6 @@ use tokio_util::sync::CancellationToken;
 // The desktop HTTP client gives the Catalog 15 seconds, including transfer.
 const PUBLIC_REFRESH_BUDGET: Duration = Duration::from_secs(10);
 const LISTING_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
-const MAX_INCREMENTAL_SCAN_PAGES: u32 = 40;
 
 #[derive(Default, Deserialize, Serialize)]
 struct IncrementalScan {
@@ -37,12 +36,6 @@ struct IncrementalScan {
 struct IncrementalPage {
     cursor: String,
     newest: Option<i64>,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
-    pages_scanned: u32,
-}
-
-fn is_zero_u32(val: &u32) -> bool {
-    *val == 0
 }
 
 fn load_incremental_scan_raw(
@@ -457,13 +450,13 @@ impl CatalogSyncCoordinator {
         let outcomes = Arc::new(outcomes);
         let check_ref = Arc::clone(&outcomes);
         if self
-            .db_call(move |repo| repo.try_skip_unchanged_incremental_page(&check_ref))
+            .db_call(move |repo| repo.can_skip_incremental_page(&check_ref))
             .await?
         {
             return Ok(0);
         }
         let summary = self
-            .db_write(move |repo| repo.apply_incremental_feed_page(&outcomes))
+            .db_write(move |repo| repo.apply_upstream_outcomes(&outcomes))
             .await?;
         Ok(summary.active_written())
     }
@@ -545,7 +538,6 @@ impl CatalogSyncCoordinator {
         let mut pending = scan.pending.take().unwrap_or(IncrementalPage {
             cursor: "*".into(),
             newest: None,
-            pages_scanned: 0,
         });
         let mut total_upserted = 0;
 
@@ -572,7 +564,6 @@ impl CatalogSyncCoordinator {
             }
             // Keep the scan's upper bound once observed so newer arrivals are revisited.
             pending.newest = pending.newest.or(page_newest);
-            pending.pages_scanned = pending.pages_scanned.saturating_add(1);
 
             // RankedByLastUpdatedDate is descending: once `page_oldest < checkpoint`, this page
             // has already crossed strictly past `checkpoint` (including all second-level ties).
@@ -583,28 +574,30 @@ impl CatalogSyncCoordinator {
             // scanning the configured initial window; full historical archival belongs to backfill.
             let bootstrap_window_done =
                 bootstrap_mode && (step + 1 >= sync_cfg.incremental_pages_per_tick);
-            let depth_cap_reached = pending.pages_scanned >= MAX_INCREMENTAL_SCAN_PAGES;
 
             total_upserted += self.apply_incremental_outcomes(page.outcomes).await?;
 
-            let next = page
-                .next_cursor
-                .filter(|_| !past_boundary && !bootstrap_window_done && !depth_cap_reached);
-            let stalled =
-                next.as_deref() == Some(pending.cursor.as_str()) || next.as_deref() == Some("*");
+            let next = page.next_cursor.filter(|cursor| {
+                !cursor.is_empty()
+                    && !cursor.eq_ignore_ascii_case("done")
+                    && !cursor.eq_ignore_ascii_case("null")
+            });
+            let finished = past_boundary || next.is_none() || bootstrap_window_done;
+            let stalled = !finished
+                && next
+                    .as_deref()
+                    .is_some_and(|cursor| cursor == pending.cursor || cursor == "*");
 
-            if next.is_none() || stalled {
-                // Commit the observed upper bound even if Steam's cursor stalled mid-scan so
-                // subsequent ticks stop at the new boundary instead of looping from `*` forever.
+            if finished {
                 scan.checkpoint = scan.checkpoint.max(pending.newest);
-                scan.pending = None;
-            } else if let Some(next_cursor) = next {
-                scan.pending = Some(IncrementalPage {
-                    cursor: next_cursor,
+            } else if !stalled {
+                // The per-tick page budget bounds the work while preserving the entire gap.
+                scan.pending = next.map(|cursor| IncrementalPage {
+                    cursor,
                     newest: pending.newest,
-                    pages_scanned: pending.pages_scanned,
                 });
             }
+            // A stalled cursor is discarded so the next tick retries from the feed head.
 
             let value = serde_json::to_string(&scan)?;
             let scan_changed = prev_raw_scan.as_deref() != Some(value.as_str());
@@ -638,7 +631,7 @@ impl CatalogSyncCoordinator {
             }
         }
 
-        // 同步最新更新的合集第一页（若均未变更，apply_incremental_outcomes 会在只读预检阶段直接跳过写事务）
+        // 同步最新更新的合集第一页。
         if let Ok(col_page) = self
             .upstream
             .query_files(

@@ -72,13 +72,13 @@ export function App() {
       }
       setOverview(data);
     } catch (err) {
+      if (reqEpoch !== overviewEpochRef.current) {
+        return;
+      }
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         overviewEpochRef.current += 1;
         setUsername(null);
         setSessionToken(null);
-        return;
-      }
-      if (reqEpoch !== overviewEpochRef.current) {
         return;
       }
       notify(err instanceof Error ? err.message : String(err), 'error');

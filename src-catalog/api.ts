@@ -367,7 +367,17 @@ export async function changeAdminPassword(
 }
 
 export async function getOverview(): Promise<CatalogOverviewResponse> {
-  return requestJson<CatalogOverviewResponse>('/api/v1/admin/overview');
+  const controller = new AbortController();
+  const timer = globalThis.setTimeout(() => {
+    controller.abort(new Error('刷新总览超时，请重试'));
+  }, 20_000);
+  try {
+    return await requestJson<CatalogOverviewResponse>('/api/v1/admin/overview', {
+      signal: controller.signal,
+    });
+  } finally {
+    globalThis.clearTimeout(timer);
+  }
 }
 
 export async function getSteamStatus(): Promise<CatalogSteamStatus> {

@@ -22,7 +22,7 @@ use l4a_protocol::{
     AdminItemDetailResponse, AdminItemOverrideRequest, AdminLoginRequest, AdminSessionInfo,
     AuditLogEntry, BatchItemsRequest, BatchItemsResponse, CatalogFilterConfigDto,
     CatalogFilterPublicInfo, CatalogFilterStatus, CatalogOverviewResponse, CatalogStats,
-    CatalogSteamStatus, CatalogSyncConfigDto, CatalogSyncStatus, FilterPredictRequest,
+    CatalogSteamStatus, CatalogSyncConfigPatch, CatalogSyncStatus, FilterPredictRequest,
     FilterProbabilities, SearchQuery, SearchResponse, SetRefreshTokenRequest,
     StartCredentialsAuthRequest, SteamAuthFlowStatus, SubmitSteamGuardRequest,
     WorkshopCollectionRecord, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
@@ -297,10 +297,7 @@ fn search_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 
 async fn health(State(state): State<RouteState>) -> ApiResult<Value> {
-    let total_items = match state.server.repo.try_cached_total_items() {
-        Some(n) => n,
-        None => state.db_read(|repo| repo.total_items_count()).await?,
-    };
+    let total_items = state.db_read(ServerRepo::total_items_count).await?;
     let steam = state.server.upstream.status().await;
     Ok(Json(json!({
         "status": "ok",
@@ -589,10 +586,7 @@ async fn admin_overview(
     headers: HeaderMap,
 ) -> ApiResult<CatalogOverviewResponse> {
     state.require_admin(&headers)?;
-    let stats = match state.server.repo.try_cached_stats() {
-        Some(s) => s,
-        None => state.db_read(|repo| repo.stats()).await?,
-    };
+    let stats = state.db_read(ServerRepo::stats).await?;
     let steam = state.server.upstream.status().await;
     let sync = state.server.sync.status().await.map_err(internal_err)?;
     let filter = state.server.filter.status().await;
@@ -618,10 +612,7 @@ async fn admin_stats(
     headers: HeaderMap,
 ) -> ApiResult<CatalogStats> {
     state.require_admin(&headers)?;
-    let stats = match state.server.repo.try_cached_stats() {
-        Some(s) => s,
-        None => state.db_read(|repo| repo.stats()).await?,
-    };
+    let stats = state.db_read(ServerRepo::stats).await?;
     Ok(Json(stats))
 }
 
@@ -655,16 +646,16 @@ async fn admin_sync_status(
 async fn admin_update_sync_config(
     State(state): State<RouteState>,
     headers: HeaderMap,
-    Json(dto): Json<CatalogSyncConfigDto>,
+    Json(patch): Json<CatalogSyncConfigPatch>,
 ) -> ApiResult<CatalogSyncStatus> {
     let actor = state.require_admin(&headers)?;
-    let dto_for_cfg = dto.clone();
-    state
+    let applied = state
         .server
         .config_store
-        .update_async(move |cfg| cfg.sync.apply_dto(&dto_for_cfg))
+        .update_async(move |cfg| cfg.sync.apply_patch(&patch))
         .await
-        .map_err(internal_err)?;
+        .map_err(internal_err)?
+        .sync;
     state.server.sync.notify_config_changed();
 
     let _ = state
@@ -675,11 +666,11 @@ async fn admin_update_sync_config(
                 "sync_config_updated",
                 &format!(
                     "更新同步策略: read_through={}, ttl={}s, recheck={}s, incremental={}, backfill={}",
-                    dto.enable_read_through,
-                    dto.item_ttl_secs,
-                    dto.listing_recheck_ttl_secs,
-                    dto.enable_incremental_sync,
-                    dto.enable_backfill
+                    applied.enable_read_through,
+                    applied.item_ttl_secs,
+                    applied.listing_recheck_ttl_secs,
+                    applied.enable_incremental_sync,
+                    applied.enable_backfill
                 ),
                 None,
                 None,

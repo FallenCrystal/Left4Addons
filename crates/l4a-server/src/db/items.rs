@@ -484,14 +484,9 @@ impl ServerRepo {
                             .is_none_or(|inc| Some(inc) == cur_desc.as_deref())
                 });
         let before_bucket = existing_summary.as_ref().map(|(_, _, _, b)| *b);
-        let had_same_public_title =
-            existing_summary
-                .as_ref()
-                .is_some_and(|(cur_title, _, _, b)| {
-                    b.status != WorkshopItemStatus::PrivateOrUnavailable
-                        && !cur_title.starts_with("Workshop #")
-                        && cur_title == &record.title
-                });
+        let previous_public_title = existing_summary.as_ref().and_then(|(title, _, _, bucket)| {
+            (bucket.status != WorkshopItemStatus::PrivateOrUnavailable).then_some(title.as_str())
+        });
 
         let fetched_epoch = record.fetched_at.timestamp();
         let vis_epoch = visibility_verified_at.map(|dt| dt.timestamp());
@@ -674,17 +669,17 @@ impl ServerRepo {
             ])?;
         }
 
-        // 同时反哺所有将该条目作为前置依赖的父条目 dep_title（仅当标题首次可用或发生变化时执行）
-        if !had_same_public_title
+        // Refresh missing titles and copies of the previous canonical title.
+        if previous_public_title != Some(record.title.as_str())
             && record.status != WorkshopItemStatus::PrivateOrUnavailable
             && !record.title.starts_with("Workshop #")
         {
             tx.prepare_cached(
                 "UPDATE workshop_item_dependencies
                  SET dep_title = ?2
-                 WHERE dep_workshop_id = ?1 AND dep_title IS NULL",
+                 WHERE dep_workshop_id = ?1 AND (dep_title IS NULL OR dep_title = ?3)",
             )?
-            .execute(params![wid, record.title])?;
+            .execute(params![wid, record.title, previous_public_title])?;
         }
 
         if record_revision {

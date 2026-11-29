@@ -29,6 +29,9 @@ export interface OverviewPanelProps {
   onNotify: (msg: string, tone?: 'default' | 'error') => void;
 }
 
+const MIN_LISTING_RECHECK_TTL = 60;
+const MAX_LISTING_RECHECK_TTL = 604_800;
+
 export function OverviewPanel({
   overview,
   onRefresh,
@@ -38,6 +41,7 @@ export function OverviewPanel({
 }: OverviewPanelProps) {
   const { stats, steam, sync } = overview;
   const [syncDraft, setSyncDraft] = useState<CatalogSyncConfigDto | null>(null);
+  const [recheckTtlInput, setRecheckTtlInput] = useState<string | null>(null);
   const [savingSync, setSavingSync] = useState(false);
   const [triggering, setTriggering] = useState(false);
   const [fetchInput, setFetchInput] = useState('');
@@ -45,11 +49,17 @@ export function OverviewPanel({
   const [lastFetchResult, setLastFetchResult] = useState<AdminFetchUpstreamResponse | null>(null);
 
   const effectiveSync = syncDraft ?? sync.config;
+  const recheckTtl = effectiveSync.listingRecheckTtlSecs ?? 86_400;
+  const parsedRecheckTtl = recheckTtlInput ? Number(recheckTtlInput) : NaN;
+  const nextRecheckTtl = Number.isFinite(parsedRecheckTtl)
+    ? Math.min(MAX_LISTING_RECHECK_TTL, Math.max(MIN_LISTING_RECHECK_TTL, Math.trunc(parsedRecheckTtl)))
+    : recheckTtl;
   const updateDraft = (updater: (curr: CatalogSyncConfigDto) => CatalogSyncConfigDto) => {
     setSyncDraft((prev) => updater(prev ?? sync.config));
   };
 
-  const dirty = syncDraft !== null && JSON.stringify(syncDraft) !== JSON.stringify(sync.config);
+  const dirty = nextRecheckTtl !== recheckTtl
+    || (syncDraft !== null && JSON.stringify(syncDraft) !== JSON.stringify(sync.config));
 
   const backfillPercent =
     sync.remoteWorkshopTotal && sync.remoteWorkshopTotal > 0
@@ -59,8 +69,9 @@ export function OverviewPanel({
   const handleSaveConfig = async () => {
     setSavingSync(true);
     try {
-      await updateSyncConfig(effectiveSync);
+      await updateSyncConfig({ ...effectiveSync, listingRecheckTtlSecs: nextRecheckTtl });
       setSyncDraft(null);
+      setRecheckTtlInput(null);
       await onRefresh();
       onNotify('同步策略已保存并写入 catalog.toml');
     } catch (err) {
@@ -465,22 +476,21 @@ export function OverviewPanel({
 
           <div className="cat-row">
             <div className="cat-field">
-              <label className="cat-label">目录可见性复查周期 (秒)</label>
+              <label className="cat-label" htmlFor="listing-recheck-ttl">目录可见性复查周期 (秒)</label>
               <input
+                id="listing-recheck-ttl"
                 type="number"
-                min={60}
-                max={604800}
+                min={MIN_LISTING_RECHECK_TTL}
+                max={MAX_LISTING_RECHECK_TTL}
                 className="cat-input cat-mono"
-                value={effectiveSync.listingRecheckTtlSecs ?? 86400}
-                onChange={(e) =>
-                  updateDraft((d) => ({
-                    ...d,
-                    listingRecheckTtlSecs: Math.min(
-                      604800,
-                      Math.max(60, Number.parseInt(e.target.value || '86400', 10) || 86400),
-                    ),
-                  }))
-                }
+                value={recheckTtlInput ?? recheckTtl}
+                onChange={(e) => setRecheckTtlInput(e.target.value)}
+                onBlur={() => {
+                  if (nextRecheckTtl !== recheckTtl) {
+                    updateDraft((d) => ({ ...d, listingRecheckTtlSecs: nextRecheckTtl }));
+                  }
+                  setRecheckTtlInput(null);
+                }}
               />
             </div>
             <div className="cat-field">

@@ -248,6 +248,12 @@ pub(crate) struct CachedCounts {
     pub public_active_collections: u64,
 }
 
+#[derive(Clone, Copy)]
+struct CountsCacheEntry {
+    data_version: i64,
+    counts: CachedCounts,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ItemCountBucket {
     pub status: WorkshopItemStatus,
@@ -379,7 +385,7 @@ pub struct ServerRepo {
     search_restriction_generation: AtomicU64,
     /// Even when idle; odd while `writer` is locked. Incremented on entry and exit.
     write_seq: AtomicU64,
-    cached_counts: RwLock<Option<CachedCounts>>,
+    cached_counts: RwLock<Option<CountsCacheEntry>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -615,8 +621,8 @@ impl ServerRepo {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        if let Some(counts) = guard.as_mut() {
-            delta.apply_to(counts);
+        if let Some(entry) = guard.as_mut() {
+            delta.apply_to(&mut entry.counts);
         }
     }
 
@@ -628,12 +634,28 @@ impl ServerRepo {
         *guard = None;
     }
 
-    pub(crate) fn try_cached_counts(&self) -> Option<CachedCounts> {
-        let guard = match self.cached_counts.read() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        *guard
+    fn external_data_version(&self) -> Option<i64> {
+        if self.readers.is_none() {
+            return Some(0);
+        }
+        // data_version is connection-local and excludes commits made by that connection.
+        // Compare versions on the writer, whose own commits already apply count deltas.
+        let conn = self.writer.try_lock().ok()?;
+        let mut statement = conn.prepare_cached("PRAGMA data_version").ok()?;
+        statement.query_row([], |row| row.get(0)).ok()
+    }
+
+    fn try_cached_counts(&self) -> Option<CountsCacheEntry> {
+        let seq = self.write_seq();
+        if seq & 1 != 0 {
+            return None;
+        }
+        let entry = (*self
+            .cached_counts
+            .read()
+            .unwrap_or_else(|err| err.into_inner()))?;
+        (self.external_data_version() == Some(entry.data_version) && self.write_seq() == seq)
+            .then_some(entry)
     }
 
     fn with_read_snapshot<T>(
@@ -727,12 +749,13 @@ fn is_sqlite_interrupted(err: &anyhow::Error) -> bool {
 fn open_configured_conn(path: &Path, is_writer: bool) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
-    conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.pragma_update(None, "busy_timeout", 5000)?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
     conn.pragma_update(None, "mmap_size", 0i64)?;
     if is_writer {
+        // Administrative overrides and audit entries need to survive a power loss after commit.
+        conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "cache_size", WRITER_CACHE_KIB)?;
         conn.pragma_update(None, "cache_spill", "ON")?;
         conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;

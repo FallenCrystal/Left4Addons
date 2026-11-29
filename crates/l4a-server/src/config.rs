@@ -1,6 +1,6 @@
 use crate::credentials::write_private_file;
 use l4a_protocol::{
-    CatalogFilterBackendKind, CatalogFilterConfigDto, CatalogSyncConfigDto,
+    CatalogFilterBackendKind, CatalogFilterConfigDto, CatalogSyncConfigDto, CatalogSyncConfigPatch,
     FilterGalleryAggregation, FilterModelParams, SteamAuthMode, DEFAULT_LISTING_RECHECK_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
@@ -132,18 +132,19 @@ impl SyncSection {
         }
     }
 
-    pub fn apply_dto(&mut self, dto: &CatalogSyncConfigDto) {
-        self.enable_read_through = dto.enable_read_through;
-        self.item_ttl_secs = dto.item_ttl_secs.max(30);
-        self.listing_recheck_ttl_secs = dto
-            .listing_recheck_ttl_secs
-            .clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
-        self.enable_incremental_sync = dto.enable_incremental_sync;
-        self.incremental_interval_secs = dto.incremental_interval_secs.max(30);
-        self.incremental_pages_per_tick = dto.incremental_pages_per_tick.clamp(1, 20);
-        self.enable_backfill = dto.enable_backfill;
-        self.backfill_interval_secs = dto.backfill_interval_secs.max(2);
-        self.backfill_batch_size = dto.backfill_batch_size.clamp(1, 100);
+    pub fn apply_patch(&mut self, patch: &CatalogSyncConfigPatch) {
+        self.enable_read_through = patch.enable_read_through;
+        self.item_ttl_secs = patch.item_ttl_secs.max(30);
+        if let Some(ttl) = patch.listing_recheck_ttl_secs {
+            self.listing_recheck_ttl_secs =
+                ttl.clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
+        }
+        self.enable_incremental_sync = patch.enable_incremental_sync;
+        self.incremental_interval_secs = patch.incremental_interval_secs.max(30);
+        self.incremental_pages_per_tick = patch.incremental_pages_per_tick.clamp(1, 20);
+        self.enable_backfill = patch.enable_backfill;
+        self.backfill_interval_secs = patch.backfill_interval_secs.max(2);
+        self.backfill_batch_size = patch.backfill_batch_size.clamp(1, 100);
     }
 }
 

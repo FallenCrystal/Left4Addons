@@ -506,10 +506,12 @@ impl ServerRepo {
         let offset_idx = list_params.len();
 
         let seq_before = self.write_seq();
-        let pre_cached = (seq_before & 1 == 0)
+        let pre_cached = (page_size.is_some() && seq_before & 1 == 0)
             .then(|| self.try_cached_counts())
             .flatten()
-            .and_then(|c| Self::fast_browse_total(filters, &c));
+            .and_then(|c| {
+                Self::fast_browse_total(filters, &c.counts).map(|total| (total, c.data_version))
+            });
 
         let sql = format!(
             "SELECT {SEARCH_ORDER_COLUMNS} FROM workshop_items w WHERE {where_clause}
@@ -519,8 +521,12 @@ impl ServerRepo {
         let mut rows = stmt.query(params_from_iter(list_params.iter()))?;
         let mut matches = Vec::new();
         let first = rows.next()?;
-        // First `rows.next()` pins SQLite's deferred WAL read snapshot; verify no writer ran.
-        let snapshot_verified_total = pre_cached.filter(|_| seq_before == self.write_seq());
+        // First `rows.next()` pins the WAL snapshot. Check for local and external commits.
+        let snapshot_verified_total = pre_cached
+            .filter(|&(_, data_version)| {
+                seq_before == self.write_seq() && self.external_data_version() == Some(data_version)
+            })
+            .map(|(total, _)| total);
         if let Some(row) = first {
             let mut scanned: u32 = 1;
             matches.push(sort.ranked_match(row, parse_workshop_id_col(0, row.get(0)?)?, None)?);

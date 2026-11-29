@@ -155,17 +155,27 @@ pub struct SetRefreshTokenRequest {
 
 pub const DEFAULT_LISTING_RECHECK_TTL_SECS: u64 = 86_400;
 
-fn default_listing_recheck_ttl_secs() -> u64 {
-    DEFAULT_LISTING_RECHECK_TTL_SECS
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSyncConfigDto {
     pub enable_read_through: bool,
     pub item_ttl_secs: u64,
-    #[serde(default = "default_listing_recheck_ttl_secs")]
     pub listing_recheck_ttl_secs: u64,
+    pub enable_incremental_sync: bool,
+    pub incremental_interval_secs: u64,
+    pub incremental_pages_per_tick: u32,
+    pub enable_backfill: bool,
+    pub backfill_interval_secs: u64,
+    pub backfill_batch_size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSyncConfigPatch {
+    pub enable_read_through: bool,
+    pub item_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_recheck_ttl_secs: Option<u64>,
     pub enable_incremental_sync: bool,
     pub incremental_interval_secs: u64,
     pub incremental_pages_per_tick: u32,

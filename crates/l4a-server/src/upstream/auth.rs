@@ -35,6 +35,12 @@ pub(super) struct AuthFlowSlot {
     pub(super) active: Option<ActiveFlowHandle>,
 }
 
+struct AuthenticatedSession {
+    conn: Connection,
+    account_name: String,
+    refresh_token: String,
+}
+
 impl AuthFlowSlot {
     pub(super) fn begin(&mut self) -> u64 {
         if let Some(abort) = self
@@ -86,42 +92,62 @@ pub fn render_qr_svg(url: &str) -> Option<String> {
 }
 
 impl SteamCmInner {
-    pub(super) async fn install_authenticated_connection(
-        &self,
+    async fn commit_session(
+        self: &Arc<Self>,
         generation: u64,
-        mut conn: Connection,
-        account_name: String,
-        refresh_token: String,
+        session: Option<AuthenticatedSession>,
     ) -> anyhow::Result<()> {
-        conn.set_timeout(Duration::from_secs(20));
-        let mut connection = self.connection.lock().await;
-        let mut slot = self.auth_flow.lock().await;
-        slot.ensure_current(generation)?;
-        let mut meta = self.meta.write().await;
+        let inner = Arc::clone(self);
+        // The blocking config write can outlive its waiter. Own the generation check and
+        // connection swap in the same task so a dropped request cannot split the commit.
+        tokio::spawn(async move {
+            let mut connection = inner.connection.lock().await;
+            let mut slot = inner.auth_flow.lock().await;
+            slot.ensure_current(generation)?;
+            let mut meta = inner.meta.write().await;
+            let (mode, conn, account_name, refresh_token) = match session {
+                Some(mut session) => {
+                    session.conn.set_timeout(Duration::from_secs(20));
+                    (
+                        SteamAuthMode::Account,
+                        Some(session.conn),
+                        Some(session.account_name),
+                        Some(session.refresh_token),
+                    )
+                }
+                None => (SteamAuthMode::Anonymous, None, None, None),
+            };
+            let account_for_cfg = account_name.clone();
+            inner
+                .config_store
+                .update_async(move |cfg| {
+                    cfg.steam.mode = mode;
+                    cfg.steam.account_name = account_for_cfg;
+                    cfg.steam.refresh_token = refresh_token;
+                })
+                .await?;
 
-        // After checking the generation, commit config and connection under the same flow lock.
-        let account_for_cfg = account_name.clone();
-        self.config_store
-            .update_async(move |cfg| {
-                cfg.steam.mode = SteamAuthMode::Account;
-                cfg.steam.account_name = Some(account_for_cfg);
-                cfg.steam.refresh_token = Some(refresh_token);
-            })
-            .await?;
-        Self::set_connected_meta(&mut meta, &conn);
-        connection.generation += 1;
-        connection.conn = Some(conn);
-        if let Some(flow) = &mut slot.active {
-            flow.status.state = SteamAuthFlowState::Succeeded;
-            flow.status.account_name = Some(account_name);
-            flow.status.challenge_url = None;
-            flow.status.qr_svg = None;
-            flow.status.code_prompt = None;
-            flow.status.updated_at = Utc::now();
-            flow.code_writer = None;
-            flow.abort_handle = None;
-        }
-        Ok(())
+            if let Some(conn) = &conn {
+                Self::set_connected_meta(&mut meta, conn);
+            } else {
+                *meta = Default::default();
+                inner.persona_cache.write().await.clear();
+            }
+            connection.generation += 1;
+            connection.conn = conn;
+            if let Some(flow) = &mut slot.active {
+                flow.status.state = SteamAuthFlowState::Succeeded;
+                flow.status.account_name = account_name;
+                flow.status.challenge_url = None;
+                flow.status.qr_svg = None;
+                flow.status.code_prompt = None;
+                flow.status.updated_at = Utc::now();
+                flow.code_writer = None;
+                flow.abort_handle = None;
+            }
+            Ok(())
+        })
+        .await?
     }
 
     async fn create_qr_session(
@@ -162,7 +188,7 @@ impl SteamCmInner {
     }
 
     async fn run_qr_flow(
-        &self,
+        self: &Arc<Self>,
         generation: u64,
         ready: oneshot::Sender<anyhow::Result<SteamAuthFlowStatus>>,
     ) {
@@ -210,19 +236,31 @@ impl SteamCmInner {
                     let conn = Connection::access(&server_list, &account, &token)
                         .await
                         .map_err(|err| anyhow::anyhow!("使用扫码 Token 建立会话失败: {err}"))?;
-                    return self
-                        .install_authenticated_connection(generation, conn, account, token)
-                        .await;
+                    return Ok(AuthenticatedSession {
+                        conn,
+                        account_name: account,
+                        refresh_token: token,
+                    });
                 }
             }
         };
-        match tokio::time::timeout(AUTH_FLOW_TIMEOUT, poll).await {
-            Ok(Ok(())) => {}
-            Ok(Err(err)) => self.fail_flow(generation, err.to_string()).await,
-            Err(_) => {
-                self.fail_flow(generation, "二维码已超时过期，请重新生成".into())
-                    .await
-            }
+        let session = tokio::time::timeout(AUTH_FLOW_TIMEOUT, poll)
+            .await
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("二维码已超时过期，请重新生成")));
+        self.finish_auth_flow(generation, session).await;
+    }
+
+    async fn finish_auth_flow(
+        self: &Arc<Self>,
+        generation: u64,
+        session: anyhow::Result<AuthenticatedSession>,
+    ) {
+        let result = match session {
+            Ok(session) => self.commit_session(generation, Some(session)).await,
+            Err(err) => Err(err),
+        };
+        if let Err(err) = result {
+            self.fail_flow(generation, err.to_string()).await;
         }
     }
 
@@ -366,19 +404,16 @@ impl SteamCmClient {
                         .access_token()
                         .map(ToString::to_string)
                         .ok_or_else(|| anyhow::anyhow!("Steam CM 未返回持久化 Refresh Token"))?;
-                    inner
-                        .install_authenticated_connection(generation, conn, account, token)
-                        .await
+                    Ok(AuthenticatedSession {
+                        conn,
+                        account_name: account,
+                        refresh_token: token,
+                    })
                 };
-                match tokio::time::timeout(AUTH_FLOW_TIMEOUT, login).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => inner.fail_flow(generation, err.to_string()).await,
-                    Err(_) => {
-                        inner
-                            .fail_flow(generation, "Steam 账号认证超时".into())
-                            .await
-                    }
-                }
+                let session = tokio::time::timeout(AUTH_FLOW_TIMEOUT, login)
+                    .await
+                    .unwrap_or_else(|_| Err(anyhow::anyhow!("Steam 账号认证超时")));
+                inner.finish_auth_flow(generation, session).await;
             });
 
             slot.active = Some(ActiveFlowHandle {
@@ -449,29 +484,21 @@ impl SteamCmClient {
             .await
             .map_err(|e| anyhow::anyhow!("验证 Refresh Token 失败: {e}"))?;
         self.inner
-            .install_authenticated_connection(generation, conn, account, token)
+            .commit_session(
+                generation,
+                Some(AuthenticatedSession {
+                    conn,
+                    account_name: account,
+                    refresh_token: token,
+                }),
+            )
             .await?;
         Ok(self.inner.status().await)
     }
 
     pub(super) async fn switch_anonymous_impl(&self) -> anyhow::Result<CatalogSteamStatus> {
         let generation = self.inner.auth_flow.lock().await.begin();
-        {
-            let mut connection = self.inner.connection.lock().await;
-            let slot = self.inner.auth_flow.lock().await;
-            slot.ensure_current(generation)?;
-            self.inner
-                .config_store
-                .update_async(|cfg| {
-                    cfg.steam.mode = SteamAuthMode::Anonymous;
-                    cfg.steam.account_name = None;
-                    cfg.steam.refresh_token = None;
-                })
-                .await?;
-            connection.generation += 1;
-            connection.conn = None;
-        }
-        self.inner.persona_cache.write().await.clear();
+        self.inner.commit_session(generation, None).await?;
         self.inner.get_or_connect().await?;
         Ok(self.inner.status().await)
     }
