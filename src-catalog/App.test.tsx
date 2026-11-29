@@ -586,3 +586,78 @@ it('preserves FilterPanel draft edits made while PATCH /admin/config/filter is i
   });
   expect(goreInput.value).toBe('2.2');
 });
+
+it('pauses overview polling while hidden, refreshes on visibility restore, and skips overlapping timer ticks', async () => {
+  vi.useFakeTimers();
+  let visibility: DocumentVisibilityState = 'visible';
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibility,
+  });
+
+  let overviewCalls = 0;
+  let resolveSlowOverview: ((res: Response) => void) | null = null;
+  const fetchMock = vi.fn((path: string) => {
+    if (path.endsWith('/auth/me')) {
+      return Promise.resolve(Response.json({ authenticated: true, username: 'admin' }));
+    }
+    if (path.endsWith('/overview')) {
+      overviewCalls += 1;
+      if (overviewCalls === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowOverview = resolve;
+        });
+      }
+      return Promise.resolve(
+        Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+      );
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  try {
+    await act(async () => {
+      render(<App />);
+    });
+    expect(overviewCalls).toBe(1);
+
+    // Hide the tab: multiple 8s intervals must not trigger background /overview fetches.
+    visibility = 'hidden';
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(24000);
+    });
+    expect(overviewCalls).toBe(1);
+
+    // Becoming visible immediately starts an overview refresh (#2, held pending).
+    visibility = 'visible';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(overviewCalls).toBe(2);
+    expect(resolveSlowOverview).not.toBeNull();
+
+    // While poll #2 is still in flight, subsequent 8s ticks must NOT stack duplicate polls.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16000);
+    });
+    expect(overviewCalls).toBe(2);
+
+    // Once poll #2 settles, the next 8s interval polls normally again (#3).
+    await act(async () => {
+      resolveSlowOverview?.(
+        Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+    });
+    expect(overviewCalls).toBe(3);
+  } finally {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+  }
+});

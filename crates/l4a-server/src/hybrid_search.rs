@@ -397,6 +397,11 @@ impl HybridSearchService {
         let steam_concurrency = config_store.get().steam.request_concurrency.clamp(1, 16);
         // Reserve at least one Steam CM slot for non-search reads/sync when concurrency > 1.
         let search_steam_permits = steam_concurrency.saturating_sub(1).max(1);
+        // Reserve at least one reader connection for fast point lookups when reader_pool_size > 1.
+        let local_search_permits = repo
+            .reader_pool_size()
+            .saturating_sub(1)
+            .clamp(1, MAX_CONCURRENT_LOCAL_SEARCHES);
         let (warm_tx, warm_rx) = mpsc::channel(MAX_WARM_QUEUE_BATCHES);
         Self {
             config_store,
@@ -404,7 +409,7 @@ impl HybridSearchService {
             upstream,
             cache_state: Arc::new(Mutex::new(SearchCacheState::default())),
             steam_rpc_gate: Arc::new(Semaphore::new(search_steam_permits)),
-            local_search_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_LOCAL_SEARCHES)),
+            local_search_gate: Arc::new(Semaphore::new(local_search_permits)),
             visibility_write_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_VISIBILITY_WRITES)),
             local_search_queue_wait: LOCAL_SEARCH_QUEUE_WAIT,
             local_search_timeout: LOCAL_SEARCH_TIMEOUT,
@@ -422,8 +427,7 @@ impl HybridSearchService {
         &self,
         op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let repo = self.repo.clone();
-        tokio::task::spawn_blocking(move || op(&repo)).await?
+        self.repo.read_async(op).await
     }
 
     async fn run_cancellable_local_search<T: Send + 'static>(
@@ -432,23 +436,33 @@ impl HybridSearchService {
         exec_timeout: Duration,
         op: impl FnOnce(&ServerRepo, &QueryCancelToken) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let permit = tokio::time::timeout(
-            queue_wait,
-            Arc::clone(&self.local_search_gate).acquire_owned(),
-        )
+        let local_gate = Arc::clone(&self.local_search_gate);
+        let read_gate = Arc::clone(self.repo.read_gate());
+        let (search_permit, reader_permit) = tokio::time::timeout(queue_wait, async move {
+            let s_permit = local_gate
+                .acquire_owned()
+                .await
+                .map_err(|_| QueryAbortedError::Busy)?;
+            let r_permit = read_gate
+                .acquire_owned()
+                .await
+                .map_err(|_| QueryAbortedError::Busy)?;
+            Ok::<_, QueryAbortedError>((s_permit, r_permit))
+        })
         .await
         .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?
-        .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?;
+        .map_err(anyhow::Error::new)?;
 
         let cancel = QueryCancelToken::new();
         let mut cancel_guard = CancelOnDrop::new(cancel.clone());
         let repo = Arc::clone(&self.repo);
         let cancel_for_blocking = cancel.clone();
 
-        // Hold `permit` inside the blocking closure so a timed-out or dropped HTTP request
-        // cannot admit a new scan before SQLite unwinds and returns its reader to the pool.
+        // Hold both permits inside the blocking closure so a timed-out or dropped HTTP request
+        // cannot admit a new scan or spawn extra threads before SQLite unwinds and returns its reader.
         let handle = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _search_permit = search_permit;
+            let _reader_permit = reader_permit;
             op(&repo, &cancel_for_blocking)
         });
 
@@ -1660,19 +1674,13 @@ impl HybridSearchService {
                         let tail = remaining.split_off(split_at);
                         let chunk = remaining;
                         remaining = tail;
-                        let repo_clone = Arc::clone(&repo);
-                        let res = tokio::task::spawn_blocking(move || {
-                            repo_clone.warm_search_results(&chunk, policy, restriction_generation)
-                        })
-                        .await;
-                        match res {
-                            Ok(Ok(_)) => {}
-                            Ok(Err(err)) => {
-                                tracing::warn!(error = %err, "Failed to write Steam search warm cache");
-                            }
-                            Err(err) => {
-                                tracing::warn!(error = %err, "Steam search warm cache task exited abnormally");
-                            }
+                        let res = repo
+                            .write_async(move |r| {
+                                r.warm_search_results(&chunk, policy, restriction_generation)
+                            })
+                            .await;
+                        if let Err(err) = res {
+                            tracing::warn!(error = %err, "Failed to write Steam search warm cache");
                         }
                         if !remaining.is_empty() {
                             tokio::task::yield_now().await;
@@ -2437,9 +2445,11 @@ mod tests {
         let mut svc = HybridSearchService::new(cfg, repo.clone(), upstream.clone());
         svc.local_supplement_queue_wait = Duration::from_millis(10);
         let svc = Arc::new(svc);
+        let total_local_permits = svc.local_search_gate.available_permits() as u32;
+        assert!(total_local_permits >= 1);
         let _local_permits = svc
             .local_search_gate
-            .try_acquire_many(MAX_CONCURRENT_LOCAL_SEARCHES as u32)
+            .try_acquire_many(total_local_permits)
             .unwrap();
 
         for (wid, private, total) in [(810001, true, 2), (810002, false, 2), (810003, true, 2500)] {
@@ -2935,7 +2945,8 @@ mod tests {
 
         // Hold all local search bulkhead permits to simulate saturated broad local scans.
         let mut held = Vec::new();
-        for _ in 0..MAX_CONCURRENT_LOCAL_SEARCHES {
+        let total_permits = svc.local_search_gate.available_permits();
+        for _ in 0..total_permits {
             held.push(svc.local_search_gate.try_acquire().unwrap());
         }
 

@@ -496,10 +496,10 @@ impl CatalogFilterService {
 
         if let Some(wid) = req.workshop_id {
             if !has_req_title || !has_req_desc || !has_req_images {
-                let repo = self.repo.clone();
-                let stored = tokio::task::spawn_blocking(move || repo.get_item(wid))
+                let stored = self
+                    .repo
+                    .read_async(move |repo| repo.get_item(wid))
                     .await
-                    .map_err(|e| FilterServiceError::Internal(e.into()))?
                     .map_err(FilterServiceError::Internal)?;
 
                 // Strictly restrict to public, active items: never expose private_or_unavailable,

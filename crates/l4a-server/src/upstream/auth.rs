@@ -100,11 +100,14 @@ impl SteamCmInner {
         let mut meta = self.meta.write().await;
 
         // After checking the generation, commit config and connection under the same flow lock.
-        self.config_store.update(|cfg| {
-            cfg.steam.mode = SteamAuthMode::Account;
-            cfg.steam.account_name = Some(account_name.clone());
-            cfg.steam.refresh_token = Some(refresh_token);
-        })?;
+        let account_for_cfg = account_name.clone();
+        self.config_store
+            .update_async(move |cfg| {
+                cfg.steam.mode = SteamAuthMode::Account;
+                cfg.steam.account_name = Some(account_for_cfg);
+                cfg.steam.refresh_token = Some(refresh_token);
+            })
+            .await?;
         Self::set_connected_meta(&mut meta, &conn);
         connection.generation += 1;
         connection.conn = Some(conn);
@@ -457,11 +460,14 @@ impl SteamCmClient {
             let mut connection = self.inner.connection.lock().await;
             let slot = self.inner.auth_flow.lock().await;
             slot.ensure_current(generation)?;
-            self.inner.config_store.update(|cfg| {
-                cfg.steam.mode = SteamAuthMode::Anonymous;
-                cfg.steam.account_name = None;
-                cfg.steam.refresh_token = None;
-            })?;
+            self.inner
+                .config_store
+                .update_async(|cfg| {
+                    cfg.steam.mode = SteamAuthMode::Anonymous;
+                    cfg.steam.account_name = None;
+                    cfg.steam.refresh_token = None;
+                })
+                .await?;
             connection.generation += 1;
             connection.conn = None;
         }

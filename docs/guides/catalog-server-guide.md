@@ -32,6 +32,7 @@ flowchart LR
 [server]
 bind = "127.0.0.1:8787"
 db_path = "./l4a-catalog.db"
+db_read_pool_size = 3
 
 [admin]
 username = "admin"
@@ -48,6 +49,7 @@ request_concurrency = 4
 [sync]
 enable_read_through = true
 item_ttl_secs = 900
+listing_recheck_ttl_secs = 86400
 enable_incremental_sync = true
 incremental_interval_secs = 180
 incremental_pages_per_tick = 2

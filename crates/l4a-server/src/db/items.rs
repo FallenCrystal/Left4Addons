@@ -248,7 +248,7 @@ impl ServerRepo {
         is_admin_override: bool,
         replace_deps: bool,
     ) -> anyhow::Result<()> {
-        self.with_transaction(|tx| {
+        self.with_write_tx(|tx, delta| {
             Self::upsert_item_tx(
                 tx,
                 record,
@@ -262,8 +262,167 @@ impl ServerRepo {
                     .flatten(),
                 Some(true),
                 None,
+                delta,
             )
         })
+    }
+
+    /// Checks whether an incoming upstream `WorkshopItemRecord` has zero material metadata or
+    /// dependency changes compared to `prev`, allowing `apply_upstream_batch` to skip full row,
+    /// JSON, FTS5, secondary-index, and dependency-table rewrites.
+    pub(super) fn item_materially_unchanged(
+        prev: &StoredItemMeta,
+        item: &WorkshopItemRecord,
+        consumer_appid: Option<u32>,
+    ) -> bool {
+        let deps_unchanged = prev.record.dependencies.len() == item.dependencies.len()
+            && prev
+                .record
+                .dependencies
+                .iter()
+                .zip(&item.dependencies)
+                .all(|(cur, inc)| {
+                    cur.workshop_id == inc.workshop_id
+                        && cur.required == inc.required
+                        && (inc.title.is_none() || cur.title == inc.title)
+                });
+
+        prev.record.file_type == item.file_type
+            && prev.record.status == item.status
+            && prev.record.title == item.title
+            && (item.description.is_none() || item.description == prev.record.description)
+            && (item.creator_steam_id.is_none()
+                || item.creator_steam_id == prev.record.creator_steam_id)
+            && (item.creator_name.is_none() || item.creator_name == prev.record.creator_name)
+            && (item.preview_url.is_none() || item.preview_url == prev.record.preview_url)
+            && prev.record.previews == item.previews
+            && prev.record.file_url == item.file_url
+            && (item.file_size.is_none() || item.file_size == prev.record.file_size)
+            && (item.time_created.is_none() || item.time_created == prev.record.time_created)
+            && (item.time_updated.is_none() || item.time_updated == prev.record.time_updated)
+            && (item.tags.is_empty() || prev.record.tags == item.tags)
+            && (item.collection_children.is_empty()
+                || prev.record.collection_children == item.collection_children)
+            && (item.subscriptions.is_none() || item.subscriptions == prev.record.subscriptions)
+            && (item.favorites.is_none() || item.favorites == prev.record.favorites)
+            && (consumer_appid.is_none() || consumer_appid == prev.consumer_appid)
+            && deps_unchanged
+    }
+
+    /// Narrow verification/visibility update for materially unchanged items. Avoids rewriting
+    /// JSON blobs, FTS5, revisions, dependencies, and sort indexes when metadata did not change.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn touch_unchanged_item_tx(
+        tx: &Connection,
+        prev: &StoredItemMeta,
+        fetched_at: DateTime<Utc>,
+        listed: Option<bool>,
+        visibility_verified_at: Option<DateTime<Utc>>,
+        steam_version: Option<i64>,
+        catalog_indexed: Option<bool>,
+        consumer_appid: Option<u32>,
+        delta: &mut super::CountsDelta,
+    ) -> anyhow::Result<()> {
+        let wid = workshop_id_to_i64(prev.record.workshop_id)?;
+        let fetched_str = fetched_at.to_rfc3339();
+        let fetched_epoch = fetched_at.timestamp();
+        let vis_str = visibility_verified_at.map(|dt| dt.to_rfc3339());
+        let vis_epoch = visibility_verified_at.map(|dt| dt.timestamp());
+
+        let membership_unchanged = (listed.is_none() || listed == prev.is_listed)
+            && (catalog_indexed != Some(true) || prev.catalog_indexed);
+
+        if membership_unchanged {
+            // Ultra-narrow path: neither `is_listed` nor `catalog_indexed` changes, so SQLite
+            // leaves all public-catalog/browse secondary indexes completely untouched.
+            let eligible_state = if prev.catalog_indexed
+                && prev.record.status == WorkshopItemStatus::Active
+                && !prev.is_admin_override
+                && prev.is_listed != Some(false)
+            {
+                if prev.is_listed.is_none() {
+                    2
+                } else {
+                    1
+                }
+            } else {
+                0
+            };
+            tx.prepare_cached(
+                "UPDATE workshop_items
+                 SET fetched_at = ?2,
+                     last_verified_at = ?2,
+                     visibility_verified_at = COALESCE(?3, visibility_verified_at, ?2),
+                     steam_version = COALESCE(?4, steam_version),
+                     consumer_appid = COALESCE(?5, consumer_appid),
+                     visibility_verified_epoch = CASE
+                         WHEN ?6 = 2 THEN 0
+                         WHEN ?6 = 1 THEN COALESCE(?7, visibility_verified_epoch, ?8)
+                         ELSE NULL
+                     END
+                 WHERE workshop_id = ?1",
+            )?
+            .execute(params![
+                wid,
+                fetched_str,
+                vis_str,
+                steam_version,
+                consumer_appid,
+                eligible_state,
+                vis_epoch,
+                fetched_epoch,
+            ])?;
+        } else {
+            let before = prev.count_bucket();
+            let after = tx
+                .prepare_cached(
+                    "UPDATE workshop_items
+                     SET fetched_at = ?2,
+                         last_verified_at = ?2,
+                         visibility_verified_at = COALESCE(?3, visibility_verified_at, ?2),
+                         is_listed = COALESCE(?4, is_listed),
+                         steam_version = COALESCE(?5, steam_version),
+                         catalog_indexed = CASE WHEN ?6 = 1 THEN 1 ELSE catalog_indexed END,
+                         consumer_appid = COALESCE(?7, consumer_appid),
+                         visibility_verified_epoch = CASE
+                             WHEN (CASE WHEN ?6 = 1 THEN 1 ELSE catalog_indexed END) = 1
+                              AND status = 'active'
+                              AND is_admin_override = 0
+                              AND (COALESCE(?4, is_listed) IS NULL OR COALESCE(?4, is_listed) = 1)
+                             THEN CASE
+                                 WHEN COALESCE(?4, is_listed) IS NULL THEN 0
+                                 ELSE COALESCE(?8, visibility_verified_epoch, ?9)
+                             END
+                             ELSE NULL
+                         END
+                     WHERE workshop_id = ?1
+                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
+                )?
+                .query_row(
+                    params![
+                        wid,
+                        fetched_str,
+                        vis_str,
+                        listed,
+                        steam_version,
+                        catalog_indexed,
+                        consumer_appid,
+                        vis_epoch,
+                        fetched_epoch,
+                    ],
+                    |r| {
+                        Ok(super::ItemCountBucket::from_columns(
+                            &r.get::<_, String>(0)?,
+                            &r.get::<_, String>(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
+                    },
+                )?;
+            delta.record_item_change(Some(before), Some(after));
+        }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -278,6 +437,7 @@ impl ServerRepo {
         steam_version: Option<i64>,
         catalog_indexed: Option<bool>,
         consumer_appid: Option<u32>,
+        delta: &mut super::CountsDelta,
     ) -> anyhow::Result<()> {
         let wid = workshop_id_to_i64(record.workshop_id)?;
         let now = Utc::now().to_rfc3339();
@@ -288,18 +448,54 @@ impl ServerRepo {
             _ => None,
         };
 
-        let searchable_fields_unchanged = tx
+        let existing_summary = tx
             .prepare_cached(
-                "SELECT 1 FROM workshop_items WHERE workshop_id = ?1 AND title IS ?2
-                    AND creator_name IS COALESCE(?3, creator_name)
-                    AND description IS COALESCE(?4, description)",
+                "SELECT title, creator_name, description, status, file_type,
+                        is_admin_override, catalog_indexed, is_listed
+                 FROM workshop_items WHERE workshop_id = ?1",
             )?
-            .exists(params![
-                wid,
-                record.title,
-                record.creator_name,
-                record.description,
-            ])?;
+            .query_row(params![wid], |r| {
+                let title: String = r.get(0)?;
+                let creator_name: Option<String> = r.get(1)?;
+                let description: Option<String> = r.get(2)?;
+                let bucket = super::ItemCountBucket::from_columns(
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                );
+                Ok((title, creator_name, description, bucket))
+            })
+            .optional()?;
+
+        let searchable_fields_unchanged =
+            existing_summary
+                .as_ref()
+                .is_some_and(|(cur_title, cur_creator, cur_desc, _)| {
+                    cur_title == &record.title
+                        && record
+                            .creator_name
+                            .as_deref()
+                            .is_none_or(|inc| Some(inc) == cur_creator.as_deref())
+                        && record
+                            .description
+                            .as_deref()
+                            .is_none_or(|inc| Some(inc) == cur_desc.as_deref())
+                });
+        let before_bucket = existing_summary.as_ref().map(|(_, _, _, b)| *b);
+        let had_same_public_title =
+            existing_summary
+                .as_ref()
+                .is_some_and(|(cur_title, _, _, b)| {
+                    b.status != WorkshopItemStatus::PrivateOrUnavailable
+                        && !cur_title.starts_with("Workshop #")
+                        && cur_title == &record.title
+                });
+
+        let fetched_epoch = record.fetched_at.timestamp();
+        let vis_epoch = visibility_verified_at.map(|dt| dt.timestamp());
+
         let mut upsert = tx.prepare_cached(
             r#"
             INSERT INTO workshop_items (
@@ -308,11 +504,23 @@ impl ServerRepo {
                 time_created, time_updated, tags_json, collection_children_json,
                 subscriptions, favorites, is_admin_override, source,
                 fetched_at, removed_at, last_verified_at, visibility_verified_at,
-                is_listed, steam_version, catalog_indexed, consumer_appid
+                is_listed, steam_version, catalog_indexed, consumer_appid,
+                visibility_verified_epoch
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, COALESCE(?25, ?20),
-                COALESCE(?22, ?18), ?23, COALESCE(?24, ?18), ?26
+                COALESCE(?22, ?18), ?23, COALESCE(?24, ?18), ?26,
+                CASE
+                    WHEN COALESCE(?24, ?18) = 1
+                     AND ?3 = 'active'
+                     AND ?18 = 0
+                     AND (COALESCE(?22, ?18) IS NULL OR COALESCE(?22, ?18) = 1)
+                    THEN CASE
+                        WHEN COALESCE(?22, ?18) IS NULL THEN 0
+                        ELSE COALESCE(?27, ?28)
+                    END
+                    ELSE NULL
+                END
             )
             ON CONFLICT(workshop_id) DO UPDATE SET
                 file_type = excluded.file_type,
@@ -343,11 +551,23 @@ impl ServerRepo {
                     WHEN ?24 = 1 THEN 1
                     ELSE workshop_items.catalog_indexed
                 END,
-                consumer_appid = COALESCE(excluded.consumer_appid, workshop_items.consumer_appid)
-            RETURNING title, creator_name, description
+                consumer_appid = COALESCE(excluded.consumer_appid, workshop_items.consumer_appid),
+                visibility_verified_epoch = CASE
+                    WHEN (CASE WHEN ?24 = 1 THEN 1 ELSE workshop_items.catalog_indexed END) = 1
+                     AND excluded.status = 'active'
+                     AND excluded.is_admin_override = 0
+                     AND (COALESCE(?22, workshop_items.is_listed) IS NULL OR COALESCE(?22, workshop_items.is_listed) = 1)
+                    THEN CASE
+                        WHEN COALESCE(?22, workshop_items.is_listed) IS NULL THEN 0
+                        ELSE COALESCE(?27, workshop_items.visibility_verified_epoch, ?28)
+                    END
+                    ELSE NULL
+                END
+            RETURNING title, creator_name, description, status, file_type,
+                      is_admin_override, catalog_indexed, is_listed
             "#,
         )?;
-        let updated_search_fields = upsert.query_row(
+        let (updated_search_fields, after_bucket) = upsert.query_row(
             params![
                 wid,
                 serialize_json_enum(&record.file_type),
@@ -375,20 +595,31 @@ impl ServerRepo {
                 catalog_indexed,
                 visibility_verified_at.map(|dt| dt.to_rfc3339()),
                 consumer_appid,
+                vis_epoch,
+                fetched_epoch,
             ],
             |r| {
-                if searchable_fields_unchanged {
-                    Ok(None)
+                let search_fields = if searchable_fields_unchanged {
+                    None
                 } else {
-                    Ok(Some((
+                    Some((
                         r.get::<_, String>(0)?,
                         r.get::<_, Option<String>>(1)?,
                         r.get::<_, Option<String>>(2)?,
-                    )))
-                }
+                    ))
+                };
+                let after = super::ItemCountBucket::from_columns(
+                    &r.get::<_, String>(3)?,
+                    &r.get::<_, String>(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                );
+                Ok((search_fields, after))
             },
         )?;
         drop(upsert);
+        delta.record_item_change(before_bucket, Some(after_bucket));
 
         if let Some((title, creator, description)) = updated_search_fields {
             Self::upsert_search_index_tx(
@@ -401,27 +632,28 @@ impl ServerRepo {
         }
 
         if replace_deps {
-            tx.execute(
-                "UPDATE workshop_item_dependencies SET status = 'removed_upstream', updated_at = ?2 WHERE parent_workshop_id = ?1",
-                params![wid, now],
-            )?;
+            tx.prepare_cached(
+                "UPDATE workshop_item_dependencies
+                 SET status = 'removed_upstream', updated_at = ?2
+                 WHERE parent_workshop_id = ?1 AND status = 'active'",
+            )?
+            .execute(params![wid, now])?;
         }
 
         for dep in &record.dependencies {
             let dep_wid = workshop_id_to_i64(dep.workshop_id)?;
             let dep_meta = tx
-                .query_row(
-                    "SELECT title, status FROM workshop_items WHERE workshop_id = ?1",
-                    params![dep_wid],
-                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-                )
+                .prepare_cached("SELECT title, status FROM workshop_items WHERE workshop_id = ?1")?
+                .query_row(params![dep_wid], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })
                 .optional()?;
             let resolved_dep_title = match dep_meta {
                 Some((_, status)) if status == "private_or_unavailable" => None,
                 Some((title, _)) => dep.title.clone().or(Some(title)),
                 None => dep.title.clone(),
             };
-            tx.execute(
+            tx.prepare_cached(
                 r#"
                 INSERT INTO workshop_item_dependencies (
                     parent_workshop_id, dep_workshop_id, dep_title, required, status, updated_at
@@ -432,28 +664,31 @@ impl ServerRepo {
                     status = 'active',
                     updated_at = excluded.updated_at
                 "#,
-                params![
-                    wid,
-                    dep_wid,
-                    resolved_dep_title,
-                    if dep.required { 1 } else { 0 },
-                    now,
-                ],
-            )?;
+            )?
+            .execute(params![
+                wid,
+                dep_wid,
+                resolved_dep_title,
+                if dep.required { 1 } else { 0 },
+                now,
+            ])?;
         }
 
-        // 同时反哺所有将该条目作为前置依赖的父条目 dep_title
-        if record.status != WorkshopItemStatus::PrivateOrUnavailable
+        // 同时反哺所有将该条目作为前置依赖的父条目 dep_title（仅当标题首次可用或发生变化时执行）
+        if !had_same_public_title
+            && record.status != WorkshopItemStatus::PrivateOrUnavailable
             && !record.title.starts_with("Workshop #")
         {
-            tx.execute(
-                "UPDATE workshop_item_dependencies SET dep_title = ?2 WHERE dep_workshop_id = ?1 AND dep_title IS NULL",
-                params![wid, record.title],
-            )?;
+            tx.prepare_cached(
+                "UPDATE workshop_item_dependencies
+                 SET dep_title = ?2
+                 WHERE dep_workshop_id = ?1 AND dep_title IS NULL",
+            )?
+            .execute(params![wid, record.title])?;
         }
 
         if record_revision {
-            Self::insert_revision_tx(tx, record, &now)?;
+            Self::insert_revision_tx(tx, record, &now, delta)?;
         }
 
         Ok(())
@@ -463,24 +698,26 @@ impl ServerRepo {
         tx: &Connection,
         record: &WorkshopItemRecord,
         recorded_at: &str,
+        delta: &mut super::CountsDelta,
     ) -> anyhow::Result<()> {
         let wid = workshop_id_to_i64(record.workshop_id)?;
-        tx.execute(
+        tx.prepare_cached(
             r#"
             INSERT INTO workshop_item_revisions (
                 workshop_id, status, title, time_updated, dependencies_json, source, recorded_at
             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
             "#,
-            params![
-                wid,
-                serialize_json_enum(&record.status),
-                record.title,
-                record.time_updated,
-                serde_json::to_string(&record.dependencies)?,
-                serialize_json_enum(&record.source),
-                recorded_at,
-            ],
-        )?;
+        )?
+        .execute(params![
+            wid,
+            serialize_json_enum(&record.status),
+            record.title,
+            record.time_updated,
+            serde_json::to_string(&record.dependencies)?,
+            serialize_json_enum(&record.source),
+            recorded_at,
+        ])?;
+        delta.revisions_count += 1;
         Ok(())
     }
 
@@ -531,7 +768,7 @@ impl ServerRepo {
         let Ok(wid) = i64::try_from(workshop_id.as_u64()) else {
             return Ok(Vec::new());
         };
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, status, title, time_updated, dependencies_json, source, recorded_at
              FROM workshop_item_revisions
              WHERE workshop_id = ?1
@@ -565,7 +802,7 @@ impl ServerRepo {
             return Ok(Vec::new());
         };
         let conn = self.lock_reader()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT dep_workshop_id FROM workshop_item_dependencies WHERE parent_workshop_id = ?1 AND status = 'removed_upstream'",
         )?;
         let rows = stmt.query_map(params![parent_i64], |r| {

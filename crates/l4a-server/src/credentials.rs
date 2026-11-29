@@ -45,6 +45,7 @@ fn restrict_permissions(file: &File) -> io::Result<()> {
     Ok(())
 }
 
+#[derive(Clone)]
 pub(crate) struct SteamGuardFile {
     pub path: PathBuf,
     pub lock: Arc<Mutex<()>>,
@@ -68,28 +69,40 @@ impl GuardDataStore for SteamGuardFile {
     type Err = io::Error;
 
     async fn load(&mut self, account: &str) -> io::Result<Option<String>> {
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| io::Error::other("Steam Guard file lock poisoned"))?;
-        Ok(self
-            .read_tokens()?
-            .remove(account)
-            .filter(|token| !token.is_empty()))
+        let this = self.clone();
+        let account = account.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .lock
+                .lock()
+                .map_err(|_| io::Error::other("Steam Guard file lock poisoned"))?;
+            Ok(this
+                .read_tokens()?
+                .remove(&account)
+                .filter(|token| !token.is_empty()))
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     async fn store(&mut self, account: &str, machine_token: String) -> io::Result<()> {
         if machine_token.is_empty() {
             return Ok(());
         }
-        let _guard = self
-            .lock
-            .lock()
-            .map_err(|_| io::Error::other("Steam Guard file lock poisoned"))?;
-        let mut tokens = self.read_tokens()?;
-        tokens.insert(account.to_owned(), machine_token);
-        let contents = serde_json::to_vec(&tokens).map_err(io::Error::other)?;
-        write_private_file(&self.path, &contents)
+        let this = self.clone();
+        let account = account.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _guard = this
+                .lock
+                .lock()
+                .map_err(|_| io::Error::other("Steam Guard file lock poisoned"))?;
+            let mut tokens = this.read_tokens()?;
+            tokens.insert(account, machine_token);
+            let contents = serde_json::to_vec(&tokens).map_err(io::Error::other)?;
+            write_private_file(&this.path, &contents)
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 

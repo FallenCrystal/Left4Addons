@@ -111,6 +111,7 @@ export interface CatalogSteamStatus {
 export interface CatalogSyncConfigDto {
   enableReadThrough: boolean;
   itemTtlSecs: number;
+  listingRecheckTtlSecs: number;
   enableIncrementalSync: boolean;
   incrementalIntervalSecs: number;
   incrementalPagesPerTick: number;

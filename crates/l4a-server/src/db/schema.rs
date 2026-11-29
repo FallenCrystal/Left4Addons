@@ -1,13 +1,20 @@
 use super::{
     has_column, has_table, ServerRepo, INSERT_SEARCH_DOCUMENT, STATE_BACKFILL_CURSOR,
-    STATE_BACKFILL_SYNCED_TOTAL, STATE_INCREMENTAL_SCAN, STATE_SEARCH_INDEX_VERSION,
+    STATE_BACKFILL_SYNCED_TOTAL, STATE_DATA_MIGRATION_VERSION, STATE_INCREMENTAL_SCAN,
+    STATE_SEARCH_INDEX_VERSION,
 };
 use crate::search::{self, SEARCH_INDEX_VERSION};
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 
+const CURRENT_DATA_MIGRATION_VERSION: &str = "2";
+
 impl ServerRepo {
     pub(super) fn migrate(&self) -> anyhow::Result<()> {
-        self.with_transaction(Self::migrate_tx)
+        self.with_transaction(Self::migrate_tx)?;
+        if let Ok(writer) = self.writer.lock() {
+            let _ = writer.execute_batch("PRAGMA shrink_memory;");
+        }
+        Ok(())
     }
 
     fn migrate_tx(conn: &Transaction<'_>) -> anyhow::Result<()> {
@@ -40,9 +47,9 @@ impl ServerRepo {
                 is_listed INTEGER,
                 steam_version INTEGER,
                 catalog_indexed INTEGER NOT NULL DEFAULT 0,
-                consumer_appid INTEGER
+                consumer_appid INTEGER,
+                visibility_verified_epoch INTEGER
             );
-            CREATE INDEX IF NOT EXISTS idx_workshop_items_status_updated ON workshop_items(status, time_updated DESC);
             CREATE INDEX IF NOT EXISTS idx_workshop_items_file_type ON workshop_items(file_type);
             CREATE INDEX IF NOT EXISTS idx_workshop_items_subscriptions ON workshop_items(subscriptions DESC);
 
@@ -90,32 +97,35 @@ impl ServerRepo {
             "#,
         )?;
 
+        let mut legacy_schema_altered = false;
+        let mut needs_recheck_epoch_backfill = false;
+
         if !has_column(conn, "workshop_items", "previews_json")? {
             conn.execute(
                 "ALTER TABLE workshop_items ADD COLUMN previews_json TEXT NOT NULL DEFAULT '[]'",
                 [],
             )?;
+            legacy_schema_altered = true;
         }
         if !has_column(conn, "workshop_items", "is_admin_override")? {
             conn.execute(
                 "ALTER TABLE workshop_items ADD COLUMN is_admin_override INTEGER NOT NULL DEFAULT 0",
                 [],
             )?;
+            legacy_schema_altered = true;
+            needs_recheck_epoch_backfill = true;
         }
-        conn.execute(
-            "UPDATE workshop_items SET is_admin_override = 1
-             WHERE source = 'admin_override' AND is_admin_override = 0",
-            [],
-        )?;
         if !has_column(conn, "workshop_items", "is_listed")? {
             conn.execute(
                 "ALTER TABLE workshop_items ADD COLUMN is_listed INTEGER",
                 [],
             )?;
             conn.execute(
-                "UPDATE workshop_items SET is_listed = 1 WHERE is_admin_override = 1",
+                "UPDATE workshop_items SET is_listed = 1 WHERE is_admin_override = 1 OR source = 'admin_override'",
                 [],
             )?;
+            legacy_schema_altered = true;
+            needs_recheck_epoch_backfill = true;
         }
         if !has_column(conn, "workshop_items", "visibility_verified_at")? {
             conn.execute(
@@ -126,6 +136,8 @@ impl ServerRepo {
                 "UPDATE workshop_items SET visibility_verified_at = last_verified_at WHERE is_listed IS NOT NULL",
                 [],
             )?;
+            legacy_schema_altered = true;
+            needs_recheck_epoch_backfill = true;
         }
         if !has_column(conn, "workshop_items", "steam_version")? {
             conn.execute(
@@ -136,6 +148,7 @@ impl ServerRepo {
                 "UPDATE workshop_items SET steam_version = time_updated WHERE is_admin_override = 0",
                 [],
             )?;
+            legacy_schema_altered = true;
         }
         if !has_column(conn, "workshop_items", "consumer_appid")? {
             conn.execute(
@@ -150,7 +163,7 @@ impl ServerRepo {
             )?;
             // The legacy cache recorded no per-item catalog provenance beyond admin overrides.
             conn.execute(
-                "UPDATE workshop_items SET catalog_indexed = 1 WHERE is_admin_override = 1",
+                "UPDATE workshop_items SET catalog_indexed = 1 WHERE is_admin_override = 1 OR source = 'admin_override'",
                 [],
             )?;
             conn.execute(
@@ -161,10 +174,93 @@ impl ServerRepo {
                     STATE_BACKFILL_SYNCED_TOTAL,
                 ],
             )?;
+            legacy_schema_altered = true;
+            needs_recheck_epoch_backfill = true;
         }
+        if !has_column(conn, "workshop_items", "visibility_verified_epoch")? {
+            conn.execute(
+                "ALTER TABLE workshop_items ADD COLUMN visibility_verified_epoch INTEGER",
+                [],
+            )?;
+            needs_recheck_epoch_backfill = true;
+        }
+        if has_column(conn, "workshop_item_revisions", "trust_score")? {
+            conn.execute(
+                "ALTER TABLE workshop_item_revisions DROP COLUMN trust_score",
+                [],
+            )?;
+            legacy_schema_altered = true;
+        }
+
+        let index_current = Self::search_index_is_current(conn)?;
+        let data_mig_version: Option<String> = conn
+            .query_row(
+                "SELECT value FROM sync_state WHERE key = ?1",
+                params![STATE_DATA_MIGRATION_VERSION],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let data_migration_needed = data_mig_version.as_deref()
+            != Some(CURRENT_DATA_MIGRATION_VERSION)
+            || legacy_schema_altered
+            || !index_current;
+
+        if data_migration_needed {
+            conn.execute(
+                "UPDATE workshop_items SET is_admin_override = 1
+                 WHERE source = 'admin_override' AND is_admin_override = 0",
+                [],
+            )?;
+            // Older CM builds may have cached account-visible details as full private rows.
+            Self::scrub_private_details_tx(conn, None, index_current)?;
+            needs_recheck_epoch_backfill = true;
+        }
+
+        if needs_recheck_epoch_backfill {
+            conn.execute(
+                "UPDATE workshop_items
+                 SET visibility_verified_epoch = CASE
+                     WHEN catalog_indexed = 1
+                      AND status = 'active'
+                      AND is_admin_override = 0
+                      AND (is_listed IS NULL OR is_listed = 1)
+                     THEN CASE
+                         WHEN is_listed IS NULL THEN 0
+                         ELSE COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)
+                     END
+                     ELSE NULL
+                 END",
+                [],
+            )?;
+        }
+
         conn.execute_batch(
             r#"
             DROP INDEX IF EXISTS idx_workshop_items_catalog_public;
+            DROP INDEX IF EXISTS idx_workshop_items_status_updated;
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_status_updated_v2
+                ON workshop_items(status, COALESCE(time_updated, 0) DESC, workshop_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_admin_updated_v1
+                ON workshop_items(COALESCE(time_updated, 0) DESC, workshop_id DESC);
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_status_ftype_v1
+                ON workshop_items(status, file_type);
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_listed_updated_v1
+                ON workshop_items(
+                    is_listed,
+                    file_type,
+                    COALESCE(time_updated, 0) DESC,
+                    workshop_id DESC
+                );
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_listed_newest_v1
+                ON workshop_items(
+                    is_listed,
+                    file_type,
+                    COALESCE(time_created, 0) DESC,
+                    workshop_id DESC
+                );
+            CREATE INDEX IF NOT EXISTS idx_workshop_items_listing_recheck_v1
+                ON workshop_items(visibility_verified_epoch ASC, workshop_id ASC)
+                WHERE visibility_verified_epoch IS NOT NULL;
             CREATE INDEX IF NOT EXISTS idx_workshop_items_catalog_public_v2
                 ON workshop_items(
                     catalog_indexed,
@@ -184,18 +280,16 @@ impl ServerRepo {
                 );
             "#,
         )?;
-        if has_column(conn, "workshop_item_revisions", "trust_score")? {
-            conn.execute(
-                "ALTER TABLE workshop_item_revisions DROP COLUMN trust_score",
-                [],
-            )?;
-        }
 
-        let index_current = Self::search_index_is_current(conn)?;
-        // Older CM builds may have cached account-visible details as full private rows.
-        Self::scrub_private_details_tx(conn, None, index_current)?;
         if !index_current {
             Self::rebuild_search_index_tx(conn)?;
+        }
+        if data_migration_needed {
+            conn.execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![STATE_DATA_MIGRATION_VERSION, CURRENT_DATA_MIGRATION_VERSION],
+            )?;
         }
         Ok(())
     }

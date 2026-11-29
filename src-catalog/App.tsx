@@ -42,6 +42,7 @@ export function App() {
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [overview, setOverview] = useState<CatalogOverviewResponse | null>(null);
   const overviewEpochRef = useRef(0);
+  const overviewInFlightRef = useRef(0);
   const [inspectId, setInspectId] = useState<string | null>(null);
   const closeInspector = useCallback(() => setInspectId(null), []);
   const [toast, setToast] = useState<{ msg: string; tone: 'default' | 'error' } | null>(null);
@@ -63,6 +64,7 @@ export function App() {
 
   const refreshOverview = useCallback(async () => {
     const reqEpoch = ++overviewEpochRef.current;
+    overviewInFlightRef.current += 1;
     try {
       const data = await getOverview();
       if (reqEpoch !== overviewEpochRef.current) {
@@ -80,6 +82,8 @@ export function App() {
         return;
       }
       notify(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      overviewInFlightRef.current = Math.max(0, overviewInFlightRef.current - 1);
     }
   }, [notify]);
 
@@ -101,10 +105,23 @@ export function App() {
 
   useEffect(() => {
     if (!username) return;
-    const timer = window.setInterval(() => {
+    const pollIfActive = () => {
+      if (document.visibilityState === 'hidden' || overviewInFlightRef.current > 0) {
+        return;
+      }
       void refreshOverview();
-    }, 8000);
-    return () => window.clearInterval(timer);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        pollIfActive();
+      }
+    };
+    const timer = window.setInterval(pollIfActive, 8000);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, [refreshOverview, username]);
 
   const handleLogout = async () => {

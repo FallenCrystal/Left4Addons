@@ -58,17 +58,40 @@ async fn serve() -> anyhow::Result<()> {
     log_options.keep_archives = cli.log_keep;
     log_options.console = l4a_logging::ConsoleTarget::Stdout;
     let _log_session = l4a_logging::init(log_options);
-    let (cfg, generated_password) = l4a_server::config::CatalogConfig::load_or_init(&cli.config)?;
-    let bind_addr = cli.bind.unwrap_or_else(|| cfg.server.bind.clone());
-    let db_path = cli.db_path.unwrap_or_else(|| cfg.server.db_path.clone());
-    let initial_user = cfg.admin.username.clone();
-    let initial_pass = cfg.admin.password.clone();
+    let config_path = cli.config.clone();
+    let db_override = cli.db_path.clone();
+    let bind_override = cli.bind.clone();
+    let (store, repo, bind_addr, db_path, initial_user, initial_pass, generated_password) =
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let (cfg, generated_password) =
+                l4a_server::config::CatalogConfig::load_or_init(&config_path)?;
+            let bind_addr = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
+            let db_path = db_override.unwrap_or_else(|| cfg.server.db_path.clone());
+            let pool_size = cfg.server.db_read_pool_size;
+            let initial_user = cfg.admin.username.clone();
+            let initial_pass = cfg.admin.password.clone();
+            let store = std::sync::Arc::new(l4a_server::config::CatalogConfigStore::new(
+                Some(config_path),
+                cfg,
+            ));
+            let repo = std::sync::Arc::new(l4a_server::db::ServerRepo::open_with_pool_size(
+                &db_path, pool_size,
+            )?);
+            Ok((
+                store,
+                repo,
+                bind_addr,
+                db_path,
+                initial_user,
+                initial_pass,
+                generated_password,
+            ))
+        })
+        .await??;
 
-    let store = std::sync::Arc::new(l4a_server::config::CatalogConfigStore::new(
-        Some(cli.config.clone()),
-        cfg,
-    ));
-    let state = ServerState::from_config_store_with_db_path(store, &db_path)?;
+    let upstream: std::sync::Arc<dyn l4a_server::upstream::WorkshopUpstream> =
+        std::sync::Arc::new(l4a_server::upstream::SteamCmClient::new(store.clone()));
+    let state = ServerState::with_components(store, repo, upstream);
     let worker_token = state.sync.spawn_background_workers();
     let filter_service = state.filter.clone();
 

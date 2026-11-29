@@ -4,6 +4,8 @@
 [server]
 bind = "127.0.0.1:8787"
 db_path = "./l4a-catalog.db"
+# SQLite 只读快照连接池大小（1..=16，默认 3；小内存主机保持 2-3 即可避免多连接缓存膨胀）
+db_read_pool_size = 3
 
 [admin]
 username = "admin"
@@ -26,6 +28,8 @@ request_concurrency = 4
 # 客户端请求未命中或过期时按 ID 穿透核验；按 ID 穿透缓存不会污染公开工坊首页。
 enable_read_through = true
 item_ttl_secs = 900
+# 已收录公开目录条目的后台可见性复查周期（秒，默认 86400 即 24 小时）
+listing_recheck_ttl_secs = 86400
 # 定时拉取工坊增量更新。目录条目的后台可见性复查独立运行。
 enable_incremental_sync = true
 incremental_interval_secs = 180

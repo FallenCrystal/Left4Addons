@@ -465,6 +465,25 @@ export function OverviewPanel({
 
           <div className="cat-row">
             <div className="cat-field">
+              <label className="cat-label">目录可见性复查周期 (秒)</label>
+              <input
+                type="number"
+                min={60}
+                max={604800}
+                className="cat-input cat-mono"
+                value={effectiveSync.listingRecheckTtlSecs ?? 86400}
+                onChange={(e) =>
+                  updateDraft((d) => ({
+                    ...d,
+                    listingRecheckTtlSecs: Math.min(
+                      604800,
+                      Math.max(60, Number.parseInt(e.target.value || '86400', 10) || 86400),
+                    ),
+                  }))
+                }
+              />
+            </div>
+            <div className="cat-field">
               <label className="cat-label">全量回填间隔 (秒)</label>
               <input
                 type="number"

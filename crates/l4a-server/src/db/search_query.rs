@@ -370,7 +370,7 @@ impl ServerRepo {
         let page_size = query.page_size.clamp(1, 100);
         let offset = u64::from(page - 1) * u64::from(page_size);
         self.with_cancellable_read_snapshot(cancel, |conn| {
-            let (total, matches) = Self::ranked_matches(
+            let (total, matches) = self.ranked_matches(
                 conn,
                 query,
                 public_only,
@@ -407,12 +407,14 @@ impl ServerRepo {
     ) -> anyhow::Result<Vec<RankedCatalogMatch>> {
         self.with_cancellable_read_snapshot(cancel, |conn| {
             let (_, matches) =
-                Self::ranked_matches(conn, query, true, exact_untyped_id, 0, None, cancel)?;
+                self.ranked_matches(conn, query, true, exact_untyped_id, 0, None, cancel)?;
             Ok(matches)
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ranked_matches(
+        &self,
         conn: &Connection,
         query: &SearchQuery,
         public_only: bool,
@@ -430,7 +432,7 @@ impl ServerRepo {
         let parsed = query.query.as_deref().and_then(search::parse_query);
 
         let Some(parsed) = parsed else {
-            return Self::browse_items(conn, &filters, sort, limit, offset, cancel);
+            return self.browse_items(conn, &filters, sort, limit, offset, cancel);
         };
         if let Some(id) = parsed
             .exact_workshop_id
@@ -448,7 +450,44 @@ impl ServerRepo {
         Ok(selection.finish())
     }
 
+    fn fast_browse_total(filters: &SearchFilters, counts: &super::CachedCounts) -> Option<u64> {
+        if filters.tag.is_some() || filters.exact_untyped_id.is_some() {
+            return None;
+        }
+        if filters.public_only {
+            match (filters.file_type, filters.status.as_deref()) {
+                (Some(WorkshopFileType::Item), None) => Some(counts.public_items),
+                (Some(WorkshopFileType::Collection), None) => Some(counts.public_collections),
+                (None, None) => Some(counts.public_items + counts.public_collections),
+                (Some(WorkshopFileType::Item), Some("active")) => Some(counts.public_active_items),
+                (Some(WorkshopFileType::Collection), Some("active")) => {
+                    Some(counts.public_active_collections)
+                }
+                (None, Some("active")) => {
+                    Some(counts.public_active_items + counts.public_active_collections)
+                }
+                _ => None,
+            }
+        } else {
+            match (filters.file_type, filters.status.as_deref()) {
+                (None, None) => Some(counts.stats.total_items),
+                (None, Some("active")) => Some(counts.stats.active_items),
+                (None, Some("removed")) => Some(counts.stats.removed_items),
+                (None, Some("private_or_unavailable")) => Some(counts.stats.private_items),
+                (Some(WorkshopFileType::Collection), None) => Some(counts.stats.collections_count),
+                (Some(WorkshopFileType::Item), None) => Some(
+                    counts
+                        .stats
+                        .total_items
+                        .saturating_sub(counts.stats.collections_count),
+                ),
+                _ => None,
+            }
+        }
+    }
+
     fn browse_items(
+        &self,
         conn: &Connection,
         filters: &SearchFilters,
         sort: SearchSort,
@@ -466,6 +505,12 @@ impl ServerRepo {
         list_params.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
         let offset_idx = list_params.len();
 
+        let seq_before = self.write_seq();
+        let pre_cached = (seq_before & 1 == 0)
+            .then(|| self.try_cached_counts())
+            .flatten()
+            .and_then(|c| Self::fast_browse_total(filters, &c));
+
         let sql = format!(
             "SELECT {SEARCH_ORDER_COLUMNS} FROM workshop_items w WHERE {where_clause}
              ORDER BY {order_by} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
@@ -473,22 +518,37 @@ impl ServerRepo {
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(list_params.iter()))?;
         let mut matches = Vec::new();
-        let mut scanned: u32 = 0;
-        while let Some(row) = rows.next()? {
-            scanned = scanned.wrapping_add(1);
-            if scanned & 0xFF == 0 && cancel.is_cancelled() {
-                return Err(QueryAbortedError::Cancelled.into());
-            }
+        let first = rows.next()?;
+        // First `rows.next()` pins SQLite's deferred WAL read snapshot; verify no writer ran.
+        let snapshot_verified_total = pre_cached.filter(|_| seq_before == self.write_seq());
+        if let Some(row) = first {
+            let mut scanned: u32 = 1;
             matches.push(sort.ranked_match(row, parse_workshop_id_col(0, row.get(0)?)?, None)?);
+            while let Some(row) = rows.next()? {
+                scanned = scanned.wrapping_add(1);
+                if scanned & 0xFF == 0 && cancel.is_cancelled() {
+                    return Err(QueryAbortedError::Cancelled.into());
+                }
+                matches.push(sort.ranked_match(
+                    row,
+                    parse_workshop_id_col(0, row.get(0)?)?,
+                    None,
+                )?);
+            }
         }
         drop(rows);
         if cancel.is_cancelled() {
             return Err(QueryAbortedError::Cancelled.into());
         }
         let total = if page_size.is_some() {
-            let count_sql = format!("SELECT COUNT(*) FROM workshop_items w WHERE {where_clause}");
-            let mut count_stmt = conn.prepare_cached(&count_sql)?;
-            count_stmt.query_row(params_from_iter(filter_params.iter()), |r| r.get(0))?
+            if let Some(fast_total) = snapshot_verified_total {
+                fast_total
+            } else {
+                let count_sql =
+                    format!("SELECT COUNT(*) FROM workshop_items w WHERE {where_clause}");
+                let mut count_stmt = conn.prepare_cached(&count_sql)?;
+                count_stmt.query_row(params_from_iter(filter_params.iter()), |r| r.get(0))?
+            }
         } else {
             matches.len() as u64
         };

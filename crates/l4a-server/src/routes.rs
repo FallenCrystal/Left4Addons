@@ -47,14 +47,25 @@ struct RouteState {
 }
 
 impl RouteState {
-    async fn db<T: Send + 'static>(
+    async fn db_read<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<T, (StatusCode, Json<Value>)> {
-        let repo = self.server.repo.clone();
-        tokio::task::spawn_blocking(move || operation(&repo))
+        self.server
+            .repo
+            .read_async(operation)
             .await
-            .map_err(|err| internal_err(err.into()))?
+            .map_err(internal_err)
+    }
+
+    async fn db_write<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, (StatusCode, Json<Value>)> {
+        self.server
+            .repo
+            .write_async(operation)
+            .await
             .map_err(internal_err)
     }
 
@@ -286,7 +297,10 @@ fn search_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 
 async fn health(State(state): State<RouteState>) -> ApiResult<Value> {
-    let total_items = state.db(move |repo| repo.total_items_count()).await?;
+    let total_items = match state.server.repo.try_cached_total_items() {
+        Some(n) => n,
+        None => state.db_read(|repo| repo.total_items_count()).await?,
+    };
     let steam = state.server.upstream.status().await;
     Ok(Json(json!({
         "status": "ok",
@@ -529,17 +543,15 @@ async fn admin_change_password(
     Json(req): Json<AdminChangePasswordRequest>,
 ) -> ApiResult<Value> {
     let actor = state.require_admin(&headers)?;
-    state
-        .server
-        .auth
-        .change_password(
+    let auth = state.server.auth.clone();
+    let config_store = state.server.config_store.clone();
+    tokio::task::spawn_blocking(move || {
+        auth.change_password(
             &req.current_password,
             &req.new_password,
             &headers,
             |password| {
-                state
-                    .server
-                    .config_store
+                config_store
                     .update(|cfg| cfg.admin.password = password.to_owned())
                     .map(|_| ())
                     .map_err(|err| {
@@ -551,10 +563,13 @@ async fn admin_change_password(
                     })
             },
         )
-        .map_err(|(c, m)| err_resp(c, m))?;
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(|(c, m)| err_resp(c, m))?;
 
     let _ = state
-        .db(move |repo| {
+        .db_write(move |repo| {
             repo.append_audit_log(
                 None,
                 &actor,
@@ -574,7 +589,10 @@ async fn admin_overview(
     headers: HeaderMap,
 ) -> ApiResult<CatalogOverviewResponse> {
     state.require_admin(&headers)?;
-    let stats = state.db(move |repo| repo.stats()).await?;
+    let stats = match state.server.repo.try_cached_stats() {
+        Some(s) => s,
+        None => state.db_read(|repo| repo.stats()).await?,
+    };
     let steam = state.server.upstream.status().await;
     let sync = state.server.sync.status().await.map_err(internal_err)?;
     let filter = state.server.filter.status().await;
@@ -600,7 +618,10 @@ async fn admin_stats(
     headers: HeaderMap,
 ) -> ApiResult<CatalogStats> {
     state.require_admin(&headers)?;
-    let stats = state.db(move |repo| repo.stats()).await?;
+    let stats = match state.server.repo.try_cached_stats() {
+        Some(s) => s,
+        None => state.db_read(|repo| repo.stats()).await?,
+    };
     Ok(Json(stats))
 }
 
@@ -616,7 +637,9 @@ async fn admin_list_audit(
 ) -> ApiResult<Vec<AuditLogEntry>> {
     state.require_admin(&headers)?;
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
-    let list = state.db(move |repo| repo.list_audit_logs(limit)).await?;
+    let list = state
+        .db_read(move |repo| repo.list_audit_logs(limit))
+        .await?;
     Ok(Json(list))
 }
 
@@ -635,23 +658,26 @@ async fn admin_update_sync_config(
     Json(dto): Json<CatalogSyncConfigDto>,
 ) -> ApiResult<CatalogSyncStatus> {
     let actor = state.require_admin(&headers)?;
+    let dto_for_cfg = dto.clone();
     state
         .server
         .config_store
-        .update(|cfg| cfg.sync.apply_dto(&dto))
+        .update_async(move |cfg| cfg.sync.apply_dto(&dto_for_cfg))
+        .await
         .map_err(internal_err)?;
     state.server.sync.notify_config_changed();
 
     let _ = state
-        .db(move |repo| {
+        .db_write(move |repo| {
             repo.append_audit_log(
                 None,
                 &actor,
                 "sync_config_updated",
                 &format!(
-                    "更新同步策略: read_through={}, ttl={}s, incremental={}, backfill={}",
+                    "更新同步策略: read_through={}, ttl={}s, recheck={}s, incremental={}, backfill={}",
                     dto.enable_read_through,
                     dto.item_ttl_secs,
+                    dto.listing_recheck_ttl_secs,
                     dto.enable_incremental_sync,
                     dto.enable_backfill
                 ),
@@ -692,7 +718,7 @@ async fn admin_reset_backfill_cursor(
         .await
         .map_err(internal_err)?;
     let _ = state
-        .db(move |repo| {
+        .db_write(move |repo| {
             repo.append_audit_log(
                 None,
                 &actor,
@@ -809,7 +835,7 @@ async fn admin_steam_set_token(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let _ = state
-        .db(move |repo| {
+        .db_write(move |repo| {
             repo.append_audit_log(
                 None,
                 &actor,
@@ -836,7 +862,7 @@ async fn admin_steam_switch_anonymous(
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     let _ = state
-        .db(move |repo| {
+        .db_write(move |repo| {
             repo.append_audit_log(
                 None,
                 &actor,
@@ -859,7 +885,7 @@ async fn admin_get_item_detail(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let detail = state
-        .db(move |repo| repo.get_admin_item_detail(wid))
+        .db_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("缓存中不存在条目 {wid}")))?;
     Ok(Json(detail))
@@ -874,7 +900,7 @@ async fn admin_refresh_item(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let existing = state.db(move |repo| repo.get_item(wid)).await?;
+    let existing = state.db_read(move |repo| repo.get_item(wid)).await?;
     if existing.as_ref().is_some_and(|e| e.is_admin_override) {
         return Err(err_resp(
             StatusCode::CONFLICT,
@@ -890,7 +916,7 @@ async fn admin_refresh_item(
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     let detail = state
-        .db(move |repo| repo.get_admin_item_detail(wid))
+        .db_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| {
             err_resp(
@@ -911,7 +937,7 @@ async fn admin_override_item(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let updated = state
-        .db(move |repo| repo.apply_admin_override(wid, &actor, req))
+        .db_write(move |repo| repo.apply_admin_override(wid, &actor, req))
         .await?;
     Ok(Json(updated))
 }
@@ -926,7 +952,7 @@ async fn admin_clear_item_override(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let existed = state
-        .db(move |repo| repo.clear_admin_override(wid, &actor))
+        .db_write(move |repo| repo.clear_admin_override(wid, &actor))
         .await?;
     if !existed {
         return Err(err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")));
@@ -937,7 +963,7 @@ async fn admin_clear_item_override(
     }
 
     let detail = state
-        .db(move |repo| repo.get_admin_item_detail(wid))
+        .db_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")))?;
     Ok(Json(detail))
@@ -1124,7 +1150,8 @@ async fn admin_update_filter_config(
     state
         .server
         .config_store
-        .update(|cfg| cfg.filter.apply_admin_dto(&dto))
+        .update_async(move |cfg| cfg.filter.apply_admin_dto(&dto))
+        .await
         .map_err(internal_err)?;
     let status = state.server.filter.reconfigure().await;
 
@@ -1141,7 +1168,7 @@ async fn admin_update_filter_config(
         status.config.params.bias,
     );
     let _ = state
-        .db(move |repo| {
+        .db_write(move |repo| {
             repo.append_audit_log(None, &actor, "filter_config_update", &reason, None, None)
         })
         .await;
@@ -1161,7 +1188,9 @@ async fn admin_restart_filter(
         status.config.backend, status.ready
     );
     let _ = state
-        .db(move |repo| repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None))
+        .db_write(move |repo| {
+            repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None)
+        })
         .await;
 
     Ok(Json(status))

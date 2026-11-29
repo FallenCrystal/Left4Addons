@@ -960,6 +960,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
             serde_json::to_value(CatalogSyncConfigDto {
                 enable_read_through: true,
                 item_ttl_secs: 600,
+                listing_recheck_ttl_secs: 3_600,
                 enable_incremental_sync: true,
                 incremental_interval_secs: 120,
                 incremental_pages_per_tick: 2,
@@ -1062,6 +1063,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     let (disk_cfg, _) = CatalogConfig::load_or_init(&config_path).unwrap();
     assert_eq!(disk_cfg.admin.password, "updated-super-strong-pass");
     assert_eq!(disk_cfg.sync.item_ttl_secs, 600);
+    assert_eq!(disk_cfg.sync.listing_recheck_ttl_secs, 3_600);
     assert!(disk_cfg.sync.enable_backfill);
 
     // Batch > 200 rejected with 400 Bad Request
@@ -1757,6 +1759,7 @@ async fn listing_recheck_hides_restricted_metadata_without_incremental_sync() {
         .update(|cfg| {
             cfg.sync.enable_incremental_sync = false;
             cfg.sync.enable_read_through = false;
+            cfg.sync.listing_recheck_ttl_secs = 3_600;
         })
         .unwrap();
     let app = build_router(state.clone());
@@ -7313,4 +7316,275 @@ assert norm2["nsfw_weight"] == 0.5
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[tokio::test]
+async fn incremental_sync_establishes_initial_checkpoint_advances_on_stalled_cursor_and_skips_idle_rewrites(
+) {
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let state =
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    state
+        .config_store
+        .update(|cfg| {
+            cfg.sync.incremental_pages_per_tick = 2;
+        })
+        .unwrap();
+
+    // Multi-page Workshop feed when `checkpoint` is initially `None`:
+    // Page 1 ("*") -> Page 2 ("c_p2") -> Page 3 ("c_p3").
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: Some("c_p2".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9701, "Inc P1", 5_000, Some("https://example.test/1.vpk")),
+            }
+            .into()],
+        },
+    );
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "c_p2",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: Some("c_p3".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9702, "Inc P2", 4_900, Some("https://example.test/2.vpk")),
+            }
+            .into()],
+        },
+    );
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "c_p3",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: None,
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9703, "Inc P3 Deep History", 1_000, None),
+            }
+            .into()],
+        },
+    );
+
+    // 1. Initial tick stops after `incremental_pages_per_tick` (2 pages) and establishes
+    //    `high_water_time_updated = Some(5_000)` instead of crawling historical page 3.
+    let upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(upserted, 2);
+    assert!(state.repo.get_item(WorkshopId(9703)).unwrap().is_none());
+    let sync_status = state.sync.status().await.unwrap();
+    assert_eq!(sync_status.high_water_time_updated, Some(5_000));
+
+    // 2. Make page 1 contain [5_000, 4_900] so `page_oldest (4_900) < checkpoint (5_000)`.
+    //    An idle incremental tick must skip unchanged items on the reader AND skip unchanged
+    //    `sync_state` writes, leaving `repo.write_seq()` completely untouched!
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: Some("c_p3".into()),
+            outcomes: vec![
+                WorkshopFetchOutcome::Found {
+                    item: sample_item(9701, "Inc P1", 5_000, Some("https://example.test/1.vpk")),
+                }
+                .into(),
+                WorkshopFetchOutcome::Found {
+                    item: sample_item(9702, "Inc P2", 4_900, Some("https://example.test/2.vpk")),
+                }
+                .into(),
+            ],
+        },
+    );
+    let seq_before_idle = state.repo.write_seq();
+    let idle_upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(idle_upserted, 0);
+    assert_eq!(
+        state.repo.write_seq(),
+        seq_before_idle,
+        "idle incremental tick must not acquire the SQLite writer or rewrite unchanged rows/sync_state"
+    );
+
+    // 3. Simulate a stalled Steam CM cursor (`stalled_cursor` -> `stalled_cursor`) before
+    //    `page_oldest < checkpoint`: `run_incremental_once` reports the cursor stall error AND
+    //    still advances `checkpoint` to `newest` (6_000) so subsequent ticks do not loop from "*".
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 5,
+            next_cursor: Some("stalled_cursor".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9704, "Inc Burst 1", 6_000, None),
+            }
+            .into()],
+        },
+    );
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "stalled_cursor",
+        WorkshopQueryPage {
+            total: 5,
+            next_cursor: Some("stalled_cursor".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9705, "Inc Burst 2", 5_800, None),
+            }
+            .into()],
+        },
+    );
+    let stalled_err = state.sync.run_incremental_once().await.unwrap_err();
+    assert!(stalled_err.to_string().contains("游标"));
+    assert!(state.repo.get_item(WorkshopId(9704)).unwrap().is_some());
+    assert!(state.repo.get_item(WorkshopId(9705)).unwrap().is_some());
+    assert_eq!(
+        state.sync.status().await.unwrap().high_water_time_updated,
+        Some(6_000)
+    );
+}
+
+#[tokio::test]
+async fn cached_counts_covering_indexes_and_default_24h_recheck_ttl_avoid_table_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("perf_check.db");
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let mut cfg = CatalogConfig::default();
+    cfg.admin.password = "test-admin-password".into();
+    cfg.sync.enable_incremental_sync = false;
+    cfg.sync.enable_read_through = false;
+    assert_eq!(cfg.sync.listing_recheck_ttl_secs, 86_400);
+
+    let repo = Arc::new(ServerRepo::open(&db_path).unwrap());
+    assert_eq!(repo.reader_pool_size(), 3);
+    let store = Arc::new(CatalogConfigStore::new(None, cfg));
+    let state = ServerState::with_components(store, repo.clone(), upstream.clone());
+    let app = build_router(state.clone());
+
+    // Cold stats call populates O(1) CachedCounts.
+    assert!(repo.try_cached_stats().is_none());
+    assert_eq!(repo.stats().unwrap().total_items, 0);
+    assert!(repo.try_cached_stats().is_some());
+
+    // Populate diverse item states: recent indexed item (2h old < 24h default TTL),
+    // collection, admin override, removed tombstone, private tombstone.
+    let mut recent_item = sample_item(9801, "Recent Public Map", 1_000, None);
+    recent_item.fetched_at -= chrono::Duration::hours(2);
+    repo.upsert_item(&recent_item, false, true).unwrap();
+
+    let mut collection = sample_item(9802, "Public Collection", 1_100, None);
+    collection.file_type = WorkshopFileType::Collection;
+    collection.fetched_at -= chrono::Duration::hours(2);
+    repo.upsert_item(&collection, false, true).unwrap();
+
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/api/v1/admin/items/9803/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        Some(json!({ "status": "active", "title": "Admin Locked Item", "reason": "pin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut to_remove = sample_item(9804, "Will Be Removed", 900, None);
+    to_remove.status = WorkshopItemStatus::Removed;
+    repo.upsert_item(&to_remove, false, true).unwrap();
+
+    let mut to_private = sample_item(9805, "Workshop #9805", 800, None);
+    to_private.status = WorkshopItemStatus::PrivateOrUnavailable;
+    repo.upsert_item(&to_private, false, true).unwrap();
+
+    // Cached stats stay warm in memory across writes and match fresh reopened SQLite counts.
+    let mem_stats = repo
+        .try_cached_stats()
+        .expect("stats must stay warm via CountsDelta");
+    assert_eq!(mem_stats.total_items, 5);
+    assert_eq!(mem_stats.active_items, 3);
+    assert_eq!(mem_stats.removed_items, 1);
+    assert_eq!(mem_stats.private_items, 1);
+    assert_eq!(mem_stats.collections_count, 1);
+    assert_eq!(mem_stats.overridden_items, 1);
+    assert_eq!(mem_stats.audit_logs_count, 1);
+
+    // Clear override and verify CountsDelta updates overridden_items & audit_logs_count accurately.
+    let (status, _) = json_request(
+        &app,
+        "DELETE",
+        "/api/v1/admin/items/9803/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mem_stats_after_unlock = repo.try_cached_stats().unwrap();
+    assert_eq!(mem_stats_after_unlock.overridden_items, 0);
+    assert_eq!(mem_stats_after_unlock.audit_logs_count, 2);
+
+    let fresh_reopened = ServerRepo::open(&db_path).unwrap();
+    assert_eq!(mem_stats_after_unlock, fresh_reopened.stats().unwrap());
+    drop(fresh_reopened);
+
+    // Under default 24h `listing_recheck_ttl_secs`, 2-hour-old items must NOT be re-fetched.
+    let _workers = state.sync.spawn_background_workers().drop_guard();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(upstream.fetch_count(WorkshopId(9801)), 0);
+    assert_eq!(upstream.fetch_count(WorkshopId(9802)), 0);
+    drop(_workers);
+
+    // Verify SQLite EXPLAIN QUERY PLAN uses the partial covering index for `listing_recheck_ids`
+    // and avoids temp B-tree sorts on public/admin updated browse queries.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let explain = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let recheck_plan = explain(
+        "SELECT visibility_verified_epoch, workshop_id
+         FROM workshop_items
+         WHERE visibility_verified_epoch IS NOT NULL
+           AND visibility_verified_epoch <= 1700000000
+           AND (visibility_verified_epoch, workshop_id) > (-9223372036854775808, 0)
+         ORDER BY visibility_verified_epoch ASC, workshop_id ASC
+         LIMIT 50",
+    );
+    assert!(
+        recheck_plan.contains("COVERING INDEX idx_workshop_items_listing_recheck_v1"),
+        "listing_recheck_ids must use covering index without table lookup, got: {recheck_plan}"
+    );
+
+    let admin_updated_plan = explain(
+        "SELECT w.workshop_id FROM workshop_items w
+         ORDER BY COALESCE(w.time_updated, 0) DESC, w.workshop_id DESC
+         LIMIT 30 OFFSET 0",
+    );
+    assert!(
+        admin_updated_plan.contains("idx_workshop_items_admin_updated_v1")
+            && !admin_updated_plan.contains("TEMP B-TREE"),
+        "admin updated browse must use index without temp B-tree: {admin_updated_plan}"
+    );
+
+    let public_updated_plan = explain(
+        "SELECT w.workshop_id FROM workshop_items w
+         WHERE w.catalog_indexed = 1 AND w.is_listed = 1 AND w.file_type = 'item'
+         ORDER BY COALESCE(w.time_updated, 0) DESC, w.workshop_id DESC
+         LIMIT 30 OFFSET 0",
+    );
+    assert!(
+        public_updated_plan.contains("idx_workshop_items_listed_updated_v1")
+            && !public_updated_plan.contains("TEMP B-TREE"),
+        "public updated browse must use listed_updated index without temp B-tree: {public_updated_plan}"
+    );
 }

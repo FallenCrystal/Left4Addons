@@ -1,12 +1,16 @@
 use crate::credentials::write_private_file;
 use l4a_protocol::{
     CatalogFilterBackendKind, CatalogFilterConfigDto, CatalogSyncConfigDto,
-    FilterGalleryAggregation, FilterModelParams, SteamAuthMode,
+    FilterGalleryAggregation, FilterModelParams, SteamAuthMode, DEFAULT_LISTING_RECHECK_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
+
+pub const DEFAULT_DB_READ_POOL_SIZE: usize = 3;
+const MIN_LISTING_RECHECK_TTL_SECS: u64 = 60;
+const MAX_LISTING_RECHECK_TTL_SECS: u64 = 7 * 86_400;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -24,6 +28,7 @@ pub struct CatalogConfig {
 pub struct ServerSection {
     pub bind: String,
     pub db_path: PathBuf,
+    pub db_read_pool_size: usize,
 }
 
 impl Default for ServerSection {
@@ -31,6 +36,7 @@ impl Default for ServerSection {
         Self {
             bind: "127.0.0.1:8787".to_string(),
             db_path: PathBuf::from("./l4a-catalog.db"),
+            db_read_pool_size: DEFAULT_DB_READ_POOL_SIZE,
         }
     }
 }
@@ -86,6 +92,7 @@ impl Default for SteamSection {
 pub struct SyncSection {
     pub enable_read_through: bool,
     pub item_ttl_secs: u64,
+    pub listing_recheck_ttl_secs: u64,
     pub enable_incremental_sync: bool,
     pub incremental_interval_secs: u64,
     pub incremental_pages_per_tick: u32,
@@ -99,6 +106,7 @@ impl Default for SyncSection {
         Self {
             enable_read_through: true,
             item_ttl_secs: 900,
+            listing_recheck_ttl_secs: DEFAULT_LISTING_RECHECK_TTL_SECS,
             enable_incremental_sync: true,
             incremental_interval_secs: 180,
             incremental_pages_per_tick: 2,
@@ -114,6 +122,7 @@ impl SyncSection {
         CatalogSyncConfigDto {
             enable_read_through: self.enable_read_through,
             item_ttl_secs: self.item_ttl_secs,
+            listing_recheck_ttl_secs: self.listing_recheck_ttl_secs,
             enable_incremental_sync: self.enable_incremental_sync,
             incremental_interval_secs: self.incremental_interval_secs,
             incremental_pages_per_tick: self.incremental_pages_per_tick,
@@ -126,6 +135,9 @@ impl SyncSection {
     pub fn apply_dto(&mut self, dto: &CatalogSyncConfigDto) {
         self.enable_read_through = dto.enable_read_through;
         self.item_ttl_secs = dto.item_ttl_secs.max(30);
+        self.listing_recheck_ttl_secs = dto
+            .listing_recheck_ttl_secs
+            .clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
         self.enable_incremental_sync = dto.enable_incremental_sync;
         self.incremental_interval_secs = dto.incremental_interval_secs.max(30);
         self.incremental_pages_per_tick = dto.incremental_pages_per_tick.clamp(1, 20);
@@ -336,6 +348,7 @@ impl CatalogConfig {
     }
 
     pub fn normalize(&mut self) {
+        self.server.db_read_pool_size = self.server.db_read_pool_size.clamp(1, 16);
         if self.admin.username.trim().is_empty() {
             self.admin.username = "admin".to_string();
         }
@@ -345,6 +358,10 @@ impl CatalogConfig {
         }
         self.steam.request_concurrency = self.steam.request_concurrency.clamp(1, 16);
         self.sync.item_ttl_secs = self.sync.item_ttl_secs.max(30);
+        self.sync.listing_recheck_ttl_secs = self
+            .sync
+            .listing_recheck_ttl_secs
+            .clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
         self.sync.incremental_interval_secs = self.sync.incremental_interval_secs.max(30);
         self.sync.incremental_pages_per_tick = self.sync.incremental_pages_per_tick.clamp(1, 20);
         self.sync.backfill_interval_secs = self.sync.backfill_interval_secs.max(2);
@@ -400,6 +417,14 @@ impl CatalogConfigStore {
         }
         *guard = next.clone();
         Ok(next)
+    }
+
+    pub async fn update_async(
+        self: &Arc<Self>,
+        f: impl FnOnce(&mut CatalogConfig) + Send + 'static,
+    ) -> anyhow::Result<CatalogConfig> {
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.update(f)).await?
     }
 }
 

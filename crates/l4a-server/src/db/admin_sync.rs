@@ -1,4 +1,7 @@
-use super::{parse_json_enum, parse_rfc3339_or_now, serialize_json_enum, ServerRepo};
+use super::{
+    parse_json_enum, parse_rfc3339_or_now, serialize_json_enum, CachedCounts, CountsDelta,
+    ItemCountBucket, ServerRepo,
+};
 use chrono::Utc;
 use l4a_protocol::{
     AdminItemOverrideRequest, AuditLogEntry, CatalogStats, MetadataSource, WorkshopFileType,
@@ -13,7 +16,7 @@ impl ServerRepo {
         actor: &str,
         req: AdminItemOverrideRequest,
     ) -> anyhow::Result<WorkshopItemRecord> {
-        self.with_transaction(|tx| {
+        self.with_write_tx(|tx, delta| {
             let existing = Self::get_item_tx(tx, wid)?;
             let replace_deps = req.dependencies.is_some();
             let now = Utc::now();
@@ -86,6 +89,7 @@ impl ServerRepo {
                 None,
                 Some(true),
                 None,
+                delta,
             )?;
             let reason = req
                 .reason
@@ -99,6 +103,7 @@ impl ServerRepo {
                 &reason,
                 Some(next_record.status),
                 next_record.time_updated,
+                delta,
             )?;
             Ok(next_record)
         })
@@ -106,12 +111,39 @@ impl ServerRepo {
 
     pub fn clear_admin_override(&self, wid: WorkshopId, actor: &str) -> anyhow::Result<bool> {
         let wid_i64 = super::workshop_id_to_i64(wid)?;
-        self.with_transaction(|tx| {
-            let changed = tx.execute(
-                "UPDATE workshop_items SET is_admin_override = 0, source = 'catalog_server' WHERE workshop_id = ?1",
-                params![wid_i64],
-            )?;
-            if changed > 0 {
+        self.with_write_tx(|tx, delta| {
+            let before = Self::get_item_bucket_tx(tx, wid_i64)?;
+            let after = tx
+                .query_row(
+                    "UPDATE workshop_items
+                     SET is_admin_override = 0,
+                         source = 'catalog_server',
+                         visibility_verified_epoch = CASE
+                             WHEN catalog_indexed = 1
+                              AND status = 'active'
+                              AND (is_listed IS NULL OR is_listed = 1)
+                             THEN CASE
+                                 WHEN is_listed IS NULL THEN 0
+                                 ELSE COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)
+                             END
+                             ELSE NULL
+                         END
+                     WHERE workshop_id = ?1
+                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
+                    params![wid_i64],
+                    |r| {
+                        Ok(ItemCountBucket::from_columns(
+                            &r.get::<_, String>(0)?,
+                            &r.get::<_, String>(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            if let Some(after_bucket) = after {
+                delta.record_item_change(before, Some(after_bucket));
                 Self::append_audit_log_tx(
                     tx,
                     Some(wid),
@@ -120,9 +152,12 @@ impl ServerRepo {
                     "管理员解除条目覆写锁定",
                     None,
                     None,
+                    delta,
                 )?;
+                Ok(true)
+            } else {
+                Ok(false)
             }
-            Ok(changed > 0)
         })
     }
 
@@ -135,19 +170,22 @@ impl ServerRepo {
         status: Option<WorkshopItemStatus>,
         time_updated: Option<i64>,
     ) -> anyhow::Result<()> {
-        let conn = self.lock_writer()?;
-        Self::append_audit_log_tx(
-            &conn,
-            workshop_id,
-            actor,
-            action,
-            reason,
-            status,
-            time_updated,
-        )
+        self.with_write_tx(|tx, delta| {
+            Self::append_audit_log_tx(
+                tx,
+                workshop_id,
+                actor,
+                action,
+                reason,
+                status,
+                time_updated,
+                delta,
+            )
+        })
     }
 
-    pub fn append_audit_log_tx(
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn append_audit_log_tx(
         tx: &Connection,
         workshop_id: Option<WorkshopId>,
         actor: &str,
@@ -155,6 +193,7 @@ impl ServerRepo {
         reason: &str,
         status: Option<WorkshopItemStatus>,
         time_updated: Option<i64>,
+        delta: &mut CountsDelta,
     ) -> anyhow::Result<()> {
         let wid_i64 = workshop_id.map(super::workshop_id_to_i64).transpose()?;
         tx.execute(
@@ -173,12 +212,13 @@ impl ServerRepo {
                 Utc::now().to_rfc3339(),
             ],
         )?;
+        delta.audit_logs_count += 1;
         Ok(())
     }
 
     pub fn list_audit_logs(&self, limit: usize) -> anyhow::Result<Vec<AuditLogEntry>> {
         let conn = self.lock_reader()?;
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare_cached(
             "SELECT id, workshop_id, actor, action, reason, status, time_updated, created_at
              FROM audit_log ORDER BY id DESC LIMIT ?1",
         )?;
@@ -218,11 +258,8 @@ impl ServerRepo {
         key: &str,
     ) -> anyhow::Result<Option<String>> {
         Ok(conn
-            .query_row(
-                "SELECT value FROM sync_state WHERE key = ?1",
-                params![key],
-                |r| r.get(0),
-            )
+            .prepare_cached("SELECT value FROM sync_state WHERE key = ?1")?
+            .query_row(params![key], |r| r.get(0))
             .optional()?)
     }
 
@@ -231,7 +268,7 @@ impl ServerRepo {
     }
 
     pub(crate) fn set_sync_states(&self, entries: &[(&str, &str)]) -> anyhow::Result<()> {
-        self.with_transaction(|tx| Self::set_sync_states_tx(tx, entries))
+        self.with_write_tx(|tx, _delta| Self::set_sync_states_tx(tx, entries))
     }
 
     pub(super) fn set_sync_states_tx(
@@ -247,58 +284,145 @@ impl ServerRepo {
         Ok(())
     }
 
+    pub fn try_cached_total_items(&self) -> Option<u64> {
+        self.try_cached_counts().map(|c| c.stats.total_items)
+    }
+
+    pub fn try_cached_stats(&self) -> Option<CatalogStats> {
+        self.try_cached_counts().map(|c| c.stats)
+    }
+
     pub fn total_items_count(&self) -> anyhow::Result<u64> {
-        let conn = self.lock_reader()?;
-        let n: i64 = conn.query_row("SELECT COUNT(*) FROM workshop_items", [], |r| r.get(0))?;
-        Ok(n.max(0) as u64)
+        Ok(self.load_or_compute_counts()?.stats.total_items)
     }
 
     pub fn stats(&self) -> anyhow::Result<CatalogStats> {
-        self.with_read_snapshot(|conn| {
-            let (
-                total_items,
-                active_items,
-                removed_items,
-                private_items,
-                collections_count,
-                overridden_items,
-            ) = conn.query_row(
-                "SELECT
-                    COUNT(*),
-                    COALESCE(SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'removed' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN status = 'private_or_unavailable' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN file_type = 'collection' THEN 1 ELSE 0 END), 0),
-                    COALESCE(SUM(CASE WHEN is_admin_override = 1 THEN 1 ELSE 0 END), 0)
-                 FROM workshop_items",
-                [],
-                |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?.max(0) as u64,
-                        r.get::<_, i64>(1)?.max(0) as u64,
-                        r.get::<_, i64>(2)?.max(0) as u64,
-                        r.get::<_, i64>(3)?.max(0) as u64,
-                        r.get::<_, i64>(4)?.max(0) as u64,
-                        r.get::<_, i64>(5)?.max(0) as u64,
-                    ))
-                },
-            )?;
-            let revisions_count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM workshop_item_revisions", [], |r| {
-                    r.get(0)
-                })?;
-            let audit_logs_count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get(0))?;
-            Ok(CatalogStats {
-                total_items,
-                active_items,
-                removed_items,
-                private_items,
-                collections_count,
-                overridden_items,
-                revisions_count: revisions_count.max(0) as u64,
-                audit_logs_count: audit_logs_count.max(0) as u64,
+        Ok(self.load_or_compute_counts()?.stats)
+    }
+
+    pub(super) fn get_item_bucket_tx(
+        conn: &Connection,
+        wid_i64: i64,
+    ) -> anyhow::Result<Option<ItemCountBucket>> {
+        Ok(conn
+            .prepare_cached(
+                "SELECT status, file_type, is_admin_override, catalog_indexed, is_listed
+                 FROM workshop_items WHERE workshop_id = ?1",
+            )?
+            .query_row(params![wid_i64], |r| {
+                Ok(ItemCountBucket::from_columns(
+                    &r.get::<_, String>(0)?,
+                    &r.get::<_, String>(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
             })
-        })
+            .optional()?)
+    }
+
+    fn load_or_compute_counts(&self) -> anyhow::Result<CachedCounts> {
+        if let Some(cached) = self.try_cached_counts() {
+            return Ok(cached);
+        }
+        let seq_before = self.write_seq();
+        let computed = self.with_read_snapshot(Self::compute_counts_tx)?;
+        let seq_after = self.write_seq();
+        if seq_before & 1 == 0 && seq_before == seq_after {
+            let mut guard = match self.cached_counts.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            // Re-verify under `cached_counts` write lock so we never clobber a concurrent writer delta.
+            if self.write_seq() == seq_before {
+                *guard = Some(computed);
+            }
+        }
+        Ok(computed)
+    }
+
+    fn compute_counts_tx(conn: &Transaction<'_>) -> anyhow::Result<CachedCounts> {
+        let mut counts = CachedCounts::default();
+
+        // Covering index `idx_workshop_items_status_ftype_v1(status, file_type)` avoids scanning the main table.
+        {
+            let mut stmt = conn.prepare_cached(
+                "SELECT status, file_type, COUNT(*) FROM workshop_items GROUP BY status, file_type",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?.max(0) as u64,
+                ))
+            })?;
+            for row in rows {
+                let (status_raw, ftype_raw, n) = row?;
+                counts.stats.total_items += n;
+                match parse_json_enum(&status_raw, WorkshopItemStatus::Unknown) {
+                    WorkshopItemStatus::Active => counts.stats.active_items += n,
+                    WorkshopItemStatus::Removed => counts.stats.removed_items += n,
+                    WorkshopItemStatus::PrivateOrUnavailable => counts.stats.private_items += n,
+                    WorkshopItemStatus::Unknown => {}
+                }
+                if parse_json_enum(&ftype_raw, WorkshopFileType::Item)
+                    == WorkshopFileType::Collection
+                {
+                    counts.stats.collections_count += n;
+                }
+            }
+        }
+
+        // Covering index `idx_workshop_items_catalog_public_v2` avoids touching table pages for public counts.
+        counts.public_items = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workshop_items
+                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'item'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        counts.public_collections = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workshop_items
+                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'collection'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        counts.public_active_items = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workshop_items
+                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'item' AND status = 'active'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        counts.public_active_collections = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workshop_items
+                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'collection' AND status = 'active'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+
+        counts.stats.overridden_items = conn
+            .query_row(
+                "SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1",
+                [],
+                |r| r.get::<_, i64>(0),
+            )?
+            .max(0) as u64;
+        counts.stats.revisions_count = conn
+            .query_row("SELECT COUNT(*) FROM workshop_item_revisions", [], |r| {
+                r.get::<_, i64>(0)
+            })?
+            .max(0) as u64;
+        counts.stats.audit_logs_count = conn
+            .query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get::<_, i64>(0))?
+            .max(0) as u64;
+
+        Ok(counts)
     }
 }

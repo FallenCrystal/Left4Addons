@@ -14,6 +14,18 @@ pub mod web_assets;
 
 pub use image_prep::init_filter_image_worker;
 
+#[cfg(target_os = "linux")]
+#[global_allocator]
+static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
+
+// Bound jemalloc to 2 arenas, release virtual mappings for the RLIMIT_AS WebP worker,
+// and decay dirty/muzzy pages back to the kernel after bursty queries or sync ticks.
+#[cfg(target_os = "linux")]
+#[allow(non_upper_case_globals)]
+#[export_name = "malloc_conf"]
+pub static malloc_conf: &[u8] =
+    b"narenas:2,retain:false,dirty_decay_ms:5000,muzzy_decay_ms:5000,tcache_max:4096\0";
+
 use auth::AdminAuthManager;
 use config::{CatalogConfig, CatalogConfigStore};
 use db::ServerRepo;
@@ -45,7 +57,8 @@ impl ServerState {
         config_store: Arc<CatalogConfigStore>,
         db_path: &Path,
     ) -> anyhow::Result<Self> {
-        let repo = Arc::new(ServerRepo::open(db_path)?);
+        let pool_size = config_store.get().server.db_read_pool_size;
+        let repo = Arc::new(ServerRepo::open_with_pool_size(db_path, pool_size)?);
         let upstream: Arc<dyn WorkshopUpstream> =
             Arc::new(SteamCmClient::new(config_store.clone()));
         Ok(Self::with_components(config_store, repo, upstream))

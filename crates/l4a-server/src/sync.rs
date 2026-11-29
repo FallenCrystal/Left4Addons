@@ -25,6 +25,7 @@ use tokio_util::sync::CancellationToken;
 // The desktop HTTP client gives the Catalog 15 seconds, including transfer.
 const PUBLIC_REFRESH_BUDGET: Duration = Duration::from_secs(10);
 const LISTING_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
+const MAX_INCREMENTAL_SCAN_PAGES: u32 = 40;
 
 #[derive(Default, Deserialize, Serialize)]
 struct IncrementalScan {
@@ -36,13 +37,30 @@ struct IncrementalScan {
 struct IncrementalPage {
     cursor: String,
     newest: Option<i64>,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pages_scanned: u32,
 }
 
-fn load_incremental_scan(repo: &ServerRepo) -> anyhow::Result<IncrementalScan> {
+fn is_zero_u32(val: &u32) -> bool {
+    *val == 0
+}
+
+fn load_incremental_scan_raw(
+    repo: &ServerRepo,
+) -> anyhow::Result<(IncrementalScan, Option<String>)> {
     match repo.get_sync_state(STATE_INCREMENTAL_SCAN)? {
-        Some(value) => Ok(serde_json::from_str(&value)?),
-        None => Ok(IncrementalScan::default()),
+        Some(raw) => Ok((serde_json::from_str(&raw)?, Some(raw))),
+        None => Ok((IncrementalScan::default(), None)),
     }
+}
+
+#[derive(Clone)]
+struct SyncStateSnapshot {
+    write_seq: u64,
+    high_water: Option<i64>,
+    backfill_cursor: Option<String>,
+    backfill_synced_total: u64,
+    remote_workshop_total: Option<u64>,
 }
 
 #[derive(Default)]
@@ -52,6 +70,7 @@ struct SyncRuntimeMetrics {
     last_incremental_upserted: u64,
     backfill_running: bool,
     last_sync_error: Option<String>,
+    cached_state: Option<SyncStateSnapshot>,
 }
 
 pub struct CatalogSyncCoordinator {
@@ -91,8 +110,14 @@ impl CatalogSyncCoordinator {
         &self,
         op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let repo = self.repo.clone();
-        tokio::task::spawn_blocking(move || op(&repo)).await?
+        self.repo.read_async(op).await
+    }
+
+    async fn db_write<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        self.repo.write_async(op).await
     }
 
     /// 供 `GET /api/v1/items/{id}` 使用：解析单条工坊详情（支持 Read-Through、TTL 过期重刷与 `?refresh=true`）。
@@ -417,33 +442,55 @@ impl CatalogSyncCoordinator {
         index_policy: CatalogIndexPolicy,
     ) -> anyhow::Result<u64> {
         let summary = self
-            .db_call(move |repo| repo.apply_upstream_outcomes_with_policy(&outcomes, index_policy))
+            .db_write(move |repo| repo.apply_upstream_outcomes_with_policy(&outcomes, index_policy))
+            .await?;
+        Ok(summary.active_written())
+    }
+
+    async fn apply_incremental_outcomes(
+        &self,
+        outcomes: Vec<WorkshopObservation>,
+    ) -> anyhow::Result<u64> {
+        if outcomes.is_empty() {
+            return Ok(0);
+        }
+        let outcomes = Arc::new(outcomes);
+        let check_ref = Arc::clone(&outcomes);
+        if self
+            .db_call(move |repo| repo.try_skip_unchanged_incremental_page(&check_ref))
+            .await?
+        {
+            return Ok(0);
+        }
+        let summary = self
+            .db_write(move |repo| repo.apply_incremental_feed_page(&outcomes))
             .await?;
         Ok(summary.active_written())
     }
 
     async fn recheck_listings(
         self: &Arc<Self>,
-        cursor: &mut Option<WorkshopId>,
+        cursor: &mut Option<(i64, WorkshopId)>,
         ttl_secs: u64,
     ) -> anyhow::Result<()> {
         let after = *cursor;
         let recheck_age = i64::try_from(ttl_secs - ttl_secs / 3).unwrap_or(i64::MAX);
         let verified_before = Utc::now().timestamp().saturating_sub(recheck_age);
-        let ids = self
+        let entries = self
             .db_call(move |repo| {
                 repo.listing_recheck_ids(after, verified_before, DETAILS_BATCH_SIZE)
             })
             .await?;
         // Continue past failures so one inaccessible item never starves the rest of the cache.
-        *cursor = if ids.len() == DETAILS_BATCH_SIZE {
-            ids.last().copied()
+        *cursor = if entries.len() == DETAILS_BATCH_SIZE {
+            entries.last().copied()
         } else {
             None
         };
-        if ids.is_empty() {
+        if entries.is_empty() {
             return Ok(());
         }
+        let ids: Vec<WorkshopId> = entries.into_iter().map(|(_, wid)| wid).collect();
         self.singleflight_refresh(&ids, Instant::now() + PUBLIC_REFRESH_BUDGET)
             .await
     }
@@ -484,14 +531,25 @@ impl CatalogSyncCoordinator {
 
     async fn run_incremental_inner(&self) -> anyhow::Result<u64> {
         let sync_cfg = self.config_store.get().sync;
-        let mut scan = self.db_call(load_incremental_scan).await?;
+        let ((mut scan, mut prev_raw_scan), mut prev_remote_total) = self
+            .db_call(|r| {
+                let scan_pair = load_incremental_scan_raw(r)?;
+                let remote = r
+                    .get_sync_state(STATE_REMOTE_WORKSHOP_TOTAL)?
+                    .and_then(|v| v.parse::<u64>().ok());
+                Ok((scan_pair, remote))
+            })
+            .await?;
+
+        let bootstrap_mode = scan.checkpoint.is_none();
         let mut pending = scan.pending.take().unwrap_or(IncrementalPage {
             cursor: "*".into(),
             newest: None,
+            pages_scanned: 0,
         });
         let mut total_upserted = 0;
 
-        for _ in 0..sync_cfg.incremental_pages_per_tick {
+        for step in 0..sync_cfg.incremental_pages_per_tick {
             let page = self
                 .upstream
                 .query_files(
@@ -502,53 +560,76 @@ impl CatalogSyncCoordinator {
                 )
                 .await?;
 
-            let page_newest = page
-                .outcomes
-                .iter()
-                .filter_map(|observation| match &observation.outcome {
-                    WorkshopFetchOutcome::Found { item } => item.time_updated,
-                    _ => None,
-                })
-                .max();
+            let mut page_newest: Option<i64> = None;
+            let mut page_oldest: Option<i64> = None;
+            for observation in &page.outcomes {
+                if let WorkshopFetchOutcome::Found { item } = &observation.outcome {
+                    if let Some(ts) = item.time_updated {
+                        page_newest = Some(page_newest.map_or(ts, |cur| cur.max(ts)));
+                        page_oldest = Some(page_oldest.map_or(ts, |cur| cur.min(ts)));
+                    }
+                }
+            }
             // Keep the scan's upper bound once observed so newer arrivals are revisited.
             pending.newest = pending.newest.or(page_newest);
-            // Scan timestamp ties too, since an item's update timestamp has second precision.
-            let past_boundary = page_newest
+            pending.pages_scanned = pending.pages_scanned.saturating_add(1);
+
+            // RankedByLastUpdatedDate is descending: once `page_oldest < checkpoint`, this page
+            // has already crossed strictly past `checkpoint` (including all second-level ties).
+            let past_boundary = page_oldest
                 .zip(scan.checkpoint)
-                .is_some_and(|(newest, checkpoint)| newest < checkpoint);
+                .is_some_and(|(oldest, checkpoint)| oldest < checkpoint);
+            // When `checkpoint` is None (initial bootstrap), establish the high-water mark after
+            // scanning the configured initial window; full historical archival belongs to backfill.
+            let bootstrap_window_done =
+                bootstrap_mode && (step + 1 >= sync_cfg.incremental_pages_per_tick);
+            let depth_cap_reached = pending.pages_scanned >= MAX_INCREMENTAL_SCAN_PAGES;
 
-            total_upserted += self
-                .apply_outcomes(page.outcomes, CatalogIndexPolicy::IndexInCatalog)
-                .await?;
+            total_upserted += self.apply_incremental_outcomes(page.outcomes).await?;
 
-            let next = page.next_cursor.filter(|_| !past_boundary);
+            let next = page
+                .next_cursor
+                .filter(|_| !past_boundary && !bootstrap_window_done && !depth_cap_reached);
             let stalled =
                 next.as_deref() == Some(pending.cursor.as_str()) || next.as_deref() == Some("*");
-            let complete = next.is_none();
-            if complete {
+
+            if next.is_none() || stalled {
+                // Commit the observed upper bound even if Steam's cursor stalled mid-scan so
+                // subsequent ticks stop at the new boundary instead of looping from `*` forever.
                 scan.checkpoint = scan.checkpoint.max(pending.newest);
-            }
-            if let Some(next) = next.filter(|_| !stalled) {
+                scan.pending = None;
+            } else if let Some(next_cursor) = next {
                 scan.pending = Some(IncrementalPage {
-                    cursor: next,
+                    cursor: next_cursor,
                     newest: pending.newest,
+                    pages_scanned: pending.pages_scanned,
                 });
             }
 
             let value = serde_json::to_string(&scan)?;
-            self.db_call(move |r| {
+            let scan_changed = prev_raw_scan.as_deref() != Some(value.as_str());
+            let total_changed = page.total > 0 && prev_remote_total != Some(page.total);
+            if scan_changed || total_changed {
+                let value_to_write = value.clone();
+                let page_total = page.total;
+                self.db_write(move |r| {
+                    if page_total > 0 && total_changed {
+                        r.set_sync_states(&[
+                            (STATE_INCREMENTAL_SCAN, &value_to_write),
+                            (STATE_REMOTE_WORKSHOP_TOTAL, &page_total.to_string()),
+                        ])
+                    } else {
+                        r.set_sync_state(STATE_INCREMENTAL_SCAN, &value_to_write)
+                    }
+                })
+                .await?;
+                prev_raw_scan = Some(value);
                 if page.total > 0 {
-                    r.set_sync_states(&[
-                        (STATE_INCREMENTAL_SCAN, &value),
-                        (STATE_REMOTE_WORKSHOP_TOTAL, &page.total.to_string()),
-                    ])
-                } else {
-                    r.set_sync_state(STATE_INCREMENTAL_SCAN, &value)
+                    prev_remote_total = Some(page.total);
                 }
-            })
-            .await?;
+            }
+
             if stalled {
-                // Retry from the committed checkpoint on the next tick.
                 anyhow::bail!("Steam CM 增量同步游标未前进");
             }
             match scan.pending.take() {
@@ -557,7 +638,7 @@ impl CatalogSyncCoordinator {
             }
         }
 
-        // 同步最新更新的合集第一页
+        // 同步最新更新的合集第一页（若均未变更，apply_incremental_outcomes 会在只读预检阶段直接跳过写事务）
         if let Ok(col_page) = self
             .upstream
             .query_files(
@@ -568,9 +649,7 @@ impl CatalogSyncCoordinator {
             )
             .await
         {
-            total_upserted += self
-                .apply_outcomes(col_page.outcomes, CatalogIndexPolicy::IndexInCatalog)
-                .await?;
+            total_upserted += self.apply_incremental_outcomes(col_page.outcomes).await?;
         }
 
         Ok(total_upserted)
@@ -640,14 +719,14 @@ impl CatalogSyncCoordinator {
             .filter(|c| !is_terminal_or_stalled_cursor(c, &cursor))
             .unwrap_or_else(|| "DONE".to_string());
         let written = self
-            .db_call(move |r| r.apply_backfill_page(&page.outcomes, &next_cursor, page.total))
+            .db_write(move |r| r.apply_backfill_page(&page.outcomes, &next_cursor, page.total))
             .await?;
         Ok(Some(written))
     }
 
     pub async fn reset_backfill_cursor(&self) -> anyhow::Result<()> {
         let guard = self.backfill_lock.clone().lock_owned().await;
-        self.db_call(move |r| {
+        self.db_write(move |r| {
             let _guard = guard;
             r.set_sync_states(&[
                 (STATE_BACKFILL_CURSOR, "*"),
@@ -659,9 +738,30 @@ impl CatalogSyncCoordinator {
 
     pub async fn status(&self) -> anyhow::Result<CatalogSyncStatus> {
         let cfg_dto = self.config_store.get().sync.to_dto();
+        let seq_before = self.repo.write_seq();
+        if seq_before & 1 == 0 {
+            let m = self.metrics.lock().unwrap();
+            if let Some(ref snap) = m.cached_state {
+                if snap.write_seq == seq_before && self.repo.write_seq() == seq_before {
+                    return Ok(CatalogSyncStatus {
+                        config: cfg_dto,
+                        incremental_running: m.incremental_running,
+                        last_incremental_at: m.last_incremental_at,
+                        last_incremental_upserted: m.last_incremental_upserted,
+                        high_water_time_updated: snap.high_water,
+                        backfill_running: m.backfill_running,
+                        backfill_cursor: snap.backfill_cursor.clone(),
+                        backfill_synced_total: snap.backfill_synced_total,
+                        remote_workshop_total: snap.remote_workshop_total,
+                        last_sync_error: m.last_sync_error.clone(),
+                    });
+                }
+            }
+        }
+
         let (high_water, cursor, synced_total, remote_total) = self
             .db_call(|r| {
-                let hw = load_incremental_scan(r)?.checkpoint;
+                let hw = load_incremental_scan_raw(r)?.0.checkpoint;
                 let cur = r.get_sync_state(STATE_BACKFILL_CURSOR)?;
                 let synced = r
                     .get_sync_state(STATE_BACKFILL_SYNCED_TOTAL)?
@@ -674,7 +774,17 @@ impl CatalogSyncCoordinator {
             })
             .await?;
 
-        let m = self.metrics.lock().unwrap();
+        let mut m = self.metrics.lock().unwrap();
+        let seq_after = self.repo.write_seq();
+        if seq_before & 1 == 0 && seq_before == seq_after {
+            m.cached_state = Some(SyncStateSnapshot {
+                write_seq: seq_before,
+                high_water,
+                backfill_cursor: cursor.clone(),
+                backfill_synced_total: synced_total,
+                remote_workshop_total: remote_total,
+            });
+        }
         Ok(CatalogSyncStatus {
             config: cfg_dto,
             incremental_running: m.incremental_running,
@@ -735,7 +845,7 @@ impl CatalogSyncCoordinator {
         let coordinator = self.clone();
         let listing_token = token.clone();
         tokio::spawn(async move {
-            let mut cursor = None;
+            let mut cursor: Option<(i64, WorkshopId)> = None;
             let mut interval = tokio::time::interval(LISTING_RECHECK_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -745,7 +855,7 @@ impl CatalogSyncCoordinator {
                     _ = interval.tick() => {},
                 }
 
-                let ttl_secs = coordinator.config_store.get().sync.item_ttl_secs;
+                let ttl_secs = coordinator.config_store.get().sync.listing_recheck_ttl_secs;
                 if let Err(err) = coordinator.recheck_listings(&mut cursor, ttl_secs).await {
                     tracing::warn!(error = %err, "Background public item verification did not complete");
                 }
