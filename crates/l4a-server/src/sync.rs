@@ -1,6 +1,6 @@
 use crate::config::CatalogConfigStore;
 use crate::db::{
-    CatalogIndexPolicy, ServerRepo, StoredItemMeta, STATE_BACKFILL_CURSOR,
+    CatalogIndexPolicy, DbSnapshotVersion, ServerRepo, StoredItemMeta, STATE_BACKFILL_CURSOR,
     STATE_BACKFILL_SYNCED_TOTAL, STATE_INCREMENTAL_SCAN, STATE_REMOTE_WORKSHOP_TOTAL,
 };
 use crate::upstream::{
@@ -30,6 +30,8 @@ const LISTING_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
 struct IncrementalScan {
     checkpoint: Option<i64>,
     pending: Option<IncrementalPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounded_bootstrap: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,18 +40,16 @@ struct IncrementalPage {
     newest: Option<i64>,
 }
 
-fn load_incremental_scan_raw(
-    repo: &ServerRepo,
-) -> anyhow::Result<(IncrementalScan, Option<String>)> {
-    match repo.get_sync_state(STATE_INCREMENTAL_SCAN)? {
-        Some(raw) => Ok((serde_json::from_str(&raw)?, Some(raw))),
-        None => Ok((IncrementalScan::default(), None)),
+fn parse_incremental_scan(raw: Option<&str>) -> anyhow::Result<IncrementalScan> {
+    match raw {
+        Some(raw) => Ok(serde_json::from_str(raw)?),
+        None => Ok(IncrementalScan::default()),
     }
 }
 
 #[derive(Clone)]
 struct SyncStateSnapshot {
-    write_seq: u64,
+    version: Option<DbSnapshotVersion>,
     high_water: Option<i64>,
     backfill_cursor: Option<String>,
     backfill_synced_total: u64,
@@ -524,17 +524,15 @@ impl CatalogSyncCoordinator {
 
     async fn run_incremental_inner(&self) -> anyhow::Result<u64> {
         let sync_cfg = self.config_store.get().sync;
-        let ((mut scan, mut prev_raw_scan), mut prev_remote_total) = self
-            .db_call(|r| {
-                let scan_pair = load_incremental_scan_raw(r)?;
-                let remote = r
-                    .get_sync_state(STATE_REMOTE_WORKSHOP_TOTAL)?
-                    .and_then(|v| v.parse::<u64>().ok());
-                Ok((scan_pair, remote))
-            })
+        let [mut prev_raw_scan, remote_total] = self
+            .db_call(|r| r.get_sync_states([STATE_INCREMENTAL_SCAN, STATE_REMOTE_WORKSHOP_TOTAL]))
             .await?;
+        let mut scan = parse_incremental_scan(prev_raw_scan.as_deref())?;
+        let mut prev_remote_total = remote_total.and_then(|v| v.parse::<u64>().ok());
 
-        let bootstrap_mode = scan.checkpoint.is_none();
+        // A stored v2 cursor belongs to a historical scan. Persist that choice through a retry.
+        let bounded_bootstrap = scan.checkpoint.is_none()
+            && *scan.bounded_bootstrap.get_or_insert(scan.pending.is_none());
         let mut pending = scan.pending.take().unwrap_or(IncrementalPage {
             cursor: "*".into(),
             newest: None,
@@ -570,11 +568,6 @@ impl CatalogSyncCoordinator {
             let past_boundary = page_oldest
                 .zip(scan.checkpoint)
                 .is_some_and(|(oldest, checkpoint)| oldest < checkpoint);
-            // When `checkpoint` is None (initial bootstrap), establish the high-water mark after
-            // scanning the configured initial window; full historical archival belongs to backfill.
-            let bootstrap_window_done =
-                bootstrap_mode && (step + 1 >= sync_cfg.incremental_pages_per_tick);
-
             total_upserted += self.apply_incremental_outcomes(page.outcomes).await?;
 
             let next = page.next_cursor.filter(|cursor| {
@@ -582,14 +575,21 @@ impl CatalogSyncCoordinator {
                     && !cursor.eq_ignore_ascii_case("done")
                     && !cursor.eq_ignore_ascii_case("null")
             });
-            let finished = past_boundary || next.is_none() || bootstrap_window_done;
-            let stalled = !finished
+            let stalled = !past_boundary
                 && next
                     .as_deref()
                     .is_some_and(|cursor| cursor == pending.cursor || cursor == "*");
+            // An initial window needs a valid timestamp before it can establish a checkpoint.
+            let bootstrap_window_done = bounded_bootstrap
+                && pending.newest.is_some()
+                && step + 1 == sync_cfg.incremental_pages_per_tick
+                && !stalled;
 
-            if finished {
+            if past_boundary || next.is_none() || bootstrap_window_done {
                 scan.checkpoint = scan.checkpoint.max(pending.newest);
+                if scan.checkpoint.is_some() {
+                    scan.bounded_bootstrap = None;
+                }
             } else if !stalled {
                 // The per-tick page budget bounds the work while preserving the entire gap.
                 scan.pending = next.map(|cursor| IncrementalPage {
@@ -731,63 +731,46 @@ impl CatalogSyncCoordinator {
 
     pub async fn status(&self) -> anyhow::Result<CatalogSyncStatus> {
         let cfg_dto = self.config_store.get().sync.to_dto();
-        let seq_before = self.repo.write_seq();
-        if seq_before & 1 == 0 {
-            let m = self.metrics.lock().unwrap();
-            if let Some(ref snap) = m.cached_state {
-                if snap.write_seq == seq_before && self.repo.write_seq() == seq_before {
-                    return Ok(CatalogSyncStatus {
-                        config: cfg_dto,
-                        incremental_running: m.incremental_running,
-                        last_incremental_at: m.last_incremental_at,
-                        last_incremental_upserted: m.last_incremental_upserted,
-                        high_water_time_updated: snap.high_water,
-                        backfill_running: m.backfill_running,
-                        backfill_cursor: snap.backfill_cursor.clone(),
-                        backfill_synced_total: snap.backfill_synced_total,
-                        remote_workshop_total: snap.remote_workshop_total,
-                        last_sync_error: m.last_sync_error.clone(),
-                    });
+        let cached = self.metrics.lock().unwrap().cached_state.clone();
+        let snapshot = self
+            .db_call(move |repo| {
+                let before = repo.snapshot_version();
+                if let Some(cached) =
+                    cached.filter(|snap| before.is_some() && snap.version == before)
+                {
+                    return Ok(cached);
                 }
-            }
-        }
 
-        let (high_water, cursor, synced_total, remote_total) = self
-            .db_call(|r| {
-                let hw = load_incremental_scan_raw(r)?.0.checkpoint;
-                let cur = r.get_sync_state(STATE_BACKFILL_CURSOR)?;
-                let synced = r
-                    .get_sync_state(STATE_BACKFILL_SYNCED_TOTAL)?
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let remote = r
-                    .get_sync_state(STATE_REMOTE_WORKSHOP_TOTAL)?
-                    .and_then(|v| v.parse::<u64>().ok());
-                Ok((hw, cur, synced, remote))
+                let [scan, cursor, synced, remote] = repo.get_sync_states([
+                    STATE_INCREMENTAL_SCAN,
+                    STATE_BACKFILL_CURSOR,
+                    STATE_BACKFILL_SYNCED_TOTAL,
+                    STATE_REMOTE_WORKSHOP_TOTAL,
+                ])?;
+                Ok(SyncStateSnapshot {
+                    version: before.filter(|&version| repo.snapshot_version() == Some(version)),
+                    high_water: parse_incremental_scan(scan.as_deref())?.checkpoint,
+                    backfill_cursor: cursor,
+                    backfill_synced_total: synced.and_then(|v| v.parse().ok()).unwrap_or(0),
+                    remote_workshop_total: remote.and_then(|v| v.parse().ok()),
+                })
             })
             .await?;
 
         let mut m = self.metrics.lock().unwrap();
-        let seq_after = self.repo.write_seq();
-        if seq_before & 1 == 0 && seq_before == seq_after {
-            m.cached_state = Some(SyncStateSnapshot {
-                write_seq: seq_before,
-                high_water,
-                backfill_cursor: cursor.clone(),
-                backfill_synced_total: synced_total,
-                remote_workshop_total: remote_total,
-            });
+        if snapshot.version.is_some() {
+            m.cached_state = Some(snapshot.clone());
         }
         Ok(CatalogSyncStatus {
             config: cfg_dto,
             incremental_running: m.incremental_running,
             last_incremental_at: m.last_incremental_at,
             last_incremental_upserted: m.last_incremental_upserted,
-            high_water_time_updated: high_water,
+            high_water_time_updated: snapshot.high_water,
             backfill_running: m.backfill_running,
-            backfill_cursor: cursor,
-            backfill_synced_total: synced_total,
-            remote_workshop_total: remote_total,
+            backfill_cursor: snapshot.backfill_cursor,
+            backfill_synced_total: snapshot.backfill_synced_total,
+            remote_workshop_total: snapshot.remote_workshop_total,
             last_sync_error: m.last_sync_error.clone(),
         })
     }

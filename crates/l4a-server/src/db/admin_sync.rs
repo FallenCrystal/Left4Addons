@@ -256,6 +256,19 @@ impl ServerRepo {
         Self::get_sync_state_with_conn(&conn, key)
     }
 
+    pub(crate) fn get_sync_states<const N: usize>(
+        &self,
+        keys: [&str; N],
+    ) -> anyhow::Result<[Option<String>; N]> {
+        self.with_read_snapshot(|conn| {
+            let mut values = [const { None }; N];
+            for (value, key) in values.iter_mut().zip(keys) {
+                *value = Self::get_sync_state_with_conn(conn, key)?;
+            }
+            Ok(values)
+        })
+    }
+
     pub(super) fn get_sync_state_with_conn(
         conn: &Connection,
         key: &str,

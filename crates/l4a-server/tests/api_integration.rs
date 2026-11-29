@@ -1368,6 +1368,83 @@ async fn incremental_checkpoint_resumes_after_restart_and_ignores_read_through()
 }
 
 #[tokio::test]
+async fn incremental_initial_scan_resumes_v2_history_and_continues_past_an_empty_head() {
+    for upgrading_v2 in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        let mut config = CatalogConfig::default();
+        config.sync.incremental_pages_per_tick = 1;
+        let store = Arc::new(CatalogConfigStore::new(None, config));
+        let open = || {
+            ServerState::with_components(
+                store.clone(),
+                Arc::new(ServerRepo::open(&path).unwrap()),
+                upstream.clone(),
+            )
+        };
+
+        for (cursor, observations, next) in [
+            ("*", Vec::new(), Some("first")),
+            (
+                "first",
+                vec![WorkshopFetchOutcome::Found {
+                    item: sample_item(8110, "Workshop map", 200, None),
+                }
+                .into()],
+                Some("last"),
+            ),
+            (
+                "last",
+                vec![WorkshopFetchOutcome::Found {
+                    item: sample_item(8111, "Older workshop map", 100, None),
+                }
+                .into()],
+                None,
+            ),
+        ] {
+            upstream.insert_query_page(
+                QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+                MATCHING_FILE_TYPE_ITEMS,
+                cursor,
+                WorkshopQueryPage {
+                    total: 3,
+                    next_cursor: next.map(str::to_owned),
+                    outcomes: observations,
+                },
+            );
+        }
+
+        let state = open();
+        if upgrading_v2 {
+            state
+                .repo
+                .set_sync_state(
+                    "incremental_scan",
+                    r#"{"checkpoint":null,"pending":{"cursor":"first","newest":300}}"#,
+                )
+                .unwrap();
+        }
+        state.sync.run_incremental_once().await.unwrap();
+        assert_eq!(
+            state.sync.status().await.unwrap().high_water_time_updated,
+            None
+        );
+        drop(state);
+
+        let state = open();
+        assert_eq!(state.sync.run_incremental_once().await.unwrap(), 1);
+        let status = state.sync.status().await.unwrap();
+        let id = if upgrading_v2 { 8111 } else { 8110 };
+        assert!(state.repo.get_item(WorkshopId(id)).unwrap().is_some());
+        assert_eq!(
+            status.high_water_time_updated,
+            Some(if upgrading_v2 { 300 } else { 200 })
+        );
+    }
+}
+
+#[tokio::test]
 async fn config_write_failure_preserves_password_settings_and_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.toml");
@@ -7561,13 +7638,13 @@ async fn incremental_sync_bootstraps_skips_replays_and_retries_a_stalled_cursor(
             ],
         },
     );
-    let seq_before_idle = state.repo.write_seq();
-    let idle_upserted = state.sync.run_incremental_once().await.unwrap();
-    assert_eq!(idle_upserted, 0);
+    let seq_before_replay = state.repo.write_seq();
+    let replay_upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(replay_upserted, 0);
     assert_eq!(
         state.repo.write_seq(),
-        seq_before_idle,
-        "idle incremental tick must not acquire the SQLite writer or rewrite unchanged rows/sync_state"
+        seq_before_replay,
+        "replaying the same observations must leave the SQLite writer idle"
     );
 
     // 3. A stall before the old checkpoint must keep that checkpoint for a retry.
@@ -7952,4 +8029,42 @@ fn external_writes_invalidate_cached_counts_and_browse_totals() {
     repo.upsert_item(&sample_item(9903, "Third item", 300, None), false, true)
         .unwrap();
     assert_eq!(repo.try_cached_stats().unwrap().total_items, 3);
+}
+
+#[tokio::test]
+async fn external_writes_invalidate_cached_sync_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let state = ServerState::with_components(
+        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+        Arc::new(ServerRepo::open(&path).unwrap()),
+        Arc::new(MockWorkshopUpstream::new()),
+    );
+    let initial = state.sync.status().await.unwrap();
+    assert_eq!(initial.high_water_time_updated, None);
+    assert_eq!(initial.backfill_synced_total, 0);
+
+    let mut other = rusqlite::Connection::open(&path).unwrap();
+    let write = other.transaction().unwrap();
+    for (key, value) in [
+        ("incremental_scan", r#"{"checkpoint":100}"#),
+        ("backfill_cursor", "next"),
+        ("backfill_synced_total", "42"),
+        ("remote_workshop_total", "50"),
+    ] {
+        write
+            .execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+
+    let updated = state.sync.status().await.unwrap();
+    assert_eq!(updated.high_water_time_updated, Some(100));
+    assert_eq!(updated.backfill_cursor.as_deref(), Some("next"));
+    assert_eq!(updated.backfill_synced_total, 42);
+    assert_eq!(updated.remote_workshop_total, Some(50));
+    assert_eq!(state.sync.status().await.unwrap(), updated);
 }

@@ -6,9 +6,10 @@ use l4a_protocol::{
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 pub const DEFAULT_DB_READ_POOL_SIZE: usize = 3;
+const MIN_ITEM_TTL_SECS: u64 = 30;
 const MIN_LISTING_RECHECK_TTL_SECS: u64 = 60;
 const MAX_LISTING_RECHECK_TTL_SECS: u64 = 7 * 86_400;
 
@@ -134,8 +135,11 @@ impl SyncSection {
 
     pub fn apply_patch(&mut self, patch: &CatalogSyncConfigPatch) {
         self.enable_read_through = patch.enable_read_through;
-        self.item_ttl_secs = patch.item_ttl_secs.max(30);
-        if let Some(ttl) = patch.listing_recheck_ttl_secs {
+        self.item_ttl_secs = patch.item_ttl_secs.max(MIN_ITEM_TTL_SECS);
+        if let Some(ttl) = patch
+            .listing_recheck_ttl_secs
+            .filter(|&ttl| ttl != self.listing_recheck_ttl_secs)
+        {
             self.listing_recheck_ttl_secs =
                 ttl.clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
         }
@@ -326,6 +330,13 @@ impl CatalogConfig {
             let raw = fs::read_to_string(path)?;
             let mut document: toml::Table = toml::from_str(&raw)?;
             let mut parsed: Self = toml::Value::Table(document.clone()).try_into()?;
+            if document
+                .get("sync")
+                .and_then(toml::Value::as_table)
+                .is_none_or(|sync| !sync.contains_key("listing_recheck_ttl_secs"))
+            {
+                parsed.sync.listing_recheck_ttl_secs = parsed.sync.item_ttl_secs;
+            }
             parsed.normalize();
             let admin = document
                 .entry("admin")
@@ -358,11 +369,10 @@ impl CatalogConfig {
             self.steam.app_id = 550;
         }
         self.steam.request_concurrency = self.steam.request_concurrency.clamp(1, 16);
-        self.sync.item_ttl_secs = self.sync.item_ttl_secs.max(30);
-        self.sync.listing_recheck_ttl_secs = self
-            .sync
-            .listing_recheck_ttl_secs
-            .clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
+        self.sync.item_ttl_secs = self.sync.item_ttl_secs.max(MIN_ITEM_TTL_SECS);
+        // Persisted intervals may have been inherited from v2's item TTL.
+        self.sync.listing_recheck_ttl_secs =
+            self.sync.listing_recheck_ttl_secs.max(MIN_ITEM_TTL_SECS);
         self.sync.incremental_interval_secs = self.sync.incremental_interval_secs.max(30);
         self.sync.incremental_pages_per_tick = self.sync.incremental_pages_per_tick.clamp(1, 20);
         self.sync.backfill_interval_secs = self.sync.backfill_interval_secs.max(2);
@@ -389,6 +399,7 @@ impl CatalogConfig {
 pub struct CatalogConfigStore {
     path: Option<PathBuf>,
     inner: RwLock<CatalogConfig>,
+    update_lock: Mutex<()>,
 }
 
 impl CatalogConfigStore {
@@ -397,6 +408,7 @@ impl CatalogConfigStore {
         Self {
             path,
             inner: RwLock::new(config),
+            update_lock: Mutex::new(()),
         }
     }
 
@@ -409,14 +421,14 @@ impl CatalogConfigStore {
     }
 
     pub fn update(&self, f: impl FnOnce(&mut CatalogConfig)) -> anyhow::Result<CatalogConfig> {
-        let mut guard = self.inner.write().unwrap();
-        let mut next = guard.clone();
+        let _update = self.update_lock.lock().unwrap();
+        let mut next = self.get();
         f(&mut next);
         next.normalize();
         if let Some(ref path) = self.path {
             next.save_to(path)?;
         }
-        *guard = next.clone();
+        *self.inner.write().unwrap() = next.clone();
         Ok(next)
     }
 
@@ -456,5 +468,70 @@ mod tests {
                 0o600
             );
         }
+    }
+
+    #[test]
+    fn existing_toml_retains_its_listing_recheck_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.toml");
+        for (sync, expected) in [
+            ("", 900),
+            ("[sync]\nitem_ttl_secs = 30", 30),
+            ("[sync]\nitem_ttl_secs = 777600", 777_600),
+            (
+                "[sync]\nitem_ttl_secs = 900\nlisting_recheck_ttl_secs = 86400",
+                86_400,
+            ),
+        ] {
+            fs::write(
+                &path,
+                format!("[admin]\npassword = 'fixture-password'\n{sync}"),
+            )
+            .unwrap();
+            let (config, _) = CatalogConfig::load_or_init(&path).unwrap();
+            assert_eq!(config.sync.listing_recheck_ttl_secs, expected);
+            let store = CatalogConfigStore::new(Some(path.clone()), config);
+            let mut patch: CatalogSyncConfigPatch =
+                serde_json::from_value(serde_json::to_value(store.get().sync.to_dto()).unwrap())
+                    .unwrap();
+            patch.item_ttl_secs = 300;
+            store.update(|cfg| cfg.sync.apply_patch(&patch)).unwrap();
+            let (reloaded, _) = CatalogConfig::load_or_init(&path).unwrap();
+            assert_eq!(reloaded.sync.item_ttl_secs, 300);
+            assert_eq!(reloaded.sync.listing_recheck_ttl_secs, expected);
+        }
+        let (fresh, _) = CatalogConfig::load_or_init(&dir.path().join("fresh.toml")).unwrap();
+        assert_eq!(
+            fresh.sync.listing_recheck_ttl_secs,
+            DEFAULT_LISTING_RECHECK_TTL_SECS
+        );
+    }
+
+    #[tokio::test]
+    async fn readers_keep_access_to_the_committed_config_during_an_update() {
+        let store = Arc::new(CatalogConfigStore::new(None, CatalogConfig::default()));
+        let committed_ttl = store.get().sync.item_ttl_secs;
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let writer = Arc::clone(&store);
+        let update = tokio::spawn(async move {
+            writer
+                .update_async(move |cfg| {
+                    cfg.sync.item_ttl_secs = 321;
+                    editing.send(()).unwrap();
+                    let _ = wait_for_release.blocking_recv();
+                })
+                .await
+        });
+        wait_for_edit.await.unwrap();
+        let snapshot = store
+            .inner
+            .try_read()
+            .ok()
+            .map(|config| config.sync.item_ttl_secs);
+        release.send(()).unwrap();
+        update.await.unwrap().unwrap();
+        assert_eq!(snapshot, Some(committed_ttl));
+        assert_eq!(store.get().sync.item_ttl_secs, 321);
     }
 }

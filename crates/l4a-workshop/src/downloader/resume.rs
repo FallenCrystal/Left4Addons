@@ -2,7 +2,7 @@ use crate::error::WorkshopError;
 use l4a_mirror::ResolvedRequest;
 use l4a_protocol::WorkshopId;
 use reqwest::header::{CONTENT_RANGE, ETAG};
-use reqwest::{Response, StatusCode};
+use reqwest::{Response, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -129,45 +129,90 @@ pub(super) fn resource_fingerprints(resolved: &ResolvedRequest) -> (String, Opti
             .expect("download resource is serializable");
         format!("{:x}", Sha256::digest(resource))
     };
-    (
-        hash_url(url),
-        url_without_signature_values(url).as_deref().map(hash_url),
-    )
+    let signed = if resolved.insecure_tls
+        || resolved.original_host.is_some()
+        || !resolved.headers.is_empty()
+    {
+        None
+    } else {
+        url_without_signature_values(url)
+            // Older sidecars used the same field for unrecognized signature schemes.
+            .map(|normalized| format!("v2:{}", hash_url(&normalized)))
+    };
+    (hash_url(url), signed)
 }
 
 fn url_without_signature_values(url: &str) -> Option<String> {
-    const SIGNING_PARAMETERS: &[(&str, &[&str])] = &[
-        ("X-Amz-Signature", &["X-Amz-Date", "X-Amz-Expires"]),
-        ("X-Goog-Signature", &["X-Goog-Date", "X-Goog-Expires"]),
-        ("Signature", &["Expires"]),
-        ("signature", &["expires"]),
-        ("sig", &["expires"]),
-    ];
     let url = url.split_once('#').map_or(url, |(url, _)| url);
     let (base, query) = url.split_once('?')?;
     if query.contains(';') {
         return None;
     }
-    let (signature, volatile_fields) =
-        SIGNING_PARAMETERS.iter().copied().find(|(signature, _)| {
-            let mut signatures = query
-                .split('&')
-                .filter_map(|pair| pair.split_once('='))
-                .filter_map(|(key, value)| (key == *signature).then_some(value));
-            signatures.next().is_some_and(|value| !value.is_empty()) && signatures.next().is_none()
-        })?;
-    // Preserve the spelling and order of the other fields, including any object version.
+    let parsed = Url::parse(base).ok()?;
+    if parsed.scheme() != "https"
+        || parsed.port().is_some()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    let volatile_fields = if is_s3_endpoint(host)
+        && single_query_value(query, "X-Amz-Algorithm") == Some("AWS4-HMAC-SHA256")
+    {
+        ["X-Amz-Signature", "X-Amz-Date", "X-Amz-Expires"]
+    } else if (host == "storage.googleapis.com" || host.ends_with(".storage.googleapis.com"))
+        && matches!(
+            single_query_value(query, "X-Goog-Algorithm"),
+            Some("GOOG4-RSA-SHA256" | "GOOG4-HMAC-SHA256")
+        )
+    {
+        ["X-Goog-Signature", "X-Goog-Date", "X-Goog-Expires"]
+    } else {
+        return None;
+    };
+    if volatile_fields
+        .iter()
+        .any(|name| single_query_value(query, name).is_none())
+    {
+        return None;
+    }
+    // These providers identify objects by host, path and any version query parameter.
     let query = query
         .split('&')
         .map(|pair| match pair.split_once('=') {
-            Some((key, _)) if key == signature || volatile_fields.contains(&key) => {
-                &pair[..key.len() + 1]
-            }
+            Some((key, _)) if volatile_fields.contains(&key) => &pair[..key.len() + 1],
             _ => pair,
         })
         .collect::<Vec<_>>()
         .join("&");
     Some(format!("{base}?{query}"))
+}
+
+fn is_s3_endpoint(host: &str) -> bool {
+    let Some(endpoint) = host.strip_suffix(".amazonaws.com") else {
+        return false;
+    };
+    let mut labels = endpoint.rsplit('.');
+    match (labels.next(), labels.next()) {
+        (Some("s3"), _) => true,
+        (Some(region), Some("s3")) => region.rsplit_once('-').is_some_and(|(prefix, index)| {
+            prefix.contains('-')
+                && !index.is_empty()
+                && index.bytes().all(|byte| byte.is_ascii_digit())
+        }),
+        _ => false,
+    }
+}
+
+fn single_query_value<'a>(query: &'a str, name: &str) -> Option<&'a str> {
+    let mut values = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter_map(|(key, value)| (key == name).then_some(value));
+    values
+        .next()
+        .filter(|value| !value.is_empty() && values.next().is_none())
 }
 
 fn is_strong_etag(etag: &str) -> bool {
@@ -215,5 +260,44 @@ pub(super) fn is_retryable(err: &WorkshopError) -> bool {
         WorkshopError::Network(_) | WorkshopError::IntegrityMismatch(_) => true,
         WorkshopError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn signed_urls_preserve_provider_object_identity() {
+        for (base, signing, version) in [
+            (
+                "https://bucket.s3.us-west-2.amazonaws.com/addon.vpk",
+                "X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Date=old&X-Amz-Expires=60&X-Amz-Signature=old",
+                "versionId",
+            ),
+            (
+                "https://storage.googleapis.com/bucket/addon.vpk",
+                "X-Goog-Algorithm=GOOG4-RSA-SHA256&X-Goog-Date=old&X-Goog-Expires=60&X-Goog-Signature=old",
+                "generation",
+            ),
+        ] {
+            let first = format!("{base}?{version}=1&{signing}");
+            let rotated = first.replace("=old", "=new").replace("=60&", "=120&");
+            let revised = rotated.replace(&format!("{version}=1"), &format!("{version}=2"));
+            let original = url_without_signature_values(&first).unwrap();
+            assert_eq!(url_without_signature_values(&rotated), Some(original.clone()));
+            assert_ne!(url_without_signature_values(&revised), Some(original));
+        }
+    }
+
+    #[test]
+    fn normalization_requires_a_known_signing_format_and_endpoint() {
+        for url in [
+            "https://mirror.example.test/addon.vpk?version=1&signature=old&expires=100",
+            "https://mirror.example.test/addon.vpk?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Signature=old&X-Amz-Date=old&X-Amz-Expires=60",
+            "https://bucket.s3.us-west-2.amazonaws.com/addon.vpk?X-Amz-Signature=old",
+        ] {
+            assert!(url_without_signature_values(url).is_none());
+        }
     }
 }

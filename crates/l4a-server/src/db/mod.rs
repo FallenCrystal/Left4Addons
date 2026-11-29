@@ -254,6 +254,12 @@ struct CountsCacheEntry {
     counts: CachedCounts,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DbSnapshotVersion {
+    write_seq: u64,
+    data_version: i64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct ItemCountBucket {
     pub status: WorkshopItemStatus,
@@ -643,6 +649,18 @@ impl ServerRepo {
         let conn = self.writer.try_lock().ok()?;
         let mut statement = conn.prepare_cached("PRAGMA data_version").ok()?;
         statement.query_row([], |row| row.get(0)).ok()
+    }
+
+    pub(crate) fn snapshot_version(&self) -> Option<DbSnapshotVersion> {
+        let write_seq = self.write_seq();
+        if write_seq & 1 != 0 {
+            return None;
+        }
+        let data_version = self.external_data_version()?;
+        (write_seq == self.write_seq()).then_some(DbSnapshotVersion {
+            write_seq,
+            data_version,
+        })
     }
 
     fn try_cached_counts(&self) -> Option<CountsCacheEntry> {

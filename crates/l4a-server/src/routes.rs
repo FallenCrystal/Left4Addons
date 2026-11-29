@@ -1138,32 +1138,39 @@ async fn admin_update_filter_config(
         crate::filter::validate_upstream_base_url(raw_url)
             .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, msg))?;
     }
-    state
-        .server
-        .config_store
-        .update_async(move |cfg| cfg.filter.apply_admin_dto(&dto))
-        .await
-        .map_err(internal_err)?;
-    let status = state.server.filter.reconfigure().await;
+    // Keep the persisted configuration and managed process in sync after a disconnect.
+    let status = tokio::spawn(async move {
+        let applied = state
+            .server
+            .config_store
+            .update_async(move |cfg| cfg.filter.apply_admin_dto(&dto))
+            .await?
+            .filter
+            .to_dto();
+        let status = state.server.filter.reconfigure().await;
 
-    let reason = format!(
-        "更新内容过滤模型配置: enabled={}, backend={:?}, ttl={}s, threads={}, max_images={}, gore_w={:.2}, nsfw_w={:.2}, temp={:.2}, bias={:.2}",
-        status.config.enabled,
-        status.config.backend,
-        status.config.cache_ttl_secs,
-        status.config.params.threads,
-        status.config.params.max_images,
-        status.config.params.gore_weight,
-        status.config.params.nsfw_weight,
-        status.config.params.temperature,
-        status.config.params.bias,
-    );
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(None, &actor, "filter_config_update", &reason, None, None)
-        })
-        .await;
-
+        let reason = format!(
+            "更新内容过滤模型配置: enabled={}, backend={:?}, ttl={}s, threads={}, max_images={}, gore_w={:.2}, nsfw_w={:.2}, temp={:.2}, bias={:.2}",
+            applied.enabled,
+            applied.backend,
+            applied.cache_ttl_secs,
+            applied.params.threads,
+            applied.params.max_images,
+            applied.params.gore_weight,
+            applied.params.nsfw_weight,
+            applied.params.temperature,
+            applied.params.bias,
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "filter_config_update", &reason, None, None)
+            })
+            .await;
+        Ok::<_, anyhow::Error>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -1204,6 +1211,9 @@ async fn admin_test_filter(
 mod tests {
     use super::*;
     use axum::body::Body;
+    use std::future::{poll_fn, Future};
+    use std::sync::Arc;
+    use std::task::Poll;
 
     #[tokio::test]
     async fn filter_json_read_has_a_deadline() {
@@ -1219,5 +1229,71 @@ mod tests {
             result.err().unwrap().into_response().status(),
             StatusCode::REQUEST_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_filter_config_request_finishes_the_update_and_audit() {
+        use crate::config::{CatalogConfig, CatalogConfigStore};
+        use crate::upstream::MockWorkshopUpstream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.toml");
+        let mut config = CatalogConfig::default();
+        config.admin.password = "fixture-admin-password".into();
+        let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
+        let state = RouteState {
+            server: ServerState::with_components(
+                store.clone(),
+                Arc::new(ServerRepo::open_in_memory().unwrap()),
+                Arc::new(MockWorkshopUpstream::new()),
+            ),
+        };
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            store.update(|_| {
+                editing.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+            })
+        });
+        wait_for_edit.await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("fixture-admin-password"),
+        );
+        let mut dto = state.server.config_store.get().filter.to_dto();
+        dto.cache_ttl_secs = 420;
+        let mut request = Box::pin(admin_update_filter_config(
+            State(state.clone()),
+            headers,
+            Json(dto),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await);
+        drop(request);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(1)).await.unwrap();
+                if entries
+                    .first()
+                    .is_some_and(|entry| entry.action == "filter_config_update")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.server.filter.status().await.config.cache_ttl_secs,
+            420
+        );
+        let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
+        assert_eq!(persisted.filter.cache_ttl_secs, 420);
     }
 }

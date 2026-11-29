@@ -1675,9 +1675,7 @@ impl HybridSearchService {
                         let chunk = remaining;
                         remaining = tail;
                         let res = repo
-                            .write_async(move |r| {
-                                r.warm_search_results(&chunk, policy, restriction_generation)
-                            })
+                            .warm_search_results(chunk, policy, restriction_generation)
                             .await;
                         if let Err(err) = res {
                             tracing::warn!(error = %err, "Failed to write Steam search warm cache");
@@ -2244,6 +2242,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_warming_waits_for_a_reader_without_reserving_the_writer() {
+        use std::future::{poll_fn, Future};
+        use std::task::Poll;
+
+        let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
+        let reader = repo.read_gate().acquire().await.unwrap();
+        let item = unit_sample_item(7_900, "Warm cache test");
+        let wid = item.workshop_id;
+        let mut warming = Box::pin(repo.warm_search_results(
+            vec![WorkshopFetchOutcome::Found { item }.into()],
+            CatalogIndexPolicy::RefreshUnindexedCache,
+            repo.search_restriction_generation(),
+        ));
+        let waiting = poll_fn(|cx| Poll::Ready(warming.as_mut().poll(cx).is_pending())).await;
+        assert!(waiting);
+
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            repo.write_async(|repo| repo.set_sync_state("test_write", "complete")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        drop(reader);
+        warming.await.unwrap();
+        assert!(repo.get_item(wid).unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn cached_steam_page_hit_does_not_retrigger_cache_warming() {
         use crate::config::CatalogConfig;
         use crate::upstream::MockWorkshopUpstream;
@@ -2592,10 +2619,11 @@ mod tests {
         assert!(!repo.has_fresh_search_restriction(wid, 60));
         assert!(repo.get_item(wid).unwrap().is_none());
         repo.warm_search_results(
-            &[public],
+            vec![public],
             CatalogIndexPolicy::RefreshUnindexedCache,
             generation,
         )
+        .await
         .unwrap();
         assert!(repo.get_item(wid).unwrap().is_none());
 

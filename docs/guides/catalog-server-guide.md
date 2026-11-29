@@ -82,6 +82,8 @@ temperature = 1.0
 bias = 0.0
 ```
 
+新建配置使用 `listing_recheck_ttl_secs = 86400`。升级旧配置时，如果缺少该字段，目录可见性复查沿用原有的 `item_ttl_secs`。
+
 `[search]` 配置项控制公开搜索接口 `GET /api/v1/items/search` 的混合检索行为：
 
 - `enable_hybrid_search`：开启后将 Steam CM 实时检索与本地 FTS5 索引混合（支持按请求语言调整结果，并在 Steam 超时或不可达时自动回退至本地索引）。

@@ -10,7 +10,7 @@ use chrono::{DateTime, Utc};
 use l4a_protocol::{MetadataSource, WorkshopFetchOutcome, WorkshopId, WorkshopItemStatus};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::HashMap;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Arc};
 
 impl ServerRepo {
     /// 将 SteamKit CM 上游拉取结果原子写入缓存库（默认纳入公开目录索引）。
@@ -44,24 +44,37 @@ impl ServerRepo {
         self.can_skip_feed_batch(observations, CatalogIndexPolicy::IndexInCatalog, None)
     }
 
-    pub(crate) fn warm_search_results(
-        &self,
-        observations: &[WorkshopObservation],
+    pub(crate) async fn warm_search_results(
+        self: &Arc<Self>,
+        observations: Vec<WorkshopObservation>,
         index_policy: CatalogIndexPolicy,
         restriction_generation: u64,
     ) -> anyhow::Result<()> {
         if observations.is_empty() {
             return Ok(());
         }
-        if self.can_skip_feed_batch(observations, index_policy, Some(restriction_generation))? {
+        let (observations, skip) = self
+            .read_async(move |repo| {
+                let skip = repo.can_skip_feed_batch(
+                    &observations,
+                    index_policy,
+                    Some(restriction_generation),
+                )?;
+                Ok((observations, skip))
+            })
+            .await?;
+        if skip {
             return Ok(());
         }
-        self.apply_upstream_batch(
-            observations,
-            index_policy,
-            Some(restriction_generation),
-            |_, _| Ok(()),
-        )
+        self.write_async(move |repo| {
+            repo.apply_upstream_batch(
+                &observations,
+                index_policy,
+                Some(restriction_generation),
+                |_, _| Ok(()),
+            )
+        })
+        .await
     }
 
     fn snapshot_negatives_for(
@@ -98,19 +111,49 @@ impl ServerRepo {
         let negatives = self.snapshot_negatives_for(observations);
 
         self.with_read_snapshot(|conn| {
+            let mut lookup = conn.prepare_cached(
+                "SELECT is_admin_override, catalog_indexed, status = 'active',
+                        COALESCE(is_listed, 0), last_verified_at,
+                        COALESCE(visibility_verified_at, last_verified_at), steam_version
+                 FROM workshop_items WHERE workshop_id = ?1",
+            )?;
             for observation in observations {
                 let wid = observation.outcome.workshop_id();
                 if negatives.contains_key(&wid) {
                     return Ok(false);
                 }
-                let observed_at = observation.observed_at();
-                let Some(prev) = Self::get_item_with_conn(conn, wid)? else {
+                let Ok(wid) = i64::try_from(wid.as_u64()) else {
                     return Ok(false);
                 };
-                if prev.is_admin_override
+                let prior = lookup
+                    .query_row([wid], |row| {
+                        Ok((
+                            row.get::<_, bool>(0)?,
+                            row.get::<_, bool>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
+                            row.get::<_, String>(4)?,
+                            row.get::<_, String>(5)?,
+                            row.get::<_, Option<i64>>(6)?,
+                        ))
+                    })
+                    .optional()?;
+                let Some((
+                    is_admin_override,
+                    catalog_indexed,
+                    active,
+                    listed,
+                    last_verified_at,
+                    visibility_verified_at,
+                    steam_version,
+                )) = prior
+                else {
+                    return Ok(false);
+                };
+                if is_admin_override
                     || index_policy == CatalogIndexPolicy::InsertOnlyCache
                     || (index_policy == CatalogIndexPolicy::RefreshUnindexedCache
-                        && prev.catalog_indexed)
+                        && catalog_indexed)
                 {
                     continue;
                 }
@@ -123,17 +166,22 @@ impl ServerRepo {
                     _ => return Ok(false),
                 };
                 // Even an identical result must advance the observation timestamps.
-                if observed_at > prev.last_verified_at
-                    && !is_stale_steam_version(prev.steam_version, item.time_updated)
+                let observed_at = observation.observed_at();
+                if observed_at > last_verified_at.parse().unwrap_or(DateTime::UNIX_EPOCH)
+                    && !is_stale_steam_version(steam_version, item.time_updated)
                 {
                     return Ok(false);
                 }
                 if promote_catalog
                     && observation.listed
                     && item.status == WorkshopItemStatus::Active
-                    && !prev.catalog_indexed
-                    && prev.record.status == WorkshopItemStatus::Active
-                    && (observed_at > prev.visibility_verified_at || prev.is_listed == Some(true))
+                    && !catalog_indexed
+                    && active
+                    && (listed
+                        || observed_at
+                            > visibility_verified_at
+                                .parse()
+                                .unwrap_or(DateTime::UNIX_EPOCH))
                 {
                     return Ok(false);
                 }
