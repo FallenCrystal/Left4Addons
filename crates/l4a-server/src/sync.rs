@@ -763,15 +763,7 @@ impl CatalogSyncCoordinator {
             .await?;
 
         let mut m = self.metrics.lock().unwrap();
-        if snapshot.version.is_some_and(|version| {
-            version.write_seq() == self.repo.write_seq()
-                && m.cached_state
-                    .as_ref()
-                    .and_then(|cur| cur.version)
-                    .is_none_or(|cur| version.write_seq() >= cur.write_seq())
-        }) {
-            m.cached_state = Some(snapshot.clone());
-        }
+        apply_cached_status_snapshot(&mut m, self.repo.write_seq(), &snapshot);
         Ok(CatalogSyncStatus {
             config: cfg_dto,
             incremental_running: m.incremental_running,
@@ -850,6 +842,23 @@ impl CatalogSyncCoordinator {
         });
 
         token
+    }
+}
+
+fn apply_cached_status_snapshot(
+    metrics: &mut SyncRuntimeMetrics,
+    current_write_seq: u64,
+    snapshot: &SyncStateSnapshot,
+) {
+    if snapshot.version.is_some_and(|version| {
+        version.write_seq() == current_write_seq
+            && metrics
+                .cached_state
+                .as_ref()
+                .and_then(|cur| cur.version)
+                .is_none_or(|cur| version.is_not_older_than(cur))
+    }) {
+        metrics.cached_state = Some(snapshot.clone());
     }
 }
 
@@ -1022,5 +1031,58 @@ mod tests {
             .unwrap();
         assert_eq!(cursor, None);
         assert_eq!(upstream.fetch_count(WorkshopId(10)), 1);
+    }
+
+    #[tokio::test]
+    async fn status_cache_ignores_stale_data_version_at_same_write_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let repo = Arc::new(ServerRepo::open(&db_path).unwrap());
+        let coordinator = CatalogSyncCoordinator::new(
+            Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+            Arc::clone(&repo),
+            Arc::new(MockWorkshopUpstream::new()),
+        );
+
+        let initial = coordinator.status().await.unwrap();
+        assert_eq!(initial.high_water_time_updated, None);
+        let stale_snapshot = coordinator
+            .metrics
+            .lock()
+            .unwrap()
+            .cached_state
+            .clone()
+            .expect("initial status must populate cached_state");
+
+        // Advance SQLite externally so `data_version` increases while `write_seq` stays unchanged.
+        let other = rusqlite::Connection::open(&db_path).unwrap();
+        other
+            .execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)",
+                [STATE_INCREMENTAL_SCAN, r#"{"checkpoint":777}"#],
+            )
+            .unwrap();
+
+        let fresh = coordinator.status().await.unwrap();
+        assert_eq!(fresh.high_water_time_updated, Some(777));
+
+        // Simulate an older in-flight `status()` completing after the newer snapshot landed.
+        {
+            let mut metrics = coordinator.metrics.lock().unwrap();
+            apply_cached_status_snapshot(&mut metrics, repo.write_seq(), &stale_snapshot);
+        }
+
+        let after_stale_commit = coordinator.status().await.unwrap();
+        assert_eq!(after_stale_commit.high_water_time_updated, Some(777));
+        assert_eq!(
+            coordinator
+                .metrics
+                .lock()
+                .unwrap()
+                .cached_state
+                .as_ref()
+                .and_then(|s| s.high_water),
+            Some(777)
+        );
     }
 }

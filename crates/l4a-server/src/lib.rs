@@ -22,6 +22,7 @@ static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 // and decay dirty/muzzy pages back to the kernel after bursty queries or sync ticks.
 #[cfg(target_os = "linux")]
 #[allow(non_upper_case_globals)]
+#[used]
 #[export_name = "malloc_conf"]
 pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
     &*c"narenas:2,retain:false,dirty_decay_ms:5000,muzzy_decay_ms:5000,tcache_max:4096".as_ptr()

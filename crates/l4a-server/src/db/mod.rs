@@ -264,6 +264,11 @@ impl DbSnapshotVersion {
     pub(crate) fn write_seq(self) -> u64 {
         self.write_seq
     }
+
+    pub(crate) fn is_not_older_than(self, other: Self) -> bool {
+        self.write_seq > other.write_seq
+            || (self.write_seq == other.write_seq && self.data_version >= other.data_version)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -684,13 +689,16 @@ impl ServerRepo {
             return None;
         }
         let conn = loop {
-            if let Ok(conn) = self.writer.try_lock() {
-                break conn;
+            match self.writer.try_lock() {
+                Ok(conn) => break conn,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if self.write_seq() != seq {
+                        return None;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
             }
-            if self.write_seq() != seq {
-                return None;
-            }
-            std::thread::yield_now();
         };
         if self.write_seq() != seq {
             return None;
@@ -1148,5 +1156,39 @@ mod tests {
         );
         // Verify the progress handler was uninstalled and subsequent reads succeed cleanly.
         assert_eq!(repo.total_items_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn poisoned_writer_does_not_hang_external_data_version_or_reader_stats() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        assert_eq!(repo.stats().unwrap().total_items, 0);
+
+        let poison_repo = Arc::clone(&repo);
+        let handle = std::thread::spawn(move || {
+            let _ = poison_repo.with_transaction(|_| -> anyhow::Result<()> {
+                panic!("simulated panic while holding writer mutex");
+            });
+        });
+        assert!(handle.join().is_err());
+
+        let (tx, rx) = mpsc::channel();
+        let check_repo = Arc::clone(&repo);
+        std::thread::spawn(move || {
+            let ext = check_repo.external_data_version();
+            let cached = check_repo.try_cached_stats();
+            let stats = check_repo.stats().unwrap();
+            let _ = tx.send((ext, cached, stats));
+        });
+
+        let (ext, cached, stats) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader probe hung on poisoned writer mutex");
+        assert!(ext.is_none());
+        assert!(cached.is_none());
+        assert_eq!(stats.total_items, 0);
     }
 }

@@ -1213,17 +1213,21 @@ async fn admin_restart_filter(
     headers: HeaderMap,
 ) -> ApiResult<CatalogFilterStatus> {
     let actor = state.require_admin(&headers)?;
-    let status = state.server.filter.restart().await;
-
-    let reason = format!(
-        "重启/探测内容过滤模型后端: backend={:?}, ready={}",
-        status.config.backend, status.ready
-    );
-    let _ = state
-        .db_write(move |repo| {
-            repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None)
-        })
-        .await;
+    let status = tokio::spawn(async move {
+        let status = state.server.filter.restart().await;
+        let reason = format!(
+            "重启/探测内容过滤模型后端: backend={:?}, ready={}",
+            status.config.backend, status.ready
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None)
+            })
+            .await;
+        status
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?;
 
     Ok(Json(status))
 }
@@ -1444,5 +1448,59 @@ mod tests {
         .unwrap();
         let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
         assert_eq!(persisted.admin.password, "updated-secure-password-123");
+    }
+
+    #[tokio::test]
+    async fn cancelled_filter_restart_finishes_and_writes_audit_log() {
+        use crate::config::{CatalogConfig, CatalogConfigStore};
+        use crate::upstream::MockWorkshopUpstream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CatalogConfig::default();
+        config.admin.password = "fixture-admin-password".into();
+        let store = Arc::new(CatalogConfigStore::new(None, config));
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        let state = RouteState {
+            server: ServerState::with_components(
+                store,
+                Arc::clone(&repo),
+                Arc::new(MockWorkshopUpstream::new()),
+            ),
+        };
+
+        let (locked, wait_for_lock) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let hold_writer = tokio::task::spawn_blocking(move || {
+            repo.with_transaction(|_| {
+                locked.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+                Ok(())
+            })
+        });
+        wait_for_lock.await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("fixture-admin-password"),
+        );
+        let mut restart_req = Box::pin(admin_restart_filter(State(state.clone()), headers));
+        assert!(poll_fn(|cx| Poll::Ready(restart_req.as_mut().poll(cx).is_pending())).await);
+        drop(restart_req);
+
+        release.send(()).unwrap();
+        hold_writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
+                if entries.iter().any(|entry| entry.action == "filter_restart") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

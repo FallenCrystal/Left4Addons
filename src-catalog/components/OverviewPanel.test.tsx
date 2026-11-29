@@ -174,3 +174,118 @@ it('preserves concurrent sync draft edits made while a save is in flight', async
   });
   expect(input.value).toBe('7200');
 });
+
+it('preserves committed listingRecheckTtlSecs when another sync field is edited while save is in flight', async () => {
+  const initialOverview: CatalogOverviewResponse = {
+    stats: {
+      totalItems: 0,
+      activeItems: 0,
+      removedItems: 0,
+      privateItems: 0,
+      collectionsCount: 0,
+      overriddenItems: 0,
+      revisionsCount: 0,
+      auditLogsCount: 0,
+    },
+    steam: {
+      providerName: 'fixture',
+      mode: 'anonymous',
+      connectionState: 'connected',
+      totalRequests: 0,
+      failedRequests: 0,
+    },
+    sync: {
+      config: {
+        enableReadThrough: true,
+        itemTtlSecs: 900,
+        listingRecheckTtlSecs: 86_400,
+        enableIncrementalSync: true,
+        incrementalIntervalSecs: 180,
+        incrementalPagesPerTick: 2,
+        enableBackfill: false,
+        backfillIntervalSecs: 15,
+        backfillBatchSize: 50,
+      },
+      incrementalRunning: false,
+      lastIncrementalUpserted: 0,
+      backfillRunning: false,
+      backfillSyncedTotal: 0,
+    },
+    filter: DEFAULT_FILTER_STATUS,
+    configPath: null,
+    bindAddr: '127.0.0.1:8787',
+    dbPath: ':memory:',
+  };
+
+  let resolveSave: ((res: Response) => void) | null = null;
+  const savedPayloads: unknown[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((_url: string, init?: RequestInit) => {
+      savedPayloads.push(JSON.parse(String(init?.body)));
+      if (savedPayloads.length === 1) {
+        return new Promise<Response>((resolve) => {
+          resolveSave = resolve;
+        });
+      }
+      return Promise.resolve(Response.json(initialOverview.sync));
+    }),
+  );
+
+  const onRefresh = vi.fn(async () => {});
+  const { rerender } = render(
+    <OverviewPanel
+      overview={initialOverview}
+      onRefresh={onRefresh}
+      onInspectItem={vi.fn()}
+      onOpenSteamAuth={vi.fn()}
+      onNotify={vi.fn()}
+    />,
+  );
+
+  const recheckInput = screen.getByRole<HTMLInputElement>('spinbutton', {
+    name: '目录可见性复查周期 (秒)',
+  });
+  fireEvent.change(recheckInput, { target: { value: '3600' } });
+  fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
+  expect(resolveSave).not.toBeNull();
+
+  // While saving listingRecheckTtlSecs=3600, concurrently toggle Read-Through before onRefresh returns.
+  const readThroughToggle = screen.getAllByRole<HTMLInputElement>('checkbox')[0];
+  fireEvent.click(readThroughToggle);
+  expect(readThroughToggle.checked).toBe(false);
+
+  const updatedOverview: CatalogOverviewResponse = {
+    ...initialOverview,
+    sync: {
+      ...initialOverview.sync,
+      config: {
+        ...initialOverview.sync.config,
+        listingRecheckTtlSecs: 3600,
+      },
+    },
+  };
+  await act(async () => {
+    resolveSave?.(Response.json(updatedOverview.sync));
+    rerender(
+      <OverviewPanel
+        overview={updatedOverview}
+        onRefresh={onRefresh}
+        onInspectItem={vi.fn()}
+        onOpenSteamAuth={vi.fn()}
+        onNotify={vi.fn()}
+      />,
+    );
+  });
+
+  expect(recheckInput.value).toBe('3600');
+  expect(readThroughToggle.checked).toBe(false);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '保存策略' }));
+  });
+  expect(savedPayloads[1]).toMatchObject({
+    enableReadThrough: false,
+    listingRecheckTtlSecs: 3600,
+  });
+});
