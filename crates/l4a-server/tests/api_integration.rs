@@ -8351,15 +8351,18 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("bootstrap_ready.db");
 
-    let mut cfg = CatalogConfig::default();
-    cfg.admin.username = "admin".into();
-    cfg.admin.password = "bootstrap-secret-pass".into();
+    let config_path = dir.path().join("catalog.toml");
+    let (mut cfg, generated) = CatalogConfig::load_or_init(&config_path).unwrap();
+    assert!(generated);
     cfg.admin.allow_insecure_http = true;
-    let store = Arc::new(CatalogConfigStore::new(None, cfg.clone()));
+    let initial_username = cfg.admin.username.clone();
+    let initial_password = cfg.admin.password.clone();
+    let session_ttl_hours = cfg.admin.session_ttl_hours;
+    let store = Arc::new(CatalogConfigStore::new(Some(config_path), cfg));
     let auth = Arc::new(l4a_server::auth::AdminAuthManager::new(
-        cfg.admin.username,
-        cfg.admin.password,
-        cfg.admin.session_ttl_hours,
+        initial_username.clone(),
+        initial_password.clone(),
+        session_ttl_hours,
     ));
 
     let (app, handle) =
@@ -8382,12 +8385,12 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
         "POST",
         "/api/v1/admin/auth/login",
         vec![],
-        Some(json!({ "username": "admin", "password": "bootstrap-secret-pass" })),
+        Some(json!({ "username": initial_username, "password": initial_password })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     let login_resp: AdminLoginResponse = serde_json::from_slice(&login_bytes).unwrap();
-    assert_eq!(login_resp.username, "admin");
+    assert_eq!(login_resp.username, initial_username);
     let cookie = login_headers
         .get(header::SET_COOKIE)
         .unwrap()
