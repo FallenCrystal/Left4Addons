@@ -1,7 +1,10 @@
 use super::{
     has_table,
-    schema::{checkpoint_and_shrink, CHECKPOINT_EVERY_CHUNKS, LOG_PROGRESS_EVERY_ROWS},
-    ServerRepo,
+    schema::{
+        check_migration_aborted, checkpoint_and_shrink, passive_checkpoint,
+        LOG_PROGRESS_EVERY_ROWS, PASSIVE_CHECKPOINT_EVERY_CHUNKS,
+    },
+    MigrationProgress, ServerRepo,
 };
 use crate::search::{self, SEARCH_INDEX_VERSION};
 use rusqlite::{params, Connection, Params, Statement, Transaction, TransactionBehavior};
@@ -47,9 +50,17 @@ impl ServerRepo {
         verify_count: bool,
         is_wal: bool,
         announce: bool,
+        progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
+        check_migration_aborted(progress)?;
+        if let Some(p) = progress {
+            p.set("正在校验 FTS5 全文搜索索引完整性…");
+        }
         if !Self::begin_search_index_rebuild(conn, verify_count)? {
             return Ok(());
+        }
+        if let Some(p) = progress {
+            p.set("正在分块重建 FTS5 全文搜索索引…");
         }
         let started = Instant::now();
         if announce {
@@ -58,22 +69,35 @@ impl ServerRepo {
         let mut chunks = 0usize;
         let mut processed_rows = 0u64;
         let mut next_log_at = LOG_PROGRESS_EVERY_ROWS;
-        while let Some(rows) = Self::rebuild_search_index_step(conn)? {
+        loop {
+            check_migration_aborted(progress)?;
+            let Some(rows) = Self::rebuild_search_index_step(conn)? else {
+                break;
+            };
             chunks += 1;
             processed_rows += rows as u64;
-            if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) {
-                checkpoint_and_shrink(conn, is_wal);
+            if chunks.is_multiple_of(PASSIVE_CHECKPOINT_EVERY_CHUNKS) {
+                passive_checkpoint(conn, is_wal);
                 crate::purge_allocator_pages();
             }
-            if announce && processed_rows >= next_log_at {
-                tracing::info!(
-                    processed_rows,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "Rebuilding catalog FTS5 search index..."
-                );
+            if processed_rows >= next_log_at {
+                if let Some(p) = progress {
+                    p.set(format!(
+                        "正在分块重建 FTS5 全文搜索索引 (已处理 {processed_rows} 条)…"
+                    ));
+                }
+                if announce {
+                    tracing::info!(
+                        processed_rows,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Rebuilding catalog FTS5 search index..."
+                    );
+                }
                 next_log_at += LOG_PROGRESS_EVERY_ROWS;
             }
         }
+        checkpoint_and_shrink(conn, is_wal);
+        crate::purge_allocator_pages();
         if announce {
             tracing::info!(
                 processed_rows,

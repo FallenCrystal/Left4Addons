@@ -348,6 +348,15 @@ impl ServerRepo {
         if let Some(cached) = self.try_cached_counts() {
             return Ok(cached.counts);
         }
+        // Coalesce concurrent cold/invalidated count scans onto a single reader instead of
+        // saturating the reader pool with duplicate scans under overlapping overview polls.
+        let _compute_guard = match self.counts_compute_lock.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(cached) = self.try_cached_counts() {
+            return Ok(cached.counts);
+        }
         let seq_before = self.write_seq();
         let version_before = self.external_data_version();
         let computed = self.with_read_snapshot(Self::compute_counts_tx)?;
@@ -374,83 +383,69 @@ impl ServerRepo {
     fn compute_counts_tx(conn: &Transaction<'_>) -> anyhow::Result<CachedCounts> {
         let mut counts = CachedCounts::default();
 
-        // Covering index `idx_workshop_items_status_ftype_v1(status, file_type)` avoids scanning the main table.
+        // Single sequential pass over covering index `idx_workshop_items_counts_v1`
+        // `(status, file_type, catalog_indexed, is_listed)` computes all status, collection,
+        // and public/active counts without touching any `workshop_items` table pages.
         {
             let mut stmt = conn.prepare_cached(
-                "SELECT status, file_type, COUNT(*) FROM workshop_items GROUP BY status, file_type",
+                "SELECT status, file_type, catalog_indexed, is_listed, COUNT(*)
+                 FROM workshop_items
+                 GROUP BY status, file_type, catalog_indexed, is_listed",
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?.max(0) as u64,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, Option<i64>>(3)?,
+                    r.get::<_, i64>(4)?.max(0) as u64,
                 ))
             })?;
             for row in rows {
-                let (status_raw, ftype_raw, n) = row?;
+                let (status_raw, ftype_raw, catalog_indexed, is_listed, n) = row?;
+                let status = parse_json_enum(&status_raw, WorkshopItemStatus::Unknown);
+                let file_type = parse_json_enum(&ftype_raw, WorkshopFileType::Item);
                 counts.stats.total_items += n;
-                match parse_json_enum(&status_raw, WorkshopItemStatus::Unknown) {
+                match status {
                     WorkshopItemStatus::Active => counts.stats.active_items += n,
                     WorkshopItemStatus::Removed => counts.stats.removed_items += n,
                     WorkshopItemStatus::PrivateOrUnavailable => counts.stats.private_items += n,
                     WorkshopItemStatus::Unknown => {}
                 }
-                if parse_json_enum(&ftype_raw, WorkshopFileType::Item)
-                    == WorkshopFileType::Collection
-                {
+                if file_type == WorkshopFileType::Collection {
                     counts.stats.collections_count += n;
+                }
+                if catalog_indexed != 0 && is_listed.is_some_and(|v| v != 0) {
+                    match file_type {
+                        WorkshopFileType::Item => {
+                            counts.public_items += n;
+                            if status == WorkshopItemStatus::Active {
+                                counts.public_active_items += n;
+                            }
+                        }
+                        WorkshopFileType::Collection => {
+                            counts.public_collections += n;
+                            if status == WorkshopItemStatus::Active {
+                                counts.public_active_collections += n;
+                            }
+                        }
+                    }
                 }
             }
         }
 
-        // Covering index `idx_workshop_items_catalog_public_v2` avoids touching table pages for public counts.
-        counts.public_items = conn
-            .query_row(
-                "SELECT COUNT(*) FROM workshop_items
-                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'item'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as u64;
-        counts.public_collections = conn
-            .query_row(
-                "SELECT COUNT(*) FROM workshop_items
-                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'collection'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as u64;
-        counts.public_active_items = conn
-            .query_row(
-                "SELECT COUNT(*) FROM workshop_items
-                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'item' AND status = 'active'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as u64;
-        counts.public_active_collections = conn
-            .query_row(
-                "SELECT COUNT(*) FROM workshop_items
-                 WHERE catalog_indexed = 1 AND is_listed = 1 AND file_type = 'collection' AND status = 'active'",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as u64;
-
+        // Partial covering index `idx_workshop_items_admin_override_v1` scans only overridden rows.
         counts.stats.overridden_items = conn
-            .query_row(
-                "SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1",
-                [],
-                |r| r.get::<_, i64>(0),
-            )?
+            .prepare_cached("SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1")?
+            .query_row([], |r| r.get::<_, i64>(0))?
             .max(0) as u64;
         counts.stats.revisions_count = conn
-            .query_row("SELECT COUNT(*) FROM workshop_item_revisions", [], |r| {
-                r.get::<_, i64>(0)
-            })?
+            .prepare_cached("SELECT COUNT(*) FROM workshop_item_revisions")?
+            .query_row([], |r| r.get::<_, i64>(0))?
             .max(0) as u64;
         counts.stats.audit_logs_count = conn
-            .query_row("SELECT COUNT(*) FROM audit_log", [], |r| r.get::<_, i64>(0))?
+            .prepare_cached("SELECT COUNT(*) FROM audit_log")?
+            .query_row([], |r| r.get::<_, i64>(0))?
             .max(0) as u64;
 
         Ok(counts)

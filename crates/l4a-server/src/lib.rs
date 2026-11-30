@@ -124,6 +124,15 @@ impl ServerState {
             cfg.admin.password,
             cfg.admin.session_ttl_hours,
         ));
+        Self::with_components_and_auth(config_store, repo, auth, upstream)
+    }
+
+    pub fn with_components_and_auth(
+        config_store: Arc<CatalogConfigStore>,
+        repo: Arc<ServerRepo>,
+        auth: Arc<AdminAuthManager>,
+        upstream: Arc<dyn WorkshopUpstream>,
+    ) -> Self {
         let sync =
             CatalogSyncCoordinator::new(config_store.clone(), repo.clone(), upstream.clone());
         let search = Arc::new(HybridSearchService::new(
@@ -158,6 +167,8 @@ impl ServerState {
         Ok(Self::with_components(store, repo, upstream))
     }
 }
+
+pub use routes::{build_bootstrap_router, BootstrapRouterHandle};
 
 pub fn build_router(state: ServerState) -> axum::Router {
     routes::router(state)

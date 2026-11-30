@@ -20,6 +20,7 @@ futures-util.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 axum.workspace = true
+tower.workspace = true
 tower-http.workspace = true
 rusqlite = { workspace = true, features = ["hooks"] }
 sha2.workspace = true
@@ -47,7 +48,6 @@ tikv-jemallocator.workspace = true
 windows-sys = { version = "0.61", features = ["Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
-tower.workspace = true
 http-body-util = "0.1"
 l4a-mirror.workspace = true
 l4a-workshop.workspace = true

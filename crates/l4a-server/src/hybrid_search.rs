@@ -481,12 +481,13 @@ impl HybridSearchService {
 
     pub async fn search_admin(&self, query: &SearchQuery) -> anyhow::Result<SearchResponse> {
         let query = query.clone();
-        self.run_cancellable_local_search(
-            self.local_search_queue_wait,
-            self.admin_search_timeout,
-            move |repo, cancel| repo.search_cancellable(&query, false, cancel),
-        )
-        .await
+        self.repo
+            .run_cancellable_admin_read(
+                self.local_search_queue_wait,
+                self.admin_search_timeout,
+                move |repo, cancel| repo.search_cancellable(&query, false, cancel),
+            )
+            .await
     }
 
     pub async fn search(
@@ -3025,7 +3026,8 @@ mod tests {
         assert_eq!(hybrid.response.total, 1);
         assert_eq!(hybrid.response.items[0].workshop_id, WorkshopId(8302));
 
-        // 3. HTTP layer returns 503 for saturated public/admin search while /health & /items stay 200.
+        // 3. HTTP layer returns 503 for saturated public search while admin search, /health & /items stay 200,
+        //    and returns 503 for admin search when the dedicated admin reader gate itself is saturated.
         let mut state =
             ServerState::with_components(config_store.clone(), repo.clone(), upstream.clone());
         let admin_token = state.auth.login("admin", "test-pw").unwrap().token;
@@ -3044,7 +3046,7 @@ mod tests {
             .unwrap();
         assert_eq!(search_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
 
-        let admin_search_resp = app
+        let admin_search_isolated_resp = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -3055,7 +3057,40 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(admin_search_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(admin_search_isolated_resp.status(), StatusCode::OK);
+
+        let (admin_entered_tx, admin_entered_rx) = tokio::sync::oneshot::channel();
+        let (admin_release_tx, admin_release_rx) = tokio::sync::oneshot::channel();
+        let repo_for_admin_hold = Arc::clone(&repo);
+        let held_admin = tokio::spawn(async move {
+            repo_for_admin_hold
+                .read_admin_async(move |_r| {
+                    let _ = admin_entered_tx.send(());
+                    let _ = admin_release_rx.blocking_recv();
+                    Ok(())
+                })
+                .await
+        });
+        admin_entered_rx.await.unwrap();
+
+        let admin_search_busy_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/admin/items/search?q=Saturated")
+                    .header(AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            admin_search_busy_resp.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let _ = admin_release_tx.send(());
+        held_admin.await.unwrap().unwrap();
 
         let health_resp = app
             .clone()

@@ -6,6 +6,7 @@ import {
   LogOut,
   Moon,
   Radio,
+  RefreshCw,
   Server,
   Shield,
   Sun,
@@ -41,6 +42,8 @@ export function App() {
   const [loggingOut, setLoggingOut] = useState(false);
   const [activeTab, setActiveTab] = useState<NavTab>('overview');
   const [overview, setOverview] = useState<CatalogOverviewResponse | null>(null);
+  const [overviewError, setOverviewError] = useState<string | null>(null);
+  const hasOverviewRef = useRef(false);
   const overviewEpochRef = useRef(0);
   const inFlightOverviewEpochRef = useRef<number | null>(null);
   const [inspectId, setInspectId] = useState<string | null>(null);
@@ -70,18 +73,27 @@ export function App() {
       if (reqEpoch !== overviewEpochRef.current) {
         return;
       }
+      hasOverviewRef.current = true;
       setOverview(data);
+      setOverviewError(null);
     } catch (err) {
       if (reqEpoch !== overviewEpochRef.current) {
         return;
       }
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
         overviewEpochRef.current += 1;
+        hasOverviewRef.current = false;
+        setOverview(null);
+        setOverviewError(null);
         setUsername(null);
         setSessionToken(null);
         return;
       }
-      notify(err instanceof Error ? err.message : String(err), 'error');
+      const message = err instanceof Error ? err.message : String(err);
+      setOverviewError(message);
+      if (hasOverviewRef.current) {
+        notify(message, 'error');
+      }
     } finally {
       if (inFlightOverviewEpochRef.current === reqEpoch) {
         inFlightOverviewEpochRef.current = null;
@@ -91,10 +103,10 @@ export function App() {
 
   useEffect(() => {
     void getAdminSession()
-      .then(async (session) => {
+      .then((session) => {
         if (session.authenticated) {
           setUsername(session.username ?? 'admin');
-          await refreshOverview();
+          void refreshOverview();
         }
       })
       .catch(() => {
@@ -104,6 +116,8 @@ export function App() {
         setCheckingSession(false);
       });
   }, [refreshOverview]);
+
+  const isBootstrapRetrying = overview === null && overviewError !== null;
 
   useEffect(() => {
     if (!username) return;
@@ -121,21 +135,23 @@ export function App() {
         pollIfActive();
       }
     };
-    const timer = window.setInterval(pollIfActive, 8000);
+    const timer = window.setInterval(pollIfActive, isBootstrapRetrying ? 3000 : 8000);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [refreshOverview, username]);
+  }, [isBootstrapRetrying, refreshOverview, username]);
 
   const handleLogout = async () => {
     setLoggingOut(true);
     try {
       await logoutAdmin();
       overviewEpochRef.current += 1;
+      hasOverviewRef.current = false;
       setUsername(null);
       setOverview(null);
+      setOverviewError(null);
       closeInspector();
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -283,8 +299,38 @@ export function App() {
       </aside>
 
       <main className="cat-main">
+        {activeTab === 'cache' && (
+          <WorkshopCachePanel
+            onInspectItem={(wid) => setInspectId(wid)}
+            onNotify={notify}
+          />
+        )}
         {!overview ? (
-          <div style={{ color: 'var(--cat-text-muted)', padding: 24 }}>正在加载服务状态…</div>
+          activeTab !== 'cache' && (
+            <div className="cat-card" style={{ padding: 24 }}>
+              <div
+                className="cat-row"
+                style={{ justifyContent: 'space-between', alignItems: 'center', gap: 16 }}
+              >
+                <div>
+                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
+                    {overviewError ? '服务状态暂未就绪' : '正在加载服务状态…'}
+                  </div>
+                  <div style={{ color: 'var(--cat-text-muted)', fontSize: 13 }}>
+                    {overviewError ?? '正在读取目录统计、Steam 会话与后台同步状态，请稍候…'}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="cat-btn cat-btn-sm"
+                  onClick={() => void refreshOverview()}
+                >
+                  <RefreshCw size={14} />
+                  <span>立即刷新</span>
+                </button>
+              </div>
+            </div>
+          )
         ) : (
           <>
             {activeTab === 'overview' && (
@@ -293,12 +339,6 @@ export function App() {
                 onRefresh={refreshOverview}
                 onInspectItem={(wid) => setInspectId(wid)}
                 onOpenSteamAuth={() => setActiveTab('steam')}
-                onNotify={notify}
-              />
-            )}
-            {activeTab === 'cache' && (
-              <WorkshopCachePanel
-                onInspectItem={(wid) => setInspectId(wid)}
                 onNotify={notify}
               />
             )}

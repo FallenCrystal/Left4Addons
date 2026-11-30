@@ -1,5 +1,6 @@
-use crate::auth::{build_clear_session_cookie, build_session_cookie};
-use crate::db::ServerRepo;
+use crate::auth::{build_clear_session_cookie, build_session_cookie, AdminAuthManager};
+use crate::config::CatalogConfigStore;
+use crate::db::{MigrationProgress, ServerRepo};
 use crate::filter::FilterServiceError;
 use crate::sync::with_catalog_source;
 use crate::web_assets;
@@ -32,6 +33,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tower_http::{
     cors::CorsLayer,
@@ -40,6 +42,223 @@ use tower_http::{
 use tracing::Level;
 
 const MAX_BATCH_SIZE: usize = 200;
+
+#[derive(Clone)]
+pub struct BootstrapRouterHandle {
+    ready: Arc<OnceLock<Router>>,
+    progress: Arc<MigrationProgress>,
+}
+
+impl BootstrapRouterHandle {
+    pub fn progress(&self) -> &Arc<MigrationProgress> {
+        &self.progress
+    }
+
+    pub fn mark_ready(&self, state: ServerState) {
+        let _ = self.ready.set(router(state));
+    }
+}
+
+#[derive(Clone)]
+struct BootstrapState {
+    config_store: Arc<CatalogConfigStore>,
+    auth: Arc<AdminAuthManager>,
+    progress: Arc<MigrationProgress>,
+}
+
+/// Builds a startup router that immediately serves `/admin/` static assets and admin session
+/// login/status while SQLite is opening or migrating, then dispatches lock-free to the full
+/// catalog router as soon as [`BootstrapRouterHandle::mark_ready`] is called.
+pub fn build_bootstrap_router(
+    config_store: Arc<CatalogConfigStore>,
+    auth: Arc<AdminAuthManager>,
+    initial_phase: impl Into<String>,
+) -> (Router, BootstrapRouterHandle) {
+    let progress = MigrationProgress::new(initial_phase);
+    let ready = Arc::new(OnceLock::<Router>::new());
+    let bstate = BootstrapState {
+        config_store,
+        auth,
+        progress: Arc::clone(&progress),
+    };
+
+    let public_bootstrap = Router::new()
+        .route("/api/v1/health", get(bootstrap_health))
+        .layer(CorsLayer::permissive());
+
+    let admin_bootstrap = Router::new()
+        .route("/", get(web_assets::redirect_root_to_admin))
+        .route("/admin", get(web_assets::serve_admin_index))
+        .route("/admin/", get(web_assets::serve_admin_index))
+        .route("/admin/{*path}", get(web_assets::serve_admin_asset))
+        .route("/api/v1/admin/auth/login", post(bootstrap_admin_login))
+        .route("/api/v1/admin/auth/logout", post(bootstrap_admin_logout))
+        .route("/api/v1/admin/auth/me", get(bootstrap_admin_session_me))
+        .route("/api/v1/admin/overview", get(bootstrap_admin_overview))
+        .layer(middleware::from_fn_with_state(
+            bstate.clone(),
+            guard_bootstrap_admin_api,
+        ));
+
+    let ready_for_layer = Arc::clone(&ready);
+    let app = Router::new()
+        .merge(public_bootstrap)
+        .merge(admin_bootstrap)
+        .fallback(bootstrap_api_unavailable)
+        .with_state(bstate)
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(access_log_span)
+                .on_request(())
+                .on_response(DefaultOnResponse::new().level(Level::INFO))
+                .on_failure(DefaultOnFailure::new().level(Level::WARN)),
+        )
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let ready = Arc::clone(&ready_for_layer);
+            async move {
+                if let Some(ready_router) = ready.get() {
+                    return tower::ServiceExt::oneshot(ready_router.clone(), request)
+                        .await
+                        .unwrap_or_else(|infallible| match infallible {});
+                }
+                next.run(request).await
+            }
+        }));
+
+    (app, BootstrapRouterHandle { ready, progress })
+}
+
+async fn guard_bootstrap_admin_api(
+    State(state): State<BootstrapState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let is_admin_api = request.uri().path().starts_with("/api/v1/admin/");
+    if is_admin_api
+        && !request.method().is_safe()
+        && !state.auth.allows_admin_write(request.headers())
+    {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "管理员会话缺少有效的 CSRF 凭证",
+        ));
+    }
+    let mut response = next.run(request).await;
+    if is_admin_api {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(response)
+}
+
+async fn bootstrap_health(State(state): State<BootstrapState>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "status": "starting",
+            "service": "l4a-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "phase": state.progress.get(),
+        })),
+    )
+        .into_response()
+}
+
+async fn bootstrap_admin_login(
+    State(state): State<BootstrapState>,
+    Json(req): Json<AdminLoginRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let session = state
+        .auth
+        .login(&req.username, &req.password)
+        .map_err(|(c, m)| err_resp(c, m))?;
+    let secure = !state.config_store.get().admin.allow_insecure_http;
+    let cookie = build_session_cookie(&session.token, state.auth.session_ttl_secs(), secure);
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        headers.insert(SET_COOKIE, val);
+    }
+    Ok((headers, Json(session)))
+}
+
+async fn bootstrap_admin_logout(
+    State(state): State<BootstrapState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    state.auth.logout(&headers);
+    let mut resp_headers = HeaderMap::new();
+    let secure = !state.config_store.get().admin.allow_insecure_http;
+    if let Ok(val) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {
+        resp_headers.insert(SET_COOKIE, val);
+    }
+    (resp_headers, Json(json!({ "ok": true })))
+}
+
+async fn bootstrap_admin_session_me(
+    State(state): State<BootstrapState>,
+    headers: HeaderMap,
+) -> Json<AdminSessionInfo> {
+    Json(state.auth.session_info(&headers))
+}
+
+async fn bootstrap_admin_overview(
+    State(state): State<BootstrapState>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    state
+        .auth
+        .verify_admin(&headers)
+        .map_err(|(code, msg)| err_resp(code, msg))?;
+    let phase = state.progress.get();
+    Ok((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "starting": true,
+            "phase": phase,
+            "error": format!("数据库正在执行启动迁移：{phase}"),
+        })),
+    )
+        .into_response())
+}
+
+async fn bootstrap_api_unavailable(
+    State(state): State<BootstrapState>,
+    request: Request,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let path = request.uri().path();
+    if path.starts_with("/api/v1/admin/") {
+        if !request.method().is_safe() && !state.auth.allows_admin_write(request.headers()) {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "管理员会话缺少有效的 CSRF 凭证",
+            ));
+        }
+        state
+            .auth
+            .verify_admin(request.headers())
+            .map_err(|(code, msg)| err_resp(code, msg))?;
+    }
+    let phase = state.progress.get();
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "starting": true,
+            "error": format!("缓存数据库正在启动迁移 ({phase})，请稍后重试"),
+        })),
+    )
+        .into_response();
+    if path.starts_with("/api/v1/admin/") {
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else {
+        resp.headers_mut().insert(
+            axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    Ok(resp)
+}
 
 #[derive(Clone)]
 struct RouteState {
@@ -54,6 +273,17 @@ impl RouteState {
         self.server
             .repo
             .read_async(operation)
+            .await
+            .map_err(internal_err)
+    }
+
+    async fn db_admin_read<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, (StatusCode, Json<Value>)> {
+        self.server
+            .repo
+            .read_admin_async(operation)
             .await
             .map_err(internal_err)
     }
@@ -297,7 +527,10 @@ fn search_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 
 async fn health(State(state): State<RouteState>) -> ApiResult<Value> {
-    let total_items = state.db_read(ServerRepo::total_items_count).await?;
+    let total_items = match state.server.repo.try_cached_total_items() {
+        Some(total) => total,
+        None => state.db_read(ServerRepo::total_items_count).await?,
+    };
     let steam = state.server.upstream.status().await;
     Ok(Json(json!({
         "status": "ok",
@@ -592,10 +825,20 @@ async fn admin_overview(
     headers: HeaderMap,
 ) -> ApiResult<CatalogOverviewResponse> {
     state.require_admin(&headers)?;
-    let stats = state.db_read(ServerRepo::stats).await?;
-    let steam = state.server.upstream.status().await;
-    let sync = state.server.sync.status().await.map_err(internal_err)?;
-    let filter = state.server.filter.status().await;
+    let stats_fut = async {
+        match state.server.repo.try_cached_stats() {
+            Some(cached) => Ok(cached),
+            None => state.db_admin_read(ServerRepo::stats).await,
+        }
+    };
+    let (stats_res, steam, sync_res) = tokio::join!(
+        stats_fut,
+        state.server.upstream.status(),
+        state.server.sync.status(),
+    );
+    let stats = stats_res?;
+    let sync = sync_res.map_err(internal_err)?;
+    let filter = state.server.filter.overview_status();
     let cfg = state.server.config_store.get();
 
     Ok(Json(CatalogOverviewResponse {
@@ -618,7 +861,10 @@ async fn admin_stats(
     headers: HeaderMap,
 ) -> ApiResult<CatalogStats> {
     state.require_admin(&headers)?;
-    let stats = state.db_read(ServerRepo::stats).await?;
+    let stats = match state.server.repo.try_cached_stats() {
+        Some(cached) => cached,
+        None => state.db_admin_read(ServerRepo::stats).await?,
+    };
     Ok(Json(stats))
 }
 
@@ -635,7 +881,7 @@ async fn admin_list_audit(
     state.require_admin(&headers)?;
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
     let list = state
-        .db_read(move |repo| repo.list_audit_logs(limit))
+        .db_admin_read(move |repo| repo.list_audit_logs(limit))
         .await?;
     Ok(Json(list))
 }
@@ -910,7 +1156,7 @@ async fn admin_get_item_detail(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let detail = state
-        .db_read(move |repo| repo.get_admin_item_detail(wid))
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("缓存中不存在条目 {wid}")))?;
     Ok(Json(detail))
@@ -925,7 +1171,7 @@ async fn admin_refresh_item(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let existing = state.db_read(move |repo| repo.get_item(wid)).await?;
+    let existing = state.db_admin_read(move |repo| repo.get_item(wid)).await?;
     if existing.as_ref().is_some_and(|e| e.is_admin_override) {
         return Err(err_resp(
             StatusCode::CONFLICT,
@@ -941,7 +1187,7 @@ async fn admin_refresh_item(
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     let detail = state
-        .db_read(move |repo| repo.get_admin_item_detail(wid))
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| {
             err_resp(
@@ -988,7 +1234,7 @@ async fn admin_clear_item_override(
     }
 
     let detail = state
-        .db_read(move |repo| repo.get_admin_item_detail(wid))
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")))?;
     Ok(Json(detail))

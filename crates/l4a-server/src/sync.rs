@@ -737,30 +737,43 @@ impl CatalogSyncCoordinator {
     pub async fn status(&self) -> anyhow::Result<CatalogSyncStatus> {
         let cfg_dto = self.config_store.get().sync.to_dto();
         let cached = self.metrics.lock().unwrap().cached_state.clone();
-        let snapshot = self
-            .db_call(move |repo| {
-                let before = repo.snapshot_version();
-                if let Some(cached) =
-                    cached.filter(|snap| before.is_some() && snap.version == before)
-                {
-                    return Ok(cached);
-                }
+        let fast_hit = self.repo.snapshot_version().and_then(|cur| {
+            cached
+                .as_ref()
+                .filter(|snap| snap.version == Some(cur))
+                .cloned()
+        });
 
-                let [scan, cursor, synced, remote] = repo.get_sync_states([
-                    STATE_INCREMENTAL_SCAN,
-                    STATE_BACKFILL_CURSOR,
-                    STATE_BACKFILL_SYNCED_TOTAL,
-                    STATE_REMOTE_WORKSHOP_TOTAL,
-                ])?;
-                Ok(SyncStateSnapshot {
-                    version: before.filter(|&version| repo.snapshot_version() == Some(version)),
-                    high_water: parse_incremental_scan(scan.as_deref())?.checkpoint,
-                    backfill_cursor: cursor,
-                    backfill_synced_total: synced.and_then(|v| v.parse().ok()).unwrap_or(0),
-                    remote_workshop_total: remote.and_then(|v| v.parse().ok()),
-                })
-            })
-            .await?;
+        let snapshot = match fast_hit {
+            Some(hit) => hit,
+            None => {
+                self.repo
+                    .read_admin_async(move |repo| {
+                        let before = repo.snapshot_version();
+                        if let Some(cached) =
+                            cached.filter(|snap| before.is_some() && snap.version == before)
+                        {
+                            return Ok(cached);
+                        }
+
+                        let [scan, cursor, synced, remote] = repo.get_sync_states([
+                            STATE_INCREMENTAL_SCAN,
+                            STATE_BACKFILL_CURSOR,
+                            STATE_BACKFILL_SYNCED_TOTAL,
+                            STATE_REMOTE_WORKSHOP_TOTAL,
+                        ])?;
+                        Ok(SyncStateSnapshot {
+                            version: before
+                                .filter(|&version| repo.snapshot_version() == Some(version)),
+                            high_water: parse_incremental_scan(scan.as_deref())?.checkpoint,
+                            backfill_cursor: cursor,
+                            backfill_synced_total: synced.and_then(|v| v.parse().ok()).unwrap_or(0),
+                            remote_workshop_total: remote.and_then(|v| v.parse().ok()),
+                        })
+                    })
+                    .await?
+            }
+        };
 
         let mut m = self.metrics.lock().unwrap();
         apply_cached_status_snapshot(&mut m, self.repo.write_seq(), &snapshot);

@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 
 pub const DEFAULT_READER_POOL_SIZE: usize = crate::config::DEFAULT_DB_READ_POOL_SIZE;
-const WRITER_CACHE_KIB: i64 = -2048;
+pub(super) const WRITER_CACHE_KIB: i64 = -2048;
 const READER_CACHE_KIB: i64 = -1024;
 const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
 const STMT_CACHE_CAPACITY: usize = 32;
@@ -42,6 +42,45 @@ pub enum QueryAbortedError {
     Timeout,
     #[error("搜索服务繁忙，请稍后重试")]
     Busy,
+}
+
+/// Live startup migration phase reporter and cooperative shutdown token.
+#[derive(Default)]
+pub struct MigrationProgress {
+    phase: RwLock<String>,
+    aborted: AtomicBool,
+}
+
+impl MigrationProgress {
+    pub fn new(initial: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            phase: RwLock::new(initial.into()),
+            aborted: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set(&self, msg: impl Into<String>) {
+        let mut guard = match self.phase.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = msg.into();
+    }
+
+    pub fn get(&self) -> String {
+        match self.phase.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Default)]
@@ -168,11 +207,31 @@ impl ReaderPool {
     }
 }
 
+std::thread_local! {
+    static IN_ADMIN_READ_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct AdminReadScopeGuard(bool);
+
+impl AdminReadScopeGuard {
+    fn enter() -> Self {
+        let prev = IN_ADMIN_READ_SCOPE.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for AdminReadScopeGuard {
+    fn drop(&mut self) {
+        IN_ADMIN_READ_SCOPE.with(|flag| flag.set(self.0));
+    }
+}
+
 enum ReaderGuard<'a> {
     Pooled {
         pool: &'a ReaderPool,
         conn: Option<Connection>,
     },
+    Admin(MutexGuard<'a, Connection>),
     Writer(MutexGuard<'a, Connection>),
 }
 
@@ -182,7 +241,7 @@ impl Deref for ReaderGuard<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Pooled { conn, .. } => conn.as_ref().expect("pooled reader missing"),
-            Self::Writer(guard) => guard,
+            Self::Admin(guard) | Self::Writer(guard) => guard,
         }
     }
 }
@@ -191,7 +250,7 @@ impl DerefMut for ReaderGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Pooled { conn, .. } => conn.as_mut().expect("pooled reader missing"),
-            Self::Writer(guard) => guard,
+            Self::Admin(guard) | Self::Writer(guard) => guard,
         }
     }
 }
@@ -394,8 +453,11 @@ impl CountsDelta {
 pub struct ServerRepo {
     writer: Mutex<Connection>,
     data_version_probe_lock: Mutex<()>,
+    pub(super) counts_compute_lock: Mutex<()>,
     readers: Option<ReaderPool>,
+    admin_reader: Option<Mutex<Connection>>,
     read_gate: Arc<Semaphore>,
+    admin_read_gate: Arc<Semaphore>,
     write_gate: Arc<Semaphore>,
     negative_cache: RwLock<HashMap<WorkshopId, RestrictionMarker>>,
     search_restriction_generation: AtomicU64,
@@ -505,6 +567,14 @@ impl ServerRepo {
     }
 
     pub fn open_with_pool_size(path: &Path, reader_pool_size: usize) -> anyhow::Result<Self> {
+        Self::open_with_pool_size_and_progress(path, reader_pool_size, None)
+    }
+
+    pub fn open_with_pool_size_and_progress(
+        path: &Path,
+        reader_pool_size: usize,
+        progress: Option<&MigrationProgress>,
+    ) -> anyhow::Result<Self> {
         if path == Path::new(":memory:") {
             return Self::open_in_memory();
         }
@@ -518,22 +588,27 @@ impl ServerRepo {
         let mut repo = Self {
             writer: Mutex::new(writer),
             data_version_probe_lock: Mutex::new(()),
+            counts_compute_lock: Mutex::new(()),
             readers: None,
+            admin_reader: None,
             read_gate: Arc::new(Semaphore::new(pool_size)),
+            admin_read_gate: Arc::new(Semaphore::new(1)),
             write_gate: Arc::new(Semaphore::new(1)),
             negative_cache: RwLock::new(HashMap::new()),
             search_restriction_generation: AtomicU64::new(0),
             write_seq: AtomicU64::new(0),
             cached_counts: RwLock::new(None),
         };
-        repo.migrate()?;
+        repo.migrate_with_progress(progress)?;
 
         let mut reader_conns = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
             let reader = open_configured_conn(path, false)?;
             reader_conns.push(reader);
         }
+        let admin_conn = open_configured_conn(path, false)?;
         repo.readers = Some(ReaderPool::new(reader_conns));
+        repo.admin_reader = Some(Mutex::new(admin_conn));
 
         Ok(repo)
     }
@@ -548,15 +623,18 @@ impl ServerRepo {
         let repo = Self {
             writer: Mutex::new(conn),
             data_version_probe_lock: Mutex::new(()),
+            counts_compute_lock: Mutex::new(()),
             readers: None,
+            admin_reader: None,
             read_gate: Arc::new(Semaphore::new(1)),
+            admin_read_gate: Arc::new(Semaphore::new(1)),
             write_gate: Arc::new(Semaphore::new(1)),
             negative_cache: RwLock::new(HashMap::new()),
             search_restriction_generation: AtomicU64::new(0),
             write_seq: AtomicU64::new(0),
             cached_counts: RwLock::new(None),
         };
-        repo.migrate()?;
+        repo.migrate_with_progress(None)?;
         Ok(repo)
     }
 
@@ -588,6 +666,83 @@ impl ServerRepo {
             op(&repo)
         })
         .await?
+    }
+
+    /// Runs an administrative read on the dedicated `admin_reader` connection so public search
+    /// or batch traffic can never starve the Catalog Admin Console on small reader pools.
+    pub async fn read_admin_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        if self.admin_reader.is_none() {
+            return self.read_async(op).await;
+        }
+        let permit = Arc::clone(&self.admin_read_gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("管理员数据库读取门控已关闭"))?;
+        let repo = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = AdminReadScopeGuard::enter();
+            op(&repo)
+        })
+        .await?
+    }
+
+    pub(crate) async fn run_cancellable_admin_read<T: Send + 'static>(
+        self: &Arc<Self>,
+        queue_wait: Duration,
+        exec_timeout: Duration,
+        op: impl FnOnce(&ServerRepo, &QueryCancelToken) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let use_admin_scope = self.admin_reader.is_some();
+        let gate = if use_admin_scope {
+            Arc::clone(&self.admin_read_gate)
+        } else {
+            Arc::clone(&self.read_gate)
+        };
+        let permit = tokio::time::timeout(queue_wait, gate.acquire_owned())
+            .await
+            .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?
+            .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?;
+
+        struct CancelOnDrop {
+            token: QueryCancelToken,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.token.cancel();
+                }
+            }
+        }
+
+        let cancel = QueryCancelToken::new();
+        let mut cancel_guard = CancelOnDrop {
+            token: cancel.clone(),
+            armed: true,
+        };
+        let repo = Arc::clone(self);
+        let cancel_for_blocking = cancel.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = use_admin_scope.then(AdminReadScopeGuard::enter);
+            op(&repo, &cancel_for_blocking)
+        });
+
+        match tokio::time::timeout(exec_timeout, handle).await {
+            Ok(join_res) => {
+                cancel_guard.armed = false;
+                join_res?
+            }
+            Err(_) => {
+                cancel.cancel();
+                cancel_guard.armed = false;
+                Err(QueryAbortedError::Timeout.into())
+            }
+        }
     }
 
     /// Acquires the single async writer permit BEFORE entering `spawn_blocking` so queued
@@ -634,6 +789,17 @@ impl ServerRepo {
     }
 
     fn lock_reader(&self) -> anyhow::Result<ReaderGuard<'_>> {
+        if IN_ADMIN_READ_SCOPE.with(std::cell::Cell::get) {
+            if let Some(ref admin_conn) = self.admin_reader {
+                match admin_conn.try_lock() {
+                    Ok(guard) => return Ok(ReaderGuard::Admin(guard)),
+                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                        return Ok(ReaderGuard::Admin(p.into_inner()));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+            }
+        }
         match &self.readers {
             Some(pool) => pool.checkout(),
             None => {

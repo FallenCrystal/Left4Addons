@@ -791,3 +791,72 @@ it('starts a fresh overview poll when an in-flight poll is superseded by a confi
     );
   });
 });
+
+it('opens the console shell immediately during startup migration and recovers automatically when overview becomes ready', async () => {
+  vi.useFakeTimers();
+  let overviewCalls = 0;
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((path: string) => {
+      if (path.endsWith('/auth/me')) {
+        return Promise.resolve(Response.json({ authenticated: true, username: 'admin' }));
+      }
+      if (path.endsWith('/overview')) {
+        overviewCalls += 1;
+        if (overviewCalls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                starting: true,
+                error: '数据库正在执行启动迁移：正在校验全文检索索引…',
+              }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (overviewCalls === 2) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                starting: true,
+                error: '数据库正在执行启动迁移：正在预热目录统计缓存…',
+              }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+        );
+      }
+      throw new Error(`Unexpected request ${path}`);
+    }),
+  );
+
+  await act(async () => {
+    render(<App />);
+  });
+
+  // Console navigation and logout button render immediately without hanging on session init.
+  expect(screen.getByRole('button', { name: '退出 (admin)' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '立即刷新' })).toBeTruthy();
+  expect(screen.getByText('服务状态暂未就绪')).toBeTruthy();
+  expect(screen.getByText('数据库正在执行启动迁移：正在校验全文检索索引…')).toBeTruthy();
+  expect(screen.queryByRole('status')).toBeNull();
+
+  // 3s bootstrap retry updates the live migration phase.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_000);
+  });
+  expect(overviewCalls).toBe(2);
+  expect(screen.getByText('数据库正在执行启动迁移：正在预热目录统计缓存…')).toBeTruthy();
+
+  // Next 3s bootstrap retry transitions seamlessly into OverviewPanel.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_000);
+  });
+  expect(overviewCalls).toBe(3);
+  expect(screen.getByRole('button', { name: 'Inspect item' })).toBeTruthy();
+});
+

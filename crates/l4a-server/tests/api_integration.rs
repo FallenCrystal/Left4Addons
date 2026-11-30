@@ -1134,6 +1134,7 @@ fn upgrades_legacy_revisions_and_locks_existing_admin_overrides() {
              FROM revision_fixture;
          DROP TABLE revision_fixture;
          CREATE INDEX idx_revisions_wid ON workshop_item_revisions(workshop_id, id DESC);
+         DROP INDEX IF EXISTS idx_workshop_items_admin_override_v1;
          ALTER TABLE workshop_items DROP COLUMN is_admin_override;
          ALTER TABLE workshop_items DROP COLUMN steam_version;
          ALTER TABLE workshop_items DROP COLUMN previews_json;
@@ -2059,6 +2060,7 @@ async fn migration_keeps_legacy_rows_cache_only_until_rediscovered_by_a_feed() {
              DROP INDEX IF EXISTS idx_workshop_items_catalog_relevance_v1;
              DROP INDEX IF EXISTS idx_workshop_items_listed_updated_v2;
              DROP INDEX IF EXISTS idx_workshop_items_listed_newest_v2;
+             DROP INDEX IF EXISTS idx_workshop_items_counts_v1;
              ALTER TABLE workshop_items DROP COLUMN catalog_indexed;",
         )
         .unwrap();
@@ -8254,4 +8256,304 @@ async fn stale_public_feed_on_unlisted_cache_and_overridden_negative_markers_lea
             .source,
         MetadataSource::SteamKit
     );
+}
+
+#[test]
+fn stats_and_admin_browse_use_covering_indexes_and_v3_to_v4_skips_full_table_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("covering_counts.db");
+    let repo = ServerRepo::open(&db_path).unwrap();
+
+    let mut active_item = sample_item(10_001, "Active Map", 1_000, None);
+    active_item.subscriptions = Some(2_500);
+    repo.upsert_item(&active_item, false, true).unwrap();
+
+    let mut collection = sample_item(10_002, "Active Collection", 1_100, None);
+    collection.file_type = WorkshopFileType::Collection;
+    repo.upsert_item(&collection, false, true).unwrap();
+
+    let mut overridden = sample_item(10_003, "Pinned Override", 1_200, None);
+    overridden.source = MetadataSource::AdminOverride;
+    repo.upsert_item(&overridden, true, true).unwrap();
+
+    let mut removed = sample_item(10_004, "Removed Addon", 900, None);
+    removed.status = WorkshopItemStatus::Removed;
+    repo.upsert_item(&removed, false, true).unwrap();
+
+    let stats = repo.stats().unwrap();
+    assert_eq!(stats.total_items, 4);
+    assert_eq!(stats.active_items, 3);
+    assert_eq!(stats.removed_items, 1);
+    assert_eq!(stats.collections_count, 1);
+    assert_eq!(stats.overridden_items, 1);
+    drop(repo);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let explain = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let group_plan = explain(
+        "SELECT status, file_type, catalog_indexed, is_listed, COUNT(*)
+         FROM workshop_items
+         GROUP BY status, file_type, catalog_indexed, is_listed",
+    );
+    assert!(
+        group_plan.contains("COVERING INDEX idx_workshop_items_counts_v1")
+            && !group_plan.contains("TEMP B-TREE"),
+        "stats bucket query must use covering index without table scan or temp B-tree: {group_plan}"
+    );
+
+    let override_plan = explain("SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1");
+    assert!(
+        override_plan.contains("COVERING INDEX idx_workshop_items_admin_override_v1"),
+        "overridden_items count must use partial covering index: {override_plan}"
+    );
+
+    let admin_subs_plan = explain(
+        "SELECT w.workshop_id FROM workshop_items w
+         ORDER BY COALESCE(w.subscriptions, 0) DESC, w.workshop_id ASC
+         LIMIT 30 OFFSET 0",
+    );
+    assert!(
+        admin_subs_plan.contains("idx_workshop_items_admin_subs_v1")
+            && !admin_subs_plan.contains("TEMP B-TREE"),
+        "admin subscriptions browse must use expression index without temp B-tree: {admin_subs_plan}"
+    );
+
+    // Simulate an already-migrated v3 database upgrading to v4: reopening must advance
+    // `data_migration_version` to "4" without re-running full-table row updates.
+    conn.execute(
+        "UPDATE sync_state SET value = '3' WHERE key = 'data_migration_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let reopened = ServerRepo::open(&db_path).unwrap();
+    assert_eq!(
+        reopened
+            .get_sync_state("data_migration_version")
+            .unwrap()
+            .as_deref(),
+        Some("4")
+    );
+    assert_eq!(reopened.stats().unwrap(), stats);
+}
+
+#[tokio::test]
+async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bootstrap_ready.db");
+
+    let mut cfg = CatalogConfig::default();
+    cfg.admin.username = "admin".into();
+    cfg.admin.password = "bootstrap-secret-pass".into();
+    cfg.admin.allow_insecure_http = true;
+    let store = Arc::new(CatalogConfigStore::new(None, cfg.clone()));
+    let auth = Arc::new(l4a_server::auth::AdminAuthManager::new(
+        cfg.admin.username,
+        cfg.admin.password,
+        cfg.admin.session_ttl_hours,
+    ));
+
+    let (app, handle) =
+        l4a_server::build_bootstrap_router(store.clone(), auth.clone(), "正在建立全文索引 (1/4)…");
+
+    // 1. `/admin/` static console HTML and `/api/v1/health` respond immediately while DB is migrating.
+    let (status, _, html_bytes) = raw_request(&app, "GET", "/admin/", vec![], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html_bytes.is_empty());
+
+    let (status, health_bytes) = json_request(&app, "GET", "/api/v1/health", vec![], None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let health_json: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health_json["status"], "starting");
+    assert_eq!(health_json["phase"], "正在建立全文索引 (1/4)…");
+
+    // 2. Admin can log in during startup migration and observe live migration progress via `/overview`.
+    let (status, login_headers, login_bytes) = raw_request(
+        &app,
+        "POST",
+        "/api/v1/admin/auth/login",
+        vec![],
+        Some(json!({ "username": "admin", "password": "bootstrap-secret-pass" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let login_resp: AdminLoginResponse = serde_json::from_slice(&login_bytes).unwrap();
+    assert_eq!(login_resp.username, "admin");
+    let cookie = login_headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let (status, me_bytes) = json_request(
+        &app,
+        "GET",
+        "/api/v1/admin/auth/me",
+        vec![("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let me: AdminSessionInfo = serde_json::from_slice(&me_bytes).unwrap();
+    assert!(me.authenticated);
+
+    handle.progress().set("正在预热目录统计缓存…");
+    let (status, overview_starting_bytes) = json_request(
+        &app,
+        "GET",
+        "/api/v1/admin/overview",
+        vec![("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let starting_json: serde_json::Value =
+        serde_json::from_slice(&overview_starting_bytes).unwrap();
+    assert_eq!(starting_json["starting"], true);
+    assert!(starting_json["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("正在预热目录统计缓存…"));
+
+    // 3. Once DB finishes opening and `mark_ready` is called, the existing cookie works seamlessly.
+    let repo = Arc::new(
+        ServerRepo::open_with_pool_size_and_progress(&db_path, 2, Some(handle.progress())).unwrap(),
+    );
+    repo.upsert_item(&sample_item(10_101, "Ready Map", 500, None), false, true)
+        .unwrap();
+    let _ = repo.stats().unwrap();
+    let state = ServerState::with_components_and_auth(
+        store,
+        repo,
+        auth,
+        Arc::new(MockWorkshopUpstream::new()),
+    );
+    handle.mark_ready(state);
+
+    let (status, overview_ready_bytes) = json_request(
+        &app,
+        "GET",
+        "/api/v1/admin/overview",
+        vec![("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overview: CatalogOverviewResponse = serde_json::from_slice(&overview_ready_bytes).unwrap();
+    assert_eq!(overview.stats.total_items, 1);
+
+    let (status, health_ready_bytes) =
+        json_request(&app, "GET", "/api/v1/health", vec![], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health_ready: serde_json::Value = serde_json::from_slice(&health_ready_bytes).unwrap();
+    assert_eq!(health_ready["items"], 1);
+}
+
+#[tokio::test]
+async fn admin_overview_and_search_bypass_saturated_public_reader_pool_and_slow_filter_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("isolated_admin_reader.db");
+
+    // Stand up a slow TCP socket that accepts connections and stalls without responding,
+    // simulating a cold-starting or overloaded content filter backend.
+    let stalled_filter_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_filter_listener.local_addr().unwrap();
+    let stall_server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled_filter_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let mut cfg = CatalogConfig::default();
+    cfg.admin.password = "test-admin-password".into();
+    cfg.server.db_read_pool_size = 1;
+    cfg.filter.enabled = true;
+    cfg.filter.backend = l4a_protocol::CatalogFilterBackendKind::UpstreamHttp;
+    cfg.filter.upstream_url = Some(format!("http://{stalled_addr}"));
+    let store = Arc::new(CatalogConfigStore::new(None, cfg));
+
+    let repo = Arc::new(ServerRepo::open_with_pool_size(&db_path, 1).unwrap());
+    repo.upsert_item(
+        &sample_item(10_201, "Isolated Admin Item", 1_000, None),
+        false,
+        true,
+    )
+    .unwrap();
+    let state = ServerState::with_components(
+        store,
+        Arc::clone(&repo),
+        Arc::new(MockWorkshopUpstream::new()),
+    );
+    let app = build_router(state.clone());
+
+    // Occupy the ONLY public reader slot (`pool_size = 1`).
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let repo_for_public = Arc::clone(&repo);
+    let blocked_public_read = tokio::spawn(async move {
+        repo_for_public
+            .read_async(move |r| {
+                let _ = r.get_item(WorkshopId(10_201))?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+                Ok(())
+            })
+            .await
+    });
+    entered_rx.await.unwrap();
+
+    // Even with the public reader pool 100% saturated AND the filter backend stalled,
+    // `/api/v1/admin/overview` and `/api/v1/admin/items/search` must respond promptly.
+    let (overview_status, overview_bytes) = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        json_request(
+            &app,
+            "GET",
+            "/api/v1/admin/overview",
+            vec![("X-Admin-Token", "test-admin-password")],
+            None,
+        ),
+    )
+    .await
+    .expect("admin_overview must not block on public reader pool or filter cold start");
+    assert_eq!(overview_status, StatusCode::OK);
+    let overview: CatalogOverviewResponse = serde_json::from_slice(&overview_bytes).unwrap();
+    assert_eq!(overview.stats.total_items, 1);
+    assert!(overview.filter.config.enabled);
+    assert!(!overview.filter.ready);
+
+    let (search_status, search_bytes) = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        json_request(
+            &app,
+            "GET",
+            "/api/v1/admin/items/search?q=Isolated",
+            vec![("X-Admin-Token", "test-admin-password")],
+            None,
+        ),
+    )
+    .await
+    .expect("admin_search_items must not starve behind public reader pool");
+    assert_eq!(search_status, StatusCode::OK);
+    let search_resp: SearchResponse = serde_json::from_slice(&search_bytes).unwrap();
+    assert_eq!(search_resp.total, 1);
+
+    let _ = release_tx.send(());
+    blocked_public_read.await.unwrap().unwrap();
+    state.filter.shutdown().await;
+    stall_server.abort();
 }

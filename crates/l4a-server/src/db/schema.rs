@@ -1,6 +1,7 @@
 use super::{
-    has_column, has_index, has_table, ServerRepo, STATE_BACKFILL_CURSOR,
+    has_column, has_index, has_table, MigrationProgress, ServerRepo, STATE_BACKFILL_CURSOR,
     STATE_BACKFILL_SYNCED_TOTAL, STATE_DATA_MIGRATION_VERSION, STATE_INCREMENTAL_SCAN,
+    WRITER_CACHE_KIB,
 };
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use std::time::Instant;
@@ -13,7 +14,8 @@ const V2_STATUS_INDEX: &str = "idx_workshop_items_status_updated";
 const MIGRATION_CHUNK_ROWS: i64 = 2_000;
 const MIGRATION_SCAN_CHUNK_ROWS: i64 = 5_000;
 const MIGRATION_SCRUB_BATCH: usize = 500;
-pub(super) const CHECKPOINT_EVERY_CHUNKS: usize = 8;
+const MIGRATION_WRITER_CACHE_KIB: i64 = -16_384;
+pub(super) const PASSIVE_CHECKPOINT_EVERY_CHUNKS: usize = 32;
 pub(super) const LOG_PROGRESS_EVERY_ROWS: u64 = 20_000;
 
 const BASE_TABLES: [&str; 5] = [
@@ -35,11 +37,13 @@ const REQUIRED_WORKSHOP_ITEM_COLUMNS: [&str; 8] = [
     "visibility_verified_epoch",
 ];
 
-const OBSOLETE_INDEXES: [&str; 4] = [
+const OBSOLETE_INDEXES: [&str; 6] = [
     "idx_workshop_items_catalog_public",
     V2_STATUS_INDEX,
     "idx_workshop_items_listed_updated_v1",
     "idx_workshop_items_listed_newest_v1",
+    "idx_workshop_items_status_ftype_v1",
+    "idx_workshop_items_subscriptions",
 ];
 
 const PRE_SCRUB_INDEXES: [(&str, &str); 2] = [
@@ -49,13 +53,13 @@ const PRE_SCRUB_INDEXES: [(&str, &str); 2] = [
              ON workshop_item_dependencies(dep_workshop_id)",
     ),
     (
-        "idx_workshop_items_status_ftype_v1",
-        "CREATE INDEX IF NOT EXISTS idx_workshop_items_status_ftype_v1
-             ON workshop_items(status, file_type)",
+        "idx_workshop_items_counts_v1",
+        "CREATE INDEX IF NOT EXISTS idx_workshop_items_counts_v1
+             ON workshop_items(status, file_type, catalog_indexed, is_listed)",
     ),
 ];
 
-const REQUIRED_INDEXES: [(&str, &str); 13] = [
+const REQUIRED_INDEXES: [(&str, &str); 14] = [
     (
         "idx_dependencies_child",
         "CREATE INDEX IF NOT EXISTS idx_dependencies_child
@@ -77,14 +81,14 @@ const REQUIRED_INDEXES: [(&str, &str); 13] = [
              ON workshop_items(file_type)",
     ),
     (
-        "idx_workshop_items_subscriptions",
-        "CREATE INDEX IF NOT EXISTS idx_workshop_items_subscriptions
-             ON workshop_items(subscriptions DESC)",
+        "idx_workshop_items_counts_v1",
+        "CREATE INDEX IF NOT EXISTS idx_workshop_items_counts_v1
+             ON workshop_items(status, file_type, catalog_indexed, is_listed)",
     ),
     (
-        "idx_workshop_items_status_ftype_v1",
-        "CREATE INDEX IF NOT EXISTS idx_workshop_items_status_ftype_v1
-             ON workshop_items(status, file_type)",
+        "idx_workshop_items_admin_override_v1",
+        "CREATE INDEX IF NOT EXISTS idx_workshop_items_admin_override_v1
+             ON workshop_items(workshop_id) WHERE is_admin_override = 1",
     ),
     (
         "idx_workshop_items_status_updated_v2",
@@ -95,6 +99,11 @@ const REQUIRED_INDEXES: [(&str, &str); 13] = [
         "idx_workshop_items_admin_updated_v1",
         "CREATE INDEX IF NOT EXISTS idx_workshop_items_admin_updated_v1
              ON workshop_items(COALESCE(time_updated, 0) DESC, workshop_id DESC)",
+    ),
+    (
+        "idx_workshop_items_admin_subs_v1",
+        "CREATE INDEX IF NOT EXISTS idx_workshop_items_admin_subs_v1
+             ON workshop_items(COALESCE(subscriptions, 0) DESC, workshop_id ASC)",
     ),
     (
         "idx_workshop_items_listed_updated_v2",
@@ -145,22 +154,27 @@ const REQUIRED_INDEXES: [(&str, &str); 13] = [
     ),
 ];
 
-/// Temporarily lowers WAL `synchronous` to `NORMAL` while running idempotent, resumable
-/// startup migration chunks so slow disks do not stall on per-chunk fsyncs, and unconditionally
-/// restores `synchronous = FULL` on drop.
+/// Temporarily lowers WAL `synchronous` to `NORMAL` and raises the writer page cache while running
+/// idempotent, resumable startup migration chunks so slow disks do not stall on per-chunk fsyncs
+/// or B-tree cache thrashing, and unconditionally restores `synchronous = FULL` and `WRITER_CACHE_KIB` on drop.
 struct MigrationSyncGuard<'a> {
     conn: &'a mut Connection,
     restore_full: bool,
+    restore_cache: bool,
 }
 
 impl<'a> MigrationSyncGuard<'a> {
-    fn enter(conn: &'a mut Connection, is_wal: bool) -> anyhow::Result<Self> {
+    fn enter(conn: &'a mut Connection, is_wal: bool, expand_cache: bool) -> anyhow::Result<Self> {
         if is_wal {
             conn.pragma_update(None, "synchronous", "NORMAL")?;
+        }
+        if expand_cache {
+            conn.pragma_update(None, "cache_size", MIGRATION_WRITER_CACHE_KIB)?;
         }
         Ok(Self {
             conn,
             restore_full: is_wal,
+            restore_cache: expand_cache,
         })
     }
 
@@ -169,6 +183,11 @@ impl<'a> MigrationSyncGuard<'a> {
     }
 
     fn restore(mut self) -> anyhow::Result<()> {
+        if self.restore_cache {
+            self.restore_cache = false;
+            self.conn
+                .pragma_update(None, "cache_size", WRITER_CACHE_KIB)?;
+        }
         if self.restore_full {
             self.restore_full = false;
             self.conn.pragma_update(None, "synchronous", "FULL")?;
@@ -179,6 +198,11 @@ impl<'a> MigrationSyncGuard<'a> {
 
 impl Drop for MigrationSyncGuard<'_> {
     fn drop(&mut self) {
+        if self.restore_cache {
+            let _ = self
+                .conn
+                .pragma_update(None, "cache_size", WRITER_CACHE_KIB);
+        }
         if self.restore_full {
             let _ = self.conn.pragma_update(None, "synchronous", "FULL");
         }
@@ -191,11 +215,30 @@ fn is_wal_mode(conn: &Connection) -> bool {
         .unwrap_or(false)
 }
 
+pub(super) fn passive_checkpoint(conn: &Connection, is_wal: bool) {
+    if is_wal {
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+    }
+}
+
 pub(super) fn checkpoint_and_shrink(conn: &Connection, is_wal: bool) {
     if is_wal {
         let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     let _ = conn.execute_batch("PRAGMA shrink_memory;");
+}
+
+pub(super) fn check_migration_aborted(progress: Option<&MigrationProgress>) -> anyhow::Result<()> {
+    if progress.is_some_and(MigrationProgress::is_aborted) {
+        anyhow::bail!("数据库启动迁移已响应停机信号中断");
+    }
+    Ok(())
+}
+
+fn set_phase(progress: Option<&MigrationProgress>, msg: impl Into<String>) {
+    if let Some(p) = progress {
+        p.set(msg);
+    }
 }
 
 fn read_sync_state(conn: &Connection, key: &str) -> anyhow::Result<Option<String>> {
@@ -238,7 +281,10 @@ fn next_workshop_id_upper_bound(
 }
 
 impl ServerRepo {
-    pub(super) fn migrate(&self) -> anyhow::Result<()> {
+    pub(super) fn migrate_with_progress(
+        &self,
+        progress: Option<&MigrationProgress>,
+    ) -> anyhow::Result<()> {
         let mut writer = self.lock_writer()?;
         if Self::migration_is_up_to_date(&writer)? {
             return Ok(());
@@ -255,40 +301,62 @@ impl ServerRepo {
         if announce {
             tracing::info!("Running catalog SQLite migration in bounded chunks...");
         }
+        set_phase(progress, "正在检查 SQLite 表结构与回收旧会话 WAL 日志…");
 
         // Reclaim any oversized leftover WAL from a previously interrupted upgrade attempt first.
         checkpoint_and_shrink(&writer, is_wal);
 
-        let mut guard = MigrationSyncGuard::enter(&mut writer, is_wal)?;
+        let mut guard = MigrationSyncGuard::enter(&mut writer, is_wal, announce)?;
         Self::create_base_tables(guard.conn_mut())?;
 
         let (legacy_schema_altered, added_visibility_epoch) =
             Self::migrate_columns(guard.conn_mut())?;
-        Self::run_pending_legacy_column_backfills(guard.conn_mut(), is_wal, announce)?;
-        Self::drop_obsolete_indexes(guard.conn_mut(), is_wal, announce)?;
+        Self::run_pending_legacy_column_backfills(guard.conn_mut(), is_wal, announce, progress)?;
+        Self::drop_obsolete_indexes(guard.conn_mut(), is_wal, announce, progress)?;
 
         let index_current = Self::search_index_is_current(guard.conn_mut())?;
         let data_mig_version = read_sync_state(guard.conn_mut(), STATE_DATA_MIGRATION_VERSION)?;
+        // Databases already at v3/v4 have completed private-metadata scrubbing, admin-override flag
+        // normalization, and `visibility_verified_epoch` backfill unless a v2 rollback invalidated it.
+        let row_backfill_needed = !matches!(data_mig_version.as_deref(), Some("3" | "4"))
+            || legacy_schema_altered
+            || added_visibility_epoch;
         let data_migration_needed = data_mig_version.as_deref()
             != Some(CURRENT_DATA_MIGRATION_VERSION)
-            || legacy_schema_altered
-            || added_visibility_epoch
+            || row_backfill_needed
             || !index_current;
 
-        if data_migration_needed {
-            Self::ensure_indexes(guard.conn_mut(), &PRE_SCRUB_INDEXES, is_wal, announce)?;
-            Self::fix_admin_override_flags_chunked(guard.conn_mut(), is_wal)?;
-            Self::scrub_private_details_chunked(guard.conn_mut(), is_wal, announce)?;
-            Self::backfill_visibility_verified_epoch_chunked(guard.conn_mut(), is_wal, announce)?;
+        if row_backfill_needed {
+            Self::ensure_indexes(
+                guard.conn_mut(),
+                &PRE_SCRUB_INDEXES,
+                is_wal,
+                announce,
+                progress,
+            )?;
+            Self::scrub_private_details_chunked(guard.conn_mut(), is_wal, announce, progress)?;
+            Self::backfill_override_and_visibility_epoch_chunked(
+                guard.conn_mut(),
+                is_wal,
+                announce,
+                progress,
+            )?;
         }
 
-        Self::ensure_indexes(guard.conn_mut(), &REQUIRED_INDEXES, is_wal, announce)?;
+        Self::ensure_indexes(
+            guard.conn_mut(),
+            &REQUIRED_INDEXES,
+            is_wal,
+            announce,
+            progress,
+        )?;
 
         Self::ensure_search_index_chunked(
             guard.conn_mut(),
             data_migration_needed,
             is_wal,
             announce,
+            progress,
         )?;
 
         if data_migration_needed {
@@ -549,12 +617,15 @@ impl ServerRepo {
         conn: &mut Connection,
         is_wal: bool,
         announce: bool,
+        progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
         if read_sync_state(conn, STATE_LEGACY_BACKFILL_VISIBILITY_AT)?.is_some() {
+            set_phase(progress, "正在迁移旧版条目可见性校验时间…");
             let mut after: Option<i64> = None;
             let mut chunks = 0usize;
             let mut dirty_chunks = 0usize;
             loop {
+                check_migration_aborted(progress)?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (Some(hi), _) = next_workshop_id_upper_bound(&tx, after, MIGRATION_CHUNK_ROWS)?
                 else {
@@ -589,9 +660,8 @@ impl ServerRepo {
                 if changed > 0 {
                     dirty_chunks += 1;
                 }
-                if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
-                    checkpoint_and_shrink(conn, is_wal);
-                    dirty_chunks = 0;
+                if chunks.is_multiple_of(PASSIVE_CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
+                    passive_checkpoint(conn, is_wal);
                 }
             }
             if dirty_chunks > 0 {
@@ -603,10 +673,12 @@ impl ServerRepo {
         }
 
         if read_sync_state(conn, STATE_LEGACY_BACKFILL_STEAM_VERSION)?.is_some() {
+            set_phase(progress, "正在迁移旧版 Steam 更新版本水位…");
             let mut after: Option<i64> = None;
             let mut chunks = 0usize;
             let mut dirty_chunks = 0usize;
             loop {
+                check_migration_aborted(progress)?;
                 let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let (Some(hi), _) = next_workshop_id_upper_bound(&tx, after, MIGRATION_CHUNK_ROWS)?
                 else {
@@ -645,9 +717,8 @@ impl ServerRepo {
                 if changed > 0 {
                     dirty_chunks += 1;
                 }
-                if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
-                    checkpoint_and_shrink(conn, is_wal);
-                    dirty_chunks = 0;
+                if chunks.is_multiple_of(PASSIVE_CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
+                    passive_checkpoint(conn, is_wal);
                 }
             }
             if dirty_chunks > 0 {
@@ -665,12 +736,15 @@ impl ServerRepo {
         conn: &mut Connection,
         is_wal: bool,
         announce: bool,
+        progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
         let mut dropped_any = false;
         for name in OBSOLETE_INDEXES {
+            check_migration_aborted(progress)?;
             if !has_index(conn, name)? {
                 continue;
             }
+            set_phase(progress, format!("正在移除旧版索引 ({name})…"));
             if announce {
                 tracing::info!(index = name, "Dropping obsolete catalog SQLite index");
             }
@@ -694,61 +768,34 @@ impl ServerRepo {
         Ok(())
     }
 
-    fn fix_admin_override_flags_chunked(conn: &mut Connection, is_wal: bool) -> anyhow::Result<()> {
-        let mut after: Option<i64> = None;
-        let mut chunks = 0usize;
-        let mut dirty_chunks = 0usize;
-        loop {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let (Some(hi), _) =
-                next_workshop_id_upper_bound(&tx, after, MIGRATION_SCAN_CHUNK_ROWS)?
-            else {
-                tx.commit()?;
-                break;
-            };
-            let changed = match after {
-                Some(prev) => tx.execute(
-                    "UPDATE workshop_items
-                     SET is_admin_override = 1
-                     WHERE workshop_id > ?1 AND workshop_id <= ?2
-                       AND source = 'admin_override'
-                       AND is_admin_override = 0",
-                    params![prev, hi],
-                )?,
-                None => tx.execute(
-                    "UPDATE workshop_items
-                     SET is_admin_override = 1
-                     WHERE workshop_id <= ?1
-                       AND source = 'admin_override'
-                       AND is_admin_override = 0",
-                    params![hi],
-                )?,
-            };
-            tx.commit()?;
-            after = Some(hi);
-            chunks += 1;
-            if changed > 0 {
-                dirty_chunks += 1;
-            }
-            if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
-                checkpoint_and_shrink(conn, is_wal);
-                dirty_chunks = 0;
-            }
-        }
-        if dirty_chunks > 0 {
-            checkpoint_and_shrink(conn, is_wal);
-        }
-        Ok(())
-    }
-
     fn scrub_private_details_chunked(
         conn: &mut Connection,
         is_wal: bool,
         announce: bool,
+        progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
+        check_migration_aborted(progress)?;
+        set_phase(progress, "正在检查并清理私密工坊条目历史缓存…");
         let mut private_ids: Vec<i64> = {
             let mut stmt = conn.prepare(
-                "SELECT workshop_id FROM workshop_items WHERE status = 'private_or_unavailable'",
+                "SELECT workshop_id FROM workshop_items
+                 WHERE status = 'private_or_unavailable'
+                   AND is_admin_override = 0
+                   AND source != 'admin_override'
+                   AND (title IS NOT 'Workshop #' || workshop_id
+                        OR description IS NOT NULL
+                        OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
+                        OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
+                        OR file_url IS NOT NULL OR file_size IS NOT NULL
+                        OR time_created IS NOT NULL OR time_updated IS NOT NULL
+                        OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
+                        OR subscriptions IS NOT NULL OR favorites IS NOT NULL
+                        OR visibility_verified_epoch IS NOT NULL
+                        OR EXISTS (
+                            SELECT 1 FROM workshop_item_dependencies d
+                            WHERE d.parent_workshop_id = workshop_items.workshop_id
+                               OR (d.dep_workshop_id = workshop_items.workshop_id AND d.dep_title IS NOT NULL)
+                        ))",
             )?;
             let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
@@ -761,6 +808,7 @@ impl ServerRepo {
         let mut scrubbed_total = 0u64;
         let mut dirty_batches = 0usize;
         for (idx, chunk) in private_ids.chunks(MIGRATION_SCRUB_BATCH).enumerate() {
+            check_migration_aborted(progress)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let update_index = Self::search_index_is_current(&tx)?;
             let mut batch_changed = 0u64;
@@ -774,9 +822,8 @@ impl ServerRepo {
             if batch_changed > 0 {
                 dirty_batches += 1;
             }
-            if (idx + 1).is_multiple_of(CHECKPOINT_EVERY_CHUNKS) && dirty_batches > 0 {
-                checkpoint_and_shrink(conn, is_wal);
-                dirty_batches = 0;
+            if (idx + 1).is_multiple_of(PASSIVE_CHECKPOINT_EVERY_CHUNKS) && dirty_batches > 0 {
+                passive_checkpoint(conn, is_wal);
             }
         }
         if dirty_batches > 0 {
@@ -791,15 +838,17 @@ impl ServerRepo {
         Ok(())
     }
 
-    fn backfill_visibility_verified_epoch_chunked(
+    fn backfill_override_and_visibility_epoch_chunked(
         conn: &mut Connection,
         is_wal: bool,
         announce: bool,
+        progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
         const EPOCH_EXPR: &str = "CASE
             WHEN catalog_indexed = 1
              AND status = 'active'
              AND is_admin_override = 0
+             AND source != 'admin_override'
              AND (is_listed IS NULL OR is_listed = 1)
             THEN CASE
                 WHEN is_listed IS NULL THEN 0
@@ -810,17 +859,22 @@ impl ServerRepo {
 
         let first_sql = format!(
             "UPDATE workshop_items
-             SET visibility_verified_epoch = {EPOCH_EXPR}
+             SET is_admin_override = CASE WHEN source = 'admin_override' THEN 1 ELSE is_admin_override END,
+                 visibility_verified_epoch = {EPOCH_EXPR}
              WHERE workshop_id <= ?1
-               AND visibility_verified_epoch IS NOT ({EPOCH_EXPR})"
+               AND ((source = 'admin_override' AND is_admin_override = 0)
+                    OR visibility_verified_epoch IS NOT ({EPOCH_EXPR}))"
         );
         let next_sql = format!(
             "UPDATE workshop_items
-             SET visibility_verified_epoch = {EPOCH_EXPR}
+             SET is_admin_override = CASE WHEN source = 'admin_override' THEN 1 ELSE is_admin_override END,
+                 visibility_verified_epoch = {EPOCH_EXPR}
              WHERE workshop_id > ?1 AND workshop_id <= ?2
-               AND visibility_verified_epoch IS NOT ({EPOCH_EXPR})"
+               AND ((source = 'admin_override' AND is_admin_override = 0)
+                    OR visibility_verified_epoch IS NOT ({EPOCH_EXPR}))"
         );
 
+        set_phase(progress, "正在回填目录可见性校验索引…");
         let started = Instant::now();
         let mut after: Option<i64> = None;
         let mut chunks = 0usize;
@@ -830,9 +884,10 @@ impl ServerRepo {
         let mut next_log_at = LOG_PROGRESS_EVERY_ROWS;
 
         loop {
+            check_migration_aborted(progress)?;
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (Some(hi), chunk_count) =
-                next_workshop_id_upper_bound(&tx, after, MIGRATION_CHUNK_ROWS)?
+                next_workshop_id_upper_bound(&tx, after, MIGRATION_SCAN_CHUNK_ROWS)?
             else {
                 tx.commit()?;
                 break;
@@ -850,17 +905,22 @@ impl ServerRepo {
             if changed > 0 {
                 dirty_chunks += 1;
             }
-            if chunks.is_multiple_of(CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
-                checkpoint_and_shrink(conn, is_wal);
-                dirty_chunks = 0;
+            if chunks.is_multiple_of(PASSIVE_CHECKPOINT_EVERY_CHUNKS) && dirty_chunks > 0 {
+                passive_checkpoint(conn, is_wal);
             }
-            if announce && scanned_rows >= next_log_at {
-                tracing::info!(
-                    scanned_rows,
-                    updated_rows,
-                    elapsed_ms = started.elapsed().as_millis() as u64,
-                    "Backfilling visibility_verified_epoch..."
+            if scanned_rows >= next_log_at {
+                set_phase(
+                    progress,
+                    format!("正在回填目录可见性校验索引 (已扫描 {scanned_rows} 条)…"),
                 );
+                if announce {
+                    tracing::info!(
+                        scanned_rows,
+                        updated_rows,
+                        elapsed_ms = started.elapsed().as_millis() as u64,
+                        "Backfilling visibility_verified_epoch..."
+                    );
+                }
                 next_log_at += LOG_PROGRESS_EVERY_ROWS;
             }
         }
@@ -882,11 +942,14 @@ impl ServerRepo {
         indexes: &[(&str, &str)],
         is_wal: bool,
         announce: bool,
+        progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
         for &(name, ddl) in indexes {
+            check_migration_aborted(progress)?;
             if has_index(conn, name)? {
                 continue;
             }
+            set_phase(progress, format!("正在构建 SQLite 索引 ({name})…"));
             let started = Instant::now();
             if announce {
                 tracing::info!(index = name, "Creating catalog SQLite index...");
@@ -940,7 +1003,7 @@ mod tests {
 
             if interrupted {
                 // Simulate a stop after the obsolete index was removed and before the backfill.
-                ServerRepo::drop_obsolete_indexes(&mut legacy, true, false).unwrap();
+                ServerRepo::drop_obsolete_indexes(&mut legacy, true, false, None).unwrap();
                 assert!(!has_index(&legacy, V2_STATUS_INDEX).unwrap());
             }
             drop(legacy);
