@@ -1,6 +1,6 @@
 use crate::config::CatalogConfigStore;
 use crate::db::{
-    CatalogIndexPolicy, ServerRepo, StoredItemMeta, STATE_BACKFILL_CURSOR,
+    CatalogIndexPolicy, DbSnapshotVersion, ServerRepo, StoredItemMeta, STATE_BACKFILL_CURSOR,
     STATE_BACKFILL_SYNCED_TOTAL, STATE_INCREMENTAL_SCAN, STATE_REMOTE_WORKSHOP_TOTAL,
 };
 use crate::upstream::{
@@ -30,6 +30,8 @@ const LISTING_RECHECK_INTERVAL: Duration = Duration::from_secs(15);
 struct IncrementalScan {
     checkpoint: Option<i64>,
     pending: Option<IncrementalPage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bounded_bootstrap: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -38,11 +40,20 @@ struct IncrementalPage {
     newest: Option<i64>,
 }
 
-fn load_incremental_scan(repo: &ServerRepo) -> anyhow::Result<IncrementalScan> {
-    match repo.get_sync_state(STATE_INCREMENTAL_SCAN)? {
-        Some(value) => Ok(serde_json::from_str(&value)?),
+fn parse_incremental_scan(raw: Option<&str>) -> anyhow::Result<IncrementalScan> {
+    match raw {
+        Some(raw) => Ok(serde_json::from_str(raw)?),
         None => Ok(IncrementalScan::default()),
     }
+}
+
+#[derive(Clone)]
+struct SyncStateSnapshot {
+    version: Option<DbSnapshotVersion>,
+    high_water: Option<i64>,
+    backfill_cursor: Option<String>,
+    backfill_synced_total: u64,
+    remote_workshop_total: Option<u64>,
 }
 
 #[derive(Default)]
@@ -52,6 +63,7 @@ struct SyncRuntimeMetrics {
     last_incremental_upserted: u64,
     backfill_running: bool,
     last_sync_error: Option<String>,
+    cached_state: Option<SyncStateSnapshot>,
 }
 
 pub struct CatalogSyncCoordinator {
@@ -91,8 +103,14 @@ impl CatalogSyncCoordinator {
         &self,
         op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let repo = self.repo.clone();
-        tokio::task::spawn_blocking(move || op(&repo)).await?
+        self.repo.read_async(op).await
+    }
+
+    async fn db_write<T: Send + 'static>(
+        &self,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        self.repo.write_async(op).await
     }
 
     /// 供 `GET /api/v1/items/{id}` 使用：解析单条工坊详情（支持 Read-Through、TTL 过期重刷与 `?refresh=true`）。
@@ -417,33 +435,60 @@ impl CatalogSyncCoordinator {
         index_policy: CatalogIndexPolicy,
     ) -> anyhow::Result<u64> {
         let summary = self
-            .db_call(move |repo| repo.apply_upstream_outcomes_with_policy(&outcomes, index_policy))
+            .db_write(move |repo| repo.apply_upstream_outcomes_with_policy(&outcomes, index_policy))
+            .await?;
+        Ok(summary.active_written())
+    }
+
+    async fn apply_incremental_outcomes(
+        &self,
+        outcomes: Vec<WorkshopObservation>,
+    ) -> anyhow::Result<u64> {
+        if outcomes.is_empty() {
+            return Ok(0);
+        }
+        let outcomes = Arc::new(outcomes);
+        let check_ref = Arc::clone(&outcomes);
+        if self
+            .db_call(move |repo| repo.can_skip_incremental_page(&check_ref))
+            .await?
+        {
+            return Ok(0);
+        }
+        let summary = self
+            .db_write(move |repo| repo.apply_upstream_outcomes(&outcomes))
             .await?;
         Ok(summary.active_written())
     }
 
     async fn recheck_listings(
         self: &Arc<Self>,
-        cursor: &mut Option<WorkshopId>,
+        cursor: &mut Option<(i64, WorkshopId)>,
         ttl_secs: u64,
     ) -> anyhow::Result<()> {
         let after = *cursor;
         let recheck_age = i64::try_from(ttl_secs - ttl_secs / 3).unwrap_or(i64::MAX);
         let verified_before = Utc::now().timestamp().saturating_sub(recheck_age);
-        let ids = self
+        let entries = self
             .db_call(move |repo| {
-                repo.listing_recheck_ids(after, verified_before, DETAILS_BATCH_SIZE)
+                let mut rows =
+                    repo.listing_recheck_ids(after, verified_before, DETAILS_BATCH_SIZE)?;
+                if rows.is_empty() && after.is_some() {
+                    rows = repo.listing_recheck_ids(None, verified_before, DETAILS_BATCH_SIZE)?;
+                }
+                Ok(rows)
             })
             .await?;
         // Continue past failures so one inaccessible item never starves the rest of the cache.
-        *cursor = if ids.len() == DETAILS_BATCH_SIZE {
-            ids.last().copied()
+        *cursor = if entries.len() == DETAILS_BATCH_SIZE {
+            entries.last().copied()
         } else {
             None
         };
-        if ids.is_empty() {
+        if entries.is_empty() {
             return Ok(());
         }
+        let ids: Vec<WorkshopId> = entries.into_iter().map(|(_, wid)| wid).collect();
         self.singleflight_refresh(&ids, Instant::now() + PUBLIC_REFRESH_BUDGET)
             .await
     }
@@ -484,14 +529,22 @@ impl CatalogSyncCoordinator {
 
     async fn run_incremental_inner(&self) -> anyhow::Result<u64> {
         let sync_cfg = self.config_store.get().sync;
-        let mut scan = self.db_call(load_incremental_scan).await?;
+        let [mut prev_raw_scan, remote_total] = self
+            .db_call(|r| r.get_sync_states([STATE_INCREMENTAL_SCAN, STATE_REMOTE_WORKSHOP_TOTAL]))
+            .await?;
+        let mut scan = parse_incremental_scan(prev_raw_scan.as_deref())?;
+        let mut prev_remote_total = remote_total.and_then(|v| v.parse::<u64>().ok());
+
+        // A stored v2 cursor belongs to a historical scan. Persist that choice through a retry.
+        let bounded_bootstrap = scan.checkpoint.is_none()
+            && *scan.bounded_bootstrap.get_or_insert(scan.pending.is_none());
         let mut pending = scan.pending.take().unwrap_or(IncrementalPage {
             cursor: "*".into(),
             newest: None,
         });
         let mut total_upserted = 0;
 
-        for _ in 0..sync_cfg.incremental_pages_per_tick {
+        for step in 0..sync_cfg.incremental_pages_per_tick {
             let page = self
                 .upstream
                 .query_files(
@@ -502,53 +555,79 @@ impl CatalogSyncCoordinator {
                 )
                 .await?;
 
-            let page_newest = page
-                .outcomes
-                .iter()
-                .filter_map(|observation| match &observation.outcome {
-                    WorkshopFetchOutcome::Found { item } => item.time_updated,
-                    _ => None,
-                })
-                .max();
+            let mut page_newest: Option<i64> = None;
+            let mut page_oldest: Option<i64> = None;
+            for observation in &page.outcomes {
+                if let WorkshopFetchOutcome::Found { item } = &observation.outcome {
+                    if let Some(ts) = item.time_updated {
+                        page_newest = Some(page_newest.map_or(ts, |cur| cur.max(ts)));
+                        page_oldest = Some(page_oldest.map_or(ts, |cur| cur.min(ts)));
+                    }
+                }
+            }
             // Keep the scan's upper bound once observed so newer arrivals are revisited.
             pending.newest = pending.newest.or(page_newest);
-            // Scan timestamp ties too, since an item's update timestamp has second precision.
-            let past_boundary = page_newest
+
+            // RankedByLastUpdatedDate is descending: once `page_oldest < checkpoint`, this page
+            // has already crossed strictly past `checkpoint` (including all second-level ties).
+            let past_boundary = page_oldest
                 .zip(scan.checkpoint)
-                .is_some_and(|(newest, checkpoint)| newest < checkpoint);
+                .is_some_and(|(oldest, checkpoint)| oldest < checkpoint);
+            total_upserted += self.apply_incremental_outcomes(page.outcomes).await?;
 
-            total_upserted += self
-                .apply_outcomes(page.outcomes, CatalogIndexPolicy::IndexInCatalog)
-                .await?;
+            let next = page.next_cursor.filter(|cursor| {
+                !cursor.is_empty()
+                    && !cursor.eq_ignore_ascii_case("done")
+                    && !cursor.eq_ignore_ascii_case("null")
+            });
+            let stalled = !past_boundary
+                && next
+                    .as_deref()
+                    .is_some_and(|cursor| cursor == pending.cursor || cursor == "*");
+            // An initial window needs a valid timestamp before it can establish a checkpoint.
+            let bootstrap_window_done = bounded_bootstrap
+                && pending.newest.is_some()
+                && step + 1 == sync_cfg.incremental_pages_per_tick
+                && !stalled;
 
-            let next = page.next_cursor.filter(|_| !past_boundary);
-            let stalled =
-                next.as_deref() == Some(pending.cursor.as_str()) || next.as_deref() == Some("*");
-            let complete = next.is_none();
-            if complete {
+            if past_boundary || next.is_none() || bootstrap_window_done {
                 scan.checkpoint = scan.checkpoint.max(pending.newest);
-            }
-            if let Some(next) = next.filter(|_| !stalled) {
-                scan.pending = Some(IncrementalPage {
-                    cursor: next,
+                if scan.checkpoint.is_some() {
+                    scan.bounded_bootstrap = None;
+                }
+            } else if !stalled {
+                // The per-tick page budget bounds the work while preserving the entire gap.
+                scan.pending = next.map(|cursor| IncrementalPage {
+                    cursor,
                     newest: pending.newest,
                 });
             }
+            // A stalled cursor is discarded so the next tick retries from the feed head.
 
             let value = serde_json::to_string(&scan)?;
-            self.db_call(move |r| {
+            let scan_changed = prev_raw_scan.as_deref() != Some(value.as_str());
+            let total_changed = page.total > 0 && prev_remote_total != Some(page.total);
+            if scan_changed || total_changed {
+                let value_to_write = value.clone();
+                let page_total = page.total;
+                self.db_write(move |r| {
+                    if page_total > 0 && total_changed {
+                        r.set_sync_states(&[
+                            (STATE_INCREMENTAL_SCAN, &value_to_write),
+                            (STATE_REMOTE_WORKSHOP_TOTAL, &page_total.to_string()),
+                        ])
+                    } else {
+                        r.set_sync_state(STATE_INCREMENTAL_SCAN, &value_to_write)
+                    }
+                })
+                .await?;
+                prev_raw_scan = Some(value);
                 if page.total > 0 {
-                    r.set_sync_states(&[
-                        (STATE_INCREMENTAL_SCAN, &value),
-                        (STATE_REMOTE_WORKSHOP_TOTAL, &page.total.to_string()),
-                    ])
-                } else {
-                    r.set_sync_state(STATE_INCREMENTAL_SCAN, &value)
+                    prev_remote_total = Some(page.total);
                 }
-            })
-            .await?;
+            }
+
             if stalled {
-                // Retry from the committed checkpoint on the next tick.
                 anyhow::bail!("Steam CM 增量同步游标未前进");
             }
             match scan.pending.take() {
@@ -557,7 +636,7 @@ impl CatalogSyncCoordinator {
             }
         }
 
-        // 同步最新更新的合集第一页
+        // 同步最新更新的合集第一页。
         if let Ok(col_page) = self
             .upstream
             .query_files(
@@ -568,9 +647,7 @@ impl CatalogSyncCoordinator {
             )
             .await
         {
-            total_upserted += self
-                .apply_outcomes(col_page.outcomes, CatalogIndexPolicy::IndexInCatalog)
-                .await?;
+            total_upserted += self.apply_incremental_outcomes(col_page.outcomes).await?;
         }
 
         Ok(total_upserted)
@@ -640,14 +717,14 @@ impl CatalogSyncCoordinator {
             .filter(|c| !is_terminal_or_stalled_cursor(c, &cursor))
             .unwrap_or_else(|| "DONE".to_string());
         let written = self
-            .db_call(move |r| r.apply_backfill_page(&page.outcomes, &next_cursor, page.total))
+            .db_write(move |r| r.apply_backfill_page(&page.outcomes, &next_cursor, page.total))
             .await?;
         Ok(Some(written))
     }
 
     pub async fn reset_backfill_cursor(&self) -> anyhow::Result<()> {
         let guard = self.backfill_lock.clone().lock_owned().await;
-        self.db_call(move |r| {
+        self.db_write(move |r| {
             let _guard = guard;
             r.set_sync_states(&[
                 (STATE_BACKFILL_CURSOR, "*"),
@@ -659,32 +736,57 @@ impl CatalogSyncCoordinator {
 
     pub async fn status(&self) -> anyhow::Result<CatalogSyncStatus> {
         let cfg_dto = self.config_store.get().sync.to_dto();
-        let (high_water, cursor, synced_total, remote_total) = self
-            .db_call(|r| {
-                let hw = load_incremental_scan(r)?.checkpoint;
-                let cur = r.get_sync_state(STATE_BACKFILL_CURSOR)?;
-                let synced = r
-                    .get_sync_state(STATE_BACKFILL_SYNCED_TOTAL)?
-                    .and_then(|v| v.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let remote = r
-                    .get_sync_state(STATE_REMOTE_WORKSHOP_TOTAL)?
-                    .and_then(|v| v.parse::<u64>().ok());
-                Ok((hw, cur, synced, remote))
-            })
-            .await?;
+        let cached = self.metrics.lock().unwrap().cached_state.clone();
+        let fast_hit = self.repo.snapshot_version().and_then(|cur| {
+            cached
+                .as_ref()
+                .filter(|snap| snap.version == Some(cur))
+                .cloned()
+        });
 
-        let m = self.metrics.lock().unwrap();
+        let snapshot = match fast_hit {
+            Some(hit) => hit,
+            None => {
+                self.repo
+                    .read_admin_async(move |repo| {
+                        let before = repo.snapshot_version();
+                        if let Some(cached) =
+                            cached.filter(|snap| before.is_some() && snap.version == before)
+                        {
+                            return Ok(cached);
+                        }
+
+                        let [scan, cursor, synced, remote] = repo.get_sync_states([
+                            STATE_INCREMENTAL_SCAN,
+                            STATE_BACKFILL_CURSOR,
+                            STATE_BACKFILL_SYNCED_TOTAL,
+                            STATE_REMOTE_WORKSHOP_TOTAL,
+                        ])?;
+                        Ok(SyncStateSnapshot {
+                            version: before
+                                .filter(|&version| repo.snapshot_version() == Some(version)),
+                            high_water: parse_incremental_scan(scan.as_deref())?.checkpoint,
+                            backfill_cursor: cursor,
+                            backfill_synced_total: synced.and_then(|v| v.parse().ok()).unwrap_or(0),
+                            remote_workshop_total: remote.and_then(|v| v.parse().ok()),
+                        })
+                    })
+                    .await?
+            }
+        };
+
+        let mut m = self.metrics.lock().unwrap();
+        apply_cached_status_snapshot(&mut m, self.repo.write_seq(), &snapshot);
         Ok(CatalogSyncStatus {
             config: cfg_dto,
             incremental_running: m.incremental_running,
             last_incremental_at: m.last_incremental_at,
             last_incremental_upserted: m.last_incremental_upserted,
-            high_water_time_updated: high_water,
+            high_water_time_updated: snapshot.high_water,
             backfill_running: m.backfill_running,
-            backfill_cursor: cursor,
-            backfill_synced_total: synced_total,
-            remote_workshop_total: remote_total,
+            backfill_cursor: snapshot.backfill_cursor,
+            backfill_synced_total: snapshot.backfill_synced_total,
+            remote_workshop_total: snapshot.remote_workshop_total,
             last_sync_error: m.last_sync_error.clone(),
         })
     }
@@ -735,7 +837,7 @@ impl CatalogSyncCoordinator {
         let coordinator = self.clone();
         let listing_token = token.clone();
         tokio::spawn(async move {
-            let mut cursor = None;
+            let mut cursor: Option<(i64, WorkshopId)> = None;
             let mut interval = tokio::time::interval(LISTING_RECHECK_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -745,7 +847,7 @@ impl CatalogSyncCoordinator {
                     _ = interval.tick() => {},
                 }
 
-                let ttl_secs = coordinator.config_store.get().sync.item_ttl_secs;
+                let ttl_secs = coordinator.config_store.get().sync.listing_recheck_ttl_secs;
                 if let Err(err) = coordinator.recheck_listings(&mut cursor, ttl_secs).await {
                     tracing::warn!(error = %err, "Background public item verification did not complete");
                 }
@@ -753,6 +855,23 @@ impl CatalogSyncCoordinator {
         });
 
         token
+    }
+}
+
+fn apply_cached_status_snapshot(
+    metrics: &mut SyncRuntimeMetrics,
+    current_write_seq: u64,
+    snapshot: &SyncStateSnapshot,
+) {
+    if snapshot.version.is_some_and(|version| {
+        version.write_seq() == current_write_seq
+            && metrics
+                .cached_state
+                .as_ref()
+                .and_then(|cur| cur.version)
+                .is_none_or(|cur| version.is_not_older_than(cur))
+    }) {
+        metrics.cached_state = Some(snapshot.clone());
     }
 }
 
@@ -874,5 +993,109 @@ mod tests {
             .unwrap()
             .last_sync_error
             .is_some());
+    }
+
+    #[tokio::test]
+    async fn listing_recheck_wraps_cursor_within_a_single_tick_after_exact_batch_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        let old_time = Utc::now() - chrono::TimeDelta::hours(48);
+        let item = WorkshopItemRecord {
+            workshop_id: WorkshopId(10),
+            file_type: WorkshopFileType::Item,
+            status: l4a_protocol::WorkshopItemStatus::Active,
+            title: "Needs Recheck".into(),
+            description: None,
+            creator_steam_id: None,
+            creator_name: None,
+            preview_url: None,
+            previews: Vec::new(),
+            file_url: None,
+            file_size: None,
+            time_created: Some(100),
+            time_updated: Some(200),
+            tags: Vec::new(),
+            dependencies: Vec::new(),
+            collection_children: Vec::new(),
+            subscriptions: Some(1),
+            favorites: None,
+            source: MetadataSource::SteamKit,
+            fetched_at: old_time,
+        };
+        repo.upsert_item(&item, false, true).unwrap();
+        let mut refreshed = item.clone();
+        refreshed.fetched_at = Utc::now();
+        upstream.insert_outcome(
+            WorkshopId(10),
+            WorkshopFetchOutcome::Found { item: refreshed },
+        );
+
+        let coordinator = CatalogSyncCoordinator::new(
+            Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+            Arc::clone(&repo),
+            upstream.clone(),
+        );
+        // Simulate cursor sitting past all remaining stale items after an exact DETAILS_BATCH_SIZE batch.
+        let mut cursor = Some((old_time.timestamp() + 10, WorkshopId(999)));
+        coordinator
+            .recheck_listings(&mut cursor, 86_400)
+            .await
+            .unwrap();
+        assert_eq!(cursor, None);
+        assert_eq!(upstream.fetch_count(WorkshopId(10)), 1);
+    }
+
+    #[tokio::test]
+    async fn status_cache_ignores_stale_data_version_at_same_write_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let repo = Arc::new(ServerRepo::open(&db_path).unwrap());
+        let coordinator = CatalogSyncCoordinator::new(
+            Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+            Arc::clone(&repo),
+            Arc::new(MockWorkshopUpstream::new()),
+        );
+
+        let initial = coordinator.status().await.unwrap();
+        assert_eq!(initial.high_water_time_updated, None);
+        let stale_snapshot = coordinator
+            .metrics
+            .lock()
+            .unwrap()
+            .cached_state
+            .clone()
+            .expect("initial status must populate cached_state");
+
+        // Advance SQLite externally so `data_version` increases while `write_seq` stays unchanged.
+        let other = rusqlite::Connection::open(&db_path).unwrap();
+        other
+            .execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)",
+                [STATE_INCREMENTAL_SCAN, r#"{"checkpoint":777}"#],
+            )
+            .unwrap();
+
+        let fresh = coordinator.status().await.unwrap();
+        assert_eq!(fresh.high_water_time_updated, Some(777));
+
+        // Simulate an older in-flight `status()` completing after the newer snapshot landed.
+        {
+            let mut metrics = coordinator.metrics.lock().unwrap();
+            apply_cached_status_snapshot(&mut metrics, repo.write_seq(), &stale_snapshot);
+        }
+
+        let after_stale_commit = coordinator.status().await.unwrap();
+        assert_eq!(after_stale_commit.high_water_time_updated, Some(777));
+        assert_eq!(
+            coordinator
+                .metrics
+                .lock()
+                .unwrap()
+                .cached_state
+                .as_ref()
+                .and_then(|s| s.high_water),
+            Some(777)
+        );
     }
 }

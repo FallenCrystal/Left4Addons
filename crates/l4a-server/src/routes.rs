@@ -1,5 +1,6 @@
-use crate::auth::{build_clear_session_cookie, build_session_cookie};
-use crate::db::ServerRepo;
+use crate::auth::{build_clear_session_cookie, build_session_cookie, AdminAuthManager};
+use crate::config::CatalogConfigStore;
+use crate::db::{MigrationProgress, ServerRepo};
 use crate::filter::FilterServiceError;
 use crate::sync::with_catalog_source;
 use crate::web_assets;
@@ -22,7 +23,7 @@ use l4a_protocol::{
     AdminItemDetailResponse, AdminItemOverrideRequest, AdminLoginRequest, AdminSessionInfo,
     AuditLogEntry, BatchItemsRequest, BatchItemsResponse, CatalogFilterConfigDto,
     CatalogFilterPublicInfo, CatalogFilterStatus, CatalogOverviewResponse, CatalogStats,
-    CatalogSteamStatus, CatalogSyncConfigDto, CatalogSyncStatus, FilterPredictRequest,
+    CatalogSteamStatus, CatalogSyncConfigPatch, CatalogSyncStatus, FilterPredictRequest,
     FilterProbabilities, SearchQuery, SearchResponse, SetRefreshTokenRequest,
     StartCredentialsAuthRequest, SteamAuthFlowStatus, SubmitSteamGuardRequest,
     WorkshopCollectionRecord, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
@@ -32,6 +33,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::str::FromStr;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tower_http::{
     cors::CorsLayer,
@@ -42,19 +44,258 @@ use tracing::Level;
 const MAX_BATCH_SIZE: usize = 200;
 
 #[derive(Clone)]
+pub struct BootstrapRouterHandle {
+    ready: Arc<OnceLock<Router>>,
+    progress: Arc<MigrationProgress>,
+}
+
+impl BootstrapRouterHandle {
+    pub fn progress(&self) -> &Arc<MigrationProgress> {
+        &self.progress
+    }
+
+    pub fn mark_ready(&self, state: ServerState) {
+        let _ = self.ready.set(router(state));
+    }
+}
+
+#[derive(Clone)]
+struct BootstrapState {
+    config_store: Arc<CatalogConfigStore>,
+    auth: Arc<AdminAuthManager>,
+    progress: Arc<MigrationProgress>,
+}
+
+/// Builds a startup router that immediately serves `/admin/` static assets and admin session
+/// login/status while SQLite is opening or migrating, then dispatches lock-free to the full
+/// catalog router as soon as [`BootstrapRouterHandle::mark_ready`] is called.
+pub fn build_bootstrap_router(
+    config_store: Arc<CatalogConfigStore>,
+    auth: Arc<AdminAuthManager>,
+    initial_phase: impl Into<String>,
+) -> (Router, BootstrapRouterHandle) {
+    let progress = MigrationProgress::new(initial_phase);
+    let ready = Arc::new(OnceLock::<Router>::new());
+    let bstate = BootstrapState {
+        config_store,
+        auth,
+        progress: Arc::clone(&progress),
+    };
+
+    let public_bootstrap = Router::new()
+        .route("/api/v1/health", get(bootstrap_health))
+        .layer(CorsLayer::permissive());
+
+    let admin_bootstrap = Router::new()
+        .route("/", get(web_assets::redirect_root_to_admin))
+        .route("/admin", get(web_assets::serve_admin_index))
+        .route("/admin/", get(web_assets::serve_admin_index))
+        .route("/admin/{*path}", get(web_assets::serve_admin_asset))
+        .route("/api/v1/admin/auth/login", post(bootstrap_admin_login))
+        .route("/api/v1/admin/auth/logout", post(bootstrap_admin_logout))
+        .route("/api/v1/admin/auth/me", get(bootstrap_admin_session_me))
+        .route("/api/v1/admin/overview", get(bootstrap_admin_overview))
+        .layer(middleware::from_fn_with_state(
+            bstate.clone(),
+            guard_bootstrap_admin_api,
+        ));
+
+    let ready_for_layer = Arc::clone(&ready);
+    let app = Router::new()
+        .merge(public_bootstrap)
+        .merge(admin_bootstrap)
+        .fallback(bootstrap_api_unavailable)
+        .with_state(bstate)
+        .layer(
+            TraceLayer::new_for_http()
+                .make_span_with(access_log_span)
+                .on_request(())
+                .on_response(DefaultOnResponse::new().level(Level::INFO))
+                .on_failure(DefaultOnFailure::new().level(Level::WARN)),
+        )
+        .layer(middleware::from_fn(move |request: Request, next: Next| {
+            let ready = Arc::clone(&ready_for_layer);
+            async move {
+                if let Some(ready_router) = ready.get() {
+                    return tower::ServiceExt::oneshot(ready_router.clone(), request)
+                        .await
+                        .unwrap_or_else(|infallible| match infallible {});
+                }
+                next.run(request).await
+            }
+        }));
+
+    (app, BootstrapRouterHandle { ready, progress })
+}
+
+async fn guard_bootstrap_admin_api(
+    State(state): State<BootstrapState>,
+    request: Request,
+    next: Next,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let is_admin_api = request.uri().path().starts_with("/api/v1/admin/");
+    if is_admin_api
+        && !request.method().is_safe()
+        && !state.auth.allows_admin_write(request.headers())
+    {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "管理员会话缺少有效的 CSRF 凭证",
+        ));
+    }
+    let mut response = next.run(request).await;
+    if is_admin_api {
+        response
+            .headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
+    Ok(response)
+}
+
+async fn bootstrap_health(State(state): State<BootstrapState>) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "status": "starting",
+            "service": "l4a-server",
+            "version": env!("CARGO_PKG_VERSION"),
+            "phase": state.progress.get(),
+        })),
+    )
+        .into_response()
+}
+
+async fn bootstrap_admin_login(
+    State(state): State<BootstrapState>,
+    Json(req): Json<AdminLoginRequest>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let session = state
+        .auth
+        .login(&req.username, &req.password)
+        .map_err(|(c, m)| err_resp(c, m))?;
+    let secure = !state.config_store.get().admin.allow_insecure_http;
+    let cookie = build_session_cookie(&session.token, state.auth.session_ttl_secs(), secure);
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(&cookie) {
+        headers.insert(SET_COOKIE, val);
+    }
+    Ok((headers, Json(session)))
+}
+
+async fn bootstrap_admin_logout(
+    State(state): State<BootstrapState>,
+    headers: HeaderMap,
+) -> impl IntoResponse {
+    state.auth.logout(&headers);
+    let mut resp_headers = HeaderMap::new();
+    let secure = !state.config_store.get().admin.allow_insecure_http;
+    if let Ok(val) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {
+        resp_headers.insert(SET_COOKIE, val);
+    }
+    (resp_headers, Json(json!({ "ok": true })))
+}
+
+async fn bootstrap_admin_session_me(
+    State(state): State<BootstrapState>,
+    headers: HeaderMap,
+) -> Json<AdminSessionInfo> {
+    Json(state.auth.session_info(&headers))
+}
+
+async fn bootstrap_admin_overview(
+    State(state): State<BootstrapState>,
+    headers: HeaderMap,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    state
+        .auth
+        .verify_admin(&headers)
+        .map_err(|(code, msg)| err_resp(code, msg))?;
+    let phase = state.progress.get();
+    Ok((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "starting": true,
+            "phase": phase,
+            "error": format!("数据库正在执行启动迁移：{phase}"),
+        })),
+    )
+        .into_response())
+}
+
+async fn bootstrap_api_unavailable(
+    State(state): State<BootstrapState>,
+    request: Request,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let path = request.uri().path();
+    if path.starts_with("/api/v1/admin/") {
+        if !request.method().is_safe() && !state.auth.allows_admin_write(request.headers()) {
+            return Err(err_resp(
+                StatusCode::FORBIDDEN,
+                "管理员会话缺少有效的 CSRF 凭证",
+            ));
+        }
+        state
+            .auth
+            .verify_admin(request.headers())
+            .map_err(|(code, msg)| err_resp(code, msg))?;
+    }
+    let phase = state.progress.get();
+    let mut resp = (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "starting": true,
+            "error": format!("缓存数据库正在启动迁移 ({phase})，请稍后重试"),
+        })),
+    )
+        .into_response();
+    if path.starts_with("/api/v1/admin/") {
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    } else {
+        resp.headers_mut().insert(
+            axum::http::header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            HeaderValue::from_static("*"),
+        );
+    }
+    Ok(resp)
+}
+
+#[derive(Clone)]
 struct RouteState {
     server: ServerState,
 }
 
 impl RouteState {
-    async fn db<T: Send + 'static>(
+    async fn db_read<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> Result<T, (StatusCode, Json<Value>)> {
-        let repo = self.server.repo.clone();
-        tokio::task::spawn_blocking(move || operation(&repo))
+        self.server
+            .repo
+            .read_async(operation)
             .await
-            .map_err(|err| internal_err(err.into()))?
+            .map_err(internal_err)
+    }
+
+    async fn db_admin_read<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, (StatusCode, Json<Value>)> {
+        self.server
+            .repo
+            .read_admin_async(operation)
+            .await
+            .map_err(internal_err)
+    }
+
+    async fn db_write<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> Result<T, (StatusCode, Json<Value>)> {
+        self.server
+            .repo
+            .write_async(operation)
+            .await
             .map_err(internal_err)
     }
 
@@ -286,7 +527,10 @@ fn search_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 
 async fn health(State(state): State<RouteState>) -> ApiResult<Value> {
-    let total_items = state.db(move |repo| repo.total_items_count()).await?;
+    let total_items = match state.server.repo.try_cached_total_items() {
+        Some(total) => total,
+        None => state.db_read(ServerRepo::total_items_count).await?,
+    };
     let steam = state.server.upstream.status().await;
     Ok(Json(json!({
         "status": "ok",
@@ -529,42 +773,49 @@ async fn admin_change_password(
     Json(req): Json<AdminChangePasswordRequest>,
 ) -> ApiResult<Value> {
     let actor = state.require_admin(&headers)?;
-    state
-        .server
-        .auth
-        .change_password(
-            &req.current_password,
-            &req.new_password,
-            &headers,
-            |password| {
-                state
-                    .server
-                    .config_store
-                    .update(|cfg| cfg.admin.password = password.to_owned())
-                    .map(|_| ())
-                    .map_err(|err| {
-                        tracing::error!(error = %err, "Failed to save admin password");
-                        (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            "无法保存管理员密码".into(),
-                        )
-                    })
-            },
-        )
-        .map_err(|(c, m)| err_resp(c, m))?;
-
-    let _ = state
-        .db(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "password_change",
-                "管理员更新控制台密码并持久化至配置文件",
-                None,
-                None,
+    tokio::spawn(async move {
+        let auth = state.server.auth.clone();
+        let config_store = state.server.config_store.clone();
+        tokio::task::spawn_blocking(move || {
+            auth.change_password(
+                &req.current_password,
+                &req.new_password,
+                &headers,
+                |password| {
+                    config_store
+                        .update(|cfg| cfg.admin.password = password.to_owned())
+                        .map(|_| ())
+                        .map_err(|err| {
+                            tracing::error!(error = %err, "Failed to save admin password");
+                            (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "无法保存管理员密码".into(),
+                            )
+                        })
+                },
             )
         })
-        .await;
+        .await
+        .map_err(|err| internal_err(err.into()))?
+        .map_err(|(c, m)| err_resp(c, m))?;
+
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "password_change",
+                    "管理员更新控制台密码并持久化至配置文件",
+                    None,
+                    None,
+                )
+            })
+            .await;
+
+        Ok::<_, (StatusCode, Json<Value>)>(())
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
 
     Ok(Json(json!({ "ok": true })))
 }
@@ -574,10 +825,20 @@ async fn admin_overview(
     headers: HeaderMap,
 ) -> ApiResult<CatalogOverviewResponse> {
     state.require_admin(&headers)?;
-    let stats = state.db(move |repo| repo.stats()).await?;
-    let steam = state.server.upstream.status().await;
-    let sync = state.server.sync.status().await.map_err(internal_err)?;
-    let filter = state.server.filter.status().await;
+    let stats_fut = async {
+        match state.server.repo.try_cached_stats() {
+            Some(cached) => Ok(cached),
+            None => state.db_admin_read(ServerRepo::stats).await,
+        }
+    };
+    let (stats_res, steam, sync_res) = tokio::join!(
+        stats_fut,
+        state.server.upstream.status(),
+        state.server.sync.status(),
+    );
+    let stats = stats_res?;
+    let sync = sync_res.map_err(internal_err)?;
+    let filter = state.server.filter.overview_status();
     let cfg = state.server.config_store.get();
 
     Ok(Json(CatalogOverviewResponse {
@@ -600,7 +861,10 @@ async fn admin_stats(
     headers: HeaderMap,
 ) -> ApiResult<CatalogStats> {
     state.require_admin(&headers)?;
-    let stats = state.db(move |repo| repo.stats()).await?;
+    let stats = match state.server.repo.try_cached_stats() {
+        Some(cached) => cached,
+        None => state.db_admin_read(ServerRepo::stats).await?,
+    };
     Ok(Json(stats))
 }
 
@@ -616,7 +880,9 @@ async fn admin_list_audit(
 ) -> ApiResult<Vec<AuditLogEntry>> {
     state.require_admin(&headers)?;
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
-    let list = state.db(move |repo| repo.list_audit_logs(limit)).await?;
+    let list = state
+        .db_admin_read(move |repo| repo.list_audit_logs(limit))
+        .await?;
     Ok(Json(list))
 }
 
@@ -632,36 +898,50 @@ async fn admin_sync_status(
 async fn admin_update_sync_config(
     State(state): State<RouteState>,
     headers: HeaderMap,
-    Json(dto): Json<CatalogSyncConfigDto>,
+    Json(patch): Json<CatalogSyncConfigPatch>,
 ) -> ApiResult<CatalogSyncStatus> {
     let actor = state.require_admin(&headers)?;
-    state
+    let state_for_status = state.clone();
+    tokio::spawn(async move {
+        let applied = state
+            .server
+            .config_store
+            .update_async(move |cfg| cfg.sync.apply_patch(&patch))
+            .await?
+            .sync;
+        state.server.sync.notify_config_changed();
+
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "sync_config_updated",
+                    &format!(
+                        "更新同步策略: read_through={}, ttl={}s, recheck={}s, incremental={}, backfill={}",
+                        applied.enable_read_through,
+                        applied.item_ttl_secs,
+                        applied.listing_recheck_ttl_secs,
+                        applied.enable_incremental_sync,
+                        applied.enable_backfill
+                    ),
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(internal_err)?;
+
+    let status = state_for_status
         .server
-        .config_store
-        .update(|cfg| cfg.sync.apply_dto(&dto))
+        .sync
+        .status()
+        .await
         .map_err(internal_err)?;
-    state.server.sync.notify_config_changed();
-
-    let _ = state
-        .db(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "sync_config_updated",
-                &format!(
-                    "更新同步策略: read_through={}, ttl={}s, incremental={}, backfill={}",
-                    dto.enable_read_through,
-                    dto.item_ttl_secs,
-                    dto.enable_incremental_sync,
-                    dto.enable_backfill
-                ),
-                None,
-                None,
-            )
-        })
-        .await;
-
-    let status = state.server.sync.status().await.map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -685,25 +965,32 @@ async fn admin_reset_backfill_cursor(
     headers: HeaderMap,
 ) -> ApiResult<CatalogSyncStatus> {
     let actor = state.require_admin(&headers)?;
-    state
+    let state_for_status = state.clone();
+    tokio::spawn(async move {
+        state.server.sync.reset_backfill_cursor().await?;
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "backfill_reset",
+                    "重置全量创意工坊游标为 *",
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(internal_err)?;
+    let status = state_for_status
         .server
         .sync
-        .reset_backfill_cursor()
+        .status()
         .await
         .map_err(internal_err)?;
-    let _ = state
-        .db(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "backfill_reset",
-                "重置全量创意工坊游标为 *",
-                None,
-                None,
-            )
-        })
-        .await;
-    let status = state.server.sync.status().await.map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -801,25 +1088,30 @@ async fn admin_steam_set_token(
 ) -> ApiResult<CatalogSteamStatus> {
     let actor = state.require_admin(&headers)?;
     let account = req.account_name.trim().to_string();
-    let status = state
-        .server
-        .upstream
-        .set_refresh_token(req.account_name, req.refresh_token)
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .upstream
+            .set_refresh_token(req.account_name, req.refresh_token)
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let _ = state
-        .db(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "steam_auth_token",
-                &format!("绑定 Steam 账号 {account} Refresh Token"),
-                None,
-                None,
-            )
-        })
-        .await;
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "steam_auth_token",
+                    &format!("绑定 Steam 账号 {account} Refresh Token"),
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
     Ok(Json(status))
 }
 
@@ -828,25 +1120,30 @@ async fn admin_steam_switch_anonymous(
     headers: HeaderMap,
 ) -> ApiResult<CatalogSteamStatus> {
     let actor = state.require_admin(&headers)?;
-    let status = state
-        .server
-        .upstream
-        .switch_anonymous()
-        .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .upstream
+            .switch_anonymous()
+            .await
+            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
-    let _ = state
-        .db(move |repo| {
-            repo.append_audit_log(
-                None,
-                &actor,
-                "steam_auth_anonymous",
-                "切换回匿名 SteamKit CM 会话",
-                None,
-                None,
-            )
-        })
-        .await;
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(
+                    None,
+                    &actor,
+                    "steam_auth_anonymous",
+                    "切换回匿名 SteamKit CM 会话",
+                    None,
+                    None,
+                )
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
     Ok(Json(status))
 }
 
@@ -859,7 +1156,7 @@ async fn admin_get_item_detail(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let detail = state
-        .db(move |repo| repo.get_admin_item_detail(wid))
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("缓存中不存在条目 {wid}")))?;
     Ok(Json(detail))
@@ -874,7 +1171,7 @@ async fn admin_refresh_item(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
-    let existing = state.db(move |repo| repo.get_item(wid)).await?;
+    let existing = state.db_admin_read(move |repo| repo.get_item(wid)).await?;
     if existing.as_ref().is_some_and(|e| e.is_admin_override) {
         return Err(err_resp(
             StatusCode::CONFLICT,
@@ -890,7 +1187,7 @@ async fn admin_refresh_item(
         .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
 
     let detail = state
-        .db(move |repo| repo.get_admin_item_detail(wid))
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| {
             err_resp(
@@ -911,7 +1208,7 @@ async fn admin_override_item(
     let wid = WorkshopId::from_str(&workshop_id)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     let updated = state
-        .db(move |repo| repo.apply_admin_override(wid, &actor, req))
+        .db_write(move |repo| repo.apply_admin_override(wid, &actor, req))
         .await?;
     Ok(Json(updated))
 }
@@ -926,7 +1223,7 @@ async fn admin_clear_item_override(
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
 
     let existed = state
-        .db(move |repo| repo.clear_admin_override(wid, &actor))
+        .db_write(move |repo| repo.clear_admin_override(wid, &actor))
         .await?;
     if !existed {
         return Err(err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")));
@@ -937,7 +1234,7 @@ async fn admin_clear_item_override(
     }
 
     let detail = state
-        .db(move |repo| repo.get_admin_item_detail(wid))
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
         .await?
         .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")))?;
     Ok(Json(detail))
@@ -1121,31 +1418,39 @@ async fn admin_update_filter_config(
         crate::filter::validate_upstream_base_url(raw_url)
             .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, msg))?;
     }
-    state
-        .server
-        .config_store
-        .update(|cfg| cfg.filter.apply_admin_dto(&dto))
-        .map_err(internal_err)?;
-    let status = state.server.filter.reconfigure().await;
+    // Keep the persisted configuration and managed process in sync after a disconnect.
+    let status = tokio::spawn(async move {
+        let applied = state
+            .server
+            .config_store
+            .update_async(move |cfg| cfg.filter.apply_admin_dto(&dto))
+            .await?
+            .filter
+            .to_dto();
+        let status = state.server.filter.reconfigure().await;
 
-    let reason = format!(
-        "更新内容过滤模型配置: enabled={}, backend={:?}, ttl={}s, threads={}, max_images={}, gore_w={:.2}, nsfw_w={:.2}, temp={:.2}, bias={:.2}",
-        status.config.enabled,
-        status.config.backend,
-        status.config.cache_ttl_secs,
-        status.config.params.threads,
-        status.config.params.max_images,
-        status.config.params.gore_weight,
-        status.config.params.nsfw_weight,
-        status.config.params.temperature,
-        status.config.params.bias,
-    );
-    let _ = state
-        .db(move |repo| {
-            repo.append_audit_log(None, &actor, "filter_config_update", &reason, None, None)
-        })
-        .await;
-
+        let reason = format!(
+            "更新内容过滤模型配置: enabled={}, backend={:?}, ttl={}s, threads={}, max_images={}, gore_w={:.2}, nsfw_w={:.2}, temp={:.2}, bias={:.2}",
+            applied.enabled,
+            applied.backend,
+            applied.cache_ttl_secs,
+            applied.params.threads,
+            applied.params.max_images,
+            applied.params.gore_weight,
+            applied.params.nsfw_weight,
+            applied.params.temperature,
+            applied.params.bias,
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "filter_config_update", &reason, None, None)
+            })
+            .await;
+        Ok::<_, anyhow::Error>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?
+    .map_err(internal_err)?;
     Ok(Json(status))
 }
 
@@ -1154,15 +1459,21 @@ async fn admin_restart_filter(
     headers: HeaderMap,
 ) -> ApiResult<CatalogFilterStatus> {
     let actor = state.require_admin(&headers)?;
-    let status = state.server.filter.restart().await;
-
-    let reason = format!(
-        "重启/探测内容过滤模型后端: backend={:?}, ready={}",
-        status.config.backend, status.ready
-    );
-    let _ = state
-        .db(move |repo| repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None))
-        .await;
+    let status = tokio::spawn(async move {
+        let status = state.server.filter.restart().await;
+        let reason = format!(
+            "重启/探测内容过滤模型后端: backend={:?}, ready={}",
+            status.config.backend, status.ready
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None)
+            })
+            .await;
+        status
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?;
 
     Ok(Json(status))
 }
@@ -1184,6 +1495,9 @@ async fn admin_test_filter(
 mod tests {
     use super::*;
     use axum::body::Body;
+    use std::future::{poll_fn, Future};
+    use std::sync::Arc;
+    use std::task::Poll;
 
     #[tokio::test]
     async fn filter_json_read_has_a_deadline() {
@@ -1199,5 +1513,240 @@ mod tests {
             result.err().unwrap().into_response().status(),
             StatusCode::REQUEST_TIMEOUT
         );
+    }
+
+    #[tokio::test]
+    async fn cancelled_filter_config_request_finishes_the_update_and_audit() {
+        use crate::config::{CatalogConfig, CatalogConfigStore};
+        use crate::upstream::MockWorkshopUpstream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.toml");
+        let mut config = CatalogConfig::default();
+        config.admin.password = "fixture-admin-password".into();
+        let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
+        let state = RouteState {
+            server: ServerState::with_components(
+                store.clone(),
+                Arc::new(ServerRepo::open_in_memory().unwrap()),
+                Arc::new(MockWorkshopUpstream::new()),
+            ),
+        };
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            store.update(|_| {
+                editing.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+            })
+        });
+        wait_for_edit.await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("fixture-admin-password"),
+        );
+        let mut dto = state.server.config_store.get().filter.to_dto();
+        dto.cache_ttl_secs = 420;
+        let mut request = Box::pin(admin_update_filter_config(
+            State(state.clone()),
+            headers,
+            Json(dto),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await);
+        drop(request);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(1)).await.unwrap();
+                if entries
+                    .first()
+                    .is_some_and(|entry| entry.action == "filter_config_update")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            state.server.filter.status().await.config.cache_ttl_secs,
+            420
+        );
+        let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
+        assert_eq!(persisted.filter.cache_ttl_secs, 420);
+    }
+
+    #[tokio::test]
+    async fn cancelled_sync_config_and_password_requests_finish_notify_and_audit() {
+        use crate::config::{CatalogConfig, CatalogConfigStore};
+        use crate::upstream::MockWorkshopUpstream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.toml");
+        let mut config = CatalogConfig::default();
+        config.admin.password = "fixture-admin-password".into();
+        let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
+        let state = RouteState {
+            server: ServerState::with_components(
+                store.clone(),
+                Arc::new(ServerRepo::open_in_memory().unwrap()),
+                Arc::new(MockWorkshopUpstream::new()),
+            ),
+        };
+
+        // 1. Cancelled sync config update still wakes background workers and appends audit log.
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let hold_store = store.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            hold_store.update(|_| {
+                editing.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+            })
+        });
+        wait_for_edit.await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("fixture-admin-password"),
+        );
+        let patch = CatalogSyncConfigPatch {
+            enable_read_through: false,
+            item_ttl_secs: 600,
+            listing_recheck_ttl_secs: Some(3600),
+            enable_incremental_sync: true,
+            incremental_interval_secs: 90,
+            incremental_pages_per_tick: 3,
+            enable_backfill: false,
+            backfill_interval_secs: 15,
+            backfill_batch_size: 50,
+        };
+        let mut sync_req = Box::pin(admin_update_sync_config(
+            State(state.clone()),
+            headers.clone(),
+            Json(patch),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(sync_req.as_mut().poll(cx).is_pending())).await);
+        drop(sync_req);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
+                if entries
+                    .iter()
+                    .any(|entry| entry.action == "sync_config_updated")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(state.server.config_store.get().sync.item_ttl_secs, 600);
+
+        // 2. Cancelled password change still records the security audit log entry.
+        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let hold_store = store.clone();
+        let writer = tokio::task::spawn_blocking(move || {
+            hold_store.update(|_| {
+                editing.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+            })
+        });
+        wait_for_edit.await.unwrap();
+
+        let mut pw_req = Box::pin(admin_change_password(
+            State(state.clone()),
+            headers,
+            Json(AdminChangePasswordRequest {
+                current_password: "fixture-admin-password".into(),
+                new_password: "updated-secure-password-123".into(),
+            }),
+        ));
+        assert!(poll_fn(|cx| Poll::Ready(pw_req.as_mut().poll(cx).is_pending())).await);
+        drop(pw_req);
+        release.send(()).unwrap();
+        writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
+                if entries
+                    .iter()
+                    .any(|entry| entry.action == "password_change")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
+        assert_eq!(persisted.admin.password, "updated-secure-password-123");
+    }
+
+    #[tokio::test]
+    async fn cancelled_filter_restart_finishes_and_writes_audit_log() {
+        use crate::config::{CatalogConfig, CatalogConfigStore};
+        use crate::upstream::MockWorkshopUpstream;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = CatalogConfig::default();
+        config.admin.password = "fixture-admin-password".into();
+        let store = Arc::new(CatalogConfigStore::new(None, config));
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        let state = RouteState {
+            server: ServerState::with_components(
+                store,
+                Arc::clone(&repo),
+                Arc::new(MockWorkshopUpstream::new()),
+            ),
+        };
+
+        let (locked, wait_for_lock) = tokio::sync::oneshot::channel();
+        let (release, wait_for_release) = tokio::sync::oneshot::channel();
+        let hold_writer = tokio::task::spawn_blocking(move || {
+            repo.with_transaction(|_| {
+                locked.send(()).unwrap();
+                let _ = wait_for_release.blocking_recv();
+                Ok(())
+            })
+        });
+        wait_for_lock.await.unwrap();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-admin-token",
+            HeaderValue::from_static("fixture-admin-password"),
+        );
+        let mut restart_req = Box::pin(admin_restart_filter(State(state.clone()), headers));
+        assert!(poll_fn(|cx| Poll::Ready(restart_req.as_mut().poll(cx).is_pending())).await);
+        drop(restart_req);
+
+        release.send(()).unwrap();
+        hold_writer.await.unwrap().unwrap();
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
+                if entries.iter().any(|entry| entry.action == "filter_restart") {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
     }
 }

@@ -44,7 +44,7 @@ const MAX_BASE64_ENCODED_LEN: usize = (MAX_IMAGE_BYTES * 4 / 3) + 256;
 const MAX_REQUEST_IMAGE_URLS: usize = 16;
 const MAX_REDIRECT_HOPS: usize = 3;
 const IMAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(8);
-const RUNNER_STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
+const RUNNER_STARTUP_TIMEOUT: Duration = Duration::from_secs(45);
 const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 const CONFIGURE_TIMEOUT: Duration = Duration::from_secs(10);
 const PREDICT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -334,6 +334,26 @@ impl CatalogFilterService {
         }
     }
 
+    /// Non-blocking runtime snapshot for `GET /api/v1/admin/overview` so dashboard polling never
+    /// stalls behind Python cold-starts, slow upstream `/health` probes, or active inferences.
+    pub fn overview_status(self: &Arc<Self>) -> CatalogFilterStatus {
+        let cfg = self.current_filter_section();
+        if cfg.enabled {
+            self.refresh_managed_liveness();
+            let needs_init = !self.runtime.read().unwrap().initialization_is_current(&cfg);
+            if needs_init && self.lifecycle_lock.try_lock().is_ok() {
+                if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                    let bg = Arc::clone(self);
+                    handle.spawn(async move {
+                        bg.ensure_initialized().await;
+                    });
+                }
+            }
+        }
+        let snap = self.runtime.read().unwrap().clone();
+        self.build_status_dto(&cfg, snap)
+    }
+
     pub async fn status(&self) -> CatalogFilterStatus {
         let cfg = self.current_filter_section();
         if cfg.enabled {
@@ -343,9 +363,13 @@ impl CatalogFilterService {
         let _execution = self.backend_execution.read().await;
         let cfg = self.current_filter_section();
         let snap = self.runtime.read().unwrap().clone();
+        self.build_status_dto(&cfg, snap)
+    }
+
+    fn build_status_dto(&self, cfg: &FilterSection, snap: RuntimeSnapshot) -> CatalogFilterStatus {
         CatalogFilterStatus {
             config: cfg.to_dto(),
-            ready: cfg.enabled && snap.ready && snap.initialized_config.as_ref() == Some(&cfg),
+            ready: cfg.enabled && snap.ready && snap.initialized_config.as_ref() == Some(cfg),
             running_pid: if cfg.enabled { snap.running_pid } else { None },
             active_endpoint: if cfg.enabled {
                 snap.active_endpoint
@@ -496,10 +520,10 @@ impl CatalogFilterService {
 
         if let Some(wid) = req.workshop_id {
             if !has_req_title || !has_req_desc || !has_req_images {
-                let repo = self.repo.clone();
-                let stored = tokio::task::spawn_blocking(move || repo.get_item(wid))
+                let stored = self
+                    .repo
+                    .read_async(move |repo| repo.get_item(wid))
                     .await
-                    .map_err(|e| FilterServiceError::Internal(e.into()))?
                     .map_err(FilterServiceError::Internal)?;
 
                 // Strictly restrict to public, active items: never expose private_or_unavailable,

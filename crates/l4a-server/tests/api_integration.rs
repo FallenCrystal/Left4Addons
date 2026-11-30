@@ -7,8 +7,8 @@ use http_body_util::BodyExt;
 use l4a_mirror::MirrorRouter;
 use l4a_protocol::{
     AdminItemDetailResponse, AdminLoginResponse, AdminSessionInfo, BatchItemsResponse,
-    CatalogOverviewResponse, CatalogSyncConfigDto, CatalogSyncStatus, MetadataSource,
-    SearchResponse, SteamAuthFlowState, SteamAuthFlowStatus, SteamAuthMode, WorkshopDependency,
+    CatalogOverviewResponse, CatalogSyncStatus, MetadataSource, SearchQuery, SearchResponse,
+    SteamAuthFlowState, SteamAuthFlowStatus, SteamAuthMode, WorkshopDependency,
     WorkshopFetchOutcome, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
     WorkshopPreview,
 };
@@ -951,27 +951,46 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
 
     // 4. Update sync config & trigger incremental + backfill sync
     let bearer = format!("Bearer {}", login_resp.token);
-    let (status, _) = json_request(
+    let mut sync_patch = json!({
+        "enableReadThrough": true,
+        "itemTtlSecs": 600,
+        "listingRecheckTtlSecs": 3600,
+        "enableIncrementalSync": true,
+        "incrementalIntervalSecs": 120,
+        "incrementalPagesPerTick": 2,
+        "enableBackfill": true,
+        "backfillIntervalSecs": 10,
+        "backfillBatchSize": 25
+    });
+    let (status, bytes) = json_request(
         &app,
         "PATCH",
         "/api/v1/admin/config/sync",
         vec![("Authorization", &bearer)],
-        Some(
-            serde_json::to_value(CatalogSyncConfigDto {
-                enable_read_through: true,
-                item_ttl_secs: 600,
-                enable_incremental_sync: true,
-                incremental_interval_secs: 120,
-                incremental_pages_per_tick: 2,
-                enable_backfill: true,
-                backfill_interval_secs: 10,
-                backfill_batch_size: 25,
-            })
-            .unwrap(),
-        ),
+        Some(sync_patch.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
+    let updated: CatalogSyncStatus = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(updated.config.listing_recheck_ttl_secs, 3_600);
+
+    sync_patch
+        .as_object_mut()
+        .unwrap()
+        .remove("listingRecheckTtlSecs");
+    sync_patch["incrementalIntervalSecs"] = json!(150);
+    let (status, bytes) = json_request(
+        &app,
+        "PATCH",
+        "/api/v1/admin/config/sync",
+        vec![("Authorization", &bearer)],
+        Some(sync_patch),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let updated: CatalogSyncStatus = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(updated.config.incremental_interval_secs, 150);
+    assert_eq!(updated.config.listing_recheck_ttl_secs, 3_600);
 
     let (status, sync_bytes) = json_request(
         &app,
@@ -1062,6 +1081,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     let (disk_cfg, _) = CatalogConfig::load_or_init(&config_path).unwrap();
     assert_eq!(disk_cfg.admin.password, "updated-super-strong-pass");
     assert_eq!(disk_cfg.sync.item_ttl_secs, 600);
+    assert_eq!(disk_cfg.sync.listing_recheck_ttl_secs, 3_600);
     assert!(disk_cfg.sync.enable_backfill);
 
     // Batch > 200 rejected with 400 Bad Request
@@ -1083,7 +1103,7 @@ fn upgrades_legacy_revisions_and_locks_existing_admin_overrides() {
     let path = dir.path().join("legacy.db");
     {
         let repo = ServerRepo::open(&path).unwrap();
-        let mut override_item = sample_item(8001, "Legacy override", 100, None);
+        let mut override_item = sample_item(8001, "Legacy override", 2_000, None);
         override_item.description = Some("LegacyDayBreak".into());
         override_item.source = MetadataSource::AdminOverride;
         repo.upsert_item(&override_item, true, true).unwrap();
@@ -1114,7 +1134,9 @@ fn upgrades_legacy_revisions_and_locks_existing_admin_overrides() {
              FROM revision_fixture;
          DROP TABLE revision_fixture;
          CREATE INDEX idx_revisions_wid ON workshop_item_revisions(workshop_id, id DESC);
+         DROP INDEX IF EXISTS idx_workshop_items_admin_override_v1;
          ALTER TABLE workshop_items DROP COLUMN is_admin_override;
+         ALTER TABLE workshop_items DROP COLUMN steam_version;
          ALTER TABLE workshop_items DROP COLUMN previews_json;
          DROP TABLE workshop_items_fts;
          CREATE VIRTUAL TABLE workshop_items_fts USING fts5(
@@ -1186,6 +1208,21 @@ fn upgrades_legacy_revisions_and_locks_existing_admin_overrides() {
         .unwrap();
     assert_eq!(res.total, 1);
     assert_eq!(res.items[0].workshop_id, WorkshopId(8001));
+
+    assert!(rebuilt_repo
+        .clear_admin_override(WorkshopId(8001), "test")
+        .unwrap());
+    let summary = rebuilt_repo
+        .apply_upstream_outcomes(&[outcome(8001)])
+        .unwrap();
+    assert_eq!(summary.active_upserted, 1);
+    let item = rebuilt_repo
+        .get_item(WorkshopId(8001))
+        .unwrap()
+        .unwrap()
+        .record;
+    assert_eq!(item.time_updated, Some(200));
+    assert_eq!(item.title, "Steam update");
 }
 
 #[test]
@@ -1332,6 +1369,83 @@ async fn incremental_checkpoint_resumes_after_restart_and_ignores_read_through()
 }
 
 #[tokio::test]
+async fn incremental_initial_scan_resumes_v2_history_and_continues_past_an_empty_head() {
+    for upgrading_v2 in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        let mut config = CatalogConfig::default();
+        config.sync.incremental_pages_per_tick = 1;
+        let store = Arc::new(CatalogConfigStore::new(None, config));
+        let open = || {
+            ServerState::with_components(
+                store.clone(),
+                Arc::new(ServerRepo::open(&path).unwrap()),
+                upstream.clone(),
+            )
+        };
+
+        for (cursor, observations, next) in [
+            ("*", Vec::new(), Some("first")),
+            (
+                "first",
+                vec![WorkshopFetchOutcome::Found {
+                    item: sample_item(8110, "Workshop map", 200, None),
+                }
+                .into()],
+                Some("last"),
+            ),
+            (
+                "last",
+                vec![WorkshopFetchOutcome::Found {
+                    item: sample_item(8111, "Older workshop map", 100, None),
+                }
+                .into()],
+                None,
+            ),
+        ] {
+            upstream.insert_query_page(
+                QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+                MATCHING_FILE_TYPE_ITEMS,
+                cursor,
+                WorkshopQueryPage {
+                    total: 3,
+                    next_cursor: next.map(str::to_owned),
+                    outcomes: observations,
+                },
+            );
+        }
+
+        let state = open();
+        if upgrading_v2 {
+            state
+                .repo
+                .set_sync_state(
+                    "incremental_scan",
+                    r#"{"checkpoint":null,"pending":{"cursor":"first","newest":300}}"#,
+                )
+                .unwrap();
+        }
+        state.sync.run_incremental_once().await.unwrap();
+        assert_eq!(
+            state.sync.status().await.unwrap().high_water_time_updated,
+            None
+        );
+        drop(state);
+
+        let state = open();
+        assert_eq!(state.sync.run_incremental_once().await.unwrap(), 1);
+        let status = state.sync.status().await.unwrap();
+        let id = if upgrading_v2 { 8111 } else { 8110 };
+        assert!(state.repo.get_item(WorkshopId(id)).unwrap().is_some());
+        assert_eq!(
+            status.high_water_time_updated,
+            Some(if upgrading_v2 { 300 } else { 200 })
+        );
+    }
+}
+
+#[tokio::test]
 async fn config_write_failure_preserves_password_settings_and_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.toml");
@@ -1426,6 +1540,95 @@ async fn restricted_details_stay_out_of_public_item_and_search_responses() {
             "scrubbed term {leaked} leaked into search"
         );
     }
+}
+
+#[tokio::test]
+async fn private_tombstones_are_scrubbed_on_upgrade_and_unlock() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    {
+        let repo = ServerRepo::open(&path).unwrap();
+        repo.with_transaction(|tx| {
+            tx.execute_batch(
+                "UPDATE sync_state SET value = '2' WHERE key = 'data_migration_version';
+                 INSERT INTO workshop_items (
+                     workshop_id, file_type, status, title, source, fetched_at, last_verified_at,
+                     creator_steam_id, file_size, time_created, time_updated, subscriptions, favorites
+                 ) VALUES (
+                     8221, 'item', 'private_or_unavailable', 'Workshop #8221', 'steam_kit',
+                     '2024-01-01T00:00:00Z', '2024-01-01T00:00:00Z', '123', 77, 100, 200, 3, 4
+                 );",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let repo = Arc::new(ServerRepo::open(&path).unwrap());
+    let mut locked = sample_item(
+        8222,
+        "Hidden override",
+        300,
+        Some("https://example.test/item"),
+    );
+    locked.status = WorkshopItemStatus::PrivateOrUnavailable;
+    locked.source = MetadataSource::AdminOverride;
+    locked.dependencies.push(WorkshopDependency {
+        workshop_id: WorkshopId(8223),
+        title: Some("Hidden dependency".into()),
+        required: true,
+    });
+    repo.upsert_item(&locked, true, true).unwrap();
+
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    upstream.set_fail_fetches(true);
+    let mut cfg = CatalogConfig::default();
+    cfg.admin.password = "admin-password".into();
+    let app = build_router(ServerState::with_components(
+        Arc::new(CatalogConfigStore::new(None, cfg)),
+        repo.clone(),
+        upstream,
+    ));
+    let (status, _) = json_request(
+        &app,
+        "DELETE",
+        "/api/v1/admin/items/8222/override",
+        vec![("X-Admin-Token", "admin-password")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    for id in [8221, 8222] {
+        let (status, bytes) =
+            json_request(&app, "GET", &format!("/api/v1/items/{id}"), vec![], None).await;
+        assert_eq!(status, StatusCode::OK);
+        let item: WorkshopItemRecord = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(item.status, WorkshopItemStatus::PrivateOrUnavailable);
+        assert_eq!(item.title, format!("Workshop #{id}"));
+        assert!(item.description.is_none() && item.creator_name.is_none());
+        assert!(item.creator_steam_id.is_none() && item.file_size.is_none());
+        assert!(item.time_created.is_none() && item.time_updated.is_none());
+        assert!(item.subscriptions.is_none() && item.favorites.is_none());
+        assert!(item.preview_url.is_none() && item.file_url.is_none());
+        assert!(item.previews.is_empty() && item.tags.is_empty() && item.dependencies.is_empty());
+    }
+    let search = repo
+        .search(
+            &SearchQuery {
+                query: Some("Hidden override".into()),
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+    assert_eq!(search.total, 0);
+
+    let reopened = ServerRepo::open(&path).unwrap();
+    let unlocked = reopened.get_item(WorkshopId(8222)).unwrap().unwrap();
+    assert!(!unlocked.is_admin_override);
+    assert_eq!(unlocked.record.title, "Workshop #8222");
+    assert!(unlocked.record.file_url.is_none());
 }
 
 #[tokio::test]
@@ -1757,6 +1960,7 @@ async fn listing_recheck_hides_restricted_metadata_without_incremental_sync() {
         .update(|cfg| {
             cfg.sync.enable_incremental_sync = false;
             cfg.sync.enable_read_through = false;
+            cfg.sync.listing_recheck_ttl_secs = 3_600;
         })
         .unwrap();
     let app = build_router(state.clone());
@@ -1854,6 +2058,9 @@ async fn migration_keeps_legacy_rows_cache_only_until_rediscovered_by_a_feed() {
             "DROP INDEX IF EXISTS idx_workshop_items_catalog_public;
              DROP INDEX IF EXISTS idx_workshop_items_catalog_public_v2;
              DROP INDEX IF EXISTS idx_workshop_items_catalog_relevance_v1;
+             DROP INDEX IF EXISTS idx_workshop_items_listed_updated_v2;
+             DROP INDEX IF EXISTS idx_workshop_items_listed_newest_v2;
+             DROP INDEX IF EXISTS idx_workshop_items_counts_v1;
              ALTER TABLE workshop_items DROP COLUMN catalog_indexed;",
         )
         .unwrap();
@@ -2054,6 +2261,44 @@ async fn private_dependency_titles_are_removed_from_public_parents() {
     let item: WorkshopItemRecord = serde_json::from_slice(&data).unwrap();
     assert_eq!(item.dependencies[0].workshop_id, WorkshopId(8601));
     assert!(item.dependencies[0].title.is_none());
+}
+
+#[tokio::test]
+async fn dependency_rename_refreshes_parent_with_unchanged_metadata() {
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let state = ServerState::in_memory_with_upstream("admin-password", upstream.clone()).unwrap();
+    let mut dep = sample_item(8611, "Original dependency title", 100, None);
+    state.repo.upsert_item(&dep, false, true).unwrap();
+    let mut parent = sample_item(8612, "Parent", 200, None);
+    parent.dependencies.push(WorkshopDependency {
+        workshop_id: dep.workshop_id,
+        title: None,
+        required: true,
+    });
+    state.repo.upsert_item(&parent, false, true).unwrap();
+    let parent_id = parent.workshop_id;
+    upstream.insert_item(parent);
+
+    dep.title = "Renamed dependency".into();
+    dep.time_updated = Some(101);
+    upstream.insert_item(dep.clone());
+    state
+        .sync
+        .resolve_single_item(dep.workshop_id, true)
+        .await
+        .unwrap();
+
+    let refreshed = state
+        .sync
+        .resolve_single_item(parent_id, true)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        refreshed.dependencies[0].title.as_deref(),
+        Some(dep.title.as_str())
+    );
+    assert_eq!(state.repo.list_revisions(parent_id).unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -7313,4 +7558,1005 @@ assert norm2["nsfw_weight"] == 0.5
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[tokio::test]
+async fn incremental_sync_bootstraps_skips_replays_and_retries_a_stalled_cursor() {
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let state =
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    state
+        .config_store
+        .update(|cfg| {
+            cfg.sync.incremental_pages_per_tick = 2;
+        })
+        .unwrap();
+
+    // Multi-page Workshop feed when `checkpoint` is initially `None`:
+    // Page 1 ("*") -> Page 2 ("c_p2") -> Page 3 ("c_p3").
+    let first = sample_item(9701, "Inc P1", 5_000, Some("https://example.test/1.vpk"));
+    let second = sample_item(9702, "Inc P2", 4_900, Some("https://example.test/2.vpk"));
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: Some("c_p2".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: first.clone(),
+            }
+            .into()],
+        },
+    );
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "c_p2",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: Some("c_p3".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: second.clone(),
+            }
+            .into()],
+        },
+    );
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "c_p3",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: None,
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9703, "Inc P3 Deep History", 1_000, None),
+            }
+            .into()],
+        },
+    );
+
+    // 1. Initial tick stops after `incremental_pages_per_tick` (2 pages) and establishes
+    //    `high_water_time_updated = Some(5_000)` instead of crawling historical page 3.
+    let upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(upserted, 2);
+    assert!(state.repo.get_item(WorkshopId(9703)).unwrap().is_none());
+    let sync_status = state.sync.status().await.unwrap();
+    assert_eq!(sync_status.high_water_time_updated, Some(5_000));
+
+    // 2. Make page 1 contain [5_000, 4_900] so `page_oldest (4_900) < checkpoint (5_000)`.
+    //    Replaying the same observations skips the writer and unchanged
+    //    `sync_state` writes, leaving `repo.write_seq()` completely untouched!
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 3,
+            next_cursor: Some("c_p3".into()),
+            outcomes: vec![
+                WorkshopFetchOutcome::Found { item: first }.into(),
+                WorkshopFetchOutcome::Found { item: second }.into(),
+            ],
+        },
+    );
+    let seq_before_replay = state.repo.write_seq();
+    let replay_upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(replay_upserted, 0);
+    assert_eq!(
+        state.repo.write_seq(),
+        seq_before_replay,
+        "replaying the same observations must leave the SQLite writer idle"
+    );
+
+    // 3. A stall before the old checkpoint must keep that checkpoint for a retry.
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 5,
+            next_cursor: Some("stalled_cursor".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9704, "Inc Burst 1", 6_000, None),
+            }
+            .into()],
+        },
+    );
+    let stalled_page = WorkshopQueryPage {
+        total: 5,
+        next_cursor: Some("stalled_cursor".into()),
+        outcomes: vec![WorkshopFetchOutcome::Found {
+            item: sample_item(9705, "Inc Burst 2", 5_800, None),
+        }
+        .into()],
+    };
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "stalled_cursor",
+        stalled_page.clone(),
+    );
+    let stalled_err = state.sync.run_incremental_once().await.unwrap_err();
+    assert!(stalled_err.to_string().contains("游标"));
+    assert!(state.repo.get_item(WorkshopId(9704)).unwrap().is_some());
+    assert!(state.repo.get_item(WorkshopId(9705)).unwrap().is_some());
+    assert_eq!(
+        state.sync.status().await.unwrap().high_water_time_updated,
+        Some(5_000)
+    );
+
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "stalled_cursor",
+        WorkshopQueryPage {
+            next_cursor: Some("boundary".into()),
+            ..stalled_page
+        },
+    );
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "boundary",
+        WorkshopQueryPage {
+            total: 5,
+            next_cursor: Some("done".into()),
+            outcomes: vec![WorkshopFetchOutcome::Found {
+                item: sample_item(9706, "Inc Burst 3", 5_500, None),
+            }
+            .into()],
+        },
+    );
+    state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(
+        state.sync.status().await.unwrap().high_water_time_updated,
+        Some(5_000)
+    );
+    state.sync.run_incremental_once().await.unwrap();
+    assert!(state.repo.get_item(WorkshopId(9706)).unwrap().is_some());
+    assert_eq!(
+        state.sync.status().await.unwrap().high_water_time_updated,
+        Some(6_000)
+    );
+}
+
+#[tokio::test]
+async fn incremental_scan_resumes_past_forty_pages_and_covers_checkpoint_ties() {
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let state = ServerState::in_memory_with_upstream("admin-password", upstream.clone()).unwrap();
+    state
+        .config_store
+        .update(|cfg| cfg.sync.incremental_pages_per_tick = 20)
+        .unwrap();
+    state
+        .repo
+        .set_sync_state("incremental_scan", r#"{"checkpoint":100}"#)
+        .unwrap();
+
+    for page in 1..=42 {
+        let cursor = if page == 1 {
+            "*".into()
+        } else {
+            page.to_string()
+        };
+        let updated = match page {
+            41 => 100,
+            42 => 99,
+            _ => 400 - page as i64,
+        };
+        let item = sample_item(10_000 + page, "Burst update", updated, None);
+        upstream.insert_query_page(
+            QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+            MATCHING_FILE_TYPE_ITEMS,
+            &cursor,
+            WorkshopQueryPage {
+                total: 43,
+                next_cursor: Some((page + 1).to_string()),
+                outcomes: vec![WorkshopFetchOutcome::Found { item }.into()],
+            },
+        );
+    }
+    for _ in 0..2 {
+        assert_eq!(state.sync.run_incremental_once().await.unwrap(), 20);
+        assert_eq!(
+            state.sync.status().await.unwrap().high_water_time_updated,
+            Some(100)
+        );
+    }
+    assert_eq!(state.sync.run_incremental_once().await.unwrap(), 2);
+    assert!(state.repo.get_item(WorkshopId(10_041)).unwrap().is_some());
+    assert!(state.repo.get_item(WorkshopId(10_042)).unwrap().is_some());
+    assert_eq!(
+        state.sync.status().await.unwrap().high_water_time_updated,
+        Some(399)
+    );
+}
+
+#[tokio::test]
+async fn unchanged_incremental_observation_outorders_an_older_restriction() {
+    // Exercise both an all-unchanged page and one that already needs the writer.
+    for mixed_page in [false, true] {
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        let state =
+            ServerState::in_memory_with_upstream("admin-password", upstream.clone()).unwrap();
+        let mut item = sample_item(9711, "Stable item", 200, None);
+        state.repo.upsert_item(&item, false, true).unwrap();
+        let wid = item.workshop_id;
+        let older_observation = item.fetched_at + chrono::TimeDelta::seconds(1);
+        item.fetched_at += chrono::TimeDelta::seconds(2);
+        let latest_observation = item.fetched_at;
+        let mut outcomes = vec![WorkshopFetchOutcome::Found { item }.into()];
+        if mixed_page {
+            outcomes.push(
+                WorkshopFetchOutcome::Found {
+                    item: sample_item(9712, "New item", 100, None),
+                }
+                .into(),
+            );
+        }
+        upstream.insert_query_page(
+            QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+            MATCHING_FILE_TYPE_ITEMS,
+            "*",
+            WorkshopQueryPage {
+                total: outcomes.len() as u64,
+                next_cursor: None,
+                outcomes,
+            },
+        );
+        state.sync.run_incremental_once().await.unwrap();
+
+        let summary = state
+            .repo
+            .apply_upstream_outcomes(&[WorkshopFetchOutcome::PrivateOrUnavailable {
+                workshop_id: wid,
+                source: MetadataSource::SteamKit,
+                observed_at: older_observation,
+                reason: None,
+            }
+            .into()])
+            .unwrap();
+        assert_eq!(summary.skipped_stale, 1);
+        let stored = state.repo.get_item(wid).unwrap().unwrap();
+        assert_eq!(stored.record.status, WorkshopItemStatus::Active);
+        assert_eq!(stored.last_verified_at, latest_observation);
+        assert_eq!(stored.visibility_verified_at, latest_observation);
+        assert_eq!(state.repo.list_revisions(wid).unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn cached_counts_covering_indexes_and_default_24h_recheck_ttl_avoid_table_scans() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("perf_check.db");
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let mut cfg = CatalogConfig::default();
+    cfg.admin.password = "test-admin-password".into();
+    cfg.sync.enable_incremental_sync = false;
+    cfg.sync.enable_read_through = false;
+    assert_eq!(cfg.sync.listing_recheck_ttl_secs, 86_400);
+
+    let repo = Arc::new(ServerRepo::open(&db_path).unwrap());
+    assert_eq!(repo.reader_pool_size(), 3);
+    repo.with_transaction(|tx| {
+        let synchronous: i64 = tx.pragma_query_value(None, "synchronous", |r| r.get(0))?;
+        assert_eq!(
+            synchronous, 2,
+            "the writer must commit with synchronous=FULL"
+        );
+        Ok(())
+    })
+    .unwrap();
+    let store = Arc::new(CatalogConfigStore::new(None, cfg));
+    let state = ServerState::with_components(store, repo.clone(), upstream.clone());
+    let app = build_router(state.clone());
+
+    // Cold stats call populates O(1) CachedCounts.
+    assert!(repo.try_cached_stats().is_none());
+    assert_eq!(repo.stats().unwrap().total_items, 0);
+    assert!(repo.try_cached_stats().is_some());
+
+    // Populate diverse item states: recent indexed item (2h old < 24h default TTL),
+    // collection, admin override, removed tombstone, private tombstone.
+    let mut recent_item = sample_item(9801, "Recent Public Map", 1_000, None);
+    recent_item.fetched_at -= chrono::Duration::hours(2);
+    repo.upsert_item(&recent_item, false, true).unwrap();
+
+    let mut collection = sample_item(9802, "Public Collection", 1_100, None);
+    collection.file_type = WorkshopFileType::Collection;
+    collection.fetched_at -= chrono::Duration::hours(2);
+    repo.upsert_item(&collection, false, true).unwrap();
+
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/api/v1/admin/items/9803/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        Some(json!({ "status": "active", "title": "Admin Locked Item", "reason": "pin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let mut to_remove = sample_item(9804, "Will Be Removed", 900, None);
+    to_remove.status = WorkshopItemStatus::Removed;
+    repo.upsert_item(&to_remove, false, true).unwrap();
+
+    let mut to_private = sample_item(9805, "Workshop #9805", 800, None);
+    to_private.status = WorkshopItemStatus::PrivateOrUnavailable;
+    repo.upsert_item(&to_private, false, true).unwrap();
+
+    // Cached stats stay warm in memory across writes and match fresh reopened SQLite counts.
+    let mem_stats = repo
+        .try_cached_stats()
+        .expect("stats must stay warm via CountsDelta");
+    assert_eq!(mem_stats.total_items, 5);
+    assert_eq!(mem_stats.active_items, 3);
+    assert_eq!(mem_stats.removed_items, 1);
+    assert_eq!(mem_stats.private_items, 1);
+    assert_eq!(mem_stats.collections_count, 1);
+    assert_eq!(mem_stats.overridden_items, 1);
+    assert_eq!(mem_stats.audit_logs_count, 1);
+
+    // Clear override and verify CountsDelta updates overridden_items & audit_logs_count accurately.
+    let (status, _) = json_request(
+        &app,
+        "DELETE",
+        "/api/v1/admin/items/9803/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let mem_stats_after_unlock = repo.try_cached_stats().unwrap();
+    assert_eq!(mem_stats_after_unlock.overridden_items, 0);
+    assert_eq!(mem_stats_after_unlock.audit_logs_count, 2);
+
+    let fresh_reopened = ServerRepo::open(&db_path).unwrap();
+    assert_eq!(mem_stats_after_unlock, fresh_reopened.stats().unwrap());
+    drop(fresh_reopened);
+
+    // Under default 24h `listing_recheck_ttl_secs`, 2-hour-old items must NOT be re-fetched.
+    let _workers = state.sync.spawn_background_workers().drop_guard();
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert_eq!(upstream.fetch_count(WorkshopId(9801)), 0);
+    assert_eq!(upstream.fetch_count(WorkshopId(9802)), 0);
+    drop(_workers);
+
+    // Verify SQLite EXPLAIN QUERY PLAN uses the partial covering index for `listing_recheck_ids`
+    // and avoids temp B-tree sorts on public/admin updated browse queries.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let explain = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let recheck_plan = explain(
+        "SELECT visibility_verified_epoch, workshop_id
+         FROM workshop_items
+         WHERE visibility_verified_epoch IS NOT NULL
+           AND visibility_verified_epoch <= 1700000000
+           AND (visibility_verified_epoch, workshop_id) > (-9223372036854775808, 0)
+         ORDER BY visibility_verified_epoch ASC, workshop_id ASC
+         LIMIT 50",
+    );
+    assert!(
+        recheck_plan.contains("COVERING INDEX idx_workshop_items_listing_recheck_v1"),
+        "listing_recheck_ids must use covering index without table lookup, got: {recheck_plan}"
+    );
+
+    let admin_updated_plan = explain(
+        "SELECT w.workshop_id FROM workshop_items w
+         ORDER BY COALESCE(w.time_updated, 0) DESC, w.workshop_id DESC
+         LIMIT 30 OFFSET 0",
+    );
+    assert!(
+        admin_updated_plan.contains("idx_workshop_items_admin_updated_v1")
+            && !admin_updated_plan.contains("TEMP B-TREE"),
+        "admin updated browse must use index without temp B-tree: {admin_updated_plan}"
+    );
+
+    conn.execute_batch(
+        "WITH RECURSIVE ids(id) AS (VALUES(20000) UNION ALL SELECT id + 1 FROM ids WHERE id < 29999)
+         INSERT INTO workshop_items (
+             workshop_id, file_type, status, title, source, fetched_at, last_verified_at,
+             time_created, time_updated, catalog_indexed, is_listed
+         )
+         SELECT id, 'item', 'active', 'Read-through only', 'steam_kit',
+                datetime('now'), datetime('now'), 2000000000, 2000000000, 0, 1
+         FROM ids;",
+    ).unwrap();
+    for (column, index) in [
+        ("time_updated", "idx_workshop_items_listed_updated_v2"),
+        ("time_created", "idx_workshop_items_listed_newest_v2"),
+    ] {
+        let sql = format!(
+            "SELECT w.workshop_id, w.title FROM workshop_items w
+             WHERE w.catalog_indexed = 1 AND w.is_listed = 1 AND w.file_type = 'item'
+             ORDER BY COALESCE(w.{column}, 0) DESC, w.workshop_id DESC
+             LIMIT 30 OFFSET 0",
+        );
+        let plan = explain(&sql);
+        assert!(
+            plan.contains(index) && !plan.contains("TEMP B-TREE"),
+            "{plan}"
+        );
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            assert!(row.get::<_, i64>(0).unwrap() < 20_000);
+        }
+        drop(rows);
+        let steps = stmt.get_status(rusqlite::StatementStatus::VmStep);
+        assert!(
+            steps < 1_000,
+            "public browse used {steps} steps for {column}"
+        );
+    }
+}
+
+#[test]
+fn external_writes_invalidate_cached_counts_and_browse_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let repo = ServerRepo::open(&path).unwrap();
+    let other = ServerRepo::open(&path).unwrap();
+    repo.upsert_item(&sample_item(9901, "First item", 100, None), false, true)
+        .unwrap();
+    assert_eq!(repo.stats().unwrap().total_items, 1);
+
+    other
+        .upsert_item(&sample_item(9902, "Second item", 200, None), false, true)
+        .unwrap();
+    assert!(repo.try_cached_stats().is_none());
+    let page = repo
+        .search(
+            &SearchQuery {
+                page: 2,
+                page_size: 1,
+                file_type: Some(WorkshopFileType::Item),
+                ..Default::default()
+            },
+            true,
+        )
+        .unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(repo.stats().unwrap().total_items, 2);
+
+    repo.upsert_item(&sample_item(9903, "Third item", 300, None), false, true)
+        .unwrap();
+    assert_eq!(repo.try_cached_stats().unwrap().total_items, 3);
+}
+
+#[tokio::test]
+async fn external_writes_invalidate_cached_sync_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let state = ServerState::with_components(
+        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+        Arc::new(ServerRepo::open(&path).unwrap()),
+        Arc::new(MockWorkshopUpstream::new()),
+    );
+    let initial = state.sync.status().await.unwrap();
+    assert_eq!(initial.high_water_time_updated, None);
+    assert_eq!(initial.backfill_synced_total, 0);
+
+    let mut other = rusqlite::Connection::open(&path).unwrap();
+    let write = other.transaction().unwrap();
+    for (key, value) in [
+        ("incremental_scan", r#"{"checkpoint":100}"#),
+        ("backfill_cursor", "next"),
+        ("backfill_synced_total", "42"),
+        ("remote_workshop_total", "50"),
+    ] {
+        write
+            .execute(
+                "INSERT INTO sync_state (key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .unwrap();
+    }
+    write.commit().unwrap();
+
+    let updated = state.sync.status().await.unwrap();
+    assert_eq!(updated.high_water_time_updated, Some(100));
+    assert_eq!(updated.backfill_cursor.as_deref(), Some("next"));
+    assert_eq!(updated.backfill_synced_total, 42);
+    assert_eq!(updated.remote_workshop_total, Some(50));
+    assert_eq!(state.sync.status().await.unwrap(), updated);
+}
+
+#[test]
+fn concurrent_readers_keep_cached_counts_warm_and_external_write_before_local_write_invalidates_delta(
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.db");
+    let repo = Arc::new(ServerRepo::open(&path).unwrap());
+    let other = ServerRepo::open(&path).unwrap();
+
+    repo.upsert_item(&sample_item(9911, "First item", 100, None), false, true)
+        .unwrap();
+    assert_eq!(repo.stats().unwrap().total_items, 1);
+
+    // 1. Concurrent reader threads must serialize `PRAGMA data_version` probes cleanly
+    //    without colliding on `writer.try_lock()` and causing spurious `None` cache misses.
+    std::thread::scope(|scope| {
+        for _ in 0..6 {
+            let repo = Arc::clone(&repo);
+            scope.spawn(move || {
+                for _ in 0..40 {
+                    assert_eq!(
+                        repo.try_cached_stats()
+                            .expect("concurrent readers must not knock out cached_counts")
+                            .total_items,
+                        1
+                    );
+                }
+            });
+        }
+    });
+
+    // 2. External commit followed immediately by a local write (with NO `stats()` read in between)
+    //    must detect the external `data_version` advance before `BEGIN IMMEDIATE` and invalidate
+    //    `cached_counts` instead of applying `+1` onto the stale count of `1`.
+    other
+        .upsert_item(
+            &sample_item(9912, "External second item", 200, None),
+            false,
+            true,
+        )
+        .unwrap();
+    repo.upsert_item(
+        &sample_item(9913, "Local third item", 300, None),
+        false,
+        true,
+    )
+    .unwrap();
+
+    assert!(
+        repo.try_cached_stats().is_none(),
+        "local write after external commit must invalidate stale cached_counts"
+    );
+    assert_eq!(repo.stats().unwrap().total_items, 3);
+    assert_eq!(repo.try_cached_stats().unwrap().total_items, 3);
+}
+
+#[tokio::test]
+async fn stale_public_feed_on_unlisted_cache_and_overridden_negative_markers_leave_writer_idle() {
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let state =
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    let app = build_router(state.clone());
+
+    // 1. Cache a newer unlisted revision (time_updated = 500) via Read-Through (`CacheOnly`).
+    let mut newer_unlisted = sample_item(9950, "Author Unlisted v2", 500, None);
+    let initial_time = newer_unlisted.fetched_at;
+    upstream.insert_outcome(
+        WorkshopId(9950),
+        WorkshopObservation {
+            outcome: WorkshopFetchOutcome::Found {
+                item: newer_unlisted.clone(),
+            },
+            listed: false,
+            consumer_appid: Some(550),
+        },
+    );
+    let (status, _) = json_request(&app, "GET", "/api/v1/items/9950", vec![], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .repo
+            .get_item(WorkshopId(9950))
+            .unwrap()
+            .unwrap()
+            .is_listed,
+        Some(false)
+    );
+
+    // 2. Record a `negative_cache` marker for unknown item #9951, then lock an admin override on #9951.
+    upstream.insert_outcome(
+        WorkshopId(9951),
+        WorkshopFetchOutcome::PrivateOrUnavailable {
+            workshop_id: WorkshopId(9951),
+            source: MetadataSource::SteamKit,
+            observed_at: initial_time,
+            reason: Some("restricted".into()),
+        },
+    );
+    let (status, _) = json_request(&app, "GET", "/api/v1/items/9951", vec![], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, _) = json_request(
+        &app,
+        "POST",
+        "/api/v1/admin/items/9951/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        Some(json!({ "status": "active", "title": "Pinned Item", "reason": "rescue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Seed incremental feed past checkpoint with:
+    //    - #9950 at an OLDER Steam version (time_updated = 400 < 500) but NEWER `observed_at` and `listed = true`,
+    //    - #9951 (overridden, formerly in `negative_cache`).
+    state
+        .repo
+        .set_sync_state("incremental_scan", r#"{"checkpoint":450,"pending":null}"#)
+        .unwrap();
+    newer_unlisted.time_updated = Some(400);
+    newer_unlisted.fetched_at = initial_time + chrono::TimeDelta::seconds(30);
+    let mut feed_9951 = sample_item(9951, "Upstream Pinned", 350, None);
+    feed_9951.fetched_at = initial_time + chrono::TimeDelta::seconds(30);
+    upstream.insert_query_page(
+        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        MATCHING_FILE_TYPE_ITEMS,
+        "*",
+        WorkshopQueryPage {
+            total: 0,
+            next_cursor: None,
+            outcomes: vec![
+                WorkshopFetchOutcome::Found {
+                    item: newer_unlisted,
+                }
+                .into(),
+                WorkshopFetchOutcome::Found { item: feed_9951 }.into(),
+            ],
+        },
+    );
+
+    let seq_before = state.repo.write_seq();
+    let upserted = state.sync.run_incremental_once().await.unwrap();
+    assert_eq!(upserted, 0);
+    assert_eq!(
+        state.repo.write_seq(),
+        seq_before,
+        "stale public feed on unlisted cache and overridden former-negative item must skip SQLite writer"
+    );
+    let stored_9950 = state.repo.get_item(WorkshopId(9950)).unwrap().unwrap();
+    assert_eq!(stored_9950.is_listed, Some(false));
+
+    // 4. Unlock #9951 (`source = 'catalog_server'`) and refresh with identical upstream metadata:
+    //    `source` must transition back to `SteamKit`.
+    let mut identical_upstream = sample_item(9951, "Pinned Item", 0, None);
+    identical_upstream.time_updated = state
+        .repo
+        .get_item(WorkshopId(9951))
+        .unwrap()
+        .unwrap()
+        .record
+        .time_updated;
+    identical_upstream.fetched_at = Utc::now() + chrono::TimeDelta::seconds(5);
+    upstream.insert_outcome(
+        WorkshopId(9951),
+        WorkshopFetchOutcome::Found {
+            item: identical_upstream,
+        },
+    );
+    let (status, _) = json_request(
+        &app,
+        "DELETE",
+        "/api/v1/admin/items/9951/override",
+        vec![("X-Admin-Token", "test-admin-password")],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        state
+            .repo
+            .get_item(WorkshopId(9951))
+            .unwrap()
+            .unwrap()
+            .record
+            .source,
+        MetadataSource::SteamKit
+    );
+}
+
+#[test]
+fn stats_and_admin_browse_use_covering_indexes_and_v3_to_v4_skips_full_table_rewrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("covering_counts.db");
+    let repo = ServerRepo::open(&db_path).unwrap();
+
+    let mut active_item = sample_item(10_001, "Active Map", 1_000, None);
+    active_item.subscriptions = Some(2_500);
+    repo.upsert_item(&active_item, false, true).unwrap();
+
+    let mut collection = sample_item(10_002, "Active Collection", 1_100, None);
+    collection.file_type = WorkshopFileType::Collection;
+    repo.upsert_item(&collection, false, true).unwrap();
+
+    let mut overridden = sample_item(10_003, "Pinned Override", 1_200, None);
+    overridden.source = MetadataSource::AdminOverride;
+    repo.upsert_item(&overridden, true, true).unwrap();
+
+    let mut removed = sample_item(10_004, "Removed Addon", 900, None);
+    removed.status = WorkshopItemStatus::Removed;
+    repo.upsert_item(&removed, false, true).unwrap();
+
+    let stats = repo.stats().unwrap();
+    assert_eq!(stats.total_items, 4);
+    assert_eq!(stats.active_items, 3);
+    assert_eq!(stats.removed_items, 1);
+    assert_eq!(stats.collections_count, 1);
+    assert_eq!(stats.overridden_items, 1);
+    drop(repo);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let explain = |sql: &str| -> String {
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ")
+    };
+
+    let group_plan = explain(
+        "SELECT status, file_type, catalog_indexed, is_listed, COUNT(*)
+         FROM workshop_items
+         GROUP BY status, file_type, catalog_indexed, is_listed",
+    );
+    assert!(
+        group_plan.contains("COVERING INDEX idx_workshop_items_counts_v1")
+            && !group_plan.contains("TEMP B-TREE"),
+        "stats bucket query must use covering index without table scan or temp B-tree: {group_plan}"
+    );
+
+    let override_plan = explain("SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1");
+    assert!(
+        override_plan.contains("COVERING INDEX idx_workshop_items_admin_override_v1"),
+        "overridden_items count must use partial covering index: {override_plan}"
+    );
+
+    let admin_subs_plan = explain(
+        "SELECT w.workshop_id FROM workshop_items w
+         ORDER BY COALESCE(w.subscriptions, 0) DESC, w.workshop_id ASC
+         LIMIT 30 OFFSET 0",
+    );
+    assert!(
+        admin_subs_plan.contains("idx_workshop_items_admin_subs_v1")
+            && !admin_subs_plan.contains("TEMP B-TREE"),
+        "admin subscriptions browse must use expression index without temp B-tree: {admin_subs_plan}"
+    );
+
+    // Simulate an already-migrated v3 database upgrading to v4: reopening must advance
+    // `data_migration_version` to "4" without re-running full-table row updates.
+    conn.execute(
+        "UPDATE sync_state SET value = '3' WHERE key = 'data_migration_version'",
+        [],
+    )
+    .unwrap();
+    drop(conn);
+
+    let reopened = ServerRepo::open(&db_path).unwrap();
+    assert_eq!(
+        reopened
+            .get_sync_state("data_migration_version")
+            .unwrap()
+            .as_deref(),
+        Some("4")
+    );
+    assert_eq!(reopened.stats().unwrap(), stats);
+}
+
+#[tokio::test]
+async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("bootstrap_ready.db");
+
+    let config_path = dir.path().join("catalog.toml");
+    let (mut cfg, generated) = CatalogConfig::load_or_init(&config_path).unwrap();
+    assert!(generated);
+    cfg.admin.allow_insecure_http = true;
+    let initial_username = cfg.admin.username.clone();
+    let initial_password = cfg.admin.password.clone();
+    let session_ttl_hours = cfg.admin.session_ttl_hours;
+    let store = Arc::new(CatalogConfigStore::new(Some(config_path), cfg));
+    let auth = Arc::new(l4a_server::auth::AdminAuthManager::new(
+        initial_username.clone(),
+        initial_password.clone(),
+        session_ttl_hours,
+    ));
+
+    let (app, handle) =
+        l4a_server::build_bootstrap_router(store.clone(), auth.clone(), "正在建立全文索引 (1/4)…");
+
+    // 1. `/admin/` static console HTML and `/api/v1/health` respond immediately while DB is migrating.
+    let (status, _, html_bytes) = raw_request(&app, "GET", "/admin/", vec![], None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!html_bytes.is_empty());
+
+    let (status, health_bytes) = json_request(&app, "GET", "/api/v1/health", vec![], None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let health_json: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(health_json["status"], "starting");
+    assert_eq!(health_json["phase"], "正在建立全文索引 (1/4)…");
+
+    // 2. Admin can log in during startup migration and observe live migration progress via `/overview`.
+    let (status, login_headers, login_bytes) = raw_request(
+        &app,
+        "POST",
+        "/api/v1/admin/auth/login",
+        vec![],
+        Some(json!({ "username": initial_username, "password": initial_password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let login_resp: AdminLoginResponse = serde_json::from_slice(&login_bytes).unwrap();
+    assert_eq!(login_resp.username, initial_username);
+    let cookie = login_headers
+        .get(header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    let (status, me_bytes) = json_request(
+        &app,
+        "GET",
+        "/api/v1/admin/auth/me",
+        vec![("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let me: AdminSessionInfo = serde_json::from_slice(&me_bytes).unwrap();
+    assert!(me.authenticated);
+
+    handle.progress().set("正在预热目录统计缓存…");
+    let (status, overview_starting_bytes) = json_request(
+        &app,
+        "GET",
+        "/api/v1/admin/overview",
+        vec![("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let starting_json: serde_json::Value =
+        serde_json::from_slice(&overview_starting_bytes).unwrap();
+    assert_eq!(starting_json["starting"], true);
+    assert!(starting_json["error"]
+        .as_str()
+        .unwrap_or_default()
+        .contains("正在预热目录统计缓存…"));
+
+    // 3. Once DB finishes opening and `mark_ready` is called, the existing cookie works seamlessly.
+    let repo = Arc::new(
+        ServerRepo::open_with_pool_size_and_progress(&db_path, 2, Some(handle.progress())).unwrap(),
+    );
+    repo.upsert_item(&sample_item(10_101, "Ready Map", 500, None), false, true)
+        .unwrap();
+    let _ = repo.stats().unwrap();
+    let state = ServerState::with_components_and_auth(
+        store,
+        repo,
+        auth,
+        Arc::new(MockWorkshopUpstream::new()),
+    );
+    handle.mark_ready(state);
+
+    let (status, overview_ready_bytes) = json_request(
+        &app,
+        "GET",
+        "/api/v1/admin/overview",
+        vec![("Cookie", &cookie)],
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let overview: CatalogOverviewResponse = serde_json::from_slice(&overview_ready_bytes).unwrap();
+    assert_eq!(overview.stats.total_items, 1);
+
+    let (status, health_ready_bytes) =
+        json_request(&app, "GET", "/api/v1/health", vec![], None).await;
+    assert_eq!(status, StatusCode::OK);
+    let health_ready: serde_json::Value = serde_json::from_slice(&health_ready_bytes).unwrap();
+    assert_eq!(health_ready["items"], 1);
+}
+
+#[tokio::test]
+async fn admin_overview_and_search_bypass_saturated_public_reader_pool_and_slow_filter_init() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("isolated_admin_reader.db");
+
+    // Stand up a slow TCP socket that accepts connections and stalls without responding,
+    // simulating a cold-starting or overloaded content filter backend.
+    let stalled_filter_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stalled_addr = stalled_filter_listener.local_addr().unwrap();
+    let stall_server = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stalled_filter_listener.accept().await {
+            held.push(stream);
+        }
+    });
+
+    let mut cfg = CatalogConfig::default();
+    cfg.admin.password = "test-admin-password".into();
+    cfg.server.db_read_pool_size = 1;
+    cfg.filter.enabled = true;
+    cfg.filter.backend = l4a_protocol::CatalogFilterBackendKind::UpstreamHttp;
+    cfg.filter.upstream_url = Some(format!("http://{stalled_addr}"));
+    let store = Arc::new(CatalogConfigStore::new(None, cfg));
+
+    let repo = Arc::new(ServerRepo::open_with_pool_size(&db_path, 1).unwrap());
+    repo.upsert_item(
+        &sample_item(10_201, "Isolated Admin Item", 1_000, None),
+        false,
+        true,
+    )
+    .unwrap();
+    let state = ServerState::with_components(
+        store,
+        Arc::clone(&repo),
+        Arc::new(MockWorkshopUpstream::new()),
+    );
+    let app = build_router(state.clone());
+
+    // Occupy the ONLY public reader slot (`pool_size = 1`).
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let repo_for_public = Arc::clone(&repo);
+    let blocked_public_read = tokio::spawn(async move {
+        repo_for_public
+            .read_async(move |r| {
+                let _ = r.get_item(WorkshopId(10_201))?;
+                let _ = entered_tx.send(());
+                let _ = release_rx.blocking_recv();
+                Ok(())
+            })
+            .await
+    });
+    entered_rx.await.unwrap();
+
+    // Even with the public reader pool 100% saturated AND the filter backend stalled,
+    // `/api/v1/admin/overview` and `/api/v1/admin/items/search` must respond promptly.
+    let (overview_status, overview_bytes) = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        json_request(
+            &app,
+            "GET",
+            "/api/v1/admin/overview",
+            vec![("X-Admin-Token", "test-admin-password")],
+            None,
+        ),
+    )
+    .await
+    .expect("admin_overview must not block on public reader pool or filter cold start");
+    assert_eq!(overview_status, StatusCode::OK);
+    let overview: CatalogOverviewResponse = serde_json::from_slice(&overview_bytes).unwrap();
+    assert_eq!(overview.stats.total_items, 1);
+    assert!(overview.filter.config.enabled);
+    assert!(!overview.filter.ready);
+
+    let (search_status, search_bytes) = tokio::time::timeout(
+        std::time::Duration::from_millis(800),
+        json_request(
+            &app,
+            "GET",
+            "/api/v1/admin/items/search?q=Isolated",
+            vec![("X-Admin-Token", "test-admin-password")],
+            None,
+        ),
+    )
+    .await
+    .expect("admin_search_items must not starve behind public reader pool");
+    assert_eq!(search_status, StatusCode::OK);
+    let search_resp: SearchResponse = serde_json::from_slice(&search_bytes).unwrap();
+    assert_eq!(search_resp.total, 1);
+
+    let _ = release_tx.send(());
+    blocked_public_read.await.unwrap().unwrap();
+    state.filter.shutdown().await;
+    stall_server.abort();
 }

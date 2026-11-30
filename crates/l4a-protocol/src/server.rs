@@ -153,11 +153,29 @@ pub struct SetRefreshTokenRequest {
     pub refresh_token: String,
 }
 
+pub const DEFAULT_LISTING_RECHECK_TTL_SECS: u64 = 86_400;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSyncConfigDto {
     pub enable_read_through: bool,
     pub item_ttl_secs: u64,
+    pub listing_recheck_ttl_secs: u64,
+    pub enable_incremental_sync: bool,
+    pub incremental_interval_secs: u64,
+    pub incremental_pages_per_tick: u32,
+    pub enable_backfill: bool,
+    pub backfill_interval_secs: u64,
+    pub backfill_batch_size: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CatalogSyncConfigPatch {
+    pub enable_read_through: bool,
+    pub item_ttl_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_recheck_ttl_secs: Option<u64>,
     pub enable_incremental_sync: bool,
     pub incremental_interval_secs: u64,
     pub incremental_pages_per_tick: u32,
@@ -259,7 +277,7 @@ pub struct AuditLogEntry {
     pub created_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogStats {
     pub total_items: u64,

@@ -586,3 +586,277 @@ it('preserves FilterPanel draft edits made while PATCH /admin/config/filter is i
   });
   expect(goreInput.value).toBe('2.2');
 });
+
+it('pauses overview polling while hidden, refreshes on visibility restore, and skips overlapping timer ticks', async () => {
+  vi.useFakeTimers();
+  let visibility: DocumentVisibilityState = 'visible';
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => visibility,
+  });
+
+  let overviewCalls = 0;
+  let resolveSlowOverview: ((res: Response) => void) | null = null;
+  const fetchMock = vi.fn((path: string) => {
+    if (path.endsWith('/auth/me')) {
+      return Promise.resolve(Response.json({ authenticated: true, username: 'admin' }));
+    }
+    if (path.endsWith('/overview')) {
+      overviewCalls += 1;
+      if (overviewCalls === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveSlowOverview = resolve;
+        });
+      }
+      return Promise.resolve(
+        Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+      );
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  try {
+    await act(async () => {
+      render(<App />);
+    });
+    expect(overviewCalls).toBe(1);
+
+    // Hide the tab: multiple 8s intervals must not trigger background /overview fetches.
+    visibility = 'hidden';
+    document.dispatchEvent(new Event('visibilitychange'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(24000);
+    });
+    expect(overviewCalls).toBe(1);
+
+    // Becoming visible immediately starts an overview refresh (#2, held pending).
+    visibility = 'visible';
+    await act(async () => {
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(overviewCalls).toBe(2);
+    expect(resolveSlowOverview).not.toBeNull();
+
+    // While poll #2 is still in flight, subsequent 8s ticks must NOT stack duplicate polls.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(16000);
+    });
+    expect(overviewCalls).toBe(2);
+
+    // Once poll #2 settles, the next 8s interval polls normally again (#3).
+    await act(async () => {
+      resolveSlowOverview?.(
+        Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(8000);
+    });
+    expect(overviewCalls).toBe(3);
+  } finally {
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => 'visible',
+    });
+  }
+});
+
+it('resumes overview polling after a stalled request reaches its deadline', async () => {
+  vi.useFakeTimers();
+  let overviewCalls = 0;
+  let stalledSignal: AbortSignal | null | undefined;
+  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
+    if (path.endsWith('/auth/me')) {
+      return Response.json({ authenticated: true, username: 'admin' });
+    }
+    if (path.endsWith('/overview')) {
+      if (++overviewCalls === 2) {
+        stalledSignal = init?.signal;
+        return new Promise<Response>((_, reject) => {
+          stalledSignal?.addEventListener('abort', () => reject(stalledSignal?.reason), { once: true });
+        });
+      }
+      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
+    }
+    throw new Error(`Unexpected request ${path}`);
+  }));
+
+  await act(async () => {
+    render(<App />);
+  });
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(24_000);
+  });
+  expect(overviewCalls).toBe(2);
+  expect(stalledSignal?.aborted).toBe(false);
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(stalledSignal?.aborted).toBe(true);
+  expect(overviewCalls).toBe(3);
+});
+
+it('starts a fresh overview poll when an in-flight poll is superseded by a config update', async () => {
+  vi.useFakeTimers();
+  let overviewCalls = 0;
+  let resolveStaleOverview: ((res: Response) => void) | null = null;
+  const baseFilter = {
+    config: {
+      enabled: false,
+      backend: 'managed_python',
+      cacheTtlSecs: 3600,
+      params: {
+        threads: 4,
+        enableText: true,
+        enableImage: true,
+        maxImages: 2,
+        galleryAggregation: 'max',
+        goreWeight: 1.0,
+        nsfwWeight: 1.0,
+        temperature: 1.0,
+        bias: 0.0,
+      },
+    },
+    ready: false,
+    totalRequests: 0,
+    cacheHits: 0,
+    failedRequests: 0,
+  };
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((path: string, init?: RequestInit) => {
+      if (path.endsWith('/auth/me')) {
+        return Promise.resolve(
+          Response.json({ authenticated: true, username: 'admin', csrfToken: 'csrf-tok' }),
+        );
+      }
+      if (path.endsWith('/overview')) {
+        overviewCalls += 1;
+        if (overviewCalls === 2) {
+          return new Promise<Response>((resolve) => {
+            resolveStaleOverview = resolve;
+          });
+        }
+        return Promise.resolve(
+          Response.json({
+            steam: { connectionState: 'connected', mode: 'anonymous' },
+            filter: baseFilter,
+          }),
+        );
+      }
+      if (path.endsWith('/admin/config/filter') && init?.method === 'PATCH') {
+        const body = JSON.parse(String(init.body));
+        return Promise.resolve(Response.json({ ...baseFilter, config: body }));
+      }
+      throw new Error(`Unexpected request ${path}`);
+    }),
+  );
+
+  await act(async () => {
+    render(<App />);
+  });
+  expect(overviewCalls).toBe(1);
+
+  // Start poll #2 at t = 8s (remains pending).
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(overviewCalls).toBe(2);
+  expect(resolveStaleOverview).not.toBeNull();
+
+  // Supersede poll #2 via FilterPanel config save (`handleFilterUpdated` advances overviewEpochRef).
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '内容过滤模型' }));
+  });
+  fireEvent.click(screen.getByLabelText('启用内容过滤概率接口'));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '保存配置' }));
+  });
+
+  // Next 8s tick must NOT wait on superseded poll #2.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+  expect(overviewCalls).toBe(3);
+
+  await act(async () => {
+    resolveStaleOverview?.(
+      Response.json({
+        steam: { connectionState: 'disconnected', mode: 'anonymous' },
+        filter: baseFilter,
+      }),
+    );
+  });
+});
+
+it('opens the console shell immediately during startup migration and recovers automatically when overview becomes ready', async () => {
+  vi.useFakeTimers();
+  let overviewCalls = 0;
+
+  vi.stubGlobal(
+    'fetch',
+    vi.fn((path: string) => {
+      if (path.endsWith('/auth/me')) {
+        return Promise.resolve(Response.json({ authenticated: true, username: 'admin' }));
+      }
+      if (path.endsWith('/overview')) {
+        overviewCalls += 1;
+        if (overviewCalls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                starting: true,
+                error: '数据库正在执行启动迁移：正在校验全文检索索引…',
+              }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        if (overviewCalls === 2) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                starting: true,
+                error: '数据库正在执行启动迁移：正在预热目录统计缓存…',
+              }),
+              { status: 503, headers: { 'Content-Type': 'application/json' } },
+            ),
+          );
+        }
+        return Promise.resolve(
+          Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+        );
+      }
+      throw new Error(`Unexpected request ${path}`);
+    }),
+  );
+
+  await act(async () => {
+    render(<App />);
+  });
+
+  // Console navigation and logout button render immediately without hanging on session init.
+  expect(screen.getByRole('button', { name: '退出 (admin)' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '立即刷新' })).toBeTruthy();
+  expect(screen.getByText('服务状态暂未就绪')).toBeTruthy();
+  expect(screen.getByText('数据库正在执行启动迁移：正在校验全文检索索引…')).toBeTruthy();
+  expect(screen.queryByRole('status')).toBeNull();
+
+  // 3s bootstrap retry updates the live migration phase.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_000);
+  });
+  expect(overviewCalls).toBe(2);
+  expect(screen.getByText('数据库正在执行启动迁移：正在预热目录统计缓存…')).toBeTruthy();
+
+  // Next 3s bootstrap retry transitions seamlessly into OverviewPanel.
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(3_000);
+  });
+  expect(overviewCalls).toBe(3);
+  expect(screen.getByRole('button', { name: 'Inspect item' })).toBeTruthy();
+});
+

@@ -1,8 +1,8 @@
 use super::auth::{ActiveFlowHandle, SteamLoginConfirmation};
 use super::mapping::{details_to_record, map_detail};
 use super::*;
-use crate::config::CatalogConfigStore;
-use l4a_protocol::{SteamAuthFlowKind, SteamAuthFlowState};
+use crate::config::{CatalogConfig, CatalogConfigStore};
+use l4a_protocol::{SteamAuthFlowKind, SteamAuthFlowState, SteamAuthMode, SteamConnectionState};
 use std::sync::Arc;
 use steam_vent::auth::{
     AuthConfirmationHandler, ConfirmationAction, UserProvidedAuthConfirmationHandler,
@@ -87,7 +87,7 @@ async fn app_only_confirmation_keeps_the_polling_action() {
 async fn replacing_a_pending_flow_aborts_its_task_and_blocks_stale_updates() {
     let steam = SteamCmClient::new(Arc::new(CatalogConfigStore::new(
         None,
-        crate::config::CatalogConfig::default(),
+        CatalogConfig::default(),
     )));
     let old = tokio::spawn(std::future::pending::<()>());
     let mut slot = steam.inner.auth_flow.lock().await;
@@ -116,6 +116,62 @@ async fn replacing_a_pending_flow_aborts_its_task_and_blocks_stale_updates() {
         .set_qr_challenge(previous, "https://example.test/old")
         .await
         .is_err());
+}
+
+#[tokio::test]
+async fn cancelling_anonymous_switch_during_config_commit_clears_the_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("catalog.toml");
+    let mut config = CatalogConfig::default();
+    config.admin.password = "test-admin-password".into();
+    config.steam.mode = SteamAuthMode::Account;
+    config.steam.account_name = Some("fixture-account".into());
+    config.steam.refresh_token = Some("fixture-token".into());
+    let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
+    let steam = SteamCmClient::new(store.clone());
+    steam
+        .inner
+        .persona_cache
+        .write()
+        .await
+        .insert(1, "Fixture".into());
+
+    let (locked, wait_for_lock) = tokio::sync::oneshot::channel();
+    let (release, wait_for_release) = tokio::sync::oneshot::channel();
+    let hold_config = tokio::task::spawn_blocking(move || {
+        store.update(|_| {
+            locked.send(()).unwrap();
+            let _ = wait_for_release.blocking_recv();
+        })
+    });
+    wait_for_lock.await.unwrap();
+    let client = steam.clone();
+    let switch = tokio::spawn(async move { client.switch_anonymous_impl().await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while steam.inner.connection.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    switch.abort();
+    assert!(switch.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
+    hold_config.await.unwrap().unwrap();
+
+    let status = tokio::time::timeout(Duration::from_secs(5), steam.inner.status())
+        .await
+        .unwrap();
+    assert_eq!(status.mode, SteamAuthMode::Anonymous);
+    assert_eq!(status.connection_state, SteamConnectionState::Disconnected);
+    assert!(status.account_name.is_none());
+    assert_eq!(steam.inner.connection.lock().await.generation, 1);
+    assert!(steam.inner.persona_cache.read().await.is_empty());
+    let (disk, _) = CatalogConfig::load_or_init(&path).unwrap();
+    assert_eq!(disk.steam.mode, SteamAuthMode::Anonymous);
+    assert!(disk.steam.account_name.is_none());
+    assert!(disk.steam.refresh_token.is_none());
 }
 
 #[test]

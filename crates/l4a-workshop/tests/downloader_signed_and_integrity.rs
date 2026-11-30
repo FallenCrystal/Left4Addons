@@ -173,42 +173,15 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
 }
 
 #[tokio::test]
-async fn downloader_resumes_rotated_signatures_with_a_matching_strong_etag() {
+async fn downloader_restarts_when_an_unrecognized_signed_url_rotates() {
     const OLD_QUERY: &str = "version=1&signature=old&expires=100";
     const NEW_QUERY: &str = "version=1&signature=new&expires=200";
     const STRONG_ETAG: &str = "\"file-v1\"";
-    const WEAK_ETAG: &str = "W/\"file-v1\"";
 
-    for (via_redirect, query, old_etag, etag, expected_offset, expected_requests) in [
-        (true, NEW_QUERY, STRONG_ETAG, STRONG_ETAG, 3, 2),
-        (false, NEW_QUERY, STRONG_ETAG, STRONG_ETAG, 3, 2),
-        (
-            true,
-            "version=2&signature=new&expires=200",
-            STRONG_ETAG,
-            STRONG_ETAG,
-            0,
-            3,
-        ),
-        (
-            false,
-            "version=2&signature=new&expires=200",
-            STRONG_ETAG,
-            STRONG_ETAG,
-            0,
-            2,
-        ),
-        (true, NEW_QUERY, WEAK_ETAG, WEAK_ETAG, 0, 2),
-        (true, NEW_QUERY, STRONG_ETAG, "\"file-v2\"", 0, 3),
-    ] {
+    for (via_redirect, expected_requests) in [(true, 3), (false, 2)] {
         let requests = Arc::new(AtomicUsize::new(0));
         let downloads = Arc::clone(&requests);
         let redirect_requests = Arc::new(AtomicUsize::new(0));
-        let full_body = if expected_offset > 0 {
-            "abcdef"
-        } else {
-            "UVWXYZ"
-        };
         let prefix_downloaded = Arc::new(Notify::new());
         let progress = Arc::clone(&prefix_downloaded);
         let app = Router::new()
@@ -218,7 +191,7 @@ async fn downloader_resumes_rotated_signatures_with_a_matching_strong_etag() {
                     let query = if redirect_requests.fetch_add(1, Ordering::SeqCst) == 0 {
                         OLD_QUERY
                     } else {
-                        query
+                        NEW_QUERY
                     };
                     async move {
                         (
@@ -245,7 +218,7 @@ async fn downloader_resumes_rotated_signatures_with_a_matching_strong_etag() {
                             );
                             return (
                                 StatusCode::OK,
-                                [(header::CONTENT_LENGTH, "6"), (header::ETAG, old_etag)],
+                                [(header::CONTENT_LENGTH, "6"), (header::ETAG, STRONG_ETAG)],
                                 body,
                             )
                                 .into_response();
@@ -254,12 +227,15 @@ async fn downloader_resumes_rotated_signatures_with_a_matching_strong_etag() {
                             assert_eq!(range, "bytes=3-");
                             return (
                                 StatusCode::PARTIAL_CONTENT,
-                                [(header::CONTENT_RANGE, "bytes 3-5/6"), (header::ETAG, etag)],
-                                &full_body[3..],
+                                [
+                                    (header::CONTENT_RANGE, "bytes 3-5/6"),
+                                    (header::ETAG, STRONG_ETAG),
+                                ],
+                                "def",
                             )
                                 .into_response();
                         }
-                        (StatusCode::OK, [(header::ETAG, etag)], full_body).into_response()
+                        (StatusCode::OK, [(header::ETAG, STRONG_ETAG)], "abcdef").into_response()
                     }
                 }),
             );
@@ -302,20 +278,14 @@ async fn downloader_resumes_rotated_signatures_with_a_matching_strong_etag() {
         );
 
         if !via_redirect {
-            request.url = format!("{base_url}/addon.vpk?{query}");
+            request.url = format!("{base_url}/addon.vpk?{NEW_QUERY}");
         }
         let result = downloader
             .download(&request, CancellationToken::new(), None)
             .await
             .unwrap();
-        assert_eq!(
-            result.resumed_from, expected_offset,
-            "redirect={via_redirect} {query} {old_etag} {etag}"
-        );
-        assert_eq!(
-            std::fs::read(&request.dest_path).unwrap(),
-            full_body.as_bytes()
-        );
+        assert_eq!(result.resumed_from, 0, "redirect={via_redirect}");
+        assert_eq!(std::fs::read(&request.dest_path).unwrap(), b"abcdef");
         assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
     }
 }

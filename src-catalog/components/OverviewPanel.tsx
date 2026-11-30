@@ -29,6 +29,22 @@ export interface OverviewPanelProps {
   onNotify: (msg: string, tone?: 'default' | 'error') => void;
 }
 
+const MIN_LISTING_RECHECK_TTL = 60;
+const MAX_LISTING_RECHECK_TTL = 604_800;
+
+interface SyncFormState {
+  draft: CatalogSyncConfigDto | null;
+  recheckInput: string | null;
+}
+
+function resolveRecheckTtl(input: string | null, fallback: number): number {
+  const trimmed = input?.trim() ?? '';
+  const parsed = trimmed ? Number(trimmed) : NaN;
+  return Number.isFinite(parsed)
+    ? Math.min(MAX_LISTING_RECHECK_TTL, Math.max(MIN_LISTING_RECHECK_TTL, Math.trunc(parsed)))
+    : fallback;
+}
+
 export function OverviewPanel({
   overview,
   onRefresh,
@@ -37,19 +53,32 @@ export function OverviewPanel({
   onNotify,
 }: OverviewPanelProps) {
   const { stats, steam, sync } = overview;
-  const [syncDraft, setSyncDraft] = useState<CatalogSyncConfigDto | null>(null);
+  const [syncForm, setSyncForm] = useState<SyncFormState>({ draft: null, recheckInput: null });
   const [savingSync, setSavingSync] = useState(false);
   const [triggering, setTriggering] = useState(false);
   const [fetchInput, setFetchInput] = useState('');
   const [fetchingIds, setFetchingIds] = useState(false);
   const [lastFetchResult, setLastFetchResult] = useState<AdminFetchUpstreamResponse | null>(null);
 
-  const effectiveSync = syncDraft ?? sync.config;
+  const effectiveSync = syncForm.draft ?? sync.config;
+  const recheckTtl = effectiveSync.listingRecheckTtlSecs ?? 86_400;
+  const nextRecheckTtl = resolveRecheckTtl(syncForm.recheckInput, recheckTtl);
+  const candidateSync: CatalogSyncConfigDto = {
+    ...effectiveSync,
+    listingRecheckTtlSecs: nextRecheckTtl,
+  };
   const updateDraft = (updater: (curr: CatalogSyncConfigDto) => CatalogSyncConfigDto) => {
-    setSyncDraft((prev) => updater(prev ?? sync.config));
+    setSyncForm((prev) => {
+      const base = prev.draft ?? sync.config;
+      const resolvedTtl = resolveRecheckTtl(prev.recheckInput, base.listingRecheckTtlSecs ?? 86_400);
+      return {
+        ...prev,
+        draft: updater({ ...base, listingRecheckTtlSecs: resolvedTtl }),
+      };
+    });
   };
 
-  const dirty = syncDraft !== null && JSON.stringify(syncDraft) !== JSON.stringify(sync.config);
+  const dirty = JSON.stringify(candidateSync) !== JSON.stringify(sync.config);
 
   const backfillPercent =
     sync.remoteWorkshopTotal && sync.remoteWorkshopTotal > 0
@@ -57,11 +86,20 @@ export function OverviewPanel({
       : 0;
 
   const handleSaveConfig = async () => {
+    const savedForm = syncForm;
     setSavingSync(true);
     try {
-      await updateSyncConfig(effectiveSync);
-      setSyncDraft(null);
+      await updateSyncConfig(candidateSync);
       await onRefresh();
+      setSyncForm((curr) => {
+        if (curr === savedForm) {
+          return { draft: null, recheckInput: null };
+        }
+        const recheckInput =
+          curr.recheckInput === savedForm.recheckInput ? null : curr.recheckInput;
+        const draft = curr.draft === savedForm.draft ? null : curr.draft;
+        return { draft, recheckInput };
+      });
       onNotify('同步策略已保存并写入 catalog.toml');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : String(err), 'error');
@@ -464,6 +502,35 @@ export function OverviewPanel({
           </div>
 
           <div className="cat-row">
+            <div className="cat-field">
+              <label className="cat-label" htmlFor="listing-recheck-ttl">目录可见性复查周期 (秒)</label>
+              <input
+                id="listing-recheck-ttl"
+                type="number"
+                min={MIN_LISTING_RECHECK_TTL}
+                max={MAX_LISTING_RECHECK_TTL}
+                className="cat-input cat-mono"
+                value={syncForm.recheckInput ?? recheckTtl}
+                onChange={(e) => {
+                  const recheckInput = e.target.value;
+                  setSyncForm((prev) => ({ ...prev, recheckInput }));
+                }}
+                onBlur={() => {
+                  setSyncForm((prev) => {
+                    const base = prev.draft ?? sync.config;
+                    const fallback = base.listingRecheckTtlSecs ?? 86_400;
+                    const resolved = resolveRecheckTtl(prev.recheckInput, fallback);
+                    if (resolved === fallback) {
+                      return { ...prev, recheckInput: null };
+                    }
+                    return {
+                      draft: { ...base, listingRecheckTtlSecs: resolved },
+                      recheckInput: null,
+                    };
+                  });
+                }}
+              />
+            </div>
             <div className="cat-field">
               <label className="cat-label">全量回填间隔 (秒)</label>
               <input

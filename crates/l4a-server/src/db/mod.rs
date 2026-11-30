@@ -1,31 +1,38 @@
 mod admin_sync;
 mod items;
 mod schema;
+mod search_index;
 mod search_query;
 mod upstream_apply;
 
 pub(crate) use search_query::RankedCatalogMatch;
 
 use chrono::{DateTime, Utc};
-use l4a_protocol::{WorkshopId, WorkshopItemRecord, WorkshopItemStatus};
+use l4a_protocol::{
+    CatalogStats, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
+};
 use rusqlite::{params, Connection, InterruptHandle, Transaction, TransactionBehavior};
 use std::collections::HashMap;
 use std::ops::{Deref, DerefMut};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
+use std::time::{Duration, Instant};
+use tokio::sync::Semaphore;
 
-const READER_POOL_SIZE: usize = 8;
+pub const DEFAULT_READER_POOL_SIZE: usize = crate::config::DEFAULT_DB_READ_POOL_SIZE;
+pub(super) const WRITER_CACHE_KIB: i64 = -2048;
+const READER_CACHE_KIB: i64 = -1024;
+const WAL_JOURNAL_SIZE_LIMIT_BYTES: i64 = 32 * 1024 * 1024;
+const STMT_CACHE_CAPACITY: usize = 32;
+const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+
 pub(crate) const MAX_NEGATIVE_CACHE_ENTRIES: usize = 4096;
 pub(crate) const STATE_INCREMENTAL_SCAN: &str = "incremental_scan";
 pub(crate) const STATE_BACKFILL_CURSOR: &str = "backfill_cursor";
 pub(crate) const STATE_BACKFILL_SYNCED_TOTAL: &str = "backfill_synced_total";
 pub(crate) const STATE_REMOTE_WORKSHOP_TOTAL: &str = "remote_workshop_total";
-const STATE_SEARCH_INDEX_VERSION: &str = "search_index_version";
-const INSERT_SEARCH_DOCUMENT: &str = "
-    INSERT INTO workshop_items_fts (
-        rowid, title_tokens, title_compact, title_pinyin, creator_tokens, desc_tokens, desc_aliases
-    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+const STATE_DATA_MIGRATION_VERSION: &str = "data_migration_version";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum QueryAbortedError {
@@ -35,6 +42,45 @@ pub enum QueryAbortedError {
     Timeout,
     #[error("搜索服务繁忙，请稍后重试")]
     Busy,
+}
+
+/// Live startup migration phase reporter and cooperative shutdown token.
+#[derive(Default)]
+pub struct MigrationProgress {
+    phase: RwLock<String>,
+    aborted: AtomicBool,
+}
+
+impl MigrationProgress {
+    pub fn new(initial: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            phase: RwLock::new(initial.into()),
+            aborted: AtomicBool::new(false),
+        })
+    }
+
+    pub fn set(&self, msg: impl Into<String>) {
+        let mut guard = match self.phase.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = msg.into();
+    }
+
+    pub fn get(&self) -> String {
+        match self.phase.read() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn abort(&self) {
+        self.aborted.store(true, Ordering::Release);
+    }
+
+    pub fn is_aborted(&self) -> bool {
+        self.aborted.load(Ordering::Acquire)
+    }
 }
 
 #[derive(Default)]
@@ -127,6 +173,7 @@ impl Drop for ProgressHandlerGuard<'_> {
 }
 
 struct ReaderPool {
+    size: usize,
     idle: Mutex<Vec<Connection>>,
     available: Condvar,
 }
@@ -134,6 +181,7 @@ struct ReaderPool {
 impl ReaderPool {
     fn new(conns: Vec<Connection>) -> Self {
         Self {
+            size: conns.len(),
             idle: Mutex::new(conns),
             available: Condvar::new(),
         }
@@ -159,11 +207,31 @@ impl ReaderPool {
     }
 }
 
+std::thread_local! {
+    static IN_ADMIN_READ_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct AdminReadScopeGuard(bool);
+
+impl AdminReadScopeGuard {
+    fn enter() -> Self {
+        let prev = IN_ADMIN_READ_SCOPE.with(|flag| flag.replace(true));
+        Self(prev)
+    }
+}
+
+impl Drop for AdminReadScopeGuard {
+    fn drop(&mut self) {
+        IN_ADMIN_READ_SCOPE.with(|flag| flag.set(self.0));
+    }
+}
+
 enum ReaderGuard<'a> {
     Pooled {
         pool: &'a ReaderPool,
         conn: Option<Connection>,
     },
+    Admin(MutexGuard<'a, Connection>),
     Writer(MutexGuard<'a, Connection>),
 }
 
@@ -173,7 +241,7 @@ impl Deref for ReaderGuard<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::Pooled { conn, .. } => conn.as_ref().expect("pooled reader missing"),
-            Self::Writer(guard) => guard,
+            Self::Admin(guard) | Self::Writer(guard) => guard,
         }
     }
 }
@@ -182,7 +250,7 @@ impl DerefMut for ReaderGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
             Self::Pooled { conn, .. } => conn.as_mut().expect("pooled reader missing"),
-            Self::Writer(guard) => guard,
+            Self::Admin(guard) | Self::Writer(guard) => guard,
         }
     }
 }
@@ -202,11 +270,200 @@ impl Drop for ReaderGuard<'_> {
     }
 }
 
+struct WriterGuard<'a> {
+    conn: MutexGuard<'a, Connection>,
+    write_seq: &'a AtomicU64,
+}
+
+impl Deref for WriterGuard<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl DerefMut for WriterGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for WriterGuard<'_> {
+    fn drop(&mut self) {
+        // Transition from odd (writer active) to the next even generation before releasing `conn`.
+        self.write_seq.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CachedCounts {
+    pub stats: CatalogStats,
+    pub public_items: u64,
+    pub public_collections: u64,
+    pub public_active_items: u64,
+    pub public_active_collections: u64,
+}
+
+#[derive(Clone, Copy)]
+struct CountsCacheEntry {
+    data_version: i64,
+    counts: CachedCounts,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DbSnapshotVersion {
+    write_seq: u64,
+    data_version: i64,
+}
+
+impl DbSnapshotVersion {
+    pub(crate) fn write_seq(self) -> u64 {
+        self.write_seq
+    }
+
+    pub(crate) fn is_not_older_than(self, other: Self) -> bool {
+        self.write_seq > other.write_seq
+            || (self.write_seq == other.write_seq && self.data_version >= other.data_version)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ItemCountBucket {
+    pub status: WorkshopItemStatus,
+    pub file_type: WorkshopFileType,
+    pub is_admin_override: bool,
+    pub catalog_indexed: bool,
+    pub is_listed: Option<bool>,
+}
+
+impl ItemCountBucket {
+    pub(super) fn from_columns(
+        status_raw: &str,
+        file_type_raw: &str,
+        is_override: i64,
+        catalog_indexed: i64,
+        is_listed: Option<i64>,
+    ) -> Self {
+        Self {
+            status: parse_json_enum(status_raw, WorkshopItemStatus::Unknown),
+            file_type: parse_json_enum(file_type_raw, WorkshopFileType::Item),
+            is_admin_override: is_override != 0,
+            catalog_indexed: catalog_indexed != 0,
+            is_listed: is_listed.map(|v| v != 0),
+        }
+    }
+
+    fn is_public(self) -> bool {
+        self.catalog_indexed && self.is_listed == Some(true)
+    }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub(super) struct CountsDelta {
+    pub total_items: i64,
+    pub active_items: i64,
+    pub removed_items: i64,
+    pub private_items: i64,
+    pub collections_count: i64,
+    pub overridden_items: i64,
+    pub revisions_count: i64,
+    pub audit_logs_count: i64,
+    pub public_items: i64,
+    pub public_collections: i64,
+    pub public_active_items: i64,
+    pub public_active_collections: i64,
+}
+
+impl CountsDelta {
+    pub(super) fn record_item_change(
+        &mut self,
+        before: Option<ItemCountBucket>,
+        after: Option<ItemCountBucket>,
+    ) {
+        if before == after {
+            return;
+        }
+        if let Some(b) = before {
+            self.add_bucket(b, -1);
+        }
+        if let Some(a) = after {
+            self.add_bucket(a, 1);
+        }
+    }
+
+    fn add_bucket(&mut self, b: ItemCountBucket, sign: i64) {
+        self.total_items += sign;
+        match b.status {
+            WorkshopItemStatus::Active => self.active_items += sign,
+            WorkshopItemStatus::Removed => self.removed_items += sign,
+            WorkshopItemStatus::PrivateOrUnavailable => self.private_items += sign,
+            WorkshopItemStatus::Unknown => {}
+        }
+        if b.file_type == WorkshopFileType::Collection {
+            self.collections_count += sign;
+        }
+        if b.is_admin_override {
+            self.overridden_items += sign;
+        }
+        if b.is_public() {
+            match b.file_type {
+                WorkshopFileType::Item => {
+                    self.public_items += sign;
+                    if b.status == WorkshopItemStatus::Active {
+                        self.public_active_items += sign;
+                    }
+                }
+                WorkshopFileType::Collection => {
+                    self.public_collections += sign;
+                    if b.status == WorkshopItemStatus::Active {
+                        self.public_active_collections += sign;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_to(self, counts: &mut CachedCounts) {
+        fn add_signed(val: &mut u64, delta: i64) {
+            if delta >= 0 {
+                *val = val.saturating_add(delta as u64);
+            } else {
+                *val = val.saturating_sub(delta.unsigned_abs());
+            }
+        }
+        add_signed(&mut counts.stats.total_items, self.total_items);
+        add_signed(&mut counts.stats.active_items, self.active_items);
+        add_signed(&mut counts.stats.removed_items, self.removed_items);
+        add_signed(&mut counts.stats.private_items, self.private_items);
+        add_signed(&mut counts.stats.collections_count, self.collections_count);
+        add_signed(&mut counts.stats.overridden_items, self.overridden_items);
+        add_signed(&mut counts.stats.revisions_count, self.revisions_count);
+        add_signed(&mut counts.stats.audit_logs_count, self.audit_logs_count);
+        add_signed(&mut counts.public_items, self.public_items);
+        add_signed(&mut counts.public_collections, self.public_collections);
+        add_signed(&mut counts.public_active_items, self.public_active_items);
+        add_signed(
+            &mut counts.public_active_collections,
+            self.public_active_collections,
+        );
+    }
+}
+
 pub struct ServerRepo {
     writer: Mutex<Connection>,
+    data_version_probe_lock: Mutex<()>,
+    pub(super) counts_compute_lock: Mutex<()>,
     readers: Option<ReaderPool>,
+    admin_reader: Option<Mutex<Connection>>,
+    read_gate: Arc<Semaphore>,
+    admin_read_gate: Arc<Semaphore>,
+    write_gate: Arc<Semaphore>,
     negative_cache: RwLock<HashMap<WorkshopId, RestrictionMarker>>,
     search_restriction_generation: AtomicU64,
+    /// Even when idle; odd while `writer` is locked. Incremented on entry and exit.
+    write_seq: AtomicU64,
+    cached_counts: RwLock<Option<CountsCacheEntry>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,6 +502,16 @@ pub struct StoredItemMeta {
 impl StoredItemMeta {
     pub(crate) fn is_in_public_catalog(&self) -> bool {
         self.catalog_indexed && self.is_listed == Some(true)
+    }
+
+    pub(super) fn count_bucket(&self) -> ItemCountBucket {
+        ItemCountBucket {
+            status: self.record.status,
+            file_type: self.record.file_type,
+            is_admin_override: self.is_admin_override,
+            catalog_indexed: self.catalog_indexed,
+            is_listed: self.is_listed,
+        }
     }
 }
 
@@ -296,30 +563,52 @@ impl UpstreamApplySummary {
 
 impl ServerRepo {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
+        Self::open_with_pool_size(path, DEFAULT_READER_POOL_SIZE)
+    }
+
+    pub fn open_with_pool_size(path: &Path, reader_pool_size: usize) -> anyhow::Result<Self> {
+        Self::open_with_pool_size_and_progress(path, reader_pool_size, None)
+    }
+
+    pub fn open_with_pool_size_and_progress(
+        path: &Path,
+        reader_pool_size: usize,
+        progress: Option<&MigrationProgress>,
+    ) -> anyhow::Result<Self> {
         if path == Path::new(":memory:") {
             return Self::open_in_memory();
         }
+        let pool_size = reader_pool_size.clamp(1, 16);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let writer = open_configured_conn(path)?;
+        let writer = open_configured_conn(path, true)?;
         let mut repo = Self {
             writer: Mutex::new(writer),
+            data_version_probe_lock: Mutex::new(()),
+            counts_compute_lock: Mutex::new(()),
             readers: None,
+            admin_reader: None,
+            read_gate: Arc::new(Semaphore::new(pool_size)),
+            admin_read_gate: Arc::new(Semaphore::new(1)),
+            write_gate: Arc::new(Semaphore::new(1)),
             negative_cache: RwLock::new(HashMap::new()),
             search_restriction_generation: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
+            cached_counts: RwLock::new(None),
         };
-        repo.migrate()?;
+        repo.migrate_with_progress(progress)?;
 
-        let mut reader_conns = Vec::with_capacity(READER_POOL_SIZE);
-        for _ in 0..READER_POOL_SIZE {
-            let reader = open_configured_conn(path)?;
-            reader.pragma_update(None, "query_only", "ON")?;
+        let mut reader_conns = Vec::with_capacity(pool_size);
+        for _ in 0..pool_size {
+            let reader = open_configured_conn(path, false)?;
             reader_conns.push(reader);
         }
+        let admin_conn = open_configured_conn(path, false)?;
         repo.readers = Some(ReaderPool::new(reader_conns));
+        repo.admin_reader = Some(Mutex::new(admin_conn));
 
         Ok(repo)
     }
@@ -327,28 +616,283 @@ impl ServerRepo {
     pub fn open_in_memory() -> anyhow::Result<Self> {
         let conn = Connection::open_in_memory()?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.pragma_update(None, "busy_timeout", 5000)?;
+        conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+        conn.pragma_update(None, "cache_size", WRITER_CACHE_KIB)?;
+        conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
         let repo = Self {
             writer: Mutex::new(conn),
+            data_version_probe_lock: Mutex::new(()),
+            counts_compute_lock: Mutex::new(()),
             readers: None,
+            admin_reader: None,
+            read_gate: Arc::new(Semaphore::new(1)),
+            admin_read_gate: Arc::new(Semaphore::new(1)),
+            write_gate: Arc::new(Semaphore::new(1)),
             negative_cache: RwLock::new(HashMap::new()),
             search_restriction_generation: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
+            cached_counts: RwLock::new(None),
         };
-        repo.migrate()?;
+        repo.migrate_with_progress(None)?;
         Ok(repo)
     }
 
-    fn lock_writer(&self) -> anyhow::Result<MutexGuard<'_, Connection>> {
-        self.writer
+    pub fn reader_pool_size(&self) -> usize {
+        self.readers.as_ref().map_or(1, |pool| pool.size)
+    }
+
+    pub(crate) fn read_gate(&self) -> &Arc<Semaphore> {
+        &self.read_gate
+    }
+
+    pub fn write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    /// Acquires an async reader permit BEFORE entering `spawn_blocking` so slow disk I/O
+    /// can never burst hundreds of OS threads waiting on `ReaderPool::checkout`.
+    pub async fn read_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = Arc::clone(&self.read_gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("数据库读取门控已关闭"))?;
+        let repo = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            op(&repo)
+        })
+        .await?
+    }
+
+    /// Runs an administrative read on the dedicated `admin_reader` connection so public search
+    /// or batch traffic can never starve the Catalog Admin Console on small reader pools.
+    pub async fn read_admin_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        if self.admin_reader.is_none() {
+            return self.read_async(op).await;
+        }
+        let permit = Arc::clone(&self.admin_read_gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("管理员数据库读取门控已关闭"))?;
+        let repo = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = AdminReadScopeGuard::enter();
+            op(&repo)
+        })
+        .await?
+    }
+
+    pub(crate) async fn run_cancellable_admin_read<T: Send + 'static>(
+        self: &Arc<Self>,
+        queue_wait: Duration,
+        exec_timeout: Duration,
+        op: impl FnOnce(&ServerRepo, &QueryCancelToken) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let use_admin_scope = self.admin_reader.is_some();
+        let gate = if use_admin_scope {
+            Arc::clone(&self.admin_read_gate)
+        } else {
+            Arc::clone(&self.read_gate)
+        };
+        let permit = tokio::time::timeout(queue_wait, gate.acquire_owned())
+            .await
+            .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?
+            .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?;
+
+        struct CancelOnDrop {
+            token: QueryCancelToken,
+            armed: bool,
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.token.cancel();
+                }
+            }
+        }
+
+        let cancel = QueryCancelToken::new();
+        let mut cancel_guard = CancelOnDrop {
+            token: cancel.clone(),
+            armed: true,
+        };
+        let repo = Arc::clone(self);
+        let cancel_for_blocking = cancel.clone();
+        let handle = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = use_admin_scope.then(AdminReadScopeGuard::enter);
+            op(&repo, &cancel_for_blocking)
+        });
+
+        match tokio::time::timeout(exec_timeout, handle).await {
+            Ok(join_res) => {
+                cancel_guard.armed = false;
+                join_res?
+            }
+            Err(_) => {
+                cancel.cancel();
+                cancel_guard.armed = false;
+                Err(QueryAbortedError::Timeout.into())
+            }
+        }
+    }
+
+    /// Acquires the single async writer permit BEFORE entering `spawn_blocking` so queued
+    /// write batches wait as lightweight futures instead of piling up OS blocking threads.
+    pub async fn write_async<T: Send + 'static>(
+        self: &Arc<Self>,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = Arc::clone(&self.write_gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!("数据库写入门控已关闭"))?;
+        let repo = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            op(&repo)
+        })
+        .await?
+    }
+
+    fn lock_writer(&self) -> anyhow::Result<WriterGuard<'_>> {
+        let conn = self
+            .writer
             .lock()
-            .map_err(|_| anyhow::anyhow!("数据库写入锁状态异常"))
+            .map_err(|_| anyhow::anyhow!("数据库写入锁状态异常"))?;
+        // Transition from even (idle) to odd (writer active).
+        self.write_seq.fetch_add(1, Ordering::AcqRel);
+        if self.readers.is_some() {
+            let expected_version = self
+                .cached_counts
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .map(|entry| entry.data_version);
+            if let Some(expected) = expected_version {
+                if query_data_version(&conn) != Some(expected) {
+                    self.invalidate_counts_cache();
+                }
+            }
+        }
+        Ok(WriterGuard {
+            conn,
+            write_seq: &self.write_seq,
+        })
     }
 
     fn lock_reader(&self) -> anyhow::Result<ReaderGuard<'_>> {
+        if IN_ADMIN_READ_SCOPE.with(std::cell::Cell::get) {
+            if let Some(ref admin_conn) = self.admin_reader {
+                match admin_conn.try_lock() {
+                    Ok(guard) => return Ok(ReaderGuard::Admin(guard)),
+                    Err(std::sync::TryLockError::Poisoned(p)) => {
+                        return Ok(ReaderGuard::Admin(p.into_inner()));
+                    }
+                    Err(std::sync::TryLockError::WouldBlock) => {}
+                }
+            }
+        }
         match &self.readers {
             Some(pool) => pool.checkout(),
-            None => self.lock_writer().map(ReaderGuard::Writer),
+            None => {
+                let conn = self
+                    .writer
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("数据库写入锁状态异常"))?;
+                Ok(ReaderGuard::Writer(conn))
+            }
         }
+    }
+
+    pub(super) fn clear_negative_marker(&self, wid: WorkshopId) {
+        let mut negatives = match self.negative_cache.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        negatives.remove(&wid);
+    }
+
+    pub(super) fn apply_counts_delta(&self, delta: CountsDelta) {
+        let mut guard = match self.cached_counts.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if let Some(entry) = guard.as_mut() {
+            delta.apply_to(&mut entry.counts);
+        }
+    }
+
+    pub(super) fn invalidate_counts_cache(&self) {
+        let mut guard = match self.cached_counts.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = None;
+    }
+
+    fn external_data_version(&self) -> Option<i64> {
+        if self.readers.is_none() {
+            return Some(0);
+        }
+        // Serialize reader probes so concurrent reads do not fail `writer.try_lock()` against each
+        // other, and tolerate the 1-instruction `write_seq` transition inside `lock_writer`/`Drop`.
+        let _probe = match self.data_version_probe_lock.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        let seq = self.write_seq();
+        if seq & 1 != 0 {
+            return None;
+        }
+        let conn = loop {
+            match self.writer.try_lock() {
+                Ok(conn) => break conn,
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if self.write_seq() != seq {
+                        return None;
+                    }
+                    std::thread::yield_now();
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => return None,
+            }
+        };
+        if self.write_seq() != seq {
+            return None;
+        }
+        query_data_version(&conn)
+    }
+
+    pub(crate) fn snapshot_version(&self) -> Option<DbSnapshotVersion> {
+        let write_seq = self.write_seq();
+        if write_seq & 1 != 0 {
+            return None;
+        }
+        let data_version = self.external_data_version()?;
+        (write_seq == self.write_seq()).then_some(DbSnapshotVersion {
+            write_seq,
+            data_version,
+        })
+    }
+
+    fn try_cached_counts(&self) -> Option<CountsCacheEntry> {
+        let seq = self.write_seq();
+        if seq & 1 != 0 {
+            return None;
+        }
+        let entry = (*self
+            .cached_counts
+            .read()
+            .unwrap_or_else(|err| err.into_inner()))?;
+        (self.external_data_version() == Some(entry.data_version) && self.write_seq() == seq)
+            .then_some(entry)
     }
 
     fn with_read_snapshot<T>(
@@ -402,6 +946,35 @@ impl ServerRepo {
         }
     }
 
+    /// Internal write transaction helper that preserves `cached_counts` via explicit `CountsDelta`.
+    pub(super) fn with_write_tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut delta = CountsDelta::default();
+        let result = f(&tx, &mut delta)?;
+        tx.commit()?;
+        self.apply_counts_delta(delta);
+        Ok(result)
+    }
+
+    pub(super) fn with_item_write_tx<T>(
+        &self,
+        wid: WorkshopId,
+        f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut delta = CountsDelta::default();
+        let result = f(&tx, &mut delta)?;
+        tx.commit()?;
+        self.apply_counts_delta(delta);
+        self.clear_negative_marker(wid);
+        Ok(result)
+    }
+
     pub fn with_transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
@@ -410,8 +983,14 @@ impl ServerRepo {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let result = f(&tx)?;
         tx.commit()?;
+        self.invalidate_counts_cache();
         Ok(result)
     }
+}
+
+fn query_data_version(conn: &Connection) -> Option<i64> {
+    let mut statement = conn.prepare_cached("PRAGMA data_version").ok()?;
+    statement.query_row([], |row| row.get(0)).ok()
 }
 
 fn is_sqlite_interrupted(err: &anyhow::Error) -> bool {
@@ -424,12 +1003,89 @@ fn is_sqlite_interrupted(err: &anyhow::Error) -> bool {
     })
 }
 
-fn open_configured_conn(path: &Path) -> anyhow::Result<Connection> {
+fn has_writable_sqlite_temp_dir() -> bool {
+    #[cfg(unix)]
+    {
+        use std::ffi::{CString, OsString};
+        use std::os::unix::ffi::OsStrExt;
+
+        let mut candidates: Vec<OsString> = Vec::with_capacity(6);
+        for var in ["SQLITE_TMPDIR", "TMPDIR"] {
+            if let Some(val) = std::env::var_os(var) {
+                if !val.is_empty() {
+                    candidates.push(val);
+                }
+            }
+        }
+        for dir in ["/var/tmp", "/usr/tmp", "/tmp", "."] {
+            candidates.push(OsString::from(dir));
+        }
+        candidates.into_iter().any(|dir| {
+            let path = Path::new(&dir);
+            if !path.is_dir() {
+                return false;
+            }
+            let Ok(cstr) = CString::new(dir.as_bytes()) else {
+                return false;
+            };
+            unsafe { libc::access(cstr.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn open_configured_conn(path: &Path, is_writer: bool) -> anyhow::Result<Connection> {
     let conn = Connection::open(path)?;
-    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.busy_timeout(SQLITE_BUSY_TIMEOUT)?;
+    if is_writer {
+        enable_wal(&conn)?;
+    }
     conn.pragma_update(None, "foreign_keys", "ON")?;
-    conn.pragma_update(None, "busy_timeout", 5000)?;
+    // Prefer FILE temp_store so SQLite preserves its statement-subjournal spill threshold (64 KiB)
+    // and sorter spill budget (`mxPmaSize`) instead of buffering entire large updates/indexes in RAM.
+    if has_writable_sqlite_temp_dir() {
+        conn.pragma_update(None, "temp_store", "FILE")?;
+    } else {
+        if is_writer {
+            tracing::warn!(
+                "No writable SQLite temp directory found (checked SQLITE_TMPDIR/TMPDIR/tmp/cwd); falling back to temp_store=MEMORY"
+            );
+        }
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
+    }
+    conn.pragma_update(None, "mmap_size", 0i64)?;
+    if is_writer {
+        // Administrative overrides and audit entries need to survive a power loss after commit.
+        conn.pragma_update(None, "synchronous", "FULL")?;
+        conn.pragma_update(None, "cache_size", WRITER_CACHE_KIB)?;
+        conn.pragma_update(None, "cache_spill", "ON")?;
+        conn.pragma_update(None, "journal_size_limit", WAL_JOURNAL_SIZE_LIMIT_BYTES)?;
+    } else {
+        conn.pragma_update(None, "cache_size", READER_CACHE_KIB)?;
+        conn.pragma_update(None, "query_only", "ON")?;
+    }
+    conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
     Ok(conn)
+}
+
+fn enable_wal(conn: &Connection) -> rusqlite::Result<()> {
+    let started = Instant::now();
+    loop {
+        match conn.pragma_update(None, "journal_mode", "WAL") {
+            Err(err)
+                if err.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseBusy)
+                    && started.elapsed() < SQLITE_BUSY_TIMEOUT =>
+            {
+                // A journal mode change can fail immediately during a lock upgrade,
+                // even when the connection has a busy timeout.
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            result => return result,
+        }
+    }
 }
 
 fn has_column(conn: &Connection, table: &str, column: &str) -> anyhow::Result<bool> {
@@ -441,6 +1097,12 @@ fn has_table(conn: &Connection, table: &str) -> anyhow::Result<bool> {
     let mut stmt =
         conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1")?;
     Ok(stmt.exists(params![table])?)
+}
+
+fn has_index(conn: &Connection, index: &str) -> anyhow::Result<bool> {
+    let mut stmt =
+        conn.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1")?;
+    Ok(stmt.exists(params![index])?)
 }
 
 fn serialize_json_enum<T: serde::Serialize>(val: &T) -> String {
@@ -524,6 +1186,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        assert_eq!(repo.reader_pool_size(), DEFAULT_READER_POOL_SIZE);
         repo.with_transaction(|tx| {
             tx.execute(
                 "INSERT INTO workshop_items
@@ -535,11 +1198,12 @@ mod tests {
         })
         .unwrap();
 
+        let slow_readers = DEFAULT_READER_POOL_SIZE - 1;
         let started = Arc::new(AtomicUsize::new(0));
         let mut tokens = Vec::new();
         let mut handles = Vec::new();
 
-        for _ in 0..4 {
+        for _ in 0..slow_readers {
             let repo = Arc::clone(&repo);
             let started = Arc::clone(&started);
             let token = QueryCancelToken::new();
@@ -563,7 +1227,7 @@ mod tests {
         }
 
         let wait_start = Instant::now();
-        while started.load(Ordering::Acquire) < 4 {
+        while started.load(Ordering::Acquire) < slow_readers {
             assert!(
                 wait_start.elapsed() < Duration::from_secs(5),
                 "timed out waiting for slow reader threads to start"
@@ -585,7 +1249,7 @@ mod tests {
             probe_start.elapsed()
         );
 
-        // Cancel all 4 long-running queries and confirm immediate sqlite3_interrupt unwinding.
+        // Cancel all long-running queries and confirm immediate sqlite3_interrupt unwinding.
         let cancel_start = Instant::now();
         for token in &tokens {
             token.cancel();
@@ -607,7 +1271,7 @@ mod tests {
         );
 
         // Reuse every reader in the pool to confirm no lingering interrupt or transaction state.
-        for _ in 0..(READER_POOL_SIZE * 2) {
+        for _ in 0..(DEFAULT_READER_POOL_SIZE * 2) {
             assert_eq!(repo.total_items_count().unwrap(), 1);
             assert_eq!(
                 repo.get_item(WorkshopId(42)).unwrap().unwrap().record.title,
@@ -726,5 +1390,525 @@ mod tests {
         );
         // Verify the progress handler was uninstalled and subsequent reads succeed cleanly.
         assert_eq!(repo.total_items_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn poisoned_writer_does_not_hang_external_data_version_or_reader_stats() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        assert_eq!(repo.stats().unwrap().total_items, 0);
+
+        let poison_repo = Arc::clone(&repo);
+        let handle = std::thread::spawn(move || {
+            let _ = poison_repo.with_transaction(|_| -> anyhow::Result<()> {
+                panic!("simulated panic while holding writer mutex");
+            });
+        });
+        assert!(handle.join().is_err());
+
+        let (tx, rx) = mpsc::channel();
+        let check_repo = Arc::clone(&repo);
+        std::thread::spawn(move || {
+            let ext = check_repo.external_data_version();
+            let cached = check_repo.try_cached_stats();
+            let stats = check_repo.stats().unwrap();
+            let _ = tx.send((ext, cached, stats));
+        });
+
+        let (ext, cached, stats) = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("reader probe hung on poisoned writer mutex");
+        assert!(ext.is_none());
+        assert!(cached.is_none());
+        assert_eq!(stats.total_items, 0);
+    }
+
+    #[test]
+    fn wal_setup_retries_an_immediate_busy_error() {
+        use std::sync::mpsc;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("catalog.db");
+        let mut reader = Connection::open(&path).unwrap();
+        reader
+            .execute_batch("CREATE TABLE sample (id INTEGER);")
+            .unwrap();
+        let snapshot = reader.transaction().unwrap();
+        snapshot
+            .query_row("SELECT COUNT(*) FROM sample", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+
+        let (busy_tx, busy_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            let conn = Connection::open(path).unwrap();
+            conn.busy_timeout(Duration::ZERO).unwrap();
+            let err = conn.pragma_update(None, "journal_mode", "WAL").unwrap_err();
+            assert_eq!(
+                err.sqlite_error_code(),
+                Some(rusqlite::ErrorCode::DatabaseBusy)
+            );
+            busy_tx.send(()).unwrap();
+            result_tx.send(enable_wal(&conn)).unwrap();
+        });
+
+        busy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        let before_release = result_rx.recv_timeout(Duration::from_millis(60));
+        drop(snapshot);
+        assert!(matches!(
+            before_release,
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn file_backed_connections_use_file_temp_store_and_restore_full_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("catalog.db");
+        let repo = ServerRepo::open(&db_path).unwrap();
+
+        let writer = repo.writer.lock().unwrap();
+        let writer_sync: i64 = writer
+            .query_row("PRAGMA synchronous", [], |r| r.get(0))
+            .unwrap();
+        let writer_temp_store: i64 = writer
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        drop(writer);
+        assert_eq!(writer_sync, 2, "writer must restore synchronous=FULL (2)");
+        if has_writable_sqlite_temp_dir() {
+            assert_eq!(
+                writer_temp_store, 1,
+                "writer must use temp_store=FILE (1) when a writable temp dir exists"
+            );
+        }
+
+        let reader = repo.lock_reader().unwrap();
+        let reader_temp_store: i64 = reader
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
+        if has_writable_sqlite_temp_dir() {
+            assert_eq!(
+                reader_temp_store, 1,
+                "reader must use temp_store=FILE (1) when a writable temp dir exists"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_upgrade_migration_chunks_backfill_scrubs_private_and_resumes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy_upgrade.db");
+
+        // Build an old-version (pre-visibility_verified_epoch, pre-data_migration_version) DB
+        // spanning more than one 2000-row chunk so chunked boundaries are exercised.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 PRAGMA synchronous = OFF;
+                 CREATE TABLE workshop_items (
+                     workshop_id INTEGER PRIMARY KEY,
+                     file_type TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     description TEXT,
+                     creator_steam_id TEXT,
+                     creator_name TEXT,
+                     preview_url TEXT,
+                     previews_json TEXT NOT NULL DEFAULT '[]',
+                     file_url TEXT,
+                     file_size INTEGER,
+                     time_created INTEGER,
+                     time_updated INTEGER,
+                     tags_json TEXT NOT NULL DEFAULT '[]',
+                     collection_children_json TEXT NOT NULL DEFAULT '[]',
+                     subscriptions INTEGER,
+                     favorites INTEGER,
+                     is_admin_override INTEGER NOT NULL DEFAULT 0,
+                     source TEXT NOT NULL,
+                     fetched_at TEXT NOT NULL,
+                     removed_at TEXT,
+                     last_verified_at TEXT NOT NULL,
+                     visibility_verified_at TEXT,
+                     is_listed INTEGER,
+                     steam_version INTEGER,
+                     catalog_indexed INTEGER NOT NULL DEFAULT 0,
+                     consumer_appid INTEGER
+                 );
+                 CREATE INDEX idx_workshop_items_catalog_public
+                     ON workshop_items(catalog_indexed, is_listed);
+                 CREATE TABLE workshop_item_dependencies (
+                     parent_workshop_id INTEGER NOT NULL,
+                     dep_workshop_id INTEGER NOT NULL,
+                     dep_title TEXT,
+                     required INTEGER NOT NULL DEFAULT 1,
+                     status TEXT NOT NULL DEFAULT 'active',
+                     updated_at TEXT NOT NULL,
+                     PRIMARY KEY (parent_workshop_id, dep_workshop_id),
+                     FOREIGN KEY (parent_workshop_id) REFERENCES workshop_items(workshop_id) ON DELETE CASCADE
+                 );
+                 CREATE TABLE workshop_item_revisions (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     workshop_id INTEGER NOT NULL,
+                     status TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     time_updated INTEGER,
+                     dependencies_json TEXT NOT NULL,
+                     source TEXT NOT NULL,
+                     recorded_at TEXT NOT NULL
+                 );
+                 CREATE TABLE audit_log (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                     workshop_id INTEGER,
+                     actor TEXT NOT NULL,
+                     action TEXT NOT NULL,
+                     reason TEXT NOT NULL,
+                     status TEXT,
+                     time_updated INTEGER,
+                     created_at TEXT NOT NULL
+                 );
+                 CREATE TABLE sync_state (
+                     key TEXT PRIMARY KEY,
+                     value TEXT NOT NULL
+                 );
+                 CREATE VIRTUAL TABLE workshop_items_fts USING fts5(
+                     title_tokens, title_compact, title_pinyin,
+                     creator_tokens, desc_tokens, desc_aliases,
+                     tokenize = 'unicode61 remove_diacritics 0'
+                 );
+                 INSERT INTO sync_state (key, value) VALUES ('search_index_version', '2');",
+            )
+            .unwrap();
+
+            let tx = conn.unchecked_transaction().unwrap();
+            {
+                let mut stmt = tx
+                    .prepare(
+                        "INSERT INTO workshop_items (
+                             workshop_id, file_type, status, title, description, creator_name,
+                             source, fetched_at, last_verified_at, visibility_verified_at,
+                             is_listed, catalog_indexed, is_admin_override
+                         ) VALUES (?1, 'item', ?2, ?3, ?4, ?5, ?6, '2026-11-28T00:00:00Z',
+                                   '2026-11-28T00:00:00Z', ?7, ?8, ?9, ?10)",
+                    )
+                    .unwrap();
+                // 2,400 listed active items (spans > 1 backfill chunk and > 2 FTS rebuild chunks).
+                for i in 1..=2400i64 {
+                    stmt.execute(params![
+                        i,
+                        "active",
+                        format!("Chunked Map {i}"),
+                        format!("Description for chunked item {i}"),
+                        "Mapper",
+                        "steam_kit",
+                        "2026-11-28T00:00:00Z",
+                        1i64,
+                        1i64,
+                        0i64,
+                    ])
+                    .unwrap();
+                }
+                // Unknown listing status -> epoch 0.
+                stmt.execute(params![
+                    3001i64,
+                    "active",
+                    "Null Listed",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "steam_kit",
+                    Option::<String>::None,
+                    Option::<i64>::None,
+                    1i64,
+                    0i64,
+                ])
+                .unwrap();
+                // Cache-only item -> epoch NULL.
+                stmt.execute(params![
+                    3002i64,
+                    "item",
+                    "Cache Only",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "steam_kit",
+                    "2026-11-28T00:00:00Z",
+                    1i64,
+                    0i64,
+                    0i64,
+                ])
+                .unwrap();
+                // Legacy admin override with is_admin_override = 0 -> must be fixed to 1 & epoch NULL.
+                stmt.execute(params![
+                    3003i64,
+                    "active",
+                    "Admin Legacy",
+                    Option::<String>::None,
+                    Option::<String>::None,
+                    "admin_override",
+                    "2026-11-28T00:00:00Z",
+                    1i64,
+                    1i64,
+                    0i64,
+                ])
+                .unwrap();
+                // Unscrubbed private tombstone -> must be scrubbed & deps cleared.
+                stmt.execute(params![
+                    3004i64,
+                    "private_or_unavailable",
+                    "Secret Private Title",
+                    "Secret Private Description",
+                    "Secret Author",
+                    "steam_kit",
+                    "2026-11-28T00:00:00Z",
+                    0i64,
+                    0i64,
+                    0i64,
+                ])
+                .unwrap();
+            }
+            tx.execute(
+                "INSERT INTO workshop_item_dependencies
+                     (parent_workshop_id, dep_workshop_id, dep_title, updated_at)
+                 VALUES (1, 3004, 'Secret Dep Title', '2026-11-28T00:00:00Z'),
+                        (3004, 2, 'Outgoing Secret Dep', '2026-11-28T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            tx.commit().unwrap();
+            conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+                .unwrap();
+        }
+
+        // First open: runs chunked legacy migration.
+        let repo = ServerRepo::open(&db_path).unwrap();
+        {
+            let conn = repo.lock_reader().unwrap();
+            let active_backfilled: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workshop_items
+                     WHERE workshop_id BETWEEN 1 AND 2400
+                       AND visibility_verified_epoch = unixepoch('2026-11-28T00:00:00Z')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_backfilled, 2400);
+
+            let null_listed_epoch: Option<i64> = conn
+                .query_row(
+                    "SELECT visibility_verified_epoch FROM workshop_items WHERE workshop_id = 3001",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(null_listed_epoch, Some(0));
+
+            let cache_only_epoch: Option<i64> = conn
+                .query_row(
+                    "SELECT visibility_verified_epoch FROM workshop_items WHERE workshop_id = 3002",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(cache_only_epoch, None);
+
+            let (override_flag, override_epoch): (i64, Option<i64>) = conn
+                .query_row(
+                    "SELECT is_admin_override, visibility_verified_epoch FROM workshop_items WHERE workshop_id = 3003",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(override_flag, 1);
+            assert_eq!(override_epoch, None);
+
+            let (priv_title, priv_desc): (String, Option<String>) = conn
+                .query_row(
+                    "SELECT title, description FROM workshop_items WHERE workshop_id = 3004",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!(priv_title, "Workshop #3004");
+            assert_eq!(priv_desc, None);
+
+            let dep_title: Option<String> = conn
+                .query_row(
+                    "SELECT dep_title FROM workshop_item_dependencies WHERE parent_workshop_id = 1 AND dep_workshop_id = 3004",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(dep_title, None);
+            let outgoing_priv_deps: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workshop_item_dependencies WHERE parent_workshop_id = 3004",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(outgoing_priv_deps, 0);
+            assert!(!has_index(&conn, "idx_workshop_items_catalog_public").unwrap());
+            assert!(has_index(&conn, "idx_workshop_items_listing_recheck_v1").unwrap());
+        }
+        drop(repo);
+
+        let wal_len = std::fs::metadata(format!("{}-wal", db_path.display()))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        assert_eq!(wal_len, 0, "migration must leave WAL truncated");
+
+        // Simulate a crash mid-migration: half of visibility_verified_epoch still NULL,
+        // missing completion marker, missing an index, and stale FTS index version.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "UPDATE workshop_items SET visibility_verified_epoch = NULL WHERE workshop_id > 1200;
+                 DELETE FROM sync_state WHERE key IN ('data_migration_version', 'search_index_version');
+                 DROP INDEX idx_workshop_items_listing_recheck_v1;",
+            )
+            .unwrap();
+        }
+
+        // Reopen: resumes chunked backfill, recreates missing index, and runs multi-chunk FTS rebuild.
+        let resumed = ServerRepo::open(&db_path).unwrap();
+        {
+            let conn = resumed.lock_reader().unwrap();
+            let active_backfilled: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM workshop_items
+                     WHERE workshop_id BETWEEN 1 AND 2400
+                       AND visibility_verified_epoch = unixepoch('2026-11-28T00:00:00Z')",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(active_backfilled, 2400);
+            assert!(has_index(&conn, "idx_workshop_items_listing_recheck_v1").unwrap());
+        }
+        // Verify items from both early and late chunks are searchable after chunked FTS rebuild.
+        let first_hit = resumed
+            .search(
+                &l4a_protocol::SearchQuery {
+                    query: Some("Chunked Map 1".into()),
+                    page: 1,
+                    page_size: 10,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(first_hit
+            .items
+            .iter()
+            .any(|i| i.workshop_id == WorkshopId(1)));
+        let last_hit = resumed
+            .search(
+                &l4a_protocol::SearchQuery {
+                    query: Some("Chunked Map 2400".into()),
+                    page: 1,
+                    page_size: 10,
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        assert!(last_hit
+            .items
+            .iter()
+            .any(|i| i.workshop_id == WorkshopId(2400)));
+        drop(resumed);
+
+        // Third open exercises the zero-write fast path.
+        let fast = ServerRepo::open(&db_path).unwrap();
+        assert_eq!(fast.total_items_count().unwrap(), 2404);
+    }
+
+    #[test]
+    fn legacy_pre_v2_column_backfills_chunk_and_clear_pending_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("pre_v2.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE workshop_items (
+                     workshop_id INTEGER PRIMARY KEY,
+                     file_type TEXT NOT NULL,
+                     status TEXT NOT NULL,
+                     title TEXT NOT NULL,
+                     description TEXT,
+                     creator_steam_id TEXT,
+                     creator_name TEXT,
+                     preview_url TEXT,
+                     file_url TEXT,
+                     file_size INTEGER,
+                     time_created INTEGER,
+                     time_updated INTEGER,
+                     tags_json TEXT NOT NULL DEFAULT '[]',
+                     collection_children_json TEXT NOT NULL DEFAULT '[]',
+                     subscriptions INTEGER,
+                     favorites INTEGER,
+                     source TEXT NOT NULL,
+                     fetched_at TEXT NOT NULL,
+                     removed_at TEXT,
+                     last_verified_at TEXT NOT NULL
+                 );
+                 INSERT INTO workshop_items (
+                     workshop_id, file_type, status, title, time_updated,
+                     source, fetched_at, last_verified_at
+                 ) VALUES
+                     (10, 'item', 'active', 'Normal Legacy', 1700000100, 'steam_kit', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z'),
+                     (11, 'item', 'active', 'Admin Legacy', 1700000200, 'admin_override', '2026-11-28T00:00:00Z', '2026-11-28T00:00:00Z');",
+            )
+            .unwrap();
+        }
+
+        let repo = ServerRepo::open(&db_path).unwrap();
+        let conn = repo.lock_reader().unwrap();
+        let (normal_steam_ver, normal_override): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT steam_version, is_admin_override FROM workshop_items WHERE workshop_id = 10",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(normal_steam_ver, Some(1_700_000_100));
+        assert_eq!(normal_override, 0);
+
+        let (admin_steam_ver, admin_listed, admin_indexed, admin_vis_at): (
+            Option<i64>,
+            Option<i64>,
+            i64,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT steam_version, is_listed, catalog_indexed, visibility_verified_at
+                 FROM workshop_items WHERE workshop_id = 11",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(admin_steam_ver, None);
+        assert_eq!(admin_listed, Some(1));
+        assert_eq!(admin_indexed, 1);
+        assert_eq!(admin_vis_at.as_deref(), Some("2026-11-28T00:00:00Z"));
+
+        let pending_markers: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sync_state
+                 WHERE key IN ('migration_backfill_visibility_verified_at', 'migration_backfill_steam_version')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pending_markers, 0);
     }
 }
