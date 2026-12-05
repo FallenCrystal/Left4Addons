@@ -4,6 +4,7 @@ import {
   applyRenames,
   cancelDownload,
   checkLocalFilterUpdates,
+  checkWorkshopDependencies,
   clearFilterCache,
   clearFinishedTasks,
   clearTask,
@@ -122,6 +123,11 @@ describe('v2 IPC client wrapper', () => {
 
     await fetchWorkshopItem('2814104912');
     expect(invokeMock).toHaveBeenCalledWith('fetch_workshop_item', {
+      workshopId: '2814104912',
+    });
+
+    await checkWorkshopDependencies('2814104912');
+    expect(invokeMock).toHaveBeenCalledWith('check_workshop_dependencies', {
       workshopId: '2814104912',
     });
 
@@ -443,7 +449,22 @@ describe('v2 IPC client wrapper', () => {
         verdicts: [],
       },
     });
-    expect(received).toHaveLength(4);
+    listenCallback?.({
+      payload: {
+        type: 'missing_dependencies_detected',
+        parentWorkshopId: '2814104912',
+        parentTitle: null as unknown as string | undefined,
+        dependencies: [
+          {
+            workshopId: '2814105100',
+            title: null as unknown as string | undefined,
+            required: true,
+          },
+          { workshopId: '2814105200', title: 'Chernobyl Music Pack', required: true },
+        ],
+      },
+    });
+    expect(received).toHaveLength(5);
     expect(received[0]).toEqual({
       type: 'download_progress',
       taskId: 't-1',
@@ -473,6 +494,15 @@ describe('v2 IPC client wrapper', () => {
       type: 'filter_verdicts_updated',
       policySignature: 'pol_abcdef0123456789abcdef0123456789',
       verdicts: [],
+    });
+    expect(received[4]).toEqual({
+      type: 'missing_dependencies_detected',
+      parentWorkshopId: '2814104912',
+      parentTitle: undefined,
+      dependencies: [
+        { workshopId: '2814105100', title: undefined, required: true },
+        { workshopId: '2814105200', title: 'Chernobyl Music Pack', required: true },
+      ],
     });
     unlisten();
   });

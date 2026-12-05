@@ -1,4 +1,7 @@
-use super::workshop::fetch_workshop_item;
+use super::workshop::{
+    apply_dependency_titles, dedup_dependencies, fetch_workshop_item,
+    resolve_missing_dependency_titles,
+};
 use super::L4aEngine;
 use crate::db::LocalDb;
 use crate::error::CoreError;
@@ -156,11 +159,12 @@ impl L4aEngine {
             }
             update_task(&self.db, &mut task, TaskStatus::Running, 0, None, None)?;
             self.emit_workspace_update();
-            let item = tokio::select! {
+            let (mut item, deps_authoritative) = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(WorkshopError::Cancelled.into()),
                 result = fetch_workshop_item(&resolver, workshop_id) => result?,
             };
+            dedup_dependencies(workshop_id, &mut item.dependencies);
             let resolved_title = nonempty_title(&item.title).or_else(|| task.target_title.clone());
             if resolved_title != task.target_title {
                 task.target_title = resolved_title.clone();
@@ -204,6 +208,62 @@ impl L4aEngine {
                 percent: 0,
                 speed_bps: Some(0),
             });
+
+            let dep_cancel = cancel.child_token();
+            let initial_deps = if !update {
+                item.dependencies.clone()
+            } else {
+                Vec::new()
+            };
+            let dep_parent_title = resolved_title.clone();
+            let dep_resolver = resolver.clone();
+            let dep_notify_fut = async {
+                if initial_deps.is_empty() {
+                    return HashMap::new();
+                }
+                let titles = resolve_missing_dependency_titles(
+                    &self.db,
+                    &dep_resolver,
+                    &initial_deps,
+                    &dep_cancel,
+                )
+                .await;
+                if dep_cancel.is_cancelled() {
+                    return titles;
+                }
+                let mut missing = Vec::new();
+                for mut dep in initial_deps {
+                    if dep.title.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                        if let Some(resolved) = titles.get(&dep.workshop_id) {
+                            dep.title = Some(resolved.clone());
+                        }
+                    }
+                    let already_downloading = self
+                        .active_cancellations
+                        .lock()
+                        .unwrap()
+                        .contains_key(&dep.workshop_id);
+                    if already_downloading {
+                        continue;
+                    }
+                    let already_installed = self
+                        .db
+                        .is_workshop_addon_installed(dep.workshop_id)
+                        .unwrap_or(false);
+                    if !already_installed {
+                        missing.push(dep);
+                    }
+                }
+                if !missing.is_empty() && !dep_cancel.is_cancelled() {
+                    self.events.emit(CoreEvent::MissingDependenciesDetected {
+                        parent_workshop_id: workshop_id,
+                        parent_title: dep_parent_title,
+                        dependencies: missing,
+                    });
+                }
+                titles
+            };
+
             let events = self.events.clone();
             let task_id = task.id.clone();
             let sink_title = resolved_title.clone();
@@ -218,7 +278,7 @@ impl L4aEngine {
                     speed_bps: p.speed_bps,
                 });
             });
-            let transfer = download(
+            let transfer_fut = download(
                 DownloadRequest {
                     workshop_id,
                     url: file_url,
@@ -227,8 +287,34 @@ impl L4aEngine {
                 },
                 cancel.clone(),
                 sink,
-            )
-            .await?;
+            );
+            tokio::pin!(transfer_fut);
+            tokio::pin!(dep_notify_fut);
+            let mut dep_done = false;
+            let mut enriched_dep_titles = HashMap::new();
+            let transfer = loop {
+                tokio::select! {
+                    res = &mut transfer_fut => {
+                        match res {
+                            Ok(transfer) => {
+                                if !dep_done {
+                                    enriched_dep_titles = dep_notify_fut.await;
+                                }
+                                break transfer;
+                            }
+                            Err(err) => {
+                                dep_cancel.cancel();
+                                return Err(err.into());
+                            }
+                        }
+                    }
+                    titles = &mut dep_notify_fut, if !dep_done => {
+                        enriched_dep_titles = titles;
+                        dep_done = true;
+                    }
+                }
+            };
+            apply_dependency_titles(&mut item.dependencies, &enriched_dep_titles);
 
             if !matches!(
                 inspect_dummy_vpk(&staged_path),
@@ -248,6 +334,7 @@ impl L4aEngine {
                 seed.current_file_name.clone_from(&addon.current_file_name);
                 seed.primary_dir = addon.primary_dir;
                 seed.enabled = addon.enabled;
+                seed.dependencies.clone_from(&addon.dependencies);
             }
             let summary = {
                 let _workspace = self.lock_workspace()?;
@@ -325,7 +412,9 @@ impl L4aEngine {
                                 .ok_or_else(|| {
                                     CoreError::Conflict("下载文件发布后已变化".into())
                                 })?;
-                            let has_dependencies = !item.dependencies.is_empty();
+                            let authoritative_deps = deps_authoritative
+                                || !item.dependencies.is_empty()
+                                || source_provides_dependencies(item.source);
                             let workshop_cover = item
                                 .preview_url
                                 .as_deref()
@@ -337,12 +426,18 @@ impl L4aEngine {
                                     tx,
                                     &addon,
                                     &item,
-                                    has_dependencies || source_provides_dependencies(item.source),
+                                    authoritative_deps,
                                 )?;
                             } else {
-                                LocalDb::upsert_workshop_snapshot_tx(tx, &item, has_dependencies)?;
+                                LocalDb::upsert_workshop_snapshot_tx(
+                                    tx,
+                                    &item,
+                                    authoritative_deps,
+                                )?;
                             }
                             LocalDb::save_task_tx(tx, &completed)?;
+                            addon.dependencies =
+                                LocalDb::list_active_dependencies_resolved_tx(tx, workshop_id)?;
                             addon.categories = crate::db::repo::merge_categories(
                                 &addon.categories,
                                 &addon.addon_info,
@@ -586,6 +681,7 @@ fn downloaded_summary(
         local_cover_image: local_cover,
         categories,
         maps: meta.maps,
+        dependencies: Vec::new(),
         has_dummy_bypass: config.enable_dummy_bypass,
         remote_status: item.status,
         local_time_updated: item.time_updated,

@@ -208,15 +208,44 @@ impl LocalDb {
         parent: WorkshopId,
     ) -> Result<Vec<WorkshopDependency>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT dep_workshop_id, dep_title, required FROM workshop_dependencies WHERE parent_workshop_id = ?1 AND status = 'active' ORDER BY dep_workshop_id ASC",
+        Self::list_active_dependencies_resolved_tx(&conn, parent)
+    }
+
+    pub(crate) fn list_active_dependencies_resolved_tx(
+        conn: &Connection,
+        parent: WorkshopId,
+    ) -> Result<Vec<WorkshopDependency>, CoreError> {
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT wd.dep_workshop_id,
+                   wd.dep_title,
+                   ds.status,
+                   ds.title,
+                   (SELECT a.title FROM addons a WHERE a.workshop_id = wd.dep_workshop_id ORDER BY a.title COLLATE NOCASE, a.id LIMIT 1),
+                   wd.required
+            FROM workshop_dependencies wd
+            LEFT JOIN workshop_snapshots ds ON ds.workshop_id = wd.dep_workshop_id
+            WHERE wd.parent_workshop_id = ?1 AND wd.status = 'active'
+            ORDER BY wd.dep_workshop_id ASC
+            "#,
         )?;
         let rows = stmt.query_map(params![parent.as_u64() as i64], |r| {
             let raw: i64 = r.get(0)?;
+            let dep_wid = WorkshopId::new(raw as u64).unwrap_or(WorkshopId(1));
+            let dep_title: Option<String> = r.get(1)?;
+            let snap_status: Option<String> = r.get(2)?;
+            let snap_title: Option<String> = r.get(3)?;
+            let addon_title: Option<String> = r.get(4)?;
             Ok(WorkshopDependency {
-                workshop_id: WorkshopId::new(raw as u64).unwrap_or(WorkshopId(1)),
-                title: r.get(1)?,
-                required: r.get::<_, i64>(2)? != 0,
+                workshop_id: dep_wid,
+                title: resolve_stored_dep_title(
+                    dep_wid,
+                    dep_title,
+                    snap_status.as_deref(),
+                    snap_title,
+                    addon_title,
+                ),
+                required: r.get::<_, i64>(5)? != 0,
             })
         })?;
         let mut out = Vec::new();
@@ -224,6 +253,56 @@ impl LocalDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub(crate) fn load_all_active_dependencies_resolved(
+        conn: &Connection,
+    ) -> Result<HashMap<WorkshopId, Vec<WorkshopDependency>>, CoreError> {
+        let mut stmt = conn.prepare_cached(
+            r#"
+            SELECT wd.parent_workshop_id,
+                   wd.dep_workshop_id,
+                   wd.dep_title,
+                   ds.status,
+                   ds.title,
+                   (SELECT a.title FROM addons a WHERE a.workshop_id = wd.dep_workshop_id ORDER BY a.title COLLATE NOCASE, a.id LIMIT 1),
+                   wd.required
+            FROM workshop_dependencies wd
+            LEFT JOIN workshop_snapshots ds ON ds.workshop_id = wd.dep_workshop_id
+            WHERE wd.status = 'active'
+            ORDER BY wd.parent_workshop_id ASC, wd.dep_workshop_id ASC
+            "#,
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let p_raw: i64 = r.get(0)?;
+            let d_raw: i64 = r.get(1)?;
+            let parent_wid = WorkshopId::new(p_raw as u64).unwrap_or(WorkshopId(1));
+            let dep_wid = WorkshopId::new(d_raw as u64).unwrap_or(WorkshopId(1));
+            let dep_title: Option<String> = r.get(2)?;
+            let snap_status: Option<String> = r.get(3)?;
+            let snap_title: Option<String> = r.get(4)?;
+            let addon_title: Option<String> = r.get(5)?;
+            Ok((
+                parent_wid,
+                WorkshopDependency {
+                    workshop_id: dep_wid,
+                    title: resolve_stored_dep_title(
+                        dep_wid,
+                        dep_title,
+                        snap_status.as_deref(),
+                        snap_title,
+                        addon_title,
+                    ),
+                    required: r.get::<_, i64>(6)? != 0,
+                },
+            ))
+        })?;
+        let mut map: HashMap<WorkshopId, Vec<WorkshopDependency>> = HashMap::new();
+        for row in rows {
+            let (parent, dep) = row?;
+            map.entry(parent).or_default().push(dep);
+        }
+        Ok(map)
     }
 
     pub fn list_all_active_dependency_edges(
@@ -320,4 +399,26 @@ impl LocalDb {
         }
         Ok(map)
     }
+}
+
+fn resolve_stored_dep_title(
+    dep_wid: WorkshopId,
+    dep_title: Option<String>,
+    snap_status: Option<&str>,
+    snap_title: Option<String>,
+    addon_title: Option<String>,
+) -> Option<String> {
+    let placeholder = format!("Workshop #{dep_wid}");
+    let clean = |raw: Option<String>| {
+        raw.and_then(|s| {
+            let trimmed = s.trim();
+            (!trimmed.is_empty() && trimmed != placeholder).then(|| trimmed.to_owned())
+        })
+    };
+    if snap_status == Some("private_or_unavailable") {
+        return clean(addon_title);
+    }
+    clean(dep_title)
+        .or_else(|| clean(snap_title))
+        .or_else(|| clean(addon_title))
 }

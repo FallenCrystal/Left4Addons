@@ -54,6 +54,7 @@ fn make_addon(
                 image_hint: None,
             })
             .collect(),
+        dependencies: Vec::new(),
         has_dummy_bypass: false,
         remote_status: WorkshopItemStatus::Unknown,
         local_time_updated: None,

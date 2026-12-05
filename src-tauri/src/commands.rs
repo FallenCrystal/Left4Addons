@@ -7,13 +7,13 @@ use l4a_core::{validate_external_url, CoreError};
 use l4a_logging::redact::redact_url_str;
 use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonId, AddonSummary, AppConfig, BundleId, BundleRecord,
-    DashboardSnapshot, DeployLocalFilterRequest, DesktopError, DesktopErrorCode,
-    FilterCacheClearResult, FilterEvaluationBatchResponse, FilterEvaluationTarget,
-    FilterTokenStatus, GroupId, IssueId, LoadoutProfile, LocalFilterDeploymentStatus,
-    ProfileApplyReport, ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport,
-    RenamePreviewItem, RenameRuleConfig, SearchQuery, SearchResponse, SyncReport, TaskId,
-    TrackedCollectionRecord, UpsertFilterExclusionRequest, UserGroup, WorkshopId,
-    WorkshopItemRecord,
+    DashboardSnapshot, DependencyCheckResult, DeployLocalFilterRequest, DesktopError,
+    DesktopErrorCode, FilterCacheClearResult, FilterEvaluationBatchResponse,
+    FilterEvaluationTarget, FilterTokenStatus, GroupId, IssueId, LoadoutProfile,
+    LocalFilterDeploymentStatus, ProfileApplyReport, ProfileId, ReconcileAction,
+    ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig, SearchQuery,
+    SearchResponse, SyncReport, TaskId, TrackedCollectionRecord, UpsertFilterExclusionRequest,
+    UserGroup, WorkshopId, WorkshopItemRecord,
 };
 use l4a_steam::SteamCapabilities;
 use std::io;
@@ -320,6 +320,26 @@ pub async fn fetch_workshop_item(
         format!("workshop_id={workshop_id}"),
         |item: &WorkshopItemRecord| format!("title={:?}", item.title),
         state.engine.fetch_workshop_item(workshop_id),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn check_workshop_dependencies(
+    workshop_id: WorkshopId,
+    state: State<'_, TauriState>,
+) -> Result<DependencyCheckResult, DesktopError> {
+    audited(
+        "check_workshop_dependencies",
+        format!("workshop_id={workshop_id}"),
+        |res: &DependencyCheckResult| {
+            format!(
+                "deps={} authoritative={}",
+                res.dependencies.len(),
+                res.authoritative
+            )
+        },
+        state.engine.check_workshop_dependencies(workshop_id),
     )
     .await
 }

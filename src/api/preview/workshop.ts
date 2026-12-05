@@ -2,6 +2,7 @@ import type {
   AddonSummary,
   CoreEvent,
   DashboardSnapshot,
+  DependencyCheckResult,
   SearchQuery,
   SearchResponse,
   SyncReport,
@@ -156,6 +157,51 @@ export function fetchPreviewWorkshopItem(workshopId: string): WorkshopItemRecord
   return structuredClone(item);
 }
 
+export function checkPreviewWorkshopDependencies(
+  state: DashboardSnapshot,
+  emit: PreviewEmit,
+  workshopId: string,
+): DependencyCheckResult {
+  const item = PREVIEW_CATALOG.find((i) => i.workshopId === workshopId);
+  const localAddon = state.addons.find((a) => a.workshopId === workshopId);
+  if (!item) {
+    if (localAddon?.dependencies && localAddon.dependencies.length > 0) {
+      return {
+        workshopId,
+        dependencies: structuredClone(localAddon.dependencies),
+        authoritative: true,
+      };
+    }
+    throw new IpcError('not_found', `Workshop item not found: ${workshopId}`);
+  }
+  if (item.fileType === 'collection') {
+    return { workshopId, dependencies: [], authoritative: true };
+  }
+  const resolvedDeps = item.dependencies
+    .filter((dep) => dep.workshopId !== workshopId)
+    .map((dep) => {
+      const resolvedTitle =
+        dep.title?.trim() ||
+        PREVIEW_CATALOG.find((c) => c.workshopId === dep.workshopId)?.title.trim() ||
+        state.addons.find((a) => a.workshopId === dep.workshopId)?.title.trim() ||
+        undefined;
+      return {
+        workshopId: dep.workshopId,
+        title: resolvedTitle,
+        required: dep.required,
+      };
+    });
+  if (localAddon) {
+    localAddon.dependencies = structuredClone(resolvedDeps);
+    emit({ type: 'snapshot_updated', externalChange: false });
+  }
+  return {
+    workshopId,
+    dependencies: structuredClone(resolvedDeps),
+    authoritative: true,
+  };
+}
+
 export function getPreviewSubscribedWorkshopIds(state: DashboardSnapshot): string[] {
   if (state.config.disableSteamworksSdk) {
     throw new IpcError('unsupported', 'Steamworks SDK disabled');
@@ -214,6 +260,44 @@ export async function runPreviewTransfer(
   emit({ type: 'snapshot_updated', externalChange: false });
 
   try {
+    emit({
+      type: 'download_progress',
+      taskId,
+      workshopId,
+      title,
+      downloaded: 0,
+      total,
+      percent: 0,
+      speedBps: 0,
+    });
+
+    if (mode === 'install' && catalogItem && catalogItem.dependencies.length > 0 && !token.cancelled) {
+      const missing = catalogItem.dependencies
+        .filter((dep) => {
+          if (dep.workshopId === workshopId) return false;
+          if (activeDownloads.has(dep.workshopId)) return false;
+          const localDep = state.addons.find((a) => a.workshopId === dep.workshopId);
+          return localDep?.installState !== 'installed';
+        })
+        .map((dep) => ({
+          workshopId: dep.workshopId,
+          title:
+            dep.title?.trim() ||
+            PREVIEW_CATALOG.find((c) => c.workshopId === dep.workshopId)?.title.trim() ||
+            state.addons.find((a) => a.workshopId === dep.workshopId)?.title.trim() ||
+            undefined,
+          required: dep.required,
+        }));
+      if (missing.length > 0) {
+        emit({
+          type: 'missing_dependencies_detected',
+          parentWorkshopId: workshopId,
+          parentTitle: title,
+          dependencies: structuredClone(missing),
+        });
+      }
+    }
+
     let prevBytes = 0;
     for (const percent of [25, 60, 90, 100]) {
       await new Promise((r) => setTimeout(r, 100));
@@ -246,6 +330,9 @@ export async function runPreviewTransfer(
       existing.updateAvailable = false;
       existing.fileSize = total;
       existing.contentHash = `updated_${workshopId}_${nowTs}`;
+      if (catalogItem) {
+        existing.dependencies = structuredClone(catalogItem.dependencies);
+      }
       taskRecord.status = 'completed';
       taskRecord.progressPercent = 100;
       taskRecord.updatedAt = new Date().toISOString();
@@ -288,6 +375,7 @@ export async function runPreviewTransfer(
                     : t,
         ) ?? ['Other'],
       maps: [],
+      dependencies: structuredClone(catalogItem?.dependencies ?? []),
       hasDummyBypass: state.config.enableDummyBypass,
       remoteStatus: 'active',
       localTimeUpdated: nowTs,

@@ -5,6 +5,7 @@ import type {
   AddonDirType,
   AppConfig,
   DashboardSnapshot,
+  DependencyCheckResult,
   ReconcileAction,
   ReconcileBatchItem,
   RenameRuleConfig,
@@ -355,6 +356,40 @@ export function useAddonActions({
     [client, notify],
   );
 
+  const checkWorkshopDependencies = useCallback(
+    async (
+      workshopId: string,
+      options?: { silent?: boolean },
+    ): Promise<DependencyCheckResult | null> => {
+      try {
+        const res = await client.checkWorkshopDependencies(workshopId);
+        if (
+          !res ||
+          typeof res !== 'object' ||
+          typeof res.workshopId !== 'string' ||
+          !Array.isArray(res.dependencies)
+        ) {
+          return null;
+        }
+        return {
+          workshopId: res.workshopId,
+          dependencies: res.dependencies.map((dep) => ({
+            workshopId: dep.workshopId,
+            title: dep.title?.trim() || undefined,
+            required: dep.required ?? true,
+          })),
+          authoritative: Boolean(res.authoritative),
+        };
+      } catch (err) {
+        if (!options?.silent) {
+          notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        }
+        return null;
+      }
+    },
+    [client, notify],
+  );
+
   const getSubscribedWorkshopIds = useCallback(async () => {
     try {
       return await client.getSubscribedWorkshopIds();
@@ -415,6 +450,7 @@ export function useAddonActions({
     resolveIssuesBatch,
     searchWorkshop,
     fetchWorkshopItem,
+    checkWorkshopDependencies,
     getSubscribedWorkshopIds,
     searchByMapCode,
     openExternalUrl,

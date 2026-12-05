@@ -223,6 +223,9 @@ export function createInitialSnapshot(): DashboardSnapshot {
           { code: 'l4d2_chernobyl_04', name: 'Reactor Approach' },
           { code: 'l4d2_chernobyl_05', name: 'Sarcophagus Finale' },
         ],
+        dependencies: [
+          { workshopId: '2814105100', title: 'Chernobyl Assets Pack', required: true },
+        ],
         hasDummyBypass: true,
         remoteStatus: 'active',
         localTimeUpdated: 1760000000,

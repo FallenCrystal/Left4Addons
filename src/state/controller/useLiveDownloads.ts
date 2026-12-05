@@ -1,9 +1,10 @@
 import type { RefObject } from 'react';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DashboardSnapshot,
   FilterItemVerdict,
   LocalFilterDeploymentStatus,
+  WorkshopDependency,
 } from '../../api/ipc';
 import { IpcError } from '../../api/ipc';
 import { formatRedactedAddonLabel } from '../../utils/contentFilter';
@@ -11,12 +12,14 @@ import type {
   DesktopClient,
   DownloadSpeedTracker,
   LiveDownloadState,
+  MissingDependencyPrompt,
   NotifyFn,
   TranslateFn,
 } from './types';
 
 export interface UseLiveDownloadsParams {
   client: DesktopClient;
+  snapshot: DashboardSnapshot | null;
   snapshotRef: RefObject<DashboardSnapshot | null>;
   tRef: RefObject<TranslateFn>;
   onOpenReconcileRef: RefObject<(() => void) | undefined>;
@@ -38,6 +41,7 @@ export interface UseLiveDownloadsParams {
 
 export function useLiveDownloads({
   client,
+  snapshot,
   snapshotRef,
   tRef,
   onOpenReconcileRef,
@@ -48,6 +52,9 @@ export function useLiveDownloads({
   onLocalFilterStatusChanged,
 }: UseLiveDownloadsParams) {
   const [liveDownloads, setLiveDownloads] = useState<Record<string, LiveDownloadState>>({});
+  const [rawMissingDepPrompts, setRawMissingDepPrompts] = useState<MissingDependencyPrompt[]>([]);
+  const [missingDepsToastOpen, setMissingDepsToastOpen] = useState(false);
+
   const downloadSeqRef = useRef(0);
   const liveDownloadsRef = useRef<Record<string, LiveDownloadState>>({});
   const speedTrackersRef = useRef<Map<string, DownloadSpeedTracker>>(new Map());
@@ -60,6 +67,64 @@ export function useLiveDownloads({
   useEffect(() => {
     liveDownloadsRef.current = liveDownloads;
   }, [liveDownloads]);
+
+  const installedWorkshopIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const addon of snapshot?.addons ?? []) {
+      if (addon.workshopId && addon.installState === 'installed') {
+        ids.add(addon.workshopId);
+      }
+    }
+    return ids;
+  }, [snapshot]);
+
+  const hasPrunableMissingDeps =
+    rawMissingDepPrompts.length > 0 &&
+    rawMissingDepPrompts.some((prompt) =>
+      prompt.dependencies.some(
+        (dep) => installedWorkshopIds.has(dep.workshopId) || dep.workshopId in liveDownloads,
+      ),
+    );
+  if (hasPrunableMissingDeps) {
+    setRawMissingDepPrompts((prev) => {
+      const next: MissingDependencyPrompt[] = [];
+      for (const prompt of prev) {
+        const filtered = prompt.dependencies.filter(
+          (dep) => !installedWorkshopIds.has(dep.workshopId) && !(dep.workshopId in liveDownloads),
+        );
+        if (filtered.length > 0) {
+          next.push(
+            filtered.length === prompt.dependencies.length
+              ? prompt
+              : { ...prompt, dependencies: filtered },
+          );
+        }
+      }
+      return next;
+    });
+  }
+
+  const missingDependencyPrompts = useMemo(() => {
+    if (rawMissingDepPrompts.length === 0) return rawMissingDepPrompts;
+    const out: MissingDependencyPrompt[] = [];
+    for (const prompt of rawMissingDepPrompts) {
+      const filtered = prompt.dependencies.filter(
+        (dep) => !installedWorkshopIds.has(dep.workshopId) && !(dep.workshopId in liveDownloads),
+      );
+      if (filtered.length > 0) {
+        out.push(
+          filtered.length === prompt.dependencies.length
+            ? prompt
+            : { ...prompt, dependencies: filtered },
+        );
+      }
+    }
+    return out;
+  }, [installedWorkshopIds, liveDownloads, rawMissingDepPrompts]);
+
+  if (missingDepsToastOpen && missingDependencyPrompts.length === 0) {
+    setMissingDepsToastOpen(false);
+  }
 
   useEffect(() => {
     let active = true;
@@ -125,6 +190,71 @@ export function useLiveDownloads({
               },
             };
           });
+        } else if (ev.type === 'missing_dependencies_detected') {
+          const currentAddons = snapshotRef.current?.addons ?? [];
+          const currentLive = liveDownloadsRef.current;
+          const seen = new Set<string>();
+          const actionable: WorkshopDependency[] = [];
+          for (const dep of ev.dependencies) {
+            if (
+              !dep.workshopId ||
+              dep.workshopId === ev.parentWorkshopId ||
+              seen.has(dep.workshopId)
+            ) {
+              continue;
+            }
+            seen.add(dep.workshopId);
+            if (currentLive[dep.workshopId]) continue;
+            const localDep = currentAddons.find((a) => a.workshopId === dep.workshopId);
+            if (localDep?.installState === 'installed') continue;
+            actionable.push({
+              workshopId: dep.workshopId,
+              title: dep.title?.trim() || undefined,
+              required: dep.required ?? true,
+            });
+          }
+          if (actionable.length === 0) return;
+
+          const now = Date.now();
+          setRawMissingDepPrompts((prev) => {
+            const existingIdx = prev.findIndex(
+              (p) => p.parentWorkshopId === ev.parentWorkshopId,
+            );
+            if (existingIdx < 0) {
+              return [
+                {
+                  parentWorkshopId: ev.parentWorkshopId,
+                  parentTitle: ev.parentTitle?.trim() || undefined,
+                  dependencies: actionable,
+                  detectedAt: now,
+                },
+                ...prev,
+              ];
+            }
+            const existing = prev[existingIdx];
+            const mergedDeps = [...existing.dependencies];
+            const existingIds = new Set(mergedDeps.map((d) => d.workshopId));
+            for (const dep of actionable) {
+              if (!existingIds.has(dep.workshopId)) {
+                existingIds.add(dep.workshopId);
+                mergedDeps.push(dep);
+              } else {
+                const idx = mergedDeps.findIndex((d) => d.workshopId === dep.workshopId);
+                if (idx >= 0 && !mergedDeps[idx].title && dep.title) {
+                  mergedDeps[idx] = { ...mergedDeps[idx], title: dep.title };
+                }
+              }
+            }
+            const copy = [...prev];
+            copy[existingIdx] = {
+              ...existing,
+              parentTitle: ev.parentTitle?.trim() || existing.parentTitle,
+              dependencies: mergedDeps,
+              detectedAt: now,
+            };
+            return copy;
+          });
+          setMissingDepsToastOpen(true);
         } else if (ev.type === 'reconcile_issues_detected') {
           notify(tRef.current('toast.reconcileDetected', { count: ev.count }), {
             actionLabel: tRef.current('common.view'),
@@ -242,20 +372,25 @@ export function useLiveDownloads({
         }),
       );
 
+      const pendingEntry: LiveDownloadState = {
+        requestId,
+        taskId: `pending-${requestId}-${workshopId}`,
+        workshopId,
+        title: initialTitle,
+        downloaded: 0,
+        percent: 0,
+        speedBps: 0,
+        hasProgress: false,
+        cancelling: false,
+        updatedAt: Date.now(),
+      };
+      liveDownloadsRef.current = {
+        ...liveDownloadsRef.current,
+        [workshopId]: pendingEntry,
+      };
       setLiveDownloads((prev) => ({
         ...prev,
-        [workshopId]: {
-          requestId,
-          taskId: `pending-${requestId}-${workshopId}`,
-          workshopId,
-          title: initialTitle,
-          downloaded: 0,
-          percent: 0,
-          speedBps: 0,
-          hasProgress: false,
-          cancelling: false,
-          updatedAt: Date.now(),
-        },
+        [workshopId]: pendingEntry,
       }));
 
       try {
@@ -264,6 +399,11 @@ export function useLiveDownloads({
             ? await client.updateWorkshopItem(workshopId, initialTitle)
             : await client.downloadWorkshopItem(workshopId, initialTitle);
         speedTrackersRef.current.delete(workshopId);
+        if (liveDownloadsRef.current[workshopId]?.requestId === requestId) {
+          const copy = { ...liveDownloadsRef.current };
+          delete copy[workshopId];
+          liveDownloadsRef.current = copy;
+        }
         setLiveDownloads((prev) => {
           if (prev[workshopId]?.requestId !== requestId) return prev;
           const copy = { ...prev };
@@ -282,6 +422,11 @@ export function useLiveDownloads({
         return summary;
       } catch (err) {
         speedTrackersRef.current.delete(workshopId);
+        if (liveDownloadsRef.current[workshopId]?.requestId === requestId) {
+          const copy = { ...liveDownloadsRef.current };
+          delete copy[workshopId];
+          liveDownloadsRef.current = copy;
+        }
         setLiveDownloads((prev) => {
           if (prev[workshopId]?.requestId !== requestId) return prev;
           const copy = { ...prev };
@@ -289,6 +434,18 @@ export function useLiveDownloads({
           return copy;
         });
         await refresh();
+        if (kind === 'download') {
+          const parentInstalled = snapshotRef.current?.addons.some(
+            (a) => a.workshopId === workshopId && a.installState === 'installed',
+          );
+          if (!parentInstalled) {
+            setRawMissingDepPrompts((prev) =>
+              prev.some((p) => p.parentWorkshopId === workshopId)
+                ? prev.filter((p) => p.parentWorkshopId !== workshopId)
+                : prev,
+            );
+          }
+        }
         if (err instanceof IpcError && err.code === 'cancelled') {
           notify(tRef.current('toast.downloadCancelled', { id: workshopId }));
         } else {
@@ -297,7 +454,7 @@ export function useLiveDownloads({
         return null;
       }
     },
-    [client, notify, refresh, tRef],
+    [client, notify, refresh, snapshotRef, tRef],
   );
 
   const downloadWorkshopItem = useCallback(
@@ -307,6 +464,72 @@ export function useLiveDownloads({
 
   const updateWorkshopItem = useCallback(
     (workshopId: string, title?: string) => runTransfer(workshopId, 'update', title),
+    [runTransfer],
+  );
+
+  const dismissMissingDepsToast = useCallback(() => {
+    setMissingDepsToastOpen(false);
+  }, []);
+
+  const ignoreMissingDependencies = useCallback(
+    (parentWorkshopId?: string, depWorkshopId?: string) => {
+      if (!parentWorkshopId) {
+        setRawMissingDepPrompts([]);
+        setMissingDepsToastOpen(false);
+        return;
+      }
+      setRawMissingDepPrompts((prev) => {
+        const next: MissingDependencyPrompt[] = [];
+        for (const prompt of prev) {
+          if (prompt.parentWorkshopId !== parentWorkshopId) {
+            next.push(prompt);
+            continue;
+          }
+          if (depWorkshopId) {
+            const remaining = prompt.dependencies.filter(
+              (dep) => dep.workshopId !== depWorkshopId,
+            );
+            if (remaining.length > 0) {
+              next.push({ ...prompt, dependencies: remaining });
+            }
+          }
+        }
+        return next;
+      });
+    },
+    [],
+  );
+
+  const downloadMissingDependencies = useCallback(
+    (items: { workshopId: string; title?: string }[]) => {
+      const unique: { workshopId: string; title?: string }[] = [];
+      const seen = new Set<string>();
+      for (const item of items) {
+        if (!item.workshopId || seen.has(item.workshopId)) continue;
+        seen.add(item.workshopId);
+        unique.push(item);
+      }
+      if (unique.length === 0) return;
+
+      setRawMissingDepPrompts((prev) => {
+        const next: MissingDependencyPrompt[] = [];
+        for (const prompt of prev) {
+          const remaining = prompt.dependencies.filter((dep) => !seen.has(dep.workshopId));
+          if (remaining.length > 0) {
+            next.push(
+              remaining.length === prompt.dependencies.length
+                ? prompt
+                : { ...prompt, dependencies: remaining },
+            );
+          }
+        }
+        return next;
+      });
+
+      for (const item of unique) {
+        void runTransfer(item.workshopId, 'download', item.title);
+      }
+    },
     [runTransfer],
   );
 
@@ -329,6 +552,16 @@ export function useLiveDownloads({
           });
           notify(tRef.current('toast.cancelUnavailable', { id: workshopId }));
           await refresh();
+          const parentInstalled = snapshotRef.current?.addons.some(
+            (a) => a.workshopId === workshopId && a.installState === 'installed',
+          );
+          if (!parentInstalled) {
+            setRawMissingDepPrompts((prev) =>
+              prev.some((p) => p.parentWorkshopId === workshopId)
+                ? prev.filter((p) => p.parentWorkshopId !== workshopId)
+                : prev,
+            );
+          }
         }
       } catch (err) {
         setLiveDownloads((prev) => {
@@ -339,7 +572,7 @@ export function useLiveDownloads({
         notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
       }
     },
-    [client, notify, refresh, tRef],
+    [client, notify, refresh, snapshotRef, tRef],
   );
 
   const clearingAllRef = useRef(false);
@@ -387,6 +620,11 @@ export function useLiveDownloads({
 
   return {
     liveDownloads,
+    missingDependencyPrompts,
+    missingDepsToastOpen: missingDepsToastOpen && missingDependencyPrompts.length > 0,
+    dismissMissingDepsToast,
+    ignoreMissingDependencies,
+    downloadMissingDependencies,
     downloadWorkshopItem,
     updateWorkshopItem,
     cancelDownload,

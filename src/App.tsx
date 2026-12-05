@@ -1,10 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { AddonDirType, AddonSummary, LoadoutProfile, UserGroup } from './api/ipc';
 import { NavigationRail, type NavDestination } from './components/layout/NavigationRail';
 import { TitleBar } from './components/layout/TitleBar';
-import { Button, EmptyState, LoadingIndicator, Snackbar, TooltipHost } from './components/m3/primitives';
+import {
+  Button,
+  EmptyState,
+  LoadingIndicator,
+  PersistentToast,
+  Snackbar,
+  TooltipHost,
+} from './components/m3/primitives';
 import { AddonDetailSheet } from './components/overlays/AddonDetailSheet';
 import { BatchReportDialog } from './components/overlays/BatchReportDialog';
 import { DeleteDialog } from './components/overlays/DeleteDialog';
@@ -27,7 +34,8 @@ import { WorkshopView } from './components/views/WorkshopView';
 import { setAppLanguage } from './i18n';
 import { ContentFilterContext } from './state/ContentFilterContext';
 import { useAppController } from './state/useAppController';
-import { summarizeBatchReport } from './utils/format';
+import { formatRedactedAddonLabel, isLinkedWorkshopTitleRedacted } from './utils/contentFilter';
+import { formatAddonDisplayName, summarizeBatchReport } from './utils/format';
 import {
   applyThemePreference,
   loadThemePreference,
@@ -100,6 +108,13 @@ export function App() {
   const addonsById = useMemo(() => {
     const map = new Map<string, AddonSummary>();
     for (const a of addons) map.set(a.id, a);
+    return map;
+  }, [addons]);
+  const addonsByWid = useMemo(() => {
+    const map = new Map<string, AddonSummary>();
+    for (const a of addons) {
+      if (a.workshopId) map.set(a.workshopId, a);
+    }
     return map;
   }, [addons]);
 
@@ -177,6 +192,20 @@ export function App() {
     });
   }, [ctrl, t]);
 
+  const uniqueMissingDeps = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { workshopId: string; title?: string }[] = [];
+    for (const prompt of ctrl.missingDependencyPrompts) {
+      for (const dep of prompt.dependencies) {
+        if (!seen.has(dep.workshopId)) {
+          seen.add(dep.workshopId);
+          list.push({ workshopId: dep.workshopId, title: dep.title });
+        }
+      }
+    }
+    return list;
+  }, [ctrl.missingDependencyPrompts]);
+
   const runningTasksCount = useMemo(() => {
     const liveEntries = Object.values(ctrl.liveDownloads);
     const liveTaskIds = new Set(liveEntries.map((d) => d.taskId));
@@ -187,8 +216,8 @@ export function App() {
         !liveTaskIds.has(task.id) &&
         !(task.kind === 'download' && liveWids.has(task.targetId)),
     ).length;
-    return liveEntries.length + persistedActive;
-  }, [ctrl.liveDownloads, ctrl.snapshot]);
+    return liveEntries.length + persistedActive + uniqueMissingDeps.length;
+  }, [ctrl.liveDownloads, ctrl.snapshot, uniqueMissingDeps.length]);
 
   const openFilterSettings = useCallback(() => {
     setSettingsSection('filter');
@@ -225,6 +254,42 @@ export function App() {
       openFilterSettings,
     ],
   );
+
+  const missingDepsToastMessage = useMemo(() => {
+    if (ctrl.missingDependencyPrompts.length === 0) return '';
+    if (ctrl.missingDependencyPrompts.length === 1) {
+      const prompt = ctrl.missingDependencyPrompts[0];
+      const parentLocal = addonsByWid.get(prompt.parentWorkshopId);
+      const namePref = ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title';
+      const parentRedacted = isLinkedWorkshopTitleRedacted(
+        prompt.parentWorkshopId,
+        parentLocal,
+        prompt.parentTitle,
+        filterContextValue,
+      );
+      const safeParentLabel = parentRedacted
+        ? formatRedactedAddonLabel(prompt.parentWorkshopId, t)
+        : prompt.parentTitle?.trim() ||
+          (parentLocal
+            ? formatAddonDisplayName(parentLocal, namePref)
+            : `#${prompt.parentWorkshopId}`);
+      return t('toast.missingDepsSingle', {
+        title: safeParentLabel,
+        count: prompt.dependencies.length,
+      });
+    }
+    return t('toast.missingDepsMulti', {
+      count: uniqueMissingDeps.length,
+      parents: ctrl.missingDependencyPrompts.length,
+    });
+  }, [
+    addonsByWid,
+    ctrl.missingDependencyPrompts,
+    ctrl.snapshot?.config.addonNamePreference,
+    filterContextValue,
+    t,
+    uniqueMissingDeps.length,
+  ]);
 
   const activityLabel = ctrl.syncing
     ? t('window.syncing')
@@ -386,6 +451,7 @@ export function App() {
             busy={ctrl.busy}
             onSearch={ctrl.searchWorkshop}
             onFetchItem={ctrl.fetchWorkshopItem}
+            onCheckDependencies={ctrl.checkWorkshopDependencies}
             onImportSubscribed={ctrl.getSubscribedWorkshopIds}
             onDownload={ctrl.downloadWorkshopItem}
             onUpdate={ctrl.updateWorkshopItem}
@@ -443,6 +509,8 @@ export function App() {
 
       <AddonDetailSheet
         addon={activeDetailAddon}
+        addons={addons}
+        liveDownloads={ctrl.liveDownloads}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         bundles={ctrl.snapshot?.bundles ?? []}
         userGroups={ctrl.snapshot?.userGroups ?? []}
@@ -454,6 +522,8 @@ export function App() {
         onDelete={(addon) => setDeleteTargets([addon])}
         onDownload={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
         onUpdate={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
+        onCheckDependencies={ctrl.checkWorkshopDependencies}
+        onSelectAddon={(addon) => setDetailAddonId(addon.id)}
         onAddToGroup={(addon) => setAddToGroupIds([addon.id])}
         onRemoveFromGroup={(group, addonId) => {
           void ctrl.saveUserGroup({
@@ -475,6 +545,7 @@ export function App() {
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         tasks={ctrl.snapshot?.tasks ?? []}
         liveDownloads={ctrl.liveDownloads}
+        missingDependencyPrompts={ctrl.missingDependencyPrompts}
         syncReport={ctrl.syncReport}
         syncing={ctrl.syncing}
         busy={ctrl.busy}
@@ -483,6 +554,8 @@ export function App() {
         onClearTask={ctrl.clearTask}
         onClearFinishedTasks={ctrl.clearFinishedTasks}
         onDownloadItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
+        onDownloadMissingDependencies={ctrl.downloadMissingDependencies}
+        onIgnoreMissingDependencies={ctrl.ignoreMissingDependencies}
         onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
         onSafeDeleteObsolete={(wid) => void ctrl.safeDeleteObsoleteDependency(wid, true, false)}
       />
@@ -663,7 +736,52 @@ export function App() {
         onClose={() => setExternalUrl(null)}
       />
 
-        <Snackbar item={ctrl.snackbar} onClose={ctrl.dismissSnackbar} />
+        <div className="md-toast-stack">
+          <PersistentToast
+            open={ctrl.missingDepsToastOpen}
+            icon={<AlertTriangle size={16} />}
+            message={missingDepsToastMessage}
+            actions={[
+              {
+                label: t('toast.chooseInTasks'),
+                variant: 'primary',
+                onClick: () => {
+                  setTasksTab('queue');
+                  setTasksOpen(true);
+                  ctrl.dismissMissingDepsToast();
+                },
+              },
+              {
+                label: t('toast.downloadAll'),
+                variant: 'primary',
+                onClick: () => {
+                  ctrl.downloadMissingDependencies(
+                    uniqueMissingDeps.map((dep) => {
+                      const depLocal = addonsByWid.get(dep.workshopId);
+                      const redacted = isLinkedWorkshopTitleRedacted(
+                        dep.workshopId,
+                        depLocal,
+                        dep.title,
+                        filterContextValue,
+                      );
+                      return {
+                        workshopId: dep.workshopId,
+                        title: redacted ? undefined : dep.title,
+                      };
+                    }),
+                  );
+                },
+              },
+              {
+                label: t('toast.ignoreDeps'),
+                variant: 'subtle',
+                onClick: () => ctrl.ignoreMissingDependencies(),
+              },
+            ]}
+            onClose={ctrl.dismissMissingDepsToast}
+          />
+          <Snackbar item={ctrl.snackbar} onClose={ctrl.dismissSnackbar} />
+        </div>
         <TooltipHost />
       </div>
     </ContentFilterContext.Provider>

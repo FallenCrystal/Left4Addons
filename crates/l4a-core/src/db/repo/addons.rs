@@ -203,6 +203,7 @@ impl LocalDb {
                 local_cover_image,
                 categories,
                 maps,
+                dependencies: Vec::new(),
                 has_dummy_bypass: r.get::<_, i64>(17)? != 0,
                 remote_status,
                 local_time_updated: local_ts,
@@ -216,6 +217,26 @@ impl LocalDb {
         for row in rows {
             out.push(row?);
         }
+        drop(stmt);
+
+        let workshop_addon_count = out.iter().filter(|a| a.workshop_id.is_some()).count();
+        if workshop_addon_count == 1 {
+            if let Some(addon) = out.iter_mut().find(|a| a.workshop_id.is_some()) {
+                if let Some(wid) = addon.workshop_id {
+                    addon.dependencies = Self::list_active_dependencies_resolved_tx(&conn, wid)?;
+                }
+            }
+        } else if workshop_addon_count > 1 {
+            let mut deps_by_parent = Self::load_all_active_dependencies_resolved(&conn)?;
+            for addon in &mut out {
+                if let Some(wid) = addon.workshop_id {
+                    if let Some(deps) = deps_by_parent.remove(&wid) {
+                        addon.dependencies = deps;
+                    }
+                }
+            }
+        }
+
         Ok(out)
     }
 
@@ -235,23 +256,35 @@ impl LocalDb {
             .pop())
     }
 
+    pub(crate) fn is_workshop_addon_installed(&self, wid: WorkshopId) -> Result<bool, CoreError> {
+        let conn = self.lock_conn()?;
+        let found: Option<i64> = conn
+            .prepare_cached(
+                "SELECT 1 FROM addons WHERE workshop_id = ?1 AND install_state = 'installed' LIMIT 1",
+            )?
+            .query_row([wid.as_u64() as i64], |r| r.get(0))
+            .optional()?;
+        Ok(found.is_some())
+    }
+
     pub(crate) fn cached_workshop_title(
         &self,
         wid: WorkshopId,
     ) -> Result<Option<String>, CoreError> {
         let conn = self.lock_conn()?;
+        let placeholder = format!("Workshop #{wid}");
         let (addon_title, snapshot_title): (Option<String>, Option<String>) = conn
             .prepare_cached(
                 "SELECT
                     (SELECT title FROM addons WHERE workshop_id = ?1 ORDER BY title COLLATE NOCASE, id LIMIT 1),
-                    (SELECT title FROM workshop_snapshots WHERE workshop_id = ?1)",
+                    (SELECT title FROM workshop_snapshots WHERE workshop_id = ?1 AND status != 'private_or_unavailable')",
             )?
             .query_row([wid.as_u64() as i64], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok([addon_title, snapshot_title]
             .iter()
             .flatten()
             .map(|title| title.trim())
-            .find(|title| !title.is_empty())
+            .find(|title| !title.is_empty() && *title != placeholder)
             .map(str::to_owned))
     }
 

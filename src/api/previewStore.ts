@@ -7,6 +7,7 @@ import type {
   BundleRecord,
   CoreEvent,
   DashboardSnapshot,
+  DependencyCheckResult,
   DeployLocalFilterRequest,
   FilterCacheClearResult,
   FilterEvaluationBatchResponse,
@@ -53,6 +54,7 @@ import {
 } from './preview/operations';
 import type { PreviewDownloadToken } from './preview/workshop';
 import {
+  checkPreviewWorkshopDependencies,
   fetchPreviewWorkshopItem,
   getPreviewSubscribedWorkshopIds,
   runPreviewTransfer,
@@ -135,6 +137,10 @@ class PreviewEngine {
 
   async fetchWorkshopItem(workshopId: string): Promise<WorkshopItemRecord> {
     return fetchPreviewWorkshopItem(workshopId);
+  }
+
+  async checkWorkshopDependencies(workshopId: string): Promise<DependencyCheckResult> {
+    return checkPreviewWorkshopDependencies(this.state, this.emit, workshopId);
   }
 
   async getSubscribedWorkshopIds(): Promise<string[]> {

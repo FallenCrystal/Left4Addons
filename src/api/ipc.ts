@@ -62,6 +62,7 @@ export interface AddonSummary {
   localCoverImage?: string;
   categories: string[];
   maps: MapEntry[];
+  dependencies?: WorkshopDependency[];
   hasDummyBypass: boolean;
   remoteStatus: WorkshopItemStatus;
   localTimeUpdated?: number;
@@ -480,6 +481,12 @@ export interface WorkshopDependency {
   required: boolean;
 }
 
+export interface DependencyCheckResult {
+  workshopId: string;
+  dependencies: WorkshopDependency[];
+  authoritative: boolean;
+}
+
 export interface WorkshopPreview {
   previewId?: string;
   url?: string;
@@ -593,6 +600,12 @@ export type CoreEvent =
       percent: number;
       speedBps?: number | null;
     }
+  | {
+      type: 'missing_dependencies_detected';
+      parentWorkshopId: string;
+      parentTitle?: string | null;
+      dependencies: WorkshopDependency[];
+    }
   | { type: 'reconcile_issues_detected'; count: number }
   | { type: 'watch_error'; message: string }
   | {
@@ -661,6 +674,12 @@ export async function searchWorkshop(query: SearchQuery): Promise<SearchResponse
 
 export async function fetchWorkshopItem(workshopId: string): Promise<WorkshopItemRecord> {
   return invokeCommand<WorkshopItemRecord>('fetch_workshop_item', { workshopId });
+}
+
+export async function checkWorkshopDependencies(
+  workshopId: string,
+): Promise<DependencyCheckResult> {
+  return invokeCommand<DependencyCheckResult>('check_workshop_dependencies', { workshopId });
 }
 
 export async function getSubscribedWorkshopIds(): Promise<string[]> {
@@ -902,6 +921,20 @@ export async function subscribeCoreEvents(
         title: payload.title ?? undefined,
         total: payload.total ?? undefined,
         speedBps: payload.speedBps ?? undefined,
+      });
+      return;
+    }
+    if (payload.type === 'missing_dependencies_detected') {
+      handler({
+        ...payload,
+        parentTitle: payload.parentTitle ?? undefined,
+        dependencies: Array.isArray(payload.dependencies)
+          ? payload.dependencies.map((dep) => ({
+              workshopId: dep.workshopId,
+              title: dep.title ?? undefined,
+              required: dep.required ?? true,
+            }))
+          : [],
       });
       return;
     }

@@ -2,7 +2,7 @@ use crate::filter::{
     ClientFilterConfig, FilterExclusionRecord, FilterItemVerdict, LocalFilterDeploymentStatus,
 };
 use crate::ids::{AddonId, BundleId, GroupId, IssueId, ProfileId, TaskId, WorkshopId};
-use crate::workshop::{MetadataSource, WorkshopItemStatus};
+use crate::workshop::{MetadataSource, WorkshopDependency, WorkshopItemStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -97,6 +97,8 @@ pub struct AddonSummary {
     pub categories: Vec<String>,
     #[serde(default)]
     pub maps: Vec<MapEntry>,
+    #[serde(default)]
+    pub dependencies: Vec<WorkshopDependency>,
     #[serde(default)]
     pub has_dummy_bypass: bool,
     #[serde(default)]
@@ -588,6 +590,15 @@ pub struct DashboardSnapshot {
     pub filter_cache_generation: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DependencyCheckResult {
+    pub workshop_id: WorkshopId,
+    #[serde(default)]
+    pub dependencies: Vec<WorkshopDependency>,
+    pub authoritative: bool,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(
@@ -609,6 +620,13 @@ pub enum CoreEvent {
         percent: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         speed_bps: Option<u64>,
+    },
+    MissingDependenciesDetected {
+        parent_workshop_id: WorkshopId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_title: Option<String>,
+        #[serde(default)]
+        dependencies: Vec<WorkshopDependency>,
     },
     ReconcileIssuesDetected {
         count: usize,

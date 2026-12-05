@@ -2411,4 +2411,337 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(await sheet.findByText('No tasks')).toBeTruthy();
     expect(await previewEngine.clearFinishedTasks()).toBe(0);
   });
+
+  it('checks and displays addon dependencies inside the component card detail sheet', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const yama = snapshot.addons.find((a) => a.workshopId === '3011942811')!;
+    const downloadedCalls: Array<{ workshopId: string; titleHint?: string }> = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return snapshot;
+      if (cmd === 'get_steam_capabilities') return { sdkAvailable: true };
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'get_filter_token_status') return previewEngine.getFilterTokenStatus();
+      if (cmd === 'check_workshop_dependencies') {
+        return {
+          workshopId: String(args?.workshopId),
+          authoritative: true,
+          dependencies: [
+            { workshopId: '2814105100', title: 'Chernobyl Assets Pack', required: true },
+            { workshopId: '3011990001', title: 'Yama Custom Music Pack', required: true },
+            { workshopId: '3011990002', title: 'Yama Skybox Assets', required: true },
+          ],
+        };
+      }
+      if (cmd === 'download_workshop_item') {
+        downloadedCalls.push({
+          workshopId: String(args?.workshopId),
+          titleHint: args?.titleHint as string | undefined,
+        });
+        return yama;
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Yama Campaign Remastered' }));
+
+    const detail = within(
+      await screen.findByRole('dialog', { name: 'Yama Campaign Remastered' }),
+    );
+    expect(await detail.findByText('Yama Custom Music Pack')).toBeTruthy();
+    expect(detail.getByText('Yama Skybox Assets')).toBeTruthy();
+    // 2814105100 is already installed locally -> marked Installed; only 2 missing
+    const chernobylRow = detail.getByText('Chernobyl Assets Pack').closest('.l4a-list-row')!;
+    expect(within(chernobylRow as HTMLElement).getByRole('button', { name: 'Installed' })).toBeTruthy();
+
+    const dlMissingBtn = detail.getByRole('button', { name: 'Download missing (2)' });
+    fireEvent.click(dlMissingBtn);
+
+    await waitFor(() => {
+      expect(downloadedCalls).toEqual([
+        { workshopId: '3011990001', titleHint: 'Yama Custom Music Pack' },
+        { workshopId: '3011990002', titleHint: 'Yama Skybox Assets' },
+      ]);
+    });
+
+    // Opening a pure local non-Workshop addon (addon.workshopId === undefined) must render cleanly without crashing
+    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.click(await screen.findByRole('button', { name: 'Local Custom Soundboard' }));
+    const localDetail = within(
+      await screen.findByRole('dialog', { name: 'Local Custom Soundboard' }),
+    );
+    expect(localDetail.queryByText('Dependencies')).toBeNull();
+  });
+
+  it('pops a non-auto-dismissing Toast and lists missing dependencies in Tasks when downloading in L4A', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const downloadedWids: string[] = [];
+    let releaseParentDownload: (() => void) | null = null;
+    let rejectCancelledDownload: ((err: unknown) => void) | null = null;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return snapshot;
+      if (cmd === 'get_steam_capabilities') return { sdkAvailable: true };
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'get_filter_token_status') return previewEngine.getFilterTokenStatus();
+      if (cmd === 'search_workshop') {
+        return {
+          items: [
+            {
+              workshopId: '770001',
+              fileType: 'item',
+              status: 'active',
+              title: 'Silent Hill: Otherside',
+              description: 'Multi-part horror campaign.',
+              tags: ['Campaigns'],
+              previews: [],
+              dependencies: [
+                { workshopId: '770002', title: 'Silent Hill Textures', required: true },
+                { workshopId: '770003', title: 'Silent Hill Audio', required: true },
+                { workshopId: '770004', title: 'Silent Hill Models', required: true },
+              ],
+              collectionChildren: [],
+              source: 'catalog_server',
+              fetchedAt: '2026-12-05T00:00:00Z',
+            },
+            {
+              workshopId: '779999',
+              fileType: 'item',
+              status: 'active',
+              title: 'Aborted Campaign',
+              description: 'Will be cancelled.',
+              tags: ['Campaigns'],
+              previews: [],
+              dependencies: [{ workshopId: '779998', title: 'Aborted Assets', required: true }],
+              collectionChildren: [],
+              source: 'catalog_server',
+              fetchedAt: '2026-12-05T00:00:00Z',
+            },
+          ],
+          total: 2,
+          page: 1,
+          pageSize: 24,
+          source: 'catalog_server',
+        };
+      }
+      if (cmd === 'download_workshop_item') {
+        const wid = String(args?.workshopId);
+        downloadedWids.push(wid);
+        if (wid === '770001') {
+          eventHandler?.({
+            payload: {
+              type: 'download_progress',
+              taskId: 'task-770001',
+              workshopId: '770001',
+              title: 'Silent Hill: Otherside',
+              downloaded: 0,
+              total: 10485760,
+              percent: 0,
+            },
+          });
+          eventHandler?.({
+            payload: {
+              type: 'missing_dependencies_detected',
+              parentWorkshopId: '770001',
+              parentTitle: 'Silent Hill: Otherside',
+              dependencies: [
+                { workshopId: '770002', title: 'Silent Hill Textures', required: true },
+                { workshopId: '770003', title: 'Silent Hill Audio', required: true },
+                { workshopId: '770004', title: 'Silent Hill Models', required: true },
+              ],
+            },
+          });
+          await new Promise<void>((resolve) => {
+            releaseParentDownload = resolve;
+          });
+        } else if (wid === '779999') {
+          eventHandler?.({
+            payload: {
+              type: 'missing_dependencies_detected',
+              parentWorkshopId: '779999',
+              parentTitle: 'Aborted Campaign',
+              dependencies: [{ workshopId: '779998', title: 'Aborted Assets', required: true }],
+            },
+          });
+          await new Promise<void>((_resolve, reject) => {
+            rejectCancelledDownload = reject;
+          });
+        }
+        return {
+          ...snapshot.addons[0],
+          id: `ws:${wid}`,
+          workshopId: wid,
+          title: (args?.titleHint as string | undefined) ?? `Addon ${wid}`,
+        };
+      }
+      return snapshot;
+    });
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      render(<App />);
+      await screen.findByText('Chernobyl: Chapter One');
+
+      fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
+      const card = (await screen.findByText('Silent Hill: Otherside')).closest('article')!;
+
+      // Start downloading 770001 directly in L4A
+      fireEvent.click(within(card).getByRole('button', { name: 'Download' }));
+
+      // PersistentToast pops immediately while download is still in progress
+      const alertToast = await screen.findByRole('alert');
+      expect(alertToast.textContent).toContain(
+        '3 missing dependencies for Silent Hill: Otherside',
+      );
+
+      // Finish parent download so transient Snackbar ("Downloaded · ...") also appears, then advance 10s
+      await act(async () => {
+        releaseParentDownload?.();
+      });
+      expect(await screen.findByRole('status')).toBeTruthy();
+
+      await act(async () => {
+        vi.advanceTimersByTime(10_000);
+      });
+      await act(async () => {
+        vi.advanceTimersByTime(300);
+      });
+      // Transient snackbar auto-dismisses after 4.5s (+200ms exit), whereas PersistentToast MUST NOT auto-dismiss!
+      expect(screen.queryByRole('status')).toBeNull();
+      expect(screen.getByRole('alert')).toBeTruthy();
+
+      // Open Tasks via "Select in Tasks" action on the PersistentToast
+      fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Select in Tasks' }));
+      expect(screen.queryByRole('alert')).toBeNull();
+
+      const tasksSheet = within(await screen.findByRole('dialog', { name: 'Tasks' }));
+      expect(tasksSheet.getByText('Missing Dependencies')).toBeTruthy();
+      expect(tasksSheet.getByText('Silent Hill Textures')).toBeTruthy();
+      expect(tasksSheet.getByText('Silent Hill Audio')).toBeTruthy();
+      expect(tasksSheet.getByText('Silent Hill Models')).toBeTruthy();
+
+      // Uncheck two dependencies so only Silent Hill Textures remains selected -> click "Download selected (1)"
+      fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Audio' }));
+      fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Models' }));
+      fireEvent.click(tasksSheet.getByRole('button', { name: 'Download selected (1)' }));
+
+      await waitFor(() => {
+        expect(downloadedWids).toContain('770002');
+      });
+      expect(downloadedWids).not.toContain('770003');
+      expect(downloadedWids).not.toContain('770004');
+      expect(tasksSheet.queryByText('Silent Hill Textures')).toBeNull();
+
+      // Ignore single item 770003, then Download all remaining (770004)
+      const audioRow = tasksSheet.getByText('Silent Hill Audio').closest('.l4a-list-row')!;
+      fireEvent.click(within(audioRow as HTMLElement).getByRole('button', { name: 'Ignore item' }));
+      expect(tasksSheet.queryByText('Silent Hill Audio')).toBeNull();
+
+      fireEvent.click(tasksSheet.getByRole('button', { name: 'Download all (1)' }));
+      await waitFor(() => {
+        expect(downloadedWids).toContain('770004');
+      });
+      expect(tasksSheet.queryByText('Missing Dependencies')).toBeNull();
+
+      // Also verify "Ignore" button on PersistentToast clears prompts directly
+      act(() => {
+        eventHandler?.({
+          payload: {
+            type: 'missing_dependencies_detected',
+            parentWorkshopId: '880001',
+            parentTitle: 'Another Campaign',
+            dependencies: [{ workshopId: '880002', title: 'Optional Sound Pack', required: true }],
+          },
+        });
+      });
+      const secondToast = await screen.findByRole('alert');
+      fireEvent.click(within(secondToast).getByRole('button', { name: 'Ignore' }));
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(tasksSheet.queryByText('Optional Sound Pack')).toBeNull();
+
+      // Verify cancelling/failing a parent download removes its orphaned prompt & toast automatically
+      fireEvent.keyDown(window, { key: 'Escape' });
+      const abortedCard = screen.getByText('Aborted Campaign').closest('article')!;
+      fireEvent.click(within(abortedCard).getByRole('button', { name: 'Download' }));
+      expect(await screen.findByRole('alert')).toBeTruthy();
+
+      await act(async () => {
+        rejectCancelledDownload?.({ code: 'cancelled', message: 'Cancelled' });
+      });
+      expect(screen.queryByRole('alert')).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('redacts sensitive parent and dependency titles in PersistentToast, Tasks, and Download all hints', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config = {
+      ...snapshot.config,
+      filter: {
+        ...snapshot.config.filter,
+        enabled: true,
+        applyToWorkshop: true,
+        applyToLibrary: true,
+        flaggedAction: 'blur_card',
+      },
+    };
+    const downloadArgs: Array<{ workshopId: string; titleHint?: string }> = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return snapshot;
+      if (cmd === 'get_steam_capabilities') return { sdkAvailable: true };
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'get_filter_token_status') return previewEngine.getFilterTokenStatus();
+      if (cmd === 'evaluate_filter_items') {
+        // Keep evaluation pending so unverified Workshop titles must fail-closed (redacted)
+        return new Promise(() => {});
+      }
+      if (cmd === 'download_workshop_item') {
+        downloadArgs.push({
+          workshopId: String(args?.workshopId),
+          titleHint: args?.titleHint as string | undefined,
+        });
+        return {
+          ...snapshot.addons[0],
+          id: `ws:${String(args?.workshopId)}`,
+          workshopId: String(args?.workshopId),
+          title: 'Safe Installed',
+        };
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    await screen.findByRole('button', { name: 'Tasks' });
+
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'missing_dependencies_detected',
+          parentWorkshopId: '660001',
+          parentTitle: 'Secret Sensitive Parent',
+          dependencies: [{ workshopId: '660002', title: 'Secret Sensitive Dep', required: true }],
+        },
+      });
+    });
+
+    const alertToast = await screen.findByRole('alert');
+    expect(alertToast.textContent).not.toContain('Secret Sensitive Parent');
+    expect(alertToast.textContent).toContain('#660001');
+
+    fireEvent.click(within(alertToast).getByRole('button', { name: 'Select in Tasks' }));
+    const tasksSheet = within(await screen.findByRole('dialog', { name: 'Tasks' }));
+    expect(tasksSheet.queryByText(/Secret Sensitive/)).toBeNull();
+    expect(tasksSheet.getAllByText(/#660002/).length).toBeGreaterThan(0);
+
+    fireEvent.click(tasksSheet.getByRole('button', { name: 'Download all (1)' }));
+    await waitFor(() => {
+      expect(downloadArgs).toEqual([{ workshopId: '660002', titleHint: undefined }]);
+    });
+  });
 });
