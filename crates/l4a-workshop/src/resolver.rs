@@ -51,8 +51,16 @@ impl WorkshopResolver {
         &self,
         ids: &[WorkshopId],
     ) -> Result<(Vec<WorkshopFetchOutcome>, Vec<String>), WorkshopError> {
+        let (outcomes, _, warnings) = self.fetch_items_with_dep_authority(ids).await?;
+        Ok((outcomes, warnings))
+    }
+
+    pub async fn fetch_items_with_dep_authority(
+        &self,
+        ids: &[WorkshopId],
+    ) -> Result<(Vec<WorkshopFetchOutcome>, HashSet<WorkshopId>, Vec<String>), WorkshopError> {
         if ids.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((Vec::new(), HashSet::new(), Vec::new()));
         }
 
         let mut remaining: Vec<WorkshopId> = ids.to_vec();
@@ -170,7 +178,7 @@ impl WorkshopResolver {
                 Some(outcome)
             })
             .collect();
-        Ok((ordered, warnings))
+        Ok((ordered, deps_authoritative, warnings))
     }
 
     pub async fn fetch_collection(

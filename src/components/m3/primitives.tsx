@@ -13,7 +13,13 @@ export type { CheckboxProps, SwitchProps, TabItem, TextFieldProps } from './prim
 export { Select } from './primitives/Select';
 export type { SelectOption, SelectProps } from './primitives/Select';
 
-export { EmptyState, LinearProgress, LoadingIndicator, Snackbar } from './primitives/feedback';
-export type { SnackbarData } from './primitives/feedback';
+export {
+  EmptyState,
+  LinearProgress,
+  LoadingIndicator,
+  PersistentToast,
+  Snackbar,
+} from './primitives/feedback';
+export type { PersistentToastAction, SnackbarData } from './primitives/feedback';
 
 export { Dialog, SideSheet, TooltipHost } from './primitives/overlays';

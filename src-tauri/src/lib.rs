@@ -186,6 +186,7 @@ pub fn run() {
             commands::sync_workshop,
             commands::search_workshop,
             commands::fetch_workshop_item,
+            commands::check_workshop_dependencies,
             commands::download_workshop_item,
             commands::update_workshop_item,
             commands::cancel_download,

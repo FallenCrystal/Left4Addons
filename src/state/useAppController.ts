@@ -18,6 +18,7 @@ export type {
   BatchDialogPayload,
   DesktopClient,
   LiveDownloadState,
+  MissingDependencyPrompt,
   SnackbarItem,
 } from './controller/types';
 
@@ -304,6 +305,7 @@ export function useAppController(onOpenReconcile?: () => void) {
 
   const liveDownloadController = useLiveDownloads({
     client,
+    snapshot,
     snapshotRef,
     tRef,
     onOpenReconcileRef,
@@ -313,6 +315,39 @@ export function useAppController(onOpenReconcile?: () => void) {
     onFilterVerdictsUpdated: contentFilter.handleFilterVerdictsUpdated,
     onLocalFilterStatusChanged: contentFilter.handleLocalFilterStatusChanged,
   });
+
+  const { registerWorkshopItems } = contentFilter;
+  useEffect(() => {
+    if (liveDownloadController.missingDependencyPrompts.length === 0) return;
+    const nowIso = new Date().toISOString();
+    const stubs: ipc.WorkshopItemRecord[] = [];
+    const seen = new Set<string>();
+    const pushStub = (wid: string, title?: string) => {
+      const trimmed = title?.trim();
+      if (!trimmed || seen.has(wid)) return;
+      seen.add(wid);
+      stubs.push({
+        workshopId: wid,
+        fileType: 'item',
+        status: 'active',
+        title: trimmed,
+        tags: [],
+        dependencies: [],
+        collectionChildren: [],
+        source: 'catalog_server',
+        fetchedAt: nowIso,
+      });
+    };
+    for (const prompt of liveDownloadController.missingDependencyPrompts) {
+      pushStub(prompt.parentWorkshopId, prompt.parentTitle);
+      for (const dep of prompt.dependencies) {
+        pushStub(dep.workshopId, dep.title);
+      }
+    }
+    if (stubs.length > 0) {
+      registerWorkshopItems(stubs, { onlyIfMissing: true, priority: 'front' });
+    }
+  }, [liveDownloadController.missingDependencyPrompts, registerWorkshopItems]);
 
   const addonActions = useAddonActions({
     client,
@@ -355,6 +390,11 @@ export function useAppController(onOpenReconcile?: () => void) {
     steamCaps,
     checkingSteamCaps,
     liveDownloads: liveDownloadController.liveDownloads,
+    missingDependencyPrompts: liveDownloadController.missingDependencyPrompts,
+    missingDepsToastOpen: liveDownloadController.missingDepsToastOpen,
+    dismissMissingDepsToast: liveDownloadController.dismissMissingDepsToast,
+    ignoreMissingDependencies: liveDownloadController.ignoreMissingDependencies,
+    downloadMissingDependencies: liveDownloadController.downloadMissingDependencies,
     batchReport,
     setBatchReport,
     snackbar,
@@ -393,6 +433,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     applyProfile: organizeActions.applyProfile,
     searchWorkshop: addonActions.searchWorkshop,
     fetchWorkshopItem: addonActions.fetchWorkshopItem,
+    checkWorkshopDependencies: addonActions.checkWorkshopDependencies,
     getSubscribedWorkshopIds: addonActions.getSubscribedWorkshopIds,
     searchByMapCode: addonActions.searchByMapCode,
     openExternalUrl: addonActions.openExternalUrl,

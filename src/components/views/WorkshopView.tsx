@@ -22,9 +22,11 @@ import {
 import {
   IpcError,
   type AddonSummary,
+  type DependencyCheckResult,
   type SearchQuery,
   type SearchResponse,
   type TrackedCollectionRecord,
+  type WorkshopDependency,
   type WorkshopFileType,
   type WorkshopItemRecord,
 } from '../../api/ipc';
@@ -85,6 +87,10 @@ export interface WorkshopViewProps {
   busy?: boolean;
   onSearch: (query: SearchQuery) => Promise<SearchResponse>;
   onFetchItem: (workshopId: string) => Promise<WorkshopItemRecord | null>;
+  onCheckDependencies?: (
+    workshopId: string,
+    options?: { silent?: boolean },
+  ) => Promise<DependencyCheckResult | null>;
   onImportSubscribed: () => Promise<string[] | null>;
   onDownload: (workshopId: string, title?: string) => Promise<AddonSummary | null>;
   onUpdate: (workshopId: string, title?: string) => Promise<AddonSummary | null>;
@@ -106,6 +112,7 @@ export function WorkshopView({
   busy = false,
   onSearch,
   onFetchItem,
+  onCheckDependencies,
   onImportSubscribed,
   onDownload,
   onUpdate,
@@ -151,7 +158,58 @@ export function WorkshopView({
     error: { unsupported: boolean; message: string } | null;
   } | null>(null);
   const [activeItem, setActiveItem] = useState<WorkshopItemRecord | null>(null);
+  const [depCheckState, setDepCheckState] = useState<{
+    workshopId: string;
+    manualChecking: boolean;
+    completed: boolean;
+    result: DependencyCheckResult | null;
+  } | null>(null);
+  const depCheckSeqRef = useRef(0);
   const [missingSubs, setMissingSubs] = useState<string[] | null>(null);
+
+  const activeWorkshopId = activeItem?.workshopId ?? null;
+  if (depCheckState && depCheckState.workshopId !== activeWorkshopId) {
+    setDepCheckState(null);
+  }
+
+  const activeCanCheckDeps = Boolean(
+    activeItem &&
+      activeItem.fileType === 'item' &&
+      activeItem.status !== 'removed' &&
+      activeItem.status !== 'private_or_unavailable',
+  );
+
+  useEffect(() => {
+    if (!activeWorkshopId || !activeCanCheckDeps || !onCheckDependencies) {
+      return;
+    }
+    const seq = ++depCheckSeqRef.current;
+    let active = true;
+    void onCheckDependencies(activeWorkshopId, { silent: true }).then((res) => {
+      if (!active || seq !== depCheckSeqRef.current) return;
+      setDepCheckState({
+        workshopId: activeWorkshopId,
+        manualChecking: false,
+        completed: true,
+        result: res,
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [activeCanCheckDeps, activeWorkshopId, onCheckDependencies]);
+
+  const effectiveActiveDependencies = useMemo<WorkshopDependency[]>(() => {
+    if (!activeItem) return [];
+    if (
+      activeItem.workshopId &&
+      depCheckState?.workshopId === activeItem.workshopId &&
+      depCheckState.result
+    ) {
+      return depCheckState.result.dependencies;
+    }
+    return activeItem.dependencies;
+  }, [activeItem, depCheckState]);
 
   const searchSeqRef = useRef(0);
   const directInspectSeqRef = useRef(0);
@@ -268,7 +326,7 @@ export function WorkshopView({
       }
     };
     pushKey(workshopFilterKey(activeItem.workshopId));
-    for (const dep of activeItem.dependencies) {
+    for (const dep of effectiveActiveDependencies) {
       const depTitle = dep.title?.trim();
       if (!depTitle) continue;
       const depLocal = localByWorkshopId.get(dep.workshopId);
@@ -283,7 +341,7 @@ export function WorkshopView({
       }
     }
     return keys.join('\0');
-  }, [activeItem, filterConfig.applyToLibrary, localByWorkshopId]);
+  }, [activeItem, effectiveActiveDependencies, filterConfig.applyToLibrary, localByWorkshopId]);
 
   useEffect(() => {
     if (activeItem) {
@@ -295,11 +353,11 @@ export function WorkshopView({
     if (visibleBatch.length > 0) {
       registerWorkshopItems(visibleBatch, { priority: 'front' });
     }
-    if (activeItem && activeItem.dependencies.length > 0) {
+    if (activeItem && effectiveActiveDependencies.length > 0) {
       const covered = new Set<string>(displayedItems.map((item) => item.workshopId));
       covered.add(activeItem.workshopId);
       const depStubs: WorkshopItemRecord[] = [];
-      for (const dep of activeItem.dependencies) {
+      for (const dep of effectiveActiveDependencies) {
         const depTitle = dep.title?.trim();
         if (!depTitle || covered.has(dep.workshopId)) continue;
         const depLocal = localByWorkshopId.get(dep.workshopId);
@@ -330,6 +388,7 @@ export function WorkshopView({
   }, [
     displayedItems,
     activeItem,
+    effectiveActiveDependencies,
     filterConfig.applyToLibrary,
     localByWorkshopId,
     registerWorkshopItems,
@@ -1279,48 +1338,179 @@ export function WorkshopView({
               </div>
             )}
 
-            {activeItem.dependencies.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <span className="md-label-medium">{t('workshop.dependencies')}</span>
-                <div className="l4a-list">
-                  {activeItem.dependencies.map((dep) => {
-                    const depLocal = localByWorkshopId.get(dep.workshopId);
-                    const installed = depLocal?.installState === 'installed';
-                    const depRedacted = isLinkedWorkshopTitleRedacted(
-                      dep.workshopId,
-                      depLocal,
-                      dep.title,
-                      filterCtx,
-                    );
-                    const depDisplayTitle = depRedacted
-                      ? formatRedactedAddonLabel(dep.workshopId, t)
-                      : dep.title || `#${dep.workshopId}`;
-                    const safeDepTitle = depRedacted ? undefined : dep.title;
-                    return (
-                      <div key={dep.workshopId} className="l4a-list-row" style={{ cursor: 'default' }}>
-                        <div className="l4a-list-main">
-                          <span className="md-title-small l4a-truncate">
-                            {depDisplayTitle}
+            {(activeItem.fileType === 'item' || effectiveActiveDependencies.length > 0) &&
+              (() => {
+                const isCheckingDeps = Boolean(
+                  onCheckDependencies &&
+                    (depCheckState?.workshopId === activeItem.workshopId
+                      ? depCheckState.manualChecking || !depCheckState.completed
+                      : activeCanCheckDeps),
+                );
+                const checkedResult =
+                  depCheckState?.workshopId === activeItem.workshopId ? depCheckState.result : null;
+                const missingDeps = effectiveActiveDependencies.filter((dep) => {
+                  const depLocal = localByWorkshopId.get(dep.workshopId);
+                  return (
+                    depLocal?.installState !== 'installed' && !liveDownloads[dep.workshopId]
+                  );
+                });
+
+                return (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+                      <div className="l4a-row-wrap" style={{ gap: 6 }}>
+                        <span className="md-label-medium">{t('workshop.dependencies')}</span>
+                        {effectiveActiveDependencies.length > 0 && (
+                          <span className="md-pill" data-tone="secondary">
+                            {effectiveActiveDependencies.length}
                           </span>
-                          <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-                            #{dep.workshopId}
-                          </span>
-                        </div>
-                        <Button
-                          variant={installed ? 'text' : 'tonal'}
-                          size="sm"
-                          disabled={installed || Boolean(liveDownloads[dep.workshopId])}
-                          icon={<Download size={13} />}
-                          onClick={() => void onDownload(dep.workshopId, safeDepTitle)}
-                        >
-                          {installed ? t('workshop.status.installed') : t('common.download')}
-                        </Button>
+                        )}
+                        {isCheckingDeps && (
+                          <LoadingIndicator size="sm" label={t('detail.checkingDependencies')} />
+                        )}
                       </div>
-                    );
-                  })}
-                </div>
-              </div>
-            )}
+                      <div className="l4a-row-wrap" style={{ gap: 4 }}>
+                        {missingDeps.length > 1 && (
+                          <Button
+                            variant="tonal"
+                            size="sm"
+                            icon={<Download size={13} />}
+                            onClick={() => {
+                              for (const dep of missingDeps) {
+                                const depLocal = localByWorkshopId.get(dep.workshopId);
+                                const rawTitle = dep.title ?? depLocal?.title;
+                                const redacted = isLinkedWorkshopTitleRedacted(
+                                  dep.workshopId,
+                                  depLocal,
+                                  rawTitle,
+                                  filterCtx,
+                                );
+                                void onDownload(dep.workshopId, redacted ? undefined : rawTitle);
+                              }
+                            }}
+                          >
+                            {t('detail.downloadMissingDeps', { count: missingDeps.length })}
+                          </Button>
+                        )}
+                        {activeCanCheckDeps && onCheckDependencies && (
+                          <IconButton
+                            size="sm"
+                            label={t('detail.checkDependencies')}
+                            disabled={isCheckingDeps}
+                            onClick={() => {
+                              const wid = activeItem.workshopId;
+                              const seq = ++depCheckSeqRef.current;
+                              setDepCheckState((prev) => ({
+                                workshopId: wid,
+                                manualChecking: true,
+                                completed: prev?.workshopId === wid ? prev.completed : false,
+                                result: prev?.workshopId === wid ? prev.result : null,
+                              }));
+                              void onCheckDependencies(wid, { silent: false }).then((res) => {
+                                if (seq !== depCheckSeqRef.current) return;
+                                setDepCheckState((prev) =>
+                                  prev?.workshopId === wid
+                                    ? {
+                                        workshopId: wid,
+                                        manualChecking: false,
+                                        completed: true,
+                                        result: res ?? prev.result,
+                                      }
+                                    : prev,
+                                );
+                              });
+                            }}
+                          >
+                            <RefreshCw
+                              size={15}
+                              className={isCheckingDeps ? 'md-spin' : undefined}
+                            />
+                          </IconButton>
+                        )}
+                      </div>
+                    </div>
+
+                    {effectiveActiveDependencies.length > 0 ? (
+                      <div className="l4a-list">
+                        {effectiveActiveDependencies.map((dep) => {
+                          const depLocal = localByWorkshopId.get(dep.workshopId);
+                          const installed = depLocal?.installState === 'installed';
+                          const depDl = liveDownloads[dep.workshopId];
+                          const rawDepTitle = dep.title || depLocal?.title;
+                          const depRedacted = isLinkedWorkshopTitleRedacted(
+                            dep.workshopId,
+                            depLocal,
+                            rawDepTitle,
+                            filterCtx,
+                          );
+                          const depDisplayTitle = depRedacted
+                            ? formatRedactedAddonLabel(dep.workshopId, t)
+                            : rawDepTitle || `#${dep.workshopId}`;
+                          const safeDepTitle = depRedacted ? undefined : rawDepTitle;
+                          return (
+                            <div
+                              key={dep.workshopId}
+                              className="l4a-list-row"
+                              style={{ cursor: 'default' }}
+                            >
+                              <div className="l4a-list-main">
+                                <span className="md-title-small l4a-truncate">
+                                  {depDisplayTitle}
+                                </span>
+                                <span
+                                  className="md-body-small md-mono"
+                                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                                >
+                                  #{dep.workshopId}
+                                </span>
+                              </div>
+                              {installed ? (
+                                <Button
+                                  variant="text"
+                                  size="sm"
+                                  disabled
+                                  icon={<Download size={13} />}
+                                >
+                                  {t('workshop.status.installed')}
+                                </Button>
+                              ) : depDl ? (
+                                <Button variant="outlined" size="sm" disabled>
+                                  {depDl.cancelling ? t('common.cancelling') : `${depDl.percent}%`}
+                                </Button>
+                              ) : (
+                                <Button
+                                  variant="tonal"
+                                  size="sm"
+                                  icon={<Download size={13} />}
+                                  onClick={() => void onDownload(dep.workshopId, safeDepTitle)}
+                                >
+                                  {t('common.download')}
+                                </Button>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ) : isCheckingDeps ? (
+                      <span
+                        className="md-body-small"
+                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                      >
+                        {t('detail.checkingDependencies')}
+                      </span>
+                    ) : (
+                      <span
+                        className="md-body-small"
+                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                      >
+                        {checkedResult && !checkedResult.authoritative
+                          ? t('detail.dependenciesUnavailable')
+                          : t('detail.noDependencies')}
+                      </span>
+                    )}
+                  </div>
+                );
+              })()}
 
             {activeItem.collectionChildren.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

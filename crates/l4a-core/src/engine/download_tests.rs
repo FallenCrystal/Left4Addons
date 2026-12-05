@@ -944,3 +944,306 @@ async fn clear_finished_tasks_during_in_flight_download_preserves_active_transfe
         Some("In-Flight Campaign")
     );
 }
+
+#[tokio::test]
+async fn check_workshop_dependencies_enriches_titles_and_hydrates_addon_summary() {
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    let workshop = loading.join("workshop");
+    fs::create_dir_all(&workshop).unwrap();
+
+    let parent_wid = WorkshopId(900001);
+    let dep1_wid = WorkshopId(900002);
+    let dep2_wid = WorkshopId(900003);
+
+    create_test_vpk(
+        &workshop.join(format!("{parent_wid}.vpk")),
+        "Campaign Main",
+        "Mapper",
+        true,
+        Some("c_main_m1"),
+        b"main-vpk",
+    );
+
+    let bridge = Arc::new(MockSteamBridge::new(true));
+    bridge.insert_item(item_record(
+        parent_wid.0,
+        "Campaign Main",
+        1_700_100_000,
+        vec![dep1_wid.0, dep2_wid.0, dep1_wid.0],
+    ));
+    bridge.insert_item(item_record(
+        dep1_wid.0,
+        "Shared Textures Pack",
+        1_700_090_000,
+        vec![],
+    ));
+    bridge.insert_item(item_record(
+        dep2_wid.0,
+        "Shared Audio Pack",
+        1_700_090_000,
+        vec![],
+    ));
+
+    let remote_only_wid = WorkshopId(900099);
+    bridge.insert_item(item_record(
+        remote_only_wid.0,
+        "Uninstalled Remote Campaign",
+        1_700_110_000,
+        vec![dep2_wid.0, dep1_wid.0],
+    ));
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_events(
+        dir.path(),
+        AppConfig {
+            loading_dir: loading.to_str().unwrap().into(),
+            workshop_dir: workshop.to_str().unwrap().into(),
+            ..Default::default()
+        },
+        bridge,
+        events.clone(),
+    );
+
+    let initial_scan = engine.scan().unwrap();
+    assert_eq!(initial_scan.addons.len(), 1);
+    assert!(initial_scan.addons[0].dependencies.is_empty());
+    let _ = events.drain();
+
+    // Checking an uninstalled remote Workshop item enriches and sorts deps without writing to DB or emitting SnapshotUpdated
+    let remote_checked = engine
+        .check_workshop_dependencies(remote_only_wid)
+        .await
+        .unwrap();
+    assert!(remote_checked.authoritative);
+    assert_eq!(remote_checked.dependencies.len(), 2);
+    assert_eq!(remote_checked.dependencies[0].workshop_id, dep1_wid);
+    assert_eq!(
+        remote_checked.dependencies[0].title.as_deref(),
+        Some("Shared Textures Pack")
+    );
+    assert!(!engine.db().has_workshop_snapshot(remote_only_wid).unwrap());
+    assert!(events.drain().is_empty());
+
+    let checked = engine
+        .check_workshop_dependencies(parent_wid)
+        .await
+        .unwrap();
+    assert_eq!(checked.workshop_id, parent_wid);
+    assert!(checked.authoritative);
+    assert_eq!(checked.dependencies.len(), 2);
+    assert_eq!(checked.dependencies[0].workshop_id, dep1_wid);
+    assert_eq!(
+        checked.dependencies[0].title.as_deref(),
+        Some("Shared Textures Pack")
+    );
+    assert_eq!(checked.dependencies[1].workshop_id, dep2_wid);
+    assert_eq!(
+        checked.dependencies[1].title.as_deref(),
+        Some("Shared Audio Pack")
+    );
+    assert!(!events.drain().is_empty());
+
+    let snapshot = engine.snapshot().unwrap();
+    let parent_addon = snapshot
+        .addons
+        .iter()
+        .find(|a| a.workshop_id == Some(parent_wid))
+        .unwrap();
+    assert_eq!(parent_addon.dependencies, checked.dependencies);
+
+    // Offline fallback returns persisted dependencies from local DB when upstream is unavailable
+    let offline_engine = make_engine(
+        dir.path(),
+        AppConfig {
+            loading_dir: loading.to_str().unwrap().into(),
+            workshop_dir: workshop.to_str().unwrap().into(),
+            ..Default::default()
+        },
+        Arc::new(MockSteamBridge::new(false)),
+    );
+    let fallback = offline_engine
+        .check_workshop_dependencies(parent_wid)
+        .await
+        .unwrap();
+    assert!(fallback.authoritative);
+    assert_eq!(fallback.dependencies, checked.dependencies);
+}
+
+#[tokio::test]
+async fn download_workshop_item_emits_missing_dependencies_on_start_and_skips_installed_or_in_flight(
+) {
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    let workshop = loading.join("workshop");
+    fs::create_dir_all(&workshop).unwrap();
+
+    let parent_wid = WorkshopId(910001);
+    let installed_dep_wid = WorkshopId(910002);
+    let inflight_dep_wid = WorkshopId(910003);
+    let missing_dep_wid = WorkshopId(910004);
+
+    // Pre-install 910002 locally so it should NOT be reported as missing
+    create_test_vpk(
+        &workshop.join(format!("{installed_dep_wid}.vpk")),
+        "Installed Base Assets",
+        "Mapper",
+        false,
+        None,
+        b"installed-vpk",
+    );
+
+    let fixture = dir.path().join("download_fixture.vpk");
+    create_test_vpk(
+        &fixture,
+        "Campaign Part 1",
+        "Mapper",
+        true,
+        Some("c_part1_m1"),
+        b"part1-vpk",
+    );
+    let vpk_bytes = fs::read(&fixture).unwrap();
+
+    let bridge = Arc::new(MockSteamBridge::new(true));
+    let mut parent_record = item_record(
+        parent_wid.0,
+        "Campaign Part 1",
+        1_700_200_000,
+        vec![installed_dep_wid.0, inflight_dep_wid.0, missing_dep_wid.0],
+    );
+    parent_record.file_url = Some(format!("https://example.invalid/{parent_wid}.vpk"));
+    parent_record.file_size = Some(vpk_bytes.len() as u64);
+    bridge.insert_item(parent_record);
+
+    let mut inflight_record = item_record(
+        inflight_dep_wid.0,
+        "Co-Downloading Part 2",
+        1_700_200_000,
+        vec![parent_wid.0],
+    );
+    inflight_record.file_url = Some(format!("https://example.invalid/{inflight_dep_wid}.vpk"));
+    inflight_record.file_size = Some(vpk_bytes.len() as u64);
+    bridge.insert_item(inflight_record);
+
+    bridge.insert_item(item_record(
+        installed_dep_wid.0,
+        "Installed Base Assets",
+        1_700_190_000,
+        vec![],
+    ));
+    bridge.insert_item(item_record(
+        missing_dep_wid.0,
+        "Missing Music Pack",
+        1_700_195_000,
+        vec![],
+    ));
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = Arc::new(make_engine_with_events(
+        dir.path(),
+        AppConfig {
+            loading_dir: loading.to_str().unwrap().into(),
+            workshop_dir: workshop.to_str().unwrap().into(),
+            download_concurrency: 2,
+            ..Default::default()
+        },
+        bridge,
+        events.clone(),
+    ));
+    engine.scan().unwrap();
+    let _ = events.drain();
+
+    // Start 910003 download and hold it in-flight
+    let (inflight_started_tx, inflight_started_rx) = oneshot::channel();
+    let (inflight_release_tx, inflight_release_rx) = oneshot::channel();
+    let engine_inflight = engine.clone();
+    let bytes_inflight = vpk_bytes.clone();
+    let inflight_task = tokio::spawn(async move {
+        engine_inflight
+            .transfer_workshop_item_with(
+                inflight_dep_wid,
+                false,
+                None,
+                |request, _, progress| async move {
+                    let _ = inflight_started_tx.send(());
+                    let _ = inflight_release_rx.await;
+                    stage_vpk(request, progress, &bytes_inflight)
+                },
+            )
+            .await
+    });
+    inflight_started_rx.await.unwrap();
+    let _ = events.drain();
+
+    // Start 910001 download and hold VPK transfer at 0% while dependency detection runs
+    let (parent_started_tx, parent_started_rx) = oneshot::channel();
+    let (parent_release_tx, parent_release_rx) = oneshot::channel();
+    let engine_parent = engine.clone();
+    let bytes_parent = vpk_bytes.clone();
+    let parent_task = tokio::spawn(async move {
+        engine_parent
+            .transfer_workshop_item_with(
+                parent_wid,
+                false,
+                None,
+                |request, _, progress| async move {
+                    let _ = parent_started_tx.send(());
+                    let _ = parent_release_rx.await;
+                    stage_vpk(request, progress, &bytes_parent)
+                },
+            )
+            .await
+    });
+    parent_started_rx.await.unwrap();
+
+    // MissingDependenciesDetected must fire immediately after download starts (before VPK finishes)
+    let detected = timeout(Duration::from_secs(2), async {
+        loop {
+            for ev in events.drain() {
+                if let CoreEvent::MissingDependenciesDetected {
+                    parent_workshop_id,
+                    parent_title,
+                    dependencies,
+                } = ev
+                {
+                    if parent_workshop_id == parent_wid {
+                        return (parent_title, dependencies);
+                    }
+                }
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("expected MissingDependenciesDetected while download is still in flight");
+
+    assert_eq!(detected.0.as_deref(), Some("Campaign Part 1"));
+    assert_eq!(detected.1.len(), 1);
+    assert_eq!(detected.1[0].workshop_id, missing_dep_wid);
+    assert_eq!(detected.1[0].title.as_deref(), Some("Missing Music Pack"));
+
+    parent_release_tx.send(()).unwrap();
+    inflight_release_tx.send(()).unwrap();
+    let summary = parent_task.await.unwrap().unwrap();
+    inflight_task.await.unwrap().unwrap();
+
+    assert_eq!(summary.dependencies.len(), 3);
+    assert_eq!(
+        summary
+            .dependencies
+            .iter()
+            .find(|d| d.workshop_id == missing_dep_wid)
+            .and_then(|d| d.title.as_deref()),
+        Some("Missing Music Pack")
+    );
+
+    // Updating an existing item does NOT re-emit MissingDependenciesDetected
+    let _ = events.drain();
+    update_from_fixture(&engine, parent_wid, &vpk_bytes)
+        .await
+        .unwrap();
+    assert!(!events
+        .drain()
+        .iter()
+        .any(|ev| matches!(ev, CoreEvent::MissingDependenciesDetected { .. })));
+}

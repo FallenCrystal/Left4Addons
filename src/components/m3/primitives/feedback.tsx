@@ -322,3 +322,62 @@ export function Snackbar({
     </div>
   );
 }
+
+export interface PersistentToastAction {
+  label: string;
+  variant?: 'primary' | 'subtle';
+  onClick: () => void;
+}
+
+export function PersistentToast({
+  open,
+  icon,
+  message,
+  actions,
+  onClose,
+}: {
+  open: boolean;
+  icon?: ReactNode;
+  message: string;
+  actions?: PersistentToastAction[];
+  onClose: () => void;
+}) {
+  const { t } = useTranslation();
+  if (!open) return null;
+
+  return (
+    <div
+      className="md-snackbar md-persistent-toast"
+      role="alert"
+      aria-live="polite"
+      data-tone="default"
+      data-state="open"
+    >
+      {icon && <span className="md-persistent-toast-icon">{icon}</span>}
+      <span className="md-snackbar-text">{message}</span>
+      {actions && actions.length > 0 && (
+        <div className="md-persistent-toast-actions">
+          {actions.map((action) => (
+            <button
+              key={action.label}
+              type="button"
+              className="md-snackbar-action"
+              data-variant={action.variant ?? 'primary'}
+              onClick={action.onClick}
+            >
+              {action.label}
+            </button>
+          ))}
+        </div>
+      )}
+      <IconButton
+        label={t('common.close')}
+        size="sm"
+        onClick={onClose}
+        style={{ color: 'inherit' }}
+      >
+        <X size={16} />
+      </IconButton>
+    </div>
+  );
+}

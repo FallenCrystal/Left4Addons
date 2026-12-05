@@ -608,6 +608,7 @@ fn build_addon_summary(
         local_cover_image: local_cover,
         categories,
         maps: meta.maps,
+        dependencies: prev.map(|p| p.dependencies.clone()).unwrap_or_default(),
         has_dummy_bypass: false,
         remote_status: prev
             .map(|p| p.remote_status)

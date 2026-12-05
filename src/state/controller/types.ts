@@ -9,6 +9,7 @@ import type {
   BundleRecord,
   CoreEvent,
   DashboardSnapshot,
+  DependencyCheckResult,
   DeployLocalFilterRequest,
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
@@ -28,6 +29,7 @@ import type {
   TrackedCollectionRecord,
   UpsertFilterExclusionRequest,
   UserGroup,
+  WorkshopDependency,
   WorkshopItemRecord,
 } from '../../api/ipc';
 import { previewEngine } from '../../api/previewStore';
@@ -46,6 +48,13 @@ export interface LiveDownloadState {
   hasProgress: boolean;
   cancelling: boolean;
   updatedAt: number;
+}
+
+export interface MissingDependencyPrompt {
+  parentWorkshopId: string;
+  parentTitle?: string;
+  dependencies: WorkshopDependency[];
+  detectedAt: number;
 }
 
 export interface DownloadSpeedTracker {
@@ -91,6 +100,7 @@ export interface DesktopClient {
   syncWorkshop: () => Promise<SyncReport>;
   searchWorkshop: (query: SearchQuery) => Promise<SearchResponse>;
   fetchWorkshopItem: (workshopId: string) => Promise<WorkshopItemRecord>;
+  checkWorkshopDependencies: (workshopId: string) => Promise<DependencyCheckResult>;
   getSubscribedWorkshopIds: () => Promise<string[]>;
   downloadWorkshopItem: (workshopId: string, titleHint?: string) => Promise<AddonSummary>;
   updateWorkshopItem: (workshopId: string, titleHint?: string) => Promise<AddonSummary>;
@@ -164,6 +174,7 @@ export function getClient(tauri: boolean): DesktopClient {
       syncWorkshop: ipc.syncWorkshop,
       searchWorkshop: ipc.searchWorkshop,
       fetchWorkshopItem: ipc.fetchWorkshopItem,
+      checkWorkshopDependencies: ipc.checkWorkshopDependencies,
       getSubscribedWorkshopIds: ipc.getSubscribedWorkshopIds,
       downloadWorkshopItem: ipc.downloadWorkshopItem,
       updateWorkshopItem: ipc.updateWorkshopItem,
@@ -215,6 +226,7 @@ export function getClient(tauri: boolean): DesktopClient {
     syncWorkshop: () => previewEngine.syncWorkshop(),
     searchWorkshop: (q) => previewEngine.searchWorkshop(q),
     fetchWorkshopItem: (id) => previewEngine.fetchWorkshopItem(id),
+    checkWorkshopDependencies: (id) => previewEngine.checkWorkshopDependencies(id),
     getSubscribedWorkshopIds: () => previewEngine.getSubscribedWorkshopIds(),
     downloadWorkshopItem: (id, titleHint) => previewEngine.downloadWorkshopItem(id, titleHint),
     updateWorkshopItem: (id, titleHint) => previewEngine.updateWorkshopItem(id, titleHint),

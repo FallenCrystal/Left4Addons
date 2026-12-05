@@ -329,4 +329,52 @@ describe('WorkshopView', () => {
       }).items.map((i) => i.workshopId),
     ).toEqual(['2814104912']);
   });
+
+  it('checks and displays item dependencies inside the Workshop card detail sheet', async () => {
+    const onCheckDependencies = vi.fn(async (workshopId: string) => ({
+      workshopId,
+      authoritative: true,
+      dependencies: [
+        { workshopId: '5001', title: 'Base Textures Pack', required: true },
+        { workshopId: '5002', title: 'Custom Soundscript Pack', required: true },
+      ],
+    }));
+    const onDownload = vi.fn(async () => null);
+    const onSearch = vi.fn(async (): Promise<SearchResponse> => ({
+      items: [sampleRecord(5000)],
+      total: 1,
+      page: 1,
+      pageSize: 24,
+      source: 'steam_web_api',
+    }));
+
+    render(
+      <WorkshopView
+        addons={[]}
+        collections={[]}
+        liveDownloads={{}}
+        onSearch={onSearch}
+        onFetchItem={async () => null}
+        onCheckDependencies={onCheckDependencies}
+        onImportSubscribed={async () => null}
+        onDownload={onDownload}
+        onUpdate={async () => null}
+        onCancelDownload={() => {}}
+        onTrackCollection={async () => null}
+        onOpenSourcesSettings={() => {}}
+        onOpenExternal={() => {}}
+        onInvalidId={() => {}}
+        onNotify={() => {}}
+      />,
+    );
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Campaign 5000' }));
+    expect(onCheckDependencies).toHaveBeenCalledWith('5000', { silent: true });
+    expect(await screen.findByText('Base Textures Pack')).toBeTruthy();
+    expect(screen.getByText('Custom Soundscript Pack')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' }));
+    expect(onDownload).toHaveBeenCalledWith('5001', 'Base Textures Pack');
+    expect(onDownload).toHaveBeenCalledWith('5002', 'Custom Soundscript Pack');
+  });
 });
