@@ -2622,6 +2622,9 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       expect(tasksSheet.getByText('Silent Hill Textures')).toBeTruthy();
       expect(tasksSheet.getByText('Silent Hill Audio')).toBeTruthy();
       expect(tasksSheet.getByText('Silent Hill Models')).toBeTruthy();
+      const texturesRow = tasksSheet.getByText('Silent Hill Textures').closest('.l4a-list-row')!;
+      expect(texturesRow.closest('.l4a-list')).toBeTruthy();
+      expect(texturesRow.closest('.l4a-section-card')).toBeNull();
 
       // Uncheck two dependencies so only Silent Hill Textures remains selected -> click "Download selected (1)"
       fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Audio' }));

@@ -399,15 +399,8 @@ export function TaskCenterSheet({
                         !unselectedDepKeys.has(`${prompt.parentWorkshopId}:${dep.workshopId}`),
                     );
                     return (
-                      <div
-                        key={prompt.parentWorkshopId}
-                        className="l4a-section-card"
-                        style={{ padding: 14, gap: 10 }}
-                      >
-                        <div
-                          className="l4a-row-wrap"
-                          style={{ justifyContent: 'space-between', alignItems: 'center' }}
-                        >
+                      <div key={prompt.parentWorkshopId} className="l4a-list">
+                        <div className="l4a-list-header">
                           <div className="l4a-list-main" style={{ gap: 2 }}>
                             <span className="md-title-small l4a-truncate">
                               {t('tasks.missingDepsFor', { title: parentLabel })}
@@ -453,68 +446,66 @@ export function TaskCenterSheet({
                           </div>
                         </div>
 
-                        <div className="l4a-list">
-                          {prompt.dependencies.map((dep) => {
-                            const isChecked = !unselectedDepKeys.has(
-                              `${prompt.parentWorkshopId}:${dep.workshopId}`,
-                            );
-                            const depLabel =
-                              resolveSafeWidTitle(dep.workshopId, dep.title) ??
-                              `#${dep.workshopId}`;
-                            return (
-                              <div
-                                key={dep.workshopId}
-                                className="l4a-list-row"
-                                style={{ minHeight: 50, cursor: 'default' }}
-                              >
-                                <Checkbox
-                                  checked={isChecked}
-                                  onChange={(next) =>
-                                    toggleDepSelection(
-                                      prompt.parentWorkshopId,
-                                      dep.workshopId,
-                                      next,
-                                    )
-                                  }
-                                  label={depLabel}
-                                />
-                                <div className="l4a-list-main">
-                                  <span className="md-title-small l4a-truncate">{depLabel}</span>
-                                  <span
-                                    className="md-body-small md-mono"
-                                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                                  >
-                                    #{dep.workshopId}
-                                  </span>
-                                </div>
-                                <div className="l4a-list-trailing">
-                                  <Button
-                                    variant="tonal"
-                                    size="sm"
-                                    icon={<Download size={13} />}
-                                    onClick={() => triggerMissingDepsDownload([dep])}
-                                  >
-                                    {t('common.download')}
-                                  </Button>
-                                  {onIgnoreMissingDependencies && (
-                                    <IconButton
-                                      size="sm"
-                                      label={t('tasks.ignoreSingle')}
-                                      onClick={() =>
-                                        onIgnoreMissingDependencies(
-                                          prompt.parentWorkshopId,
-                                          dep.workshopId,
-                                        )
-                                      }
-                                    >
-                                      <X size={15} />
-                                    </IconButton>
-                                  )}
-                                </div>
+                        {prompt.dependencies.map((dep) => {
+                          const isChecked = !unselectedDepKeys.has(
+                            `${prompt.parentWorkshopId}:${dep.workshopId}`,
+                          );
+                          const depLabel =
+                            resolveSafeWidTitle(dep.workshopId, dep.title) ??
+                            `#${dep.workshopId}`;
+                          return (
+                            <div
+                              key={dep.workshopId}
+                              className="l4a-list-row"
+                              style={{ minHeight: 50, cursor: 'default' }}
+                            >
+                              <Checkbox
+                                checked={isChecked}
+                                onChange={(next) =>
+                                  toggleDepSelection(
+                                    prompt.parentWorkshopId,
+                                    dep.workshopId,
+                                    next,
+                                  )
+                                }
+                                label={depLabel}
+                              />
+                              <div className="l4a-list-main">
+                                <span className="md-title-small l4a-truncate">{depLabel}</span>
+                                <span
+                                  className="md-body-small md-mono"
+                                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                                >
+                                  #{dep.workshopId}
+                                </span>
                               </div>
-                            );
-                          })}
-                        </div>
+                              <div className="l4a-list-trailing">
+                                <Button
+                                  variant="tonal"
+                                  size="sm"
+                                  icon={<Download size={13} />}
+                                  onClick={() => triggerMissingDepsDownload([dep])}
+                                >
+                                  {t('common.download')}
+                                </Button>
+                                {onIgnoreMissingDependencies && (
+                                  <IconButton
+                                    size="sm"
+                                    label={t('tasks.ignoreSingle')}
+                                    onClick={() =>
+                                      onIgnoreMissingDependencies(
+                                        prompt.parentWorkshopId,
+                                        dep.workshopId,
+                                      )
+                                    }
+                                  >
+                                    <X size={15} />
+                                  </IconButton>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
                       </div>
                     );
                   })}
