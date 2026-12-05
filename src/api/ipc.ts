@@ -685,6 +685,14 @@ export async function cancelDownload(workshopId: string): Promise<boolean> {
   return invokeCommand<boolean>('cancel_download', { workshopId });
 }
 
+export async function clearTask(taskId: string): Promise<boolean> {
+  return invokeCommand<boolean>('clear_task', { taskId });
+}
+
+export async function clearFinishedTasks(): Promise<number> {
+  return invokeCommand<number>('clear_finished_tasks');
+}
+
 export async function resolveReconcileIssue(
   issueId: string,
   action: ReconcileAction,

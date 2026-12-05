@@ -5,6 +5,8 @@ import {
   cancelDownload,
   checkLocalFilterUpdates,
   clearFilterCache,
+  clearFinishedTasks,
+  clearTask,
   createManualBundle,
   deleteAddons,
   deleteBundle,
@@ -147,6 +149,14 @@ describe('v2 IPC client wrapper', () => {
     expect(invokeMock).toHaveBeenCalledWith('cancel_download', {
       workshopId: '2814104912',
     });
+
+    await clearTask('task-dl-1');
+    expect(invokeMock).toHaveBeenCalledWith('clear_task', {
+      taskId: 'task-dl-1',
+    });
+
+    await clearFinishedTasks();
+    expect(invokeMock).toHaveBeenCalledWith('clear_finished_tasks');
 
     await searchByMapCode('c1m1');
     expect(invokeMock).toHaveBeenCalledWith('search_by_map_code', { query: 'c1m1' });

@@ -11,7 +11,7 @@ use l4a_protocol::{
     FilterCacheClearResult, FilterEvaluationBatchResponse, FilterEvaluationTarget,
     FilterTokenStatus, GroupId, IssueId, LoadoutProfile, LocalFilterDeploymentStatus,
     ProfileApplyReport, ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport,
-    RenamePreviewItem, RenameRuleConfig, SearchQuery, SearchResponse, SyncReport,
+    RenamePreviewItem, RenameRuleConfig, SearchQuery, SearchResponse, SyncReport, TaskId,
     TrackedCollectionRecord, UpsertFilterExclusionRequest, UserGroup, WorkshopId,
     WorkshopItemRecord,
 };
@@ -366,6 +366,31 @@ pub async fn cancel_download(
     let cancelled = state.engine.cancel_download(workshop_id);
     tracing::info!(target: OP_TARGET, op = "cancel_download", %workshop_id, cancelled, "Download cancel requested");
     Ok(cancelled)
+}
+
+#[tauri::command]
+pub async fn clear_task(
+    task_id: TaskId,
+    state: State<'_, TauriState>,
+) -> Result<bool, DesktopError> {
+    audited(
+        "clear_task",
+        format!("task_id={task_id:?}"),
+        |removed: &bool| format!("removed={removed}"),
+        async { state.engine.clear_task(&task_id) },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn clear_finished_tasks(state: State<'_, TauriState>) -> Result<usize, DesktopError> {
+    audited(
+        "clear_finished_tasks",
+        String::new(),
+        |cleared: &usize| format!("cleared={cleared}"),
+        async { state.engine.clear_finished_tasks() },
+    )
+    .await
 }
 
 #[tauri::command]

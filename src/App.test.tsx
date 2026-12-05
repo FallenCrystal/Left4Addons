@@ -2240,4 +2240,175 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(within(sheet).getByText('ExplicitCreator')).toBeTruthy();
     expect(within(sheet).getByText('Explicit Flagged Direct Description')).toBeTruthy();
   });
+
+  it('clears individual finished tasks and clears all task history while keeping active downloads intact', async () => {
+    setTauriMode(true);
+    let snapshot: DashboardSnapshot = {
+      ...(await previewEngine.getDashboardSnapshot()),
+      tasks: [
+        {
+          id: 'task-done-1',
+          kind: 'download',
+          status: 'completed',
+          targetId: '100001',
+          targetTitle: 'Finished Campaign Alpha',
+          progressPercent: 100,
+          message: 'Downloaded',
+          createdAt: '2026-11-22T10:00:00Z',
+          updatedAt: '2026-11-22T10:01:00Z',
+        },
+        {
+          id: 'task-fail-1',
+          kind: 'download',
+          status: 'failed',
+          targetId: '100002',
+          targetTitle: 'Failed Weapon Beta',
+          progressPercent: 0,
+          error: 'Mirror timeout',
+          createdAt: '2026-11-22T09:58:00Z',
+          updatedAt: '2026-11-22T09:59:00Z',
+        },
+        {
+          id: 'task-cancel-1',
+          kind: 'sync',
+          status: 'cancelled',
+          targetId: 'workshop-sync',
+          progressPercent: 0,
+          createdAt: '2026-11-22T09:55:00Z',
+          updatedAt: '2026-11-22T09:56:00Z',
+        },
+      ],
+    };
+
+    invokeMock.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+      if (command === 'clear_task') {
+        const id = args?.taskId as string;
+        const before = snapshot.tasks.length;
+        snapshot = {
+          ...snapshot,
+          tasks: snapshot.tasks.filter((t) => t.id !== id),
+        };
+        return snapshot.tasks.length < before;
+      }
+      if (command === 'clear_finished_tasks') {
+        const active = snapshot.tasks.filter(
+          (t) => t.status === 'running' || t.status === 'queued',
+        );
+        const removed = snapshot.tasks.length - active.length;
+        snapshot = { ...snapshot, tasks: active };
+        return removed;
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+    await waitFor(() => expect(eventHandler).not.toBeNull());
+
+    // Emit an active download so we verify Clear all preserves active downloads
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'download_progress',
+          taskId: 'task-live-1',
+          workshopId: '990099',
+          title: 'Active Campaign Omega',
+          downloaded: 5 * 1024 * 1024,
+          total: 10 * 1024 * 1024,
+          percent: 50,
+          speedBps: 1024 * 1024,
+        },
+      });
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
+    const sheet = within(await screen.findByRole('dialog', { name: 'Tasks' }));
+    expect(sheet.getByText('Active Campaign Omega')).toBeTruthy();
+    expect(sheet.getByText('Finished Campaign Alpha')).toBeTruthy();
+    expect(sheet.getByText('Failed Weapon Beta')).toBeTruthy();
+    expect(sheet.getByText('workshop-sync')).toBeTruthy();
+
+    // Clear a single completed task
+    const alphaRow = sheet.getByText('Finished Campaign Alpha').closest('.l4a-list-row') as HTMLElement;
+    fireEvent.click(within(alphaRow).getByRole('button', { name: 'Clear task' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('clear_task', { taskId: 'task-done-1' });
+      expect(sheet.queryByText('Finished Campaign Alpha')).toBeNull();
+    });
+    expect(sheet.getByText('Failed Weapon Beta')).toBeTruthy();
+    expect(sheet.getByText('workshop-sync')).toBeTruthy();
+    expect(sheet.getByText('Active Campaign Omega')).toBeTruthy();
+
+    // Clear all remaining finished tasks while keeping the active download intact
+    fireEvent.click(sheet.getByRole('button', { name: 'Clear all' }));
+
+    await waitFor(() => {
+      expect(invokeMock).toHaveBeenCalledWith('clear_finished_tasks');
+      expect(sheet.queryByText('Failed Weapon Beta')).toBeNull();
+      expect(sheet.queryByText('workshop-sync')).toBeNull();
+    });
+    expect(sheet.queryByRole('button', { name: 'Clear all' })).toBeNull();
+    expect(sheet.getByText('Active Campaign Omega')).toBeTruthy();
+    expect(await screen.findByText('Cleared 2 tasks')).toBeTruthy();
+
+    // Once active download completes (100%) and backend emits SnapshotUpdated, it moves to History and can be cleared
+    snapshot = {
+      ...snapshot,
+      tasks: [
+        {
+          id: 'task-live-1',
+          kind: 'download',
+          status: 'completed',
+          targetId: '990099',
+          targetTitle: 'Active Campaign Omega',
+          progressPercent: 100,
+          message: 'Downloaded',
+          createdAt: '2026-11-22T10:02:00Z',
+          updatedAt: '2026-11-22T10:03:00Z',
+        },
+      ],
+    };
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'download_progress',
+          taskId: 'task-live-1',
+          workshopId: '990099',
+          title: 'Active Campaign Omega',
+          downloaded: 10 * 1024 * 1024,
+          total: 10 * 1024 * 1024,
+          percent: 100,
+        },
+      });
+      eventHandler?.({ payload: { type: 'snapshot_updated', externalChange: false } });
+    });
+    const omegaHistoryRow = (await sheet.findByText('Active Campaign Omega')).closest(
+      '.l4a-list-row',
+    ) as HTMLElement;
+    fireEvent.click(within(omegaHistoryRow).getByRole('button', { name: 'Clear task' }));
+    expect(await sheet.findByText('No tasks')).toBeTruthy();
+  });
+
+  it('supports clearing single and all finished tasks in browser preview mode', async () => {
+    await expect(previewEngine.clearTask('   ')).rejects.toMatchObject({ code: 'invalid_input' });
+    await previewEngine.syncWorkshop();
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Tasks' }));
+    const sheet = within(await screen.findByRole('dialog', { name: 'Tasks' }));
+
+    const clearSingleButtons = sheet.getAllByRole('button', { name: 'Clear task' });
+    expect(clearSingleButtons.length).toBe(2);
+
+    fireEvent.click(clearSingleButtons[0]);
+    await waitFor(() => {
+      expect(sheet.getAllByRole('button', { name: 'Clear task' }).length).toBe(1);
+    });
+
+    fireEvent.click(sheet.getByRole('button', { name: 'Clear all' }));
+    expect(await sheet.findByText('No tasks')).toBeTruthy();
+    expect(await previewEngine.clearFinishedTasks()).toBe(0);
+  });
 });

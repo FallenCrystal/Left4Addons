@@ -480,6 +480,8 @@ export function App() {
         busy={ctrl.busy}
         onSync={() => void handleSyncAndNotify()}
         onCancelDownload={(wid) => void ctrl.cancelDownload(wid)}
+        onClearTask={ctrl.clearTask}
+        onClearFinishedTasks={ctrl.clearFinishedTasks}
         onDownloadItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
         onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
         onSafeDeleteObsolete={(wid) => void ctrl.safeDeleteObsoleteDependency(wid, true, false)}

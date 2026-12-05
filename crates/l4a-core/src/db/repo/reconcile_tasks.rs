@@ -6,7 +6,7 @@ use l4a_protocol::{
     AddonId, IssueId, ReconcileAction, ReconcileIssue, ReconcileIssueKind, TaskId, TaskKind,
     TaskRecord, TaskStatus, WorkshopId,
 };
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
 impl LocalDb {
@@ -209,5 +209,51 @@ impl LocalDb {
             out.push(r?);
         }
         Ok(out)
+    }
+
+    pub fn delete_task(&self, id: &TaskId) -> Result<bool, CoreError> {
+        let raw_id = id.as_str().trim();
+        if raw_id.is_empty() {
+            return Err(CoreError::InvalidInput("任务 ID 不能为空".into()));
+        }
+        self.write(|tx| {
+            let status_raw: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM tasks WHERE id = ?1",
+                    params![raw_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match status_raw.as_deref() {
+                None => Ok(false),
+                Some("completed" | "failed" | "cancelled") => {
+                    let affected =
+                        tx.execute("DELETE FROM tasks WHERE id = ?1", params![raw_id])?;
+                    Ok(affected > 0)
+                }
+                Some(_) => Err(CoreError::Conflict("无法清除正在运行或排队中的任务".into())),
+            }
+        })
+    }
+
+    pub fn clear_finished_tasks(&self) -> Result<usize, CoreError> {
+        self.write(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM tasks WHERE status IN ('completed', 'failed', 'cancelled')",
+                [],
+            )?;
+            Ok(deleted)
+        })
+    }
+
+    pub fn cancel_interrupted_tasks(&self) -> Result<usize, CoreError> {
+        let now = Utc::now().to_rfc3339();
+        self.write(|tx| {
+            let updated = tx.execute(
+                "UPDATE tasks SET status = 'cancelled', updated_at = ?1 WHERE status NOT IN ('completed', 'failed', 'cancelled')",
+                params![now],
+            )?;
+            Ok(updated)
+        })
     }
 }

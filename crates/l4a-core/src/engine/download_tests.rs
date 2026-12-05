@@ -4,7 +4,8 @@ use crate::db::LocalDb;
 use crate::error::CoreError;
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, AppConfig, BundleRecord, CoreEvent,
-    GroupId, LoadoutProfile, ProfileId, TaskKind, TaskRecord, TaskStatus, UserGroup, WorkshopId,
+    GroupId, LoadoutProfile, ProfileId, TaskId, TaskKind, TaskRecord, TaskStatus, UserGroup,
+    WorkshopId,
 };
 use l4a_steam::MockSteamBridge;
 use l4a_vpk::{inspect_dummy_vpk, DummyInspection};
@@ -710,4 +711,236 @@ async fn download_migrates_legacy_tasks_table_and_emits_title_in_progress() {
             ..
         } if title == "Dark Carnival Remix"
     )));
+}
+
+#[test]
+fn clear_task_and_clear_finished_tasks_preserve_active_entries() {
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    fs::create_dir(&loading).unwrap();
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_events(
+        dir.path(),
+        AppConfig {
+            loading_dir: loading.to_str().unwrap().into(),
+            ..Default::default()
+        },
+        Arc::new(MockSteamBridge::new(false)),
+        events.clone(),
+    );
+
+    let now = chrono::Utc::now();
+    let make_record = |id: &str, status: TaskStatus| TaskRecord {
+        id: TaskId(id.into()),
+        kind: TaskKind::Download,
+        status,
+        target_id: format!("wid-{id}"),
+        target_title: Some(format!("Addon {id}")),
+        progress_percent: if status == TaskStatus::Completed {
+            100
+        } else {
+            0
+        },
+        message: None,
+        error: None,
+        created_at: now,
+        updated_at: now,
+    };
+
+    for record in [
+        make_record("done-1", TaskStatus::Completed),
+        make_record("fail-1", TaskStatus::Failed),
+        make_record("cancel-1", TaskStatus::Cancelled),
+        make_record("run-1", TaskStatus::Running),
+        make_record("queue-1", TaskStatus::Queued),
+    ] {
+        engine.db().save_task(&record).unwrap();
+    }
+    events.drain();
+
+    assert!(matches!(
+        engine.clear_task(&TaskId("   ".into())),
+        Err(CoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        engine.clear_task(&TaskId("run-1".into())),
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(
+        engine.clear_task(&TaskId("queue-1".into())),
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(events.drain().is_empty());
+
+    assert!(engine.clear_task(&TaskId("done-1".into())).unwrap());
+    assert_eq!(events.drain().len(), 1);
+    assert!(!engine.clear_task(&TaskId("done-1".into())).unwrap());
+    assert!(events.drain().is_empty());
+
+    let cleared = engine.clear_finished_tasks().unwrap();
+    assert_eq!(cleared, 2);
+    assert_eq!(events.drain().len(), 1);
+
+    let remaining_ids: Vec<String> = engine
+        .db()
+        .list_tasks()
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id.0)
+        .collect();
+    assert_eq!(remaining_ids.len(), 2);
+    assert!(remaining_ids.contains(&"run-1".to_string()));
+    assert!(remaining_ids.contains(&"queue-1".to_string()));
+}
+
+#[test]
+fn open_default_cancels_interrupted_tasks_from_previous_session() {
+    let dir = tempdir().unwrap();
+    let runtime_dir = dir.path().join("runtime");
+    let paths = AppPaths::from_runtime_dir(&runtime_dir);
+    paths.ensure_dirs().unwrap();
+
+    let db = LocalDb::open(&paths.db_path).unwrap();
+    let now = chrono::Utc::now();
+    for (id, status) in [
+        ("stale-running", TaskStatus::Running),
+        ("stale-queued", TaskStatus::Queued),
+        ("done-prev", TaskStatus::Completed),
+    ] {
+        db.save_task(&TaskRecord {
+            id: TaskId(id.into()),
+            kind: TaskKind::Download,
+            status,
+            target_id: "12345".into(),
+            target_title: Some("Crash Test".into()),
+            progress_percent: 50,
+            message: None,
+            error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+    }
+    drop(db);
+    rusqlite::Connection::open(&paths.db_path)
+        .unwrap()
+        .execute(
+            "INSERT INTO tasks (id, kind, status, target_id, target_title, progress_percent, message, error, created_at, updated_at)
+             VALUES ('stale-legacy', 'download', 'pending', '12345', 'Legacy Status', 0, NULL, NULL, ?1, ?1)",
+            rusqlite::params![now.to_rfc3339()],
+        )
+        .unwrap();
+
+    let engine = L4aEngine::open_default(&runtime_dir, Arc::new(NullEventSink)).unwrap();
+    let tasks = engine.db().list_tasks().unwrap();
+    assert_eq!(tasks.len(), 4);
+    for stale_id in ["stale-running", "stale-queued", "stale-legacy"] {
+        assert_eq!(
+            tasks
+                .iter()
+                .find(|t| t.id.as_str() == stale_id)
+                .unwrap()
+                .status,
+            TaskStatus::Cancelled
+        );
+    }
+    assert_eq!(
+        tasks
+            .iter()
+            .find(|t| t.id.as_str() == "done-prev")
+            .unwrap()
+            .status,
+        TaskStatus::Completed
+    );
+
+    assert_eq!(engine.clear_finished_tasks().unwrap(), 4);
+    assert!(engine.db().list_tasks().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn clear_finished_tasks_during_in_flight_download_preserves_active_transfer() {
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    fs::create_dir(&loading).unwrap();
+
+    let wid = WorkshopId(890099);
+    let fixture = dir.path().join("active.vpk");
+    create_test_vpk(
+        &fixture,
+        "In-Flight Campaign",
+        "Author",
+        true,
+        None,
+        b"vpk-data",
+    );
+    let bytes = fs::read(&fixture).unwrap();
+
+    let bridge = Arc::new(MockSteamBridge::new(true));
+    let mut item = item_record(wid.0, "In-Flight Campaign", 1700000200, vec![]);
+    item.file_url = Some(format!("https://example.invalid/{wid}.vpk"));
+    item.file_size = Some(bytes.len() as u64);
+    bridge.insert_item(item);
+
+    let engine = Arc::new(make_engine(
+        dir.path(),
+        AppConfig {
+            loading_dir: loading.to_str().unwrap().into(),
+            ..Default::default()
+        },
+        bridge,
+    ));
+
+    let now = chrono::Utc::now();
+    engine
+        .db()
+        .save_task(&TaskRecord {
+            id: TaskId("history-old".into()),
+            kind: TaskKind::Sync,
+            status: TaskStatus::Completed,
+            target_id: "workshop-sync".into(),
+            target_title: None,
+            progress_percent: 100,
+            message: Some("done".into()),
+            error: None,
+            created_at: now,
+            updated_at: now,
+        })
+        .unwrap();
+
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let engine_dl = engine.clone();
+    let bytes_dl = bytes.clone();
+    let transfer = tokio::spawn(async move {
+        engine_dl
+            .transfer_workshop_item_with(wid, false, None, |request, _, progress| async move {
+                let _ = started_tx.send(());
+                let _ = release_rx.await;
+                stage_vpk(request, progress, &bytes_dl)
+            })
+            .await
+    });
+
+    started_rx.await.unwrap();
+    let active_task = download_task(&engine, wid).unwrap();
+    assert_eq!(active_task.status, TaskStatus::Running);
+
+    // Clearing finished tasks mid-download removes `history-old` without touching `active_task`.
+    assert_eq!(engine.clear_finished_tasks().unwrap(), 1);
+    assert!(matches!(
+        engine.clear_task(&active_task.id),
+        Err(CoreError::Conflict(_))
+    ));
+
+    release_tx.send(()).unwrap();
+    transfer.await.unwrap().unwrap();
+
+    let final_tasks = engine.db().list_tasks().unwrap();
+    assert_eq!(final_tasks.len(), 1);
+    assert_eq!(final_tasks[0].id, active_task.id);
+    assert_eq!(final_tasks[0].status, TaskStatus::Completed);
+    assert_eq!(
+        final_tasks[0].target_title.as_deref(),
+        Some("In-Flight Campaign")
+    );
 }

@@ -378,6 +378,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     downloadWorkshopItem: liveDownloadController.downloadWorkshopItem,
     updateWorkshopItem: liveDownloadController.updateWorkshopItem,
     cancelDownload: liveDownloadController.cancelDownload,
+    clearTask: liveDownloadController.clearTask,
+    clearFinishedTasks: liveDownloadController.clearFinishedTasks,
     rebuildBundles: organizeActions.rebuildBundles,
     createManualBundle: organizeActions.createManualBundle,
     deleteBundle: organizeActions.deleteBundle,

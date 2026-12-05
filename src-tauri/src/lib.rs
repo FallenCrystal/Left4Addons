@@ -189,6 +189,8 @@ pub fn run() {
             commands::download_workshop_item,
             commands::update_workshop_item,
             commands::cancel_download,
+            commands::clear_task,
+            commands::clear_finished_tasks,
             commands::resolve_reconcile_issue,
             commands::resolve_reconcile_issues_batch,
             commands::move_addons,

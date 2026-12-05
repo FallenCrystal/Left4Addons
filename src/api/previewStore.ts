@@ -170,6 +170,34 @@ class PreviewEngine {
     return true;
   }
 
+  async clearTask(taskId: string): Promise<boolean> {
+    const trimmed = taskId.trim();
+    if (!trimmed) {
+      throw new IpcError('invalid_input', 'Task ID cannot be empty');
+    }
+    const idx = this.state.tasks.findIndex((t) => t.id === trimmed);
+    if (idx < 0) return false;
+    const task = this.state.tasks[idx];
+    if (task.status === 'queued' || task.status === 'running') {
+      throw new IpcError('conflict', 'Cannot clear an active task');
+    }
+    this.state.tasks.splice(idx, 1);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return true;
+  }
+
+  async clearFinishedTasks(): Promise<number> {
+    const before = this.state.tasks.length;
+    this.state.tasks = this.state.tasks.filter(
+      (t) => t.status === 'queued' || t.status === 'running',
+    );
+    const removed = before - this.state.tasks.length;
+    if (removed > 0) {
+      this.emit({ type: 'snapshot_updated', externalChange: false });
+    }
+    return removed;
+  }
+
   async resolveReconcileIssue(
     issueId: string,
     action: ReconcileAction,

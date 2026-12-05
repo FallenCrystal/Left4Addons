@@ -1,4 +1,4 @@
-import { useId, useMemo } from 'react';
+import { useCallback, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Activity,
@@ -52,6 +52,8 @@ export interface TaskCenterSheetProps {
   busy: boolean;
   onSync: () => void;
   onCancelDownload: (workshopId: string) => void;
+  onClearTask: (taskId: string) => Promise<boolean> | void;
+  onClearFinishedTasks: () => Promise<number> | void;
   onDownloadItem: (workshopId: string, title?: string) => void;
   onUpdateItem: (workshopId: string, title?: string) => void;
   onSafeDeleteObsolete: (workshopId: string) => void;
@@ -71,6 +73,8 @@ export function TaskCenterSheet({
   busy,
   onSync,
   onCancelDownload,
+  onClearTask,
+  onClearFinishedTasks,
   onDownloadItem,
   onUpdateItem,
   onSafeDeleteObsolete,
@@ -78,6 +82,39 @@ export function TaskCenterSheet({
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
   const tabsId = useId();
+  const [clearingAll, setClearingAll] = useState(false);
+  const [clearingIds, setClearingIds] = useState<Set<string>>(() => new Set());
+
+  const handleClearTask = useCallback(
+    async (taskId: string) => {
+      setClearingIds((prev) => {
+        if (prev.has(taskId)) return prev;
+        const next = new Set(prev);
+        next.add(taskId);
+        return next;
+      });
+      try {
+        await onClearTask(taskId);
+      } finally {
+        setClearingIds((prev) => {
+          if (!prev.has(taskId)) return prev;
+          const next = new Set(prev);
+          next.delete(taskId);
+          return next;
+        });
+      }
+    },
+    [onClearTask],
+  );
+
+  const handleClearFinishedTasks = useCallback(async () => {
+    setClearingAll(true);
+    try {
+      await onClearFinishedTasks();
+    } finally {
+      setClearingAll(false);
+    }
+  }, [onClearFinishedTasks]);
 
   const activeList = Object.values(liveDownloads);
 
@@ -168,6 +205,11 @@ export function TaskCenterSheet({
           ),
       ),
     [tasks, activeTaskIds, activeWids],
+  );
+
+  const hasClearableTasks = useMemo(
+    () => historyTasks.some((task) => task.status !== 'running' && task.status !== 'queued'),
+    [historyTasks],
   );
 
   const syncIssueCount = syncReport
@@ -302,9 +344,22 @@ export function TaskCenterSheet({
 
               {historyTasks.length > 0 && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-                    {t('tasks.history')}
-                  </span>
+                  <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+                    <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                      {t('tasks.history')}
+                    </span>
+                    {hasClearableTasks && (
+                      <Button
+                        variant="text"
+                        size="sm"
+                        disabled={clearingAll || clearingIds.size > 0}
+                        icon={<Trash2 size={14} />}
+                        onClick={() => void handleClearFinishedTasks()}
+                      >
+                        {t('tasks.clearAll')}
+                      </Button>
+                    )}
+                  </div>
                   <div className="l4a-list">
                     {historyTasks.slice(0, 40).map((task) => {
                       const tone =
@@ -315,6 +370,7 @@ export function TaskCenterSheet({
                             : task.status === 'running' || task.status === 'queued'
                               ? 'tertiary'
                               : 'surface';
+                      const canClear = task.status !== 'running' && task.status !== 'queued';
                       const resolvedTitle =
                         task.kind === 'download'
                           ? resolveSafeWidTitle(task.targetId, task.targetTitle)
@@ -352,9 +408,21 @@ export function TaskCenterSheet({
                               {detailText}
                             </span>
                           </div>
-                          <span className="md-pill" data-tone={tone}>
-                            {t(`tasks.status.${task.status}`)}
-                          </span>
+                          <div className="l4a-list-trailing">
+                            <span className="md-pill" data-tone={tone}>
+                              {t(`tasks.status.${task.status}`)}
+                            </span>
+                            {canClear && (
+                              <IconButton
+                                size="sm"
+                                disabled={clearingAll || clearingIds.has(task.id)}
+                                label={t('tasks.clearSingle')}
+                                onClick={() => void handleClearTask(task.id)}
+                              >
+                                <X size={15} />
+                              </IconButton>
+                            )}
+                          </div>
                         </div>
                       );
                     })}

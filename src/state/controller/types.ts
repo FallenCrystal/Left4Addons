@@ -95,6 +95,8 @@ export interface DesktopClient {
   downloadWorkshopItem: (workshopId: string, titleHint?: string) => Promise<AddonSummary>;
   updateWorkshopItem: (workshopId: string, titleHint?: string) => Promise<AddonSummary>;
   cancelDownload: (workshopId: string) => Promise<boolean>;
+  clearTask: (taskId: string) => Promise<boolean>;
+  clearFinishedTasks: () => Promise<number>;
   resolveReconcileIssue: (
     issueId: string,
     action: ReconcileAction,
@@ -166,6 +168,8 @@ export function getClient(tauri: boolean): DesktopClient {
       downloadWorkshopItem: ipc.downloadWorkshopItem,
       updateWorkshopItem: ipc.updateWorkshopItem,
       cancelDownload: ipc.cancelDownload,
+      clearTask: ipc.clearTask,
+      clearFinishedTasks: ipc.clearFinishedTasks,
       resolveReconcileIssue: ipc.resolveReconcileIssue,
       resolveReconcileIssuesBatch: ipc.resolveReconcileIssuesBatch,
       moveAddons: ipc.moveAddons,
@@ -215,6 +219,8 @@ export function getClient(tauri: boolean): DesktopClient {
     downloadWorkshopItem: (id, titleHint) => previewEngine.downloadWorkshopItem(id, titleHint),
     updateWorkshopItem: (id, titleHint) => previewEngine.updateWorkshopItem(id, titleHint),
     cancelDownload: (id) => previewEngine.cancelDownload(id),
+    clearTask: (id) => previewEngine.clearTask(id),
+    clearFinishedTasks: () => previewEngine.clearFinishedTasks(),
     resolveReconcileIssue: (id, act) => previewEngine.resolveReconcileIssue(id, act),
     resolveReconcileIssuesBatch: (items) => previewEngine.resolveReconcileIssuesBatch(items),
     moveAddons: (ids, dir) => previewEngine.moveAddons(ids, dir),

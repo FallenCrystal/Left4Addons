@@ -133,6 +133,9 @@ impl L4aEngine {
         let steam_bridge: Arc<dyn SteamBridge> = dynamic_bridge.clone();
 
         let db = Arc::new(LocalDb::open(&paths.db_path)?);
+        if let Err(err) = db.cancel_interrupted_tasks() {
+            tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
+        }
         let resolver = build_resolver_from_config(&config, mirror.clone(), steam_bridge.clone());
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
@@ -178,6 +181,9 @@ impl L4aEngine {
         events: Arc<dyn EventSink>,
     ) -> Result<Self, CoreError> {
         paths.ensure_dirs()?;
+        if let Err(err) = db.cancel_interrupted_tasks() {
+            tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
+        }
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
         mirror.set_https_only(config.https_only);

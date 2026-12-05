@@ -14,7 +14,7 @@ use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonId, AddonSummary, BundleId, BundleRecord,
     DashboardSnapshot, GroupId, InstallState, IssueId, LoadoutProfile, ProfileApplyReport,
     ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, ReconcileItemResult,
-    RenamePreviewItem, RenameRuleConfig, TrackedCollectionRecord, UserGroup, WorkshopId,
+    RenamePreviewItem, RenameRuleConfig, TaskId, TrackedCollectionRecord, UserGroup, WorkshopId,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -305,5 +305,21 @@ impl L4aEngine {
 
     pub fn search_by_map_code(&self, query: &str) -> Result<Vec<AddonSummary>, CoreError> {
         search_by_map_code(&self.db, query)
+    }
+
+    pub fn clear_task(&self, task_id: &TaskId) -> Result<bool, CoreError> {
+        let removed = self.db.delete_task(task_id)?;
+        if removed {
+            self.emit_workspace_update();
+        }
+        Ok(removed)
+    }
+
+    pub fn clear_finished_tasks(&self) -> Result<usize, CoreError> {
+        let count = self.db.clear_finished_tasks()?;
+        if count > 0 {
+            self.emit_workspace_update();
+        }
+        Ok(count)
     }
 }

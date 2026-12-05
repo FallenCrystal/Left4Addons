@@ -342,10 +342,55 @@ export function useLiveDownloads({
     [client, notify, refresh, tRef],
   );
 
+  const clearingAllRef = useRef(false);
+  const clearingIdsRef = useRef<Set<string>>(new Set());
+
+  const clearTask = useCallback(
+    async (taskId: string): Promise<boolean> => {
+      if (clearingAllRef.current || clearingIdsRef.current.has(taskId)) {
+        return false;
+      }
+      clearingIdsRef.current.add(taskId);
+      try {
+        const removed = await client.clearTask(taskId);
+        await refresh();
+        return removed;
+      } catch (err) {
+        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        return false;
+      } finally {
+        clearingIdsRef.current.delete(taskId);
+      }
+    },
+    [client, notify, refresh],
+  );
+
+  const clearFinishedTasks = useCallback(async (): Promise<number> => {
+    if (clearingAllRef.current || clearingIdsRef.current.size > 0) {
+      return 0;
+    }
+    clearingAllRef.current = true;
+    try {
+      const count = await client.clearFinishedTasks();
+      const refreshed = await refresh();
+      if (refreshed && count > 0) {
+        notify(tRef.current('toast.tasksCleared', { count }));
+      }
+      return count;
+    } catch (err) {
+      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      return 0;
+    } finally {
+      clearingAllRef.current = false;
+    }
+  }, [client, notify, refresh, tRef]);
+
   return {
     liveDownloads,
     downloadWorkshopItem,
     updateWorkshopItem,
     cancelDownload,
+    clearTask,
+    clearFinishedTasks,
   };
 }
