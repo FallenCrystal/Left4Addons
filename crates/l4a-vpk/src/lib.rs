@@ -6,7 +6,9 @@ pub mod reader;
 pub mod writer;
 
 pub use addonlist::{
-    classify_vpk_entry_paths, inspect_vpk_reload_hints, normalize_addonlist_key, AddonListFile,
+    classify_vpk_entry_paths, inspect_vpk_mount_scope, inspect_vpk_reload_hints,
+    is_official_valve_map, normalize_addonlist_key, plan_in_game_vpk_mounts, AddonListFile,
+    InGameVpkMountPlan, VpkMountScope,
 };
 pub use dummy::{generate_dummy_vpk, inspect_dummy_vpk, DummyInspection, DummyMetadata, DummySpec};
 pub use kv::{parse_key_values, KvValue};

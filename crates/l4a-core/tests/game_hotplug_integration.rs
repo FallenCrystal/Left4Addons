@@ -469,3 +469,140 @@ async fn secured_game_is_never_injected_and_launch_detach_reattach_lifecycle_wor
     assert_eq!(reattached.state, GameInstanceState::HookReady);
     assert!(reattached.hook_attached);
 }
+
+#[tokio::test]
+async fn in_game_hotplug_excludes_other_campaigns_bundled_assets_from_leaking_into_active_map() {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    // 模拟已启用的「宜昌市」战役包（含 missions/yichangshi.txt 与农夫山泉替换止痛药模型），
+    // 游戏进入 c2m1_highway 时 ShouldLoadAddons 按原生规则未挂载该战役包。
+    let yichang_vpk = addons_dir.join("2802325803_yichang.vpk");
+    write_custom_vpk(
+        &yichang_vpk,
+        "Yichang City",
+        Some("yichang01"),
+        true,
+        false,
+        true,
+    );
+
+    // 模拟另一个待在对局内启用的非当前地图战役包（Back To School）
+    let bts_disabled = addons_dir.join("bts_campaign.vpk.disabled");
+    write_custom_vpk(
+        &bts_disabled,
+        "Back To School",
+        Some("bts01"),
+        true,
+        false,
+        true,
+    );
+
+    // 模拟待在对局内热加载的普通角色/武器模型包（无 missions/modes/bsp）
+    let model_disabled = addons_dir.join("survivor_model.vpk.disabled");
+    write_custom_vpk(&model_disabled, "Survivor Model", None, true, false, true);
+
+    let vanilla_pak = dir
+        .path()
+        .join("Left 4 Dead 2")
+        .join("left4dead2")
+        .join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 7788,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c2m1_highway");
+    hook.mount_and_lock_vpks(&[vanilla_pak.to_string_lossy().into_owned()]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    let snap = engine.scan().unwrap();
+
+    let model_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Survivor Model")
+        .unwrap()
+        .id
+        .clone();
+    let bts_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Back To School")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. 在 c2m1_highway 内热启用普通模型包：仅挂载 survivor_model.vpk，绝不把已启用的宜昌市战役包挂入当前地图
+    events.drain();
+    engine
+        .toggle_addons(std::slice::from_ref(&model_id), true, false)
+        .unwrap();
+    let mounted_after_model = hook.snapshot().mounted_vpks;
+    assert!(mounted_after_model
+        .iter()
+        .any(|p| p.ends_with("survivor_model.vpk")));
+    assert!(
+        !mounted_after_model
+            .iter()
+            .any(|p| p.ends_with("2802325803_yichang.vpk")),
+        "Yichang campaign VPK must remain unmounted on c2m1_highway"
+    );
+
+    // 2. 在 c2m1_highway 内启用另一张非当前战役包（Back To School）：磁盘改为 .vpk，但跳过挂载进当前地图并给出延迟提示
+    events.drain();
+    engine
+        .toggle_addons(std::slice::from_ref(&bts_id), true, false)
+        .unwrap();
+    assert!(addons_dir.join("bts_campaign.vpk").is_file());
+    assert!(!hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("bts_campaign.vpk")));
+    let bts_reports: Vec<_> = events
+        .drain()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            CoreEvent::AddonHotplugApplied { report } => Some(report),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(bts_reports.len(), 1);
+    assert!(bts_reports[0].mounted_vpks.is_empty());
+    assert!(bts_reports[0]
+        .warnings
+        .iter()
+        .any(|w| w.contains("战役/模式包")));
+
+    // 3. 手动热重载同步（含全量重载自动剔除误挂的非当前战役包）：
+    let normal_sync = engine.sync_game_hotplug(false).await.unwrap();
+    assert!(normal_sync.mounted_vpks.is_empty());
+    assert!(!hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("2802325803_yichang.vpk")));
+
+    hook.mount_and_lock_vpks(&[yichang_vpk.to_string_lossy().into_owned()]);
+    let full_sync = engine.sync_game_hotplug(true).await.unwrap();
+    assert!(full_sync.applied);
+    assert!(
+        !hook
+            .snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|p| p.ends_with("2802325803_yichang.vpk")),
+        "force_full_reload must evict stray foreign campaign VPKs from active map"
+    );
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("survivor_model.vpk")));
+}

@@ -645,9 +645,13 @@ impl EngineBackend for SourceEngineBackend {
             let cache_used_fn: MatSysVoidFn = core::mem::transmute(cache_used_raw);
             cache_used_fn(self.material_system);
 
-            // 4. CHLClient::vslot[87] (+0x15C): refreshes client particle/detail systems
-            //    (exact companion call in `ShouldLoadAddons` at `engine.dll+0x17B9B0..+0x17B9C2`).
-            if !self.client_dll.is_null() {
+            // 4. CHLClient::vslot[87] (+0x15C -> `client.dll+0x150BB0`): rebuilds global
+            //    `particles_manifest.txt` via `CParticleSystemMgr::DeallocateAllParticleSystems`.
+            //    CRITICAL (`36716.dmp` `client.dll+0x151338` read `0x000002BF`):
+            //    `ShouldLoadAddons` ONLY runs at the Main Menu (`!is_connected`)! Calling slot 87
+            //    in-game wipes `m_pDef` on live `CNewParticleEffect`s and evicts per-map
+            //    `maps/<map>_particles.txt` definitions (e.g. Deathcraft II `'torchsmoke'`).
+            if !self.client_dll.is_null() && !self.is_connected_call() {
                 let client_reload_raw = vtable_fn(self.client_dll, CLIENT_SLOT_RELOAD_SYSTEMS);
                 let client_reload_fn: ClientReloadSystemsFn =
                     core::mem::transmute(client_reload_raw);

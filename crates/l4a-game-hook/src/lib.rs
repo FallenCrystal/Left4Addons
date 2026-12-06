@@ -504,6 +504,106 @@ mod tests {
         assert_eq!(parsed_shut, HookRpcResponse::ShuttingDown);
     }
 
+    #[test]
+    fn in_game_hotplug_and_chapter_transition_never_force_mount_unmounted_campaign_vpks() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name = "maps/c2m1_highway.bsp".to_string();
+        backend.level_name_short = "c2m1_highway".to_string();
+
+        let existing_skin =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk"
+                .to_string();
+        let yichang_campaign =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\[2802325803]宜昌市V5.01.vpk"
+                .to_string();
+        let new_rifle =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_rifle.vpk"
+                .to_string();
+        let pak01 =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+
+        // Both `yichang_campaign` and `new_rifle` exist on disk, while `ShouldLoadAddons` intentionally
+        // left `yichang_campaign` unmounted when entering `c2m1_highway`.
+        backend.add_disk_file(&yichang_campaign);
+        backend.add_disk_file(&new_rifle);
+        backend.mounted_vpks = vec![existing_skin.clone(), pak01.clone()];
+
+        let mut machine = HookStateMachine::new(backend, true);
+        let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![new_rifle.clone()],
+            desired_enabled_addon_vpks: vec![
+                yichang_campaign.clone(),
+                new_rifle.clone(),
+                existing_skin.clone(),
+            ],
+            hints: HotplugReloadHints {
+                has_models: true,
+                ..Default::default()
+            },
+        });
+
+        match resp {
+            HookRpcResponse::HotplugApplied { snapshot, .. } => {
+                assert!(
+                    !snapshot
+                        .mounted_vpks
+                        .iter()
+                        .any(|m| vpk_paths_equivalent(m, &yichang_campaign)),
+                    "unrelated campaign VPK (宜昌市) MUST NOT be force-mounted during in-game hotplug!"
+                );
+                assert!(vpk_paths_equivalent(&snapshot.mounted_vpks[0], &new_rifle));
+                assert!(vpk_paths_equivalent(
+                    &snapshot.mounted_vpks[1],
+                    &existing_skin
+                ));
+                assert!(snapshot.mounted_vpks[2].ends_with("pak01_dir.vpk"));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Chapter transition c2m1_highway -> c2m2_fairgrounds: `yichang_campaign` must STILL stay unmounted!
+        {
+            let b = machine.backend_mut();
+            b.level_name = "maps/c2m2_fairgrounds.bsp".to_string();
+            b.level_name_short = "c2m2_fairgrounds".to_string();
+            b.mounted_vpks = vec![existing_skin.clone(), pak01.clone()];
+        }
+        machine.tick_reconcile();
+        assert!(
+            !machine
+                .backend()
+                .mounted_vpks
+                .iter()
+                .any(|m| vpk_paths_equivalent(m, &yichang_campaign)),
+            "chapter transition must NOT force-mount unmounted campaign VPKs from desired_enabled_addon_vpks!"
+        );
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &new_rifle
+        ));
+
+        // Switching directly to Yichang City (`yichang01`), where `ShouldLoadAddons` natively mounts
+        // `yichang_campaign`: `tick_reconcile` must preserve `yichang_campaign` alongside `new_rifle`!
+        {
+            let b = machine.backend_mut();
+            b.level_name = "maps/yichang01.bsp".to_string();
+            b.level_name_short = "yichang01".to_string();
+            b.mounted_vpks = vec![yichang_campaign.clone(), existing_skin.clone(), pak01];
+        }
+        machine.tick_reconcile();
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &yichang_campaign
+        ));
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[1],
+            &new_rifle
+        ));
+    }
+
     #[cfg(windows)]
     mod win_tests {
         use std::io::{BufRead, BufReader, Write};

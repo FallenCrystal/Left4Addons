@@ -47,10 +47,10 @@ sequenceDiagram
     alt 主菜单 (m_nSignonState < 2)
         Hook->>FS: ExecuteClientCmd("update_addon_paths; mission_reload")
     else 对局内 (m_nSignonState >= 2)
-        Hook->>FS: BeginMapAccess() + MaterialSystem->Lock() + ReorderOrAddVPKFile(mount, PATH_ADD_TO_HEAD = 0)
-        Hook->>FS: UncacheAllMaterials -> r_flushlod (Studio_ReloadModels) -> CacheUsedMaterials -> CHLClient[87]
+        Hook->>FS: BeginMapAccess() + MaterialSystem->Lock() + ReorderOrAddVPKFile(小写目录前缀, PATH_ADD_TO_HEAD = 0)
+        Hook->>FS: UncacheAllMaterials -> r_flushlod -> C_BaseAnimating::OnNewModel -> CacheUsedMaterials
         Hook->>FS: MaterialSystem->Unlock() -> ReloadTextures() -> EndMapAccess()
-        Hook->>FS: 音效/字幕/Rosetta 刷新 (规避对局内 CStatsCrawl 除零的 hud_reloadscheme，退回主菜单时补跑)
+        Hook->>FS: 音效(snd_async_flush)/字幕/Rosetta 刷新 (规避对局内 hud_reloadscheme 与粒子定义清空)
     end
     Hook-->>Core: HotplugApplied (HotplugSyncReport)
     Core-->>UI: CoreEvent::AddonHotplugApplied & GameInstanceStatusChanged
@@ -61,8 +61,9 @@ sequenceDiagram
 - **纯净帧边界主线程钩子（与 `L4Tweak` 等工具零冲突共存）**：不使用运行在 `ntdll!KiUserCallbackDispatcher` 内核回调栈内的 `WH_GETMESSAGE`（避免 `0xC000041D` 包装异常），也不覆盖 `GWLP_WNDPROC` 或 `ISurface::RunFrame`，而是替换 `InputSystemVersion001` 槽位 9（`IInputSystem::PollInputState`，位于 `PeekMessageA` 结束后、`CEngine::Frame` 之前的主循环干净帧边界，主菜单与对局内每帧均触发），配合原子在途计数排空实现安全热脱钩。
 - **`PATH_ADD_TO_HEAD (0)` 优先级与模型/材质校验和原子刷新**：
   - 自定义 `.vpk` 一律以 `PATH_ADD_TO_HEAD = 0` 头插于 `m_VPKFiles` 头部（优先于 `update\pak01_dir.vpk` .. `left4dead2\pak01_dir.vpk`），且宿主严格过滤掉 `DummyV1`/`DummyV2` 占位包不予挂载。
-  - 对局中热插拔模型或材质包时，严格对齐引擎底层锁序：在 `BeginMapAccess()` 保护下先加 `MaterialSystem->Lock()` 暂停 DX9/Vulkan (DXVK) 渲染队列，执行 `UncacheAllMaterials()` -> 同步调用 `r_flushlod`（`CModelLoader::Studio_ReloadModels(true)` 清空客户端/服务端实体 `CStudioHdr` 并以 `0x7FFFFF7B` 同时驱逐 `MDLCACHE_STUDIOHDR` 与 `MDLCACHE_STUDIOHWDATA`，杜绝 `GetHardwareData failed` 校验和崩溃）-> 遍历 `VClientEntityList003` 全部活动 `C_BaseAnimating` 调用 `OnNewModel()`（按新模型的 `numbones` 扩容 `m_CachedBoneData`、`m_Attachments` 与摇晃骨骼，防止骨骼数增加的替换模型在 `SetupBones` 中越界踩坏 `tier0` 堆头）-> `CacheUsedMaterials()` -> `CHLClient::vslot[87]()`；随后**先释放 `MaterialSystem->Unlock()` 再执行 `ReloadTextures()`**（避免 `ForceSingleThreaded()` 在持锁期间将 `m_ThreadMode` 置 0 导致多核渲染 `mat_queue_mode 2` 锁计数失衡），最后释放 `EndMapAccess()`。
+  - 对局中热插拔模型或材质包时，严格对齐引擎底层锁序：在 `BeginMapAccess()` 保护下先加 `MaterialSystem->Lock()` 暂停 DX9/Vulkan (DXVK) 渲染队列，执行 `UncacheAllMaterials()` -> 同步调用 `r_flushlod`（`CModelLoader::Studio_ReloadModels(true)` 清空客户端/服务端实体 `CStudioHdr` 并以 `0x7FFFFF7B` 同时驱逐 `MDLCACHE_STUDIOHDR` 与 `MDLCACHE_STUDIOHWDATA`，杜绝 `GetHardwareData failed` 校验和崩溃）-> 遍历 `VClientEntityList003` 全部活动 `C_BaseAnimating` 调用 `OnNewModel()`（按新模型的 `numbones` 扩容 `m_CachedBoneData`、`m_Attachments` 与摇晃骨骼，防止骨骼数增加的替换模型在 `SetupBones` 中越界踩坏 `tier0` 堆头）-> `CacheUsedMaterials()`（注：`CHLClient::vslot[87]` 重建全局粒子清单仅在主菜单 `!IsConnected()` 下调用，避免对局内销毁活动地图专属粒子 `m_pDef`）；随后**先释放 `MaterialSystem->Unlock()` 再执行 `ReloadTextures()`**（避免 `ForceSingleThreaded()` 在持锁期间将 `m_ThreadMode` 置 0 导致多核渲染 `mat_queue_mode 2` 锁计数失衡），最后释放 `EndMapAccess()`。
 - **对局内安全防崩与跨章节状态保持**：
   - 对局内严格禁用 `hud_reloadscheme`（L4D2 `client.dll+0x2C1B20` 的 `CStatsCrawl::ApplySchemeSettings` 在对局内因 `m_iTotalHeight == 0` 必现 `0xC0000094` 整数除零并被 Steam Breakpad 静默转储退出），音频刷新采用引擎原生 `snd_async_flush`（`CAsyncWavDataCache::Flush(0)`）替代会销毁重建 `mss32.dll` `MSSAsync` 线程并抛出 `0x406D1388` 线程命名异常的 `snd_restart`；HUD 贴图（`.vtf`）仍由 `ReloadTextures()` 实时热替换，`.res` 布局文件则在退回主菜单时自动补刷 `hud_reloadscheme`。
   - 对局中禁止卸载当前正在游玩的 `.bsp` 地图所属模组（`AddonSummary.maps` 命中 `GetLevelNameShort()` 时提前拦截提示）。
-  - 对局内热插拔后置位 `dirty_in_game`：章节切换触发 `ShouldLoadAddons` 后自动按头插优先级补齐 `desired_enabled_addon_vpks` 挂载；退回主菜单（`IsConnected()` 由 `true` 变 `false`）首帧自动补跑 `update_addon_paths; mission_reload`（若涉及脚本/HUD 则含 `hud_reloadscheme`）完成引擎元数据全量收敛。
+  - **战役/模式按需作用域隔离（严格对齐 `engine.dll!FileSystem_UpdateAddonPaths` 与 `ShouldLoadAddons`）**：L4D2 原生在加载地图时会将非当前战役的 `eAddonType == 1`（含 `missions/*.txt`，以及与战役包共享同一 `addoninfo.txt` CRC32 的多卷附属材质/模型包）与非当前模式的 `eAddonType == 2`（含 `modes/*.txt`）从 `m_VPKFiles` 临时卸载，使战役专属内置覆盖资产（如宜昌市内置的农夫山泉替换止痛药模型）仅在对应地图内生效。Left4Addons 在宿主侧（`l4a_vpk::plan_in_game_vpk_mounts`）与进程内状态机（`HookStateMachine::build_in_game_head_order`）双重实施作用域过滤：对局内热插拔与章节切换仅挂载/重排全局通用模组（`eAddonType == 0`）与当前对局已挂载/匹配的战役包，绝不将其他已启用战役包强行挂入当前地图。
+  - 对局内热插拔后置位 `dirty_in_game`：章节切换触发 `ShouldLoadAddons` 后仅补卸载会话内已禁用包（`session_unmounted_vpks`）并按优先级补挂载会话内新增包（`session_mounted_vpks`）；退回主菜单（`IsConnected()` 由 `true` 变 `false`）首帧自动补跑 `update_addon_paths; mission_reload`（若涉及脚本/HUD 则含 `hud_reloadscheme`）完成引擎元数据全量收敛。

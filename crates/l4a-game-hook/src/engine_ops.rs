@@ -248,6 +248,7 @@ pub struct HookStateMachine<B: EngineBackend> {
     was_connected: bool,
     last_level_name_short: String,
     session_unmounted_vpks: Vec<String>,
+    session_mounted_vpks: Vec<String>,
     desired_enabled_addon_vpks: Vec<String>,
 }
 
@@ -268,6 +269,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             was_connected: initial.is_connected,
             last_level_name_short,
             session_unmounted_vpks: Vec::new(),
+            session_mounted_vpks: Vec::new(),
             desired_enabled_addon_vpks: Vec::new(),
         }
     }
@@ -286,6 +288,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
     pub fn session_unmounted_vpks(&self) -> &[String] {
         &self.session_unmounted_vpks
+    }
+
+    pub fn session_mounted_vpks(&self) -> &[String] {
+        &self.session_mounted_vpks
     }
 
     pub fn desired_enabled_addon_vpks(&self) -> &[String] {
@@ -328,6 +334,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
         self.desired_enabled_addon_vpks
             .retain(|existing| vpk_match_key(existing) != key);
+        self.session_mounted_vpks
+            .retain(|existing| vpk_match_key(existing) != key);
         if !self
             .session_unmounted_vpks
             .iter()
@@ -341,6 +349,21 @@ impl<B: EngineBackend> HookStateMachine<B> {
         let key = vpk_match_key(norm_path);
         self.session_unmounted_vpks
             .retain(|existing| vpk_match_key(existing) != key);
+    }
+
+    fn add_session_mounted(&mut self, norm_path: &str) {
+        let key = vpk_match_key(norm_path);
+        if key.is_empty() {
+            return;
+        }
+        self.remove_from_session_unmounted(norm_path);
+        if !self
+            .session_mounted_vpks
+            .iter()
+            .any(|existing| vpk_match_key(existing) == key)
+        {
+            self.session_mounted_vpks.push(norm_path.to_string());
+        }
     }
 
     /// Mounts/reorders an ordered slice `[v0, v1, ..., vN]` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`)
@@ -373,7 +396,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
     }
 
-    /// Builds the unified ordered addon list `[v0, ..., vN]` to place at `m_VPKFiles` HEAD.
+    /// Builds the unified ordered addon list `[v0, ..., vN]` to place at `m_VPKFiles` HEAD
+    /// when at the Main Menu (`!is_connected`), where `ShouldLoadAddons(0, NULL, NULL, 0)` mounts
+    /// all enabled addons (`eAddonType == 0`, `1`, and `2`).
     fn build_target_head_order(&self, norm_mounts: &[String]) -> Vec<String> {
         if self.desired_enabled_addon_vpks.is_empty() {
             return norm_mounts.to_vec();
@@ -386,6 +411,54 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 out.push(mount.clone());
             }
         }
+        out
+    }
+
+    /// Builds the ordered addon list `[v0, ..., vN]` to place at `m_VPKFiles` HEAD while in-game
+    /// (`is_connected == true`), strictly preserving `engine.dll!ShouldLoadAddons` selective
+    /// campaign/mode unmounting:
+    /// - NEVER mounts entries from `desired_enabled_addon_vpks` that are neither already mounted in
+    ///   `currently_mounted` nor explicitly requested in `active_mounts` (preventing unrelated
+    ///   custom campaigns such as `宜昌市V5.01.vpk` from having their bundled models/assets force-mounted
+    ///   into other maps).
+    /// - Preserves the exact relative priority of `(currently_mounted ∪ active_mounts) \ unmounting`
+    ///   according to `desired_enabled_addon_vpks`.
+    fn build_in_game_head_order(
+        &self,
+        active_mounts: &[String],
+        currently_mounted: &[String],
+        unmounting: &[String],
+    ) -> Vec<String> {
+        if self.desired_enabled_addon_vpks.is_empty() {
+            return active_mounts.to_vec();
+        }
+        let mount_keys: HashSet<String> = active_mounts.iter().map(|p| vpk_match_key(p)).collect();
+        let mounted_keys: HashSet<String> =
+            currently_mounted.iter().map(|p| vpk_match_key(p)).collect();
+        let unmount_keys: HashSet<String> = unmounting.iter().map(|p| vpk_match_key(p)).collect();
+
+        let mut out = Vec::with_capacity(active_mounts.len() + currently_mounted.len());
+        let mut seen = HashSet::new();
+
+        for desired in &self.desired_enabled_addon_vpks {
+            let k = vpk_match_key(desired);
+            if k.is_empty() {
+                continue;
+            }
+            let eligible = mount_keys.contains(&k)
+                || (mounted_keys.contains(&k) && !unmount_keys.contains(&k));
+            if eligible && seen.insert(k) {
+                out.push(desired.clone());
+            }
+        }
+
+        for mount in active_mounts {
+            let k = vpk_match_key(mount);
+            if !k.is_empty() && seen.insert(k) {
+                out.push(mount.clone());
+            }
+        }
+
         out
     }
 
@@ -454,6 +527,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.dirty_hud_in_game = false;
                 self.pending_transition_reload = false;
                 self.session_unmounted_vpks.clear();
+                self.session_mounted_vpks.clear();
                 self.was_connected = false;
                 self.last_level_name_short.clear();
                 return;
@@ -465,11 +539,15 @@ impl<B: EngineBackend> HookStateMachine<B> {
             {
                 let obs = self.backend.observe();
                 let to_unmount = self.session_unmounted_vpks.clone();
-                let desired = self.desired_enabled_addon_vpks.clone();
+                let session_mounts = self.session_mounted_vpks.clone();
+                let head_order =
+                    self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount);
                 {
                     let mut scope = self.enter_mutation_scope(state.is_in_game);
                     let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                    scope.mount_ordered_at_head(&desired, &obs.mounted_vpks);
+                    if !session_mounts.is_empty() {
+                        scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                    }
                     if state.is_in_game {
                         scope.reload_models_materials_and_textures();
                         scope.pending_transition_reload = false;
@@ -481,11 +559,15 @@ impl<B: EngineBackend> HookStateMachine<B> {
             } else if self.pending_transition_reload && state.is_in_game {
                 let obs = self.backend.observe();
                 let to_unmount = self.session_unmounted_vpks.clone();
-                let desired = self.desired_enabled_addon_vpks.clone();
+                let session_mounts = self.session_mounted_vpks.clone();
+                let head_order =
+                    self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount);
                 {
                     let mut scope = self.enter_mutation_scope(true);
                     let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                    scope.mount_ordered_at_head(&desired, &obs.mounted_vpks);
+                    if !session_mounts.is_empty() {
+                        scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                    }
                     scope.reload_models_materials_and_textures();
                     scope.pending_transition_reload = false;
                 }
@@ -543,18 +625,21 @@ impl<B: EngineBackend> HookStateMachine<B> {
         norm_desired: &[String],
         norm_unmounts: &[String],
     ) {
+        let unmount_keys: HashSet<String> =
+            norm_unmounts.iter().map(|p| vpk_match_key(p)).collect();
+        let mount_keys: HashSet<String> = norm_mounts.iter().map(|p| vpk_match_key(p)).collect();
+
         for mount in norm_mounts {
             self.remove_from_session_unmounted(mount);
         }
         for desired in norm_desired {
-            self.remove_from_session_unmounted(desired);
+            let k = vpk_match_key(desired);
+            if !unmount_keys.contains(&k) || mount_keys.contains(&k) {
+                self.remove_from_session_unmounted(desired);
+            }
         }
 
         if !norm_desired.is_empty() {
-            let unmount_keys: HashSet<String> =
-                norm_unmounts.iter().map(|p| vpk_match_key(p)).collect();
-            let mount_keys: HashSet<String> =
-                norm_mounts.iter().map(|p| vpk_match_key(p)).collect();
             self.desired_enabled_addon_vpks = norm_desired
                 .iter()
                 .filter(|p| {
@@ -662,21 +747,33 @@ impl<B: EngineBackend> HookStateMachine<B> {
             self.was_connected = false;
             self.last_level_name_short.clear();
             self.session_unmounted_vpks.clear();
+            self.session_mounted_vpks.clear();
             report.deferred_to_main_menu = false;
         } else {
             // In Local Map / Server (m_nSignonState >= 2): update_addon_paths is a silent no-op!
             // Hold AsyncFinishAll(0) + BeginMapAccess() + MaterialSystem::Lock() across VPK unmount
-            // + reverse-order HEAD mount + ShouldLoadAddons model/material reload, then release
+            // + selective in-game HEAD mount + ShouldLoadAddons model/material reload, then release
             // MaterialSystem::Unlock() BEFORE ReloadTextures() (`ForceSingleThreaded()`), and finally
             // EndMapAccess() on scope drop.
-            {
-                let mut scope = self.enter_mutation_scope(true);
+            for mount in &norm_mounts {
+                self.add_session_mounted(mount);
+            }
+
+            let has_vpk_mutations = !norm_unmounts.is_empty() || !norm_mounts.is_empty();
+            if has_vpk_mutations || needs_model_or_mat_reload {
+                let mut scope = self.enter_mutation_scope(needs_model_or_mat_reload);
                 report.unmounted_vpks =
                     scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, true);
                 scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
 
-                let head_order = scope.build_target_head_order(&norm_mounts);
-                scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
+                if !norm_mounts.is_empty() || hints.force_full_reload {
+                    let head_order = scope.build_in_game_head_order(
+                        &norm_mounts,
+                        &obs_before.mounted_vpks,
+                        &norm_unmounts,
+                    );
+                    scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
+                }
 
                 if needs_model_or_mat_reload {
                     scope.reload_models_materials_and_textures();
@@ -684,6 +781,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         .executed_commands
                         .push(MODEL_AND_MAT_RELOAD_PSEUDO_CMD.to_string());
                 }
+            } else {
+                self.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
             }
 
             self.dirty_in_game = true;

@@ -7,9 +7,12 @@ use l4a_protocol::{
     HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
 };
 use l4a_steam::resolve_l4d2_game_paths;
-use l4a_vpk::{inspect_vpk_reload_hints, AddonListFile};
+use l4a_vpk::{inspect_vpk_reload_hints, plan_in_game_vpk_mounts, AddonListFile};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+
+const WARNING_SELECTIVE_CAMPAIGN_DEFERRED: &str =
+    "检测到非当前对局的战役/模式包：已在磁盘更新启用状态，为防止战役内置替换资产（如专属物品/武器模型）串入当前地图，将在返回主菜单或进入对应战役时按需加载";
 
 #[derive(Default)]
 pub(super) struct VpkMutationTarget {
@@ -271,13 +274,6 @@ impl L4aEngine {
             }
         }
 
-        let mut pre_hints = HotplugReloadHints::default();
-        for path_str in &candidate_vpks {
-            if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
-                pre_hints.merge(&hints);
-            }
-        }
-
         let secured_running = matches!(
             self.game_manager.bridge().probe_process(),
             DiscoveredGameProcess::SecuredInstance { .. }
@@ -297,6 +293,7 @@ impl L4aEngine {
 
         let mut active_pid = None;
         let mut pre_unmounted_candidates = Vec::new();
+        let mut pre_hints = HotplugReloadHints::default();
 
         if let Some((pid, snapshot)) = active_session {
             // 对局中安全门禁：禁止卸载当前正在游玩的自定义地图 VPK
@@ -317,6 +314,15 @@ impl L4aEngine {
                 }
             }
 
+            // 对局中仅对当前已实际挂载的 VPK 采集卸载前重载提示；未在当前地图挂载的其他战役包禁用时无需刷新模型缓存
+            for path_str in &candidate_vpks {
+                if !snapshot.is_connected || path_in_list(&snapshot.mounted_vpks, path_str) {
+                    if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
+                        pre_hints.merge(&hints);
+                    }
+                }
+            }
+
             active_pid = Some(pid);
             if !candidate_vpks.is_empty() {
                 match self
@@ -324,9 +330,13 @@ impl L4aEngine {
                     .bridge()
                     .unmount_vpks(pid, &candidate_vpks)
                 {
-                    Ok((_, updated_snap)) => {
+                    Ok((actually_unmounted, updated_snap)) => {
                         self.game_manager.update_from_snapshot(cfg, &updated_snap);
-                        pre_unmounted_candidates = candidate_vpks;
+                        pre_unmounted_candidates = if snapshot.is_connected {
+                            actually_unmounted
+                        } else {
+                            candidate_vpks
+                        };
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -335,6 +345,12 @@ impl L4aEngine {
                             "Failed to pre-unmount VPKs via game hook; proceeding with disk operation"
                         );
                     }
+                }
+            }
+        } else {
+            for path_str in &candidate_vpks {
+                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
+                    pre_hints.merge(&hints);
                 }
             }
         }
@@ -378,27 +394,52 @@ impl L4aEngine {
             return;
         }
 
-        let mut merged_hints = prepared.pre_hints;
-        for path_str in &mounted_vpks {
-            if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
-                merged_hints.merge(&hints);
-            }
-        }
-
         if let Some(pid) = prepared.active_pid.filter(|_| cfg.enable_live_hotplug) {
-            if let Some(snap) = self.game_manager.bridge().query_attached(pid) {
+            let maybe_snap = self.game_manager.bridge().query_attached(pid);
+            let mut effective_mounts = mounted_vpks.clone();
+            let mut deferred_selective_vpks = Vec::new();
+
+            if let Some(ref snap) = maybe_snap {
                 if !snap.is_connected {
                     self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
+                } else {
+                    let plan = plan_in_game_vpk_mounts(
+                        &mounted_vpks,
+                        &post_enabled_vpks,
+                        &snap.mounted_vpks,
+                        &snap.level_name_short,
+                        false,
+                    );
+                    effective_mounts = plan.mount_vpks;
+                    deferred_selective_vpks = plan.deferred_selective_vpks;
                 }
             }
+
+            let mut merged_hints = prepared.pre_hints;
+            for path_str in &effective_mounts {
+                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
+                    merged_hints.merge(&hints);
+                }
+            }
+
             match self.game_manager.bridge().apply_hotplug(
                 pid,
                 &unmounted_vpks,
-                &mounted_vpks,
+                &effective_mounts,
                 &post_enabled_vpks,
                 &merged_hints,
             ) {
-                Ok((report, updated_snap)) => {
+                Ok((mut report, updated_snap)) => {
+                    if !deferred_selective_vpks.is_empty()
+                        && !report
+                            .warnings
+                            .iter()
+                            .any(|w| w == WARNING_SELECTIVE_CAMPAIGN_DEFERRED)
+                    {
+                        report
+                            .warnings
+                            .push(WARNING_SELECTIVE_CAMPAIGN_DEFERRED.to_string());
+                    }
                     self.game_manager.update_from_snapshot(cfg, &updated_snap);
                     self.events.emit(CoreEvent::AddonHotplugApplied { report });
                 }
@@ -566,7 +607,7 @@ impl GameSyncCtx {
                 || (!workshop_prefix.is_empty() && norm.starts_with(&workshop_prefix))
         };
 
-        let to_unmount: Vec<String> = snapshot
+        let mut to_unmount: Vec<String> = snapshot
             .mounted_vpks
             .iter()
             .filter(|mounted| {
@@ -575,7 +616,7 @@ impl GameSyncCtx {
             .cloned()
             .collect();
 
-        let to_mount: Vec<String> = if force_full_reload {
+        let raw_to_mount: Vec<String> = if force_full_reload {
             post_enabled_vpks.clone()
         } else {
             post_enabled_vpks
@@ -585,6 +626,22 @@ impl GameSyncCtx {
                 .collect()
         };
 
+        let to_mount: Vec<String> = if snapshot.is_connected {
+            let plan = plan_in_game_vpk_mounts(
+                &raw_to_mount,
+                &post_enabled_vpks,
+                &snapshot.mounted_vpks,
+                &snapshot.level_name_short,
+                force_full_reload,
+            );
+            for stray in plan.stray_mounted_campaign_vpks {
+                push_unique_path(&mut to_unmount, stray);
+            }
+            plan.mount_vpks
+        } else {
+            raw_to_mount
+        };
+
         let mut hints = if force_full_reload {
             HotplugReloadHints::full()
         } else {
@@ -592,6 +649,18 @@ impl GameSyncCtx {
         };
         for p in &to_mount {
             if let Ok(file_hints) = inspect_vpk_reload_hints(Path::new(p)) {
+                hints.merge(&file_hints);
+            }
+        }
+        for p in &to_unmount {
+            let candidate = Path::new(p);
+            let fallback_disabled = PathBuf::from(format!("{p}.disabled"));
+            let hint_path = if candidate.is_file() {
+                candidate
+            } else {
+                fallback_disabled.as_path()
+            };
+            if let Ok(file_hints) = inspect_vpk_reload_hints(hint_path) {
                 hints.merge(&file_hints);
             }
         }
