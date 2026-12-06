@@ -749,7 +749,10 @@ export const zh = {
     titlebarElevationRequired: '需要提权连接',
     titlebarError: '热插拔异常',
     titlebarOpenSettings: '游戏与热插拔设置',
+    titlebarRestrictedTag: '服务器限用组件',
     titlebarHookTooltip: '已挂载 {{count}} 个组件 VPK · {{phase}}（点击打开热插拔面板）',
+    titlebarHookRestrictedTooltip:
+      '当前服务器限制第三方组件 ({{reason}}) · 已挂载 {{count}} 个组件 VPK · {{phase}}（点击查看详情）',
     state: {
       stopped: '未运行',
       launching: '启动中',
@@ -781,6 +784,10 @@ export const zh = {
       insecureBadge: '-insecure 模式',
       protocolBadge: '协议 v{{version}}',
       pendingMainMenuBadge: '待回主菜单同步',
+      svPureBadge: 'sv_pure {{level}}',
+      serverVanillaBadge: '模式禁用第三方组件',
+      serverRestrictedNote:
+        '当前服务器已启用第三方组件限制（{{reason}}，如默认对抗模式 addonconfig.cfg RestrictAddons 或 sv_pure 校验）。对局期间热插拔不会向当前服务器强行挂载受限的第三方替换组件；磁盘更改已保存，将在返回主菜单或切换至允许组件的模式时自动同步生效。',
       securedSafetyNote:
         '检测到非 -insecure 模式运行的正版受保护实例。为保障 VAC 账号安全，Left4Addons 绝不会向受保护进程注入任何模块。',
       elevationNote:

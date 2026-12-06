@@ -3,16 +3,47 @@ use crate::error::CoreError;
 use crate::game::DiscoveredGameProcess;
 use crate::ops::addon_path;
 use l4a_protocol::{
-    AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus, HotplugReloadHints,
-    HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
+    AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus, HookRuntimeSnapshot,
+    HotplugReloadHints, HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
 };
 use l4a_steam::resolve_l4d2_game_paths;
-use l4a_vpk::{inspect_vpk_reload_hints, plan_in_game_vpk_mounts, AddonListFile};
+use l4a_vpk::{
+    inspect_vpk_reload_hints, plan_in_game_vpk_mounts_with_policy, AddonListFile, ServerAddonPolicy,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 const WARNING_SELECTIVE_CAMPAIGN_DEFERRED: &str =
     "检测到非当前对局的战役/模式包：已在磁盘更新启用状态，为防止战役内置替换资产（如专属物品/武器模型）串入当前地图，将在返回主菜单或进入对应战役时按需加载";
+
+fn policy_from_snapshot(snap: &HookRuntimeSnapshot) -> ServerAddonPolicy {
+    if !snap.is_connected {
+        return ServerAddonPolicy::default();
+    }
+    ServerAddonPolicy {
+        server_vanilla_mode: snap.server_vanilla_mode,
+        sv_pure_level: snap.sv_pure_level,
+    }
+}
+
+fn format_server_restriction_warning(snap: &HookRuntimeSnapshot) -> String {
+    let mode = snap.game_mode.trim();
+    match (snap.server_vanilla_mode, snap.sv_pure_level > 0) {
+        (true, true) => format!(
+            "当前服务器同时启用了模式禁用第三方组件（RestrictAddons）与 sv_pure {}：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步",
+            snap.sv_pure_level
+        ),
+        (true, false) if !mode.is_empty() => format!(
+            "当前服务器在 {mode} 模式下禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步"
+        ),
+        (true, false) => "当前服务器禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步".to_string(),
+        (false, true) => format!(
+            "当前服务器启用了纯净模式 (sv_pure {})：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步",
+            snap.sv_pure_level
+        ),
+        (false, false) => String::new(),
+    }
+}
 
 #[derive(Default)]
 pub(super) struct VpkMutationTarget {
@@ -372,7 +403,7 @@ impl L4aEngine {
             .collect_all_enabled_disk_vpks()
             .unwrap_or_else(|_| post_enabled_vpks.clone());
 
-        let unmounted_vpks: Vec<String> = prepared
+        let mut unmounted_vpks: Vec<String> = prepared
             .pre_enabled_vpks
             .iter()
             .filter(|pre| !path_in_list(&post_enabled_vpks, pre))
@@ -398,25 +429,38 @@ impl L4aEngine {
             let maybe_snap = self.game_manager.bridge().query_attached(pid);
             let mut effective_mounts = mounted_vpks.clone();
             let mut deferred_selective_vpks = Vec::new();
+            let mut deferred_restricted_vpks = Vec::new();
+            let mut evicted_restricted_vpks = Vec::new();
 
             if let Some(ref snap) = maybe_snap {
                 if !snap.is_connected {
                     self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
                 } else {
-                    let plan = plan_in_game_vpk_mounts(
+                    let plan = plan_in_game_vpk_mounts_with_policy(
                         &mounted_vpks,
                         &post_enabled_vpks,
                         &snap.mounted_vpks,
                         &snap.level_name_short,
                         false,
+                        policy_from_snapshot(snap),
                     );
+                    for restricted in &plan.restricted_mounted_vpks {
+                        push_unique_path(&mut unmounted_vpks, restricted.clone());
+                    }
                     effective_mounts = plan.mount_vpks;
                     deferred_selective_vpks = plan.deferred_selective_vpks;
+                    deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
+                    evicted_restricted_vpks = plan.restricted_mounted_vpks;
                 }
             }
 
             let mut merged_hints = prepared.pre_hints;
             for path_str in &effective_mounts {
+                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
+                    merged_hints.merge(&hints);
+                }
+            }
+            for path_str in &evicted_restricted_vpks {
                 if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
                     merged_hints.merge(&hints);
                 }
@@ -430,6 +474,16 @@ impl L4aEngine {
                 &merged_hints,
             ) {
                 Ok((mut report, updated_snap)) => {
+                    if let Some(ref snap) = maybe_snap {
+                        if !deferred_restricted_vpks.is_empty()
+                            || !evicted_restricted_vpks.is_empty()
+                        {
+                            let warn = format_server_restriction_warning(snap);
+                            if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
+                                report.warnings.insert(0, warn);
+                            }
+                        }
+                    }
                     if !deferred_selective_vpks.is_empty()
                         && !report
                             .warnings
@@ -463,12 +517,25 @@ impl L4aEngine {
         let desired = self
             .collect_enabled_real_vpks()
             .unwrap_or_else(|_| prepared.pre_enabled_vpks.clone());
-        let still_on_disk: Vec<String> = prepared
+        let mut still_on_disk: Vec<String> = prepared
             .pre_unmounted_candidates
             .iter()
             .filter(|p| path_in_list(&desired, p) && is_enabled_vpk_path(Path::new(p)))
             .cloned()
             .collect();
+        if let Some(snap) = self.game_manager.bridge().query_attached(pid) {
+            if snap.is_connected {
+                still_on_disk = plan_in_game_vpk_mounts_with_policy(
+                    &still_on_disk,
+                    &desired,
+                    &snap.mounted_vpks,
+                    &snap.level_name_short,
+                    false,
+                    policy_from_snapshot(&snap),
+                )
+                .mount_vpks;
+            }
+        }
         if still_on_disk.is_empty() {
             return;
         }
@@ -626,23 +693,31 @@ impl GameSyncCtx {
                 .collect()
         };
 
+        let mut deferred_restricted_vpks = Vec::new();
+        let mut evicted_restricted_vpks = Vec::new();
         let to_mount: Vec<String> = if snapshot.is_connected {
-            let plan = plan_in_game_vpk_mounts(
+            let plan = plan_in_game_vpk_mounts_with_policy(
                 &raw_to_mount,
                 &post_enabled_vpks,
                 &snapshot.mounted_vpks,
                 &snapshot.level_name_short,
                 force_full_reload,
+                policy_from_snapshot(&snapshot),
             );
             for stray in plan.stray_mounted_campaign_vpks {
                 push_unique_path(&mut to_unmount, stray);
             }
+            for restricted in &plan.restricted_mounted_vpks {
+                push_unique_path(&mut to_unmount, restricted.clone());
+            }
+            deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
+            evicted_restricted_vpks = plan.restricted_mounted_vpks;
             plan.mount_vpks
         } else {
             raw_to_mount
         };
 
-        let mut hints = if force_full_reload {
+        let mut hints = if force_full_reload && !snapshot.addons_restricted_by_server() {
             HotplugReloadHints::full()
         } else {
             HotplugReloadHints::default()
@@ -665,13 +740,23 @@ impl GameSyncCtx {
             }
         }
 
-        let (report, updated_snapshot) = self.game_manager.bridge().apply_hotplug(
+        let (mut report, updated_snapshot) = self.game_manager.bridge().apply_hotplug(
             pid,
             &to_unmount,
             &to_mount,
             &post_enabled_vpks,
             &hints,
         )?;
+        if snapshot.addons_restricted_by_server()
+            && (!deferred_restricted_vpks.is_empty()
+                || !evicted_restricted_vpks.is_empty()
+                || force_full_reload)
+        {
+            let warn = format_server_restriction_warning(&snapshot);
+            if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
+                report.warnings.insert(0, warn);
+            }
+        }
         self.game_manager
             .update_from_snapshot(&self.config, &updated_snapshot);
         self.events.emit(CoreEvent::AddonHotplugApplied {

@@ -36,12 +36,43 @@ pub const MODEL_AND_MAT_RELOAD_PSEUDO_CMD: &str = "r_flushlod; mat_reloadallmate
 pub const WARNING_MAPS_DEFERRED: &str =
     "检测到地图资源 (.bsp/.nav)：已登记热挂载，返回主菜单或切换地图后将自动刷新战役列表";
 
+pub fn format_server_restriction_warning(
+    server_vanilla_mode: bool,
+    sv_pure_level: u8,
+    game_mode: &str,
+) -> String {
+    let mode = game_mode.trim();
+    match (server_vanilla_mode, sv_pure_level > 0) {
+        (true, true) => format!(
+            "当前服务器同时启用了模式禁用第三方组件（RestrictAddons）与 sv_pure {sv_pure_level}：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步"
+        ),
+        (true, false) if !mode.is_empty() => format!(
+            "当前服务器在 {mode} 模式下禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步"
+        ),
+        (true, false) => "当前服务器禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步".to_string(),
+        (false, true) => format!(
+            "当前服务器启用了纯净模式 (sv_pure {sv_pure_level})：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步"
+        ),
+        (false, false) => String::new(),
+    }
+}
+
 /// Lightweight engine session state sampled during periodic 250ms main-thread ticks.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LightweightSessionState {
     pub is_connected: bool,
     pub is_in_game: bool,
     pub level_name_short: String,
+    #[serde(default)]
+    pub sv_pure_level: u8,
+    #[serde(default)]
+    pub server_vanilla_mode: bool,
+}
+
+impl LightweightSessionState {
+    pub fn restricts_addons(&self) -> bool {
+        self.is_connected && (self.server_vanilla_mode || self.sv_pure_level > 0)
+    }
 }
 
 /// Full engine runtime observation including `MOD` path and mounted `CPackedStore` VPK list.
@@ -53,6 +84,18 @@ pub struct EngineObservation {
     pub level_name_short: String,
     pub mod_dir: String,
     pub mounted_vpks: Vec<String>,
+    #[serde(default)]
+    pub sv_pure_level: u8,
+    #[serde(default)]
+    pub server_vanilla_mode: bool,
+    #[serde(default)]
+    pub game_mode: String,
+}
+
+impl EngineObservation {
+    pub fn restricts_addons(&self) -> bool {
+        self.is_connected && (self.server_vanilla_mode || self.sv_pure_level > 0)
+    }
 }
 
 /// Abstraction over 32-bit Source Engine interfaces (`VFileSystem018`, `VEngineClient013`,
@@ -69,6 +112,8 @@ pub trait EngineBackend {
             is_connected: obs.is_connected,
             is_in_game: obs.is_in_game,
             level_name_short: obs.level_name_short,
+            sv_pure_level: obs.sv_pure_level,
+            server_vanilla_mode: obs.server_vanilla_mode,
         }
     }
 
@@ -246,6 +291,7 @@ pub struct HookStateMachine<B: EngineBackend> {
     dirty_hud_in_game: bool,
     pending_transition_reload: bool,
     was_connected: bool,
+    last_restricted_in_game: bool,
     last_level_name_short: String,
     session_unmounted_vpks: Vec<String>,
     session_mounted_vpks: Vec<String>,
@@ -255,6 +301,7 @@ pub struct HookStateMachine<B: EngineBackend> {
 impl<B: EngineBackend> HookStateMachine<B> {
     pub fn new(mut backend: B, insecure_verified: bool) -> Self {
         let initial = backend.observe_lightweight();
+        let last_restricted_in_game = initial.restricts_addons();
         let last_level_name_short = if initial.is_connected {
             initial.level_name_short
         } else {
@@ -267,6 +314,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             dirty_hud_in_game: false,
             pending_transition_reload: false,
             was_connected: initial.is_connected,
+            last_restricted_in_game,
             last_level_name_short,
             session_unmounted_vpks: Vec::new(),
             session_mounted_vpks: Vec::new(),
@@ -324,6 +372,17 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 .map(|p| normalize_win_path(p))
                 .collect(),
             dirty_in_game: self.dirty_in_game,
+            sv_pure_level: if obs.is_connected {
+                obs.sv_pure_level
+            } else {
+                0
+            },
+            server_vanilla_mode: obs.is_connected && obs.server_vanilla_mode,
+            game_mode: if obs.is_connected {
+                obs.game_mode.clone()
+            } else {
+                String::new()
+            },
         }
     }
 
@@ -507,12 +566,16 @@ impl<B: EngineBackend> HookStateMachine<B> {
     /// 1. When returning to Main Menu (`!is_connected`) after in-game hotplugging (`dirty_in_game`),
     ///    runs `update_addon_paths; mission_reload` (outside any `IMaterialSystem` lock!) so
     ///    `engine.dll`'s `g_AddonInfo` & `addonlist.txt` catch up.
-    /// 2. When transitioning to a new map (`level_name_short` changed while `is_connected` and `dirty_in_game`),
-    ///    re-applies `RemoveVPKFile` on `session_unmounted_vpks` and reverse-order `ReorderOrAddVPKFile(..., 0)`
-    ///    on `desired_enabled_addon_vpks` to counter `ShouldLoadAddons` using stale `g_AddonInfo`,
-    ///    and flushes/reloads models & materials once `is_in_game` so no stale `studiohdr_t` survives.
+    /// 2. When transitioning maps or switching server purity / `RestrictAddons` modes (`level_name_short`
+    ///    or `restricts_addons` changed while `is_connected` and `dirty_in_game`), either:
+    ///    - Under server restriction (`server_vanilla_mode || sv_pure_level > 0`): evicts both
+    ///      `session_unmounted_vpks` and `session_mounted_vpks` without recording permanent unmounts,
+    ///      strictly honoring `ShouldLoadAddons(1, ...)` / `sv_pure`; or
+    ///    - Under unrestricted sessions: re-applies `RemoveVPKFile` on `session_unmounted_vpks` and
+    ///      reverse-order `ReorderOrAddVPKFile(..., 0)` on `desired_enabled_addon_vpks`.
     pub fn tick_reconcile(&mut self) {
         let state = self.backend.observe_lightweight();
+        let restricted = state.restricts_addons();
 
         if self.dirty_in_game {
             if !state.is_connected {
@@ -529,56 +592,105 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.session_unmounted_vpks.clear();
                 self.session_mounted_vpks.clear();
                 self.was_connected = false;
+                self.last_restricted_in_game = false;
                 self.last_level_name_short.clear();
                 return;
             }
 
             let new_map = state.level_name_short.trim();
-            if !new_map.is_empty()
-                && !new_map.eq_ignore_ascii_case(self.last_level_name_short.trim())
-            {
+            let map_changed = !new_map.is_empty()
+                && !new_map.eq_ignore_ascii_case(self.last_level_name_short.trim());
+            let restriction_changed =
+                !new_map.is_empty() && restricted != self.last_restricted_in_game;
+
+            if map_changed || restriction_changed {
                 let obs = self.backend.observe();
-                let to_unmount = self.session_unmounted_vpks.clone();
-                let session_mounts = self.session_mounted_vpks.clone();
-                let head_order =
-                    self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount);
-                {
-                    let mut scope = self.enter_mutation_scope(state.is_in_game);
-                    let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                    if !session_mounts.is_empty() {
-                        scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
-                    }
-                    if state.is_in_game {
-                        scope.reload_models_materials_and_textures();
-                        scope.pending_transition_reload = false;
+                if restricted {
+                    let mut to_evict = self.session_unmounted_vpks.clone();
+                    to_evict.extend(self.session_mounted_vpks.iter().cloned());
+                    let to_evict = dedup_normalized_paths(&to_evict);
+                    if !to_evict.is_empty() {
+                        let mut scope = self.enter_mutation_scope(state.is_in_game);
+                        let evicted =
+                            scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
+                        if !evicted.is_empty() {
+                            if state.is_in_game {
+                                scope.reload_models_materials_and_textures();
+                                scope.pending_transition_reload = false;
+                            } else {
+                                scope.pending_transition_reload = true;
+                            }
+                        } else {
+                            scope.pending_transition_reload = false;
+                        }
                     } else {
-                        scope.pending_transition_reload = true;
+                        self.pending_transition_reload = false;
+                    }
+                } else {
+                    let to_unmount = self.session_unmounted_vpks.clone();
+                    let session_mounts = self.session_mounted_vpks.clone();
+                    let head_order = self.build_in_game_head_order(
+                        &session_mounts,
+                        &obs.mounted_vpks,
+                        &to_unmount,
+                    );
+                    {
+                        let mut scope = self.enter_mutation_scope(state.is_in_game);
+                        let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                        if !session_mounts.is_empty() {
+                            scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                        }
+                        if state.is_in_game {
+                            scope.reload_models_materials_and_textures();
+                            scope.pending_transition_reload = false;
+                        } else {
+                            scope.pending_transition_reload = true;
+                        }
                     }
                 }
                 self.last_level_name_short = new_map.to_string();
+                self.last_restricted_in_game = restricted;
             } else if self.pending_transition_reload && state.is_in_game {
                 let obs = self.backend.observe();
-                let to_unmount = self.session_unmounted_vpks.clone();
-                let session_mounts = self.session_mounted_vpks.clone();
-                let head_order =
-                    self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount);
-                {
-                    let mut scope = self.enter_mutation_scope(true);
-                    let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                    if !session_mounts.is_empty() {
-                        scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                if restricted {
+                    let mut to_evict = self.session_unmounted_vpks.clone();
+                    to_evict.extend(self.session_mounted_vpks.iter().cloned());
+                    let to_evict = dedup_normalized_paths(&to_evict);
+                    {
+                        let mut scope = self.enter_mutation_scope(true);
+                        let _ = scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
+                        scope.reload_models_materials_and_textures();
+                        scope.pending_transition_reload = false;
                     }
-                    scope.reload_models_materials_and_textures();
-                    scope.pending_transition_reload = false;
+                } else {
+                    let to_unmount = self.session_unmounted_vpks.clone();
+                    let session_mounts = self.session_mounted_vpks.clone();
+                    let head_order = self.build_in_game_head_order(
+                        &session_mounts,
+                        &obs.mounted_vpks,
+                        &to_unmount,
+                    );
+                    {
+                        let mut scope = self.enter_mutation_scope(true);
+                        let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                        if !session_mounts.is_empty() {
+                            scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                        }
+                        scope.reload_models_materials_and_textures();
+                        scope.pending_transition_reload = false;
+                    }
                 }
+                self.last_restricted_in_game = restricted;
             }
         } else if state.is_connected {
             let new_map = state.level_name_short.trim();
             if !new_map.is_empty() {
                 self.last_level_name_short = new_map.to_string();
             }
+            self.last_restricted_in_game = restricted;
         } else {
             self.last_level_name_short.clear();
+            self.last_restricted_in_game = false;
         }
 
         self.was_connected = state.is_connected;
@@ -745,41 +857,66 @@ impl<B: EngineBackend> HookStateMachine<B> {
             self.dirty_hud_in_game = false;
             self.pending_transition_reload = false;
             self.was_connected = false;
+            self.last_restricted_in_game = false;
             self.last_level_name_short.clear();
             self.session_unmounted_vpks.clear();
             self.session_mounted_vpks.clear();
             report.deferred_to_main_menu = false;
         } else {
             // In Local Map / Server (m_nSignonState >= 2): update_addon_paths is a silent no-op!
-            // Hold AsyncFinishAll(0) + BeginMapAccess() + MaterialSystem::Lock() across VPK unmount
-            // + selective in-game HEAD mount + ShouldLoadAddons model/material reload, then release
-            // MaterialSystem::Unlock() BEFORE ReloadTextures() (`ForceSingleThreaded()`), and finally
-            // EndMapAccess() on scope drop.
+            // Respect server `SVC_ServerInfo::m_bIsVanilla` (`RestrictAddons`) and `sv_pure` (`1`/`2`):
+            // while `restricted == true`, record session mounts for future Main Menu / Coop convergence
+            // and allow unmounting, but NEVER newly mount unmounted VPKs into `m_VPKFiles`!
+            let restricted = obs_before.restricts_addons();
             for mount in &norm_mounts {
                 self.add_session_mounted(mount);
             }
 
-            let has_vpk_mutations = !norm_unmounts.is_empty() || !norm_mounts.is_empty();
-            if has_vpk_mutations || needs_model_or_mat_reload {
-                let mut scope = self.enter_mutation_scope(needs_model_or_mat_reload);
+            let effective_mounts: Vec<String> = if restricted {
+                norm_mounts
+                    .iter()
+                    .filter(|m| {
+                        obs_before
+                            .mounted_vpks
+                            .iter()
+                            .any(|existing| vpk_paths_equivalent(existing, m))
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                norm_mounts.clone()
+            };
+            let suppressed_mounts = restricted && effective_mounts.len() < norm_mounts.len();
+
+            let has_vpk_mutations = !norm_unmounts.is_empty() || !effective_mounts.is_empty();
+            let should_reload_subsystems = if restricted { has_vpk_mutations } else { true };
+            let lock_for_models = needs_model_or_mat_reload && should_reload_subsystems;
+
+            let mut reloaded_models_in_scope = false;
+            if has_vpk_mutations || lock_for_models {
+                let mut scope = self.enter_mutation_scope(lock_for_models);
                 report.unmounted_vpks =
                     scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, true);
                 scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
 
-                if !norm_mounts.is_empty() || hints.force_full_reload {
+                if !effective_mounts.is_empty() || (!restricted && hints.force_full_reload) {
                     let head_order = scope.build_in_game_head_order(
-                        &norm_mounts,
+                        &effective_mounts,
                         &obs_before.mounted_vpks,
                         &norm_unmounts,
                     );
                     scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
                 }
 
-                if needs_model_or_mat_reload {
+                let did_effective_change = !restricted
+                    || !report.unmounted_vpks.is_empty()
+                    || !effective_mounts.is_empty();
+                if lock_for_models && did_effective_change {
                     scope.reload_models_materials_and_textures();
                     report
                         .executed_commands
                         .push(MODEL_AND_MAT_RELOAD_PSEUDO_CMD.to_string());
+                    reloaded_models_in_scope = true;
                 }
             } else {
                 self.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
@@ -791,39 +928,58 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
             self.pending_transition_reload = false;
             self.was_connected = true;
+            self.last_restricted_in_game = restricted;
             if !obs_before.level_name_short.trim().is_empty() {
                 self.last_level_name_short = obs_before.level_name_short.trim().to_string();
             }
             report.deferred_to_main_menu = true;
 
-            // Post-unlock console commands (`cl_engine_reload_rosetta` + hinted subsystems; NEVER `hud_reloadscheme` in-game!).
-            if hints.has_scripts_or_hud || hints.force_full_reload {
-                self.backend
-                    .execute_client_cmd(IN_GAME_SCRIPTS_HUD_RELOAD_CMD);
-                report
-                    .executed_commands
-                    .push(IN_GAME_SCRIPTS_HUD_RELOAD_CMD.to_string());
-            } else if needs_model_or_mat_reload {
-                self.backend
-                    .execute_client_cmd(IN_GAME_POST_RELOAD_BASE_CMD);
-                report
-                    .executed_commands
-                    .push(IN_GAME_POST_RELOAD_BASE_CMD.to_string());
+            let did_effective_change =
+                !restricted || !report.unmounted_vpks.is_empty() || !effective_mounts.is_empty();
+            if did_effective_change {
+                // Post-unlock console commands (`cl_engine_reload_rosetta` + hinted subsystems; NEVER `hud_reloadscheme` in-game!).
+                if hints.has_scripts_or_hud || (!restricted && hints.force_full_reload) {
+                    self.backend
+                        .execute_client_cmd(IN_GAME_SCRIPTS_HUD_RELOAD_CMD);
+                    report
+                        .executed_commands
+                        .push(IN_GAME_SCRIPTS_HUD_RELOAD_CMD.to_string());
+                } else if reloaded_models_in_scope {
+                    self.backend
+                        .execute_client_cmd(IN_GAME_POST_RELOAD_BASE_CMD);
+                    report
+                        .executed_commands
+                        .push(IN_GAME_POST_RELOAD_BASE_CMD.to_string());
+                }
+
+                if hints.has_missions_or_modes || (!restricted && hints.force_full_reload) {
+                    self.backend.execute_client_cmd(IN_GAME_MISSION_RELOAD_CMD);
+                    report
+                        .executed_commands
+                        .push(IN_GAME_MISSION_RELOAD_CMD.to_string());
+                }
+                if hints.has_sounds || (!restricted && hints.force_full_reload) {
+                    self.backend.execute_client_cmd(IN_GAME_SOUNDS_RELOAD_CMD);
+                    report
+                        .executed_commands
+                        .push(IN_GAME_SOUNDS_RELOAD_CMD.to_string());
+                }
             }
 
-            if hints.has_missions_or_modes || hints.force_full_reload {
-                self.backend.execute_client_cmd(IN_GAME_MISSION_RELOAD_CMD);
-                report
-                    .executed_commands
-                    .push(IN_GAME_MISSION_RELOAD_CMD.to_string());
-            }
-            if hints.has_sounds || hints.force_full_reload {
-                self.backend.execute_client_cmd(IN_GAME_SOUNDS_RELOAD_CMD);
-                report
-                    .executed_commands
-                    .push(IN_GAME_SOUNDS_RELOAD_CMD.to_string());
-            }
-            if hints.has_maps {
+            if restricted
+                && (suppressed_mounts
+                    || hints.force_full_reload
+                    || !report.unmounted_vpks.is_empty())
+            {
+                let warn = format_server_restriction_warning(
+                    obs_before.server_vanilla_mode,
+                    obs_before.sv_pure_level,
+                    &obs_before.game_mode,
+                );
+                if !warn.is_empty() {
+                    report.warnings.push(warn);
+                }
+            } else if hints.has_maps {
                 report.warnings.push(WARNING_MAPS_DEFERRED.to_string());
             }
         }

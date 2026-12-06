@@ -606,3 +606,116 @@ async fn in_game_hotplug_excludes_other_campaigns_bundled_assets_from_leaking_in
         .iter()
         .any(|p| p.ends_with("survivor_model.vpk")));
 }
+
+#[tokio::test]
+async fn in_game_hotplug_respects_server_versus_restrict_addons_and_sv_pure_policies() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let ak_disabled = addons_dir.join("ak_skin.vpk.disabled");
+    let sound_enabled = addons_dir.join("hit_sound.vpk");
+    write_custom_vpk(&ak_disabled, "AK Skin", None, true, false, true);
+    write_custom_vpk(&sound_enabled, "Hit Sound", None, false, true, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 8800,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    // 模拟连接进入默认对抗模式服务器（`SVC_ServerInfo::m_bIsVanilla = true`, `game_mode = "versus"`）
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.set_server_policy(0, true, "versus");
+    hook.mount_and_lock_vpks(&[vanilla_pak.to_string_lossy().into_owned()]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    let snap = engine.scan().unwrap();
+
+    let ak_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "AK Skin")
+        .unwrap()
+        .id
+        .clone();
+
+    let status_before = engine.get_game_instance_status();
+    assert!(status_before.addons_restricted_by_server);
+    assert!(status_before.server_vanilla_mode);
+    assert_eq!(status_before.current_game_mode.as_deref(), Some("versus"));
+
+    // 1. 在默认对抗模式下启用 AK 皮肤：磁盘文件正常重命名为 .vpk，但绝不挂载进游戏 m_VPKFiles，且发出清晰提示
+    events.drain();
+    engine
+        .toggle_addons(std::slice::from_ref(&ak_id), true, false)
+        .unwrap();
+    assert!(addons_dir.join("ak_skin.vpk").is_file());
+    assert!(
+        !hook
+            .snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|p| p.ends_with("ak_skin.vpk")),
+        "default Versus server (RestrictAddons) must block hot-mounting third-party addons"
+    );
+
+    let toggle_reports: Vec<_> = events
+        .drain()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            CoreEvent::AddonHotplugApplied { report } => Some(report),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(toggle_reports.len(), 1);
+    assert!(toggle_reports[0].mounted_vpks.is_empty());
+    assert!(toggle_reports[0].executed_commands.is_empty());
+    assert!(toggle_reports[0]
+        .warnings
+        .iter()
+        .any(|w| w.contains("versus") && w.contains("RestrictAddons")));
+
+    // 2. 点击“游戏内强制重载同步”同样遵循服务器限制：不挂载任何第三方 VPK，且若此前误挂了音效包则立即卸载恢复纯净
+    hook.mount_and_lock_vpks(&[sound_enabled.to_string_lossy().into_owned()]);
+    let sync_report = engine.sync_game_hotplug(true).await.unwrap();
+    assert!(sync_report.mounted_vpks.is_empty());
+    assert!(sync_report
+        .unmounted_vpks
+        .iter()
+        .any(|p| p.ends_with("hit_sound.vpk")));
+    assert_eq!(
+        hook.snapshot().mounted_vpks,
+        vec![vanilla_pak.to_string_lossy().into_owned()]
+    );
+    assert!(sync_report
+        .warnings
+        .iter()
+        .any(|w| w.contains("RestrictAddons")));
+
+    // 3. 若服务器将 addonconfig 配置为允许对抗模组（`server_vanilla_mode = false`）但开启了 `sv_pure 2`，仍严格拦截第三方组件
+    hook.set_server_policy(2, false, "versus");
+    let pure_sync = engine.sync_game_hotplug(true).await.unwrap();
+    assert!(pure_sync.mounted_vpks.is_empty());
+    assert!(pure_sync.warnings.iter().any(|w| w.contains("sv_pure 2")));
+
+    // 4. 若服务器既未启用 RestrictAddons 且 `sv_pure 0`（如自定义社区娱乐对抗服），热重载正常挂载已启用模组
+    hook.set_server_policy(0, false, "versus");
+    let unrestricted_sync = engine.sync_game_hotplug(false).await.unwrap();
+    assert_eq!(unrestricted_sync.mounted_vpks.len(), 2);
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("ak_skin.vpk")));
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("hit_sound.vpk")));
+}

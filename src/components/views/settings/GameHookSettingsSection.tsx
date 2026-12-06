@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_GAME_LAUNCH_ARGS,
+  formatServerRestrictionReason,
   type AppConfig,
   type GameInstanceStatus,
   type HotplugSyncReport,
@@ -70,9 +71,13 @@ export function GameHookSettingsSection({
             ? 'surface'
             : 'tertiary';
 
-  const phaseText = gameStatus.currentMap
-    ? `${t(`game.phase.${gameStatus.phase}`)} (${gameStatus.currentMap})`
+  const mapAndMode = [gameStatus.currentMap, gameStatus.currentGameMode]
+    .filter((part): part is string => Boolean(part))
+    .join(' · ');
+  const phaseText = mapAndMode
+    ? `${t(`game.phase.${gameStatus.phase}`)} (${mapAndMode})`
     : t(`game.phase.${gameStatus.phase}`);
+  const restrictionReason = formatServerRestrictionReason(gameStatus);
 
   const handleLaunch = async () => {
     if (busy || gameBusy) return;
@@ -133,6 +138,16 @@ export function GameHookSettingsSection({
               {t('game.settings.pendingMainMenuBadge')}
             </span>
           )}
+          {(gameStatus.svPureLevel ?? 0) > 0 && (
+            <span className="md-pill md-mono" data-tone="tertiary">
+              {t('game.settings.svPureBadge', { level: gameStatus.svPureLevel })}
+            </span>
+          )}
+          {gameStatus.serverVanillaMode && (
+            <span className="md-pill" data-tone="tertiary">
+              {t('game.settings.serverVanillaBadge')}
+            </span>
+          )}
         </div>
 
         <div className="l4a-filter-box">
@@ -178,6 +193,15 @@ export function GameHookSettingsSection({
             </div>
           )}
         </div>
+
+        {gameStatus.addonsRestrictedByServer && (
+          <div className="l4a-callout">
+            <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+            <span className="md-body-small">
+              {t('game.settings.serverRestrictedNote', { reason: restrictionReason })}
+            </span>
+          </div>
+        )}
 
         {gameStatus.state === 'running_secured' && (
           <div className="l4a-callout">

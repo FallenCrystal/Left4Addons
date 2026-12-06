@@ -34,10 +34,12 @@ const FS_SLOT_GET_SEARCH_PATH: usize = 13; // +0x034
 const FS_SLOT_ASYNC_FINISH_ALL: usize = 42; // +0x0A8 (`void AsyncFinishAll(int)` -> pass 0)
 const FS_SLOT_BEGIN_MAP_ACCESS: usize = 45; // +0x0B4 (`void BeginMapAccess()`)
 const FS_SLOT_END_MAP_ACCESS: usize = 46; // +0x0B8 (`void EndMapAccess()`)
+const FS_SLOT_REGISTER_FILE_WHITELIST: usize = 92; // +0x170 (`filesystem_stdio.dll+0x49A0`, `mov edi, [esi+0x10]`)
 const FS_SLOT_ADD_VPK_FILE: usize = 107; // +0x1AC
 const FS_SLOT_REMOVE_VPK_FILE: usize = 108; // +0x1B0 (returns void in binary; do NOT type as bool!)
 const FS_SLOT_REORDER_OR_ADD_VPK_FILE: usize = 109; // +0x1B4
 const FS_SLOT_GET_VPK_FILE_NAMES: usize = 110; // +0x1B8
+const FS_WHITELIST_PTR_OFFSET: usize = 0x10; // `CBaseFileSystem::m_pWhiteList` (`+0x10`)
 
 // Binary-verified from `engine.dll!ShouldLoadAddons` (+0x17B8E2 & +0x17B938 `push 0`):
 // Active addon VPKs MUST be mounted at HEAD (`0`) so they sit in `m_VPKFiles[0..k]` AHEAD OF
@@ -52,7 +54,22 @@ const ENGINE_SLOT_IS_IN_GAME: usize = 26; // +0x068
 const ENGINE_SLOT_IS_CONNECTED: usize = 27; // +0x06C
 const ENGINE_SLOT_GET_LEVEL_NAME: usize = 52; // +0x0D0
 const ENGINE_SLOT_GET_LEVEL_NAME_SHORT: usize = 53; // +0x0D4
+const ENGINE_SLOT_GET_NET_CHANNEL_INFO: usize = 74; // +0x128 (`engine.dll+0x5DDA0`)
 const ENGINE_SLOT_EXECUTE_CLIENT_CMD: usize = 103; // +0x19C
+
+// CNetChan (`INetChannel` primary vtable in `engine.dll`) & `SVC_ServerInfo` (`engine.dll+0x356F04`)
+const NETCHAN_SLOT_REGISTER_MESSAGE: usize = 29; // +0x074 (`engine.dll+0x1BA330`, `lea ecx, [ebx+0x4210]`)
+const NETMSG_SLOT_GET_TYPE: usize = 8; // +0x020 (`SVC_ServerInfo` -> `8`)
+const NETMSG_SLOT_GET_NAME: usize = 10; // +0x028 (`SVC_ServerInfo` -> `"svc_ServerInfo"`)
+const NETMSG_SLOT_GET_SIZE: usize = 13; // +0x034 (`SVC_ServerInfo` -> `0x6B0`)
+const SVC_SERVER_INFO_TYPE: i32 = 8;
+const SVC_SERVER_INFO_SIZE: i32 = 0x6B0;
+const SVC_SERVER_INFO_IS_VANILLA_OFFSET: usize = 0x5D; // `bool m_bIsVanilla` (`addonconfig.cfg` `RestrictAddons`)
+const SVC_SERVER_INFO_MISSION_PTR_OFFSET: usize = 0x8C;
+const SVC_SERVER_INFO_MODE_PTR_OFFSET: usize = 0x90;
+const SVC_SERVER_INFO_MISSION_BUF_OFFSET: usize = 0x4A4;
+const SVC_SERVER_INFO_MODE_BUF_OFFSET: usize = 0x5A8;
+const SVC_SERVER_INFO_STR_BUF_LEN: usize = 0x104;
 
 // VMaterialSystem080 (`CMaterialSystem` primary vtable in `materialsystem.dll` @ +0x9C824)
 const MATSYS_SLOT_UNCACHE_ALL_MATERIALS: usize = 65; // +0x104 (`ShouldLoadAddons` +0x17B9C4)
@@ -95,7 +112,13 @@ type MemAllocFreeFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void);
 type EngineIsInGameFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
 type EngineIsConnectedFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
 type EngineGetLevelNameFn = unsafe extern "thiscall" fn(*mut c_void) -> *const c_char;
+type EngineGetNetChannelInfoFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
 type EngineExecuteClientCmdFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char);
+
+type GetBaseLocalClientFn = unsafe extern "C" fn() -> *mut c_void;
+type PureWhitelistIsFullyPureFn = unsafe extern "thiscall" fn(*const c_void) -> bool;
+type NetMsgGetIntFn = unsafe extern "thiscall" fn(*const c_void) -> i32;
+type NetMsgGetNameFn = unsafe extern "thiscall" fn(*const c_void) -> *const c_char;
 
 type MatSysVoidFn = unsafe extern "thiscall" fn(*mut c_void);
 type MatSysLockFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
@@ -264,6 +287,188 @@ unsafe fn resolve_r_flushlod_callback(cvar: *mut c_void) -> Option<ConCommandCal
     }
 }
 
+#[derive(Clone, Copy)]
+struct PureWhitelistIntrospection {
+    get_base_local_client_fn: GetBaseLocalClientFn,
+    whitelist_ptr_offset: usize,
+    is_in_fully_pure_mode_fn: PureWhitelistIsFullyPureFn,
+}
+
+#[repr(C)]
+struct CUtlVectorPtr {
+    p_memory: *const *mut c_void,
+    alloc_count: i32,
+    grow_size: i32,
+    size: i32,
+    p_elements: *const *mut c_void,
+}
+
+const _: () = assert!(core::mem::size_of::<CUtlVectorPtr>() == 0x14);
+
+unsafe fn query_pe32_image_bounds(module_name: &str) -> Option<(usize, usize)> {
+    let mod_w = wide_null(module_name);
+    let hmod = unsafe { GetModuleHandleW(mod_w.as_ptr()) };
+    if hmod.is_null() {
+        return None;
+    }
+    let base = hmod as usize;
+    let dos_magic = unsafe { core::ptr::read_unaligned(base as *const u16) };
+    if dos_magic != 0x5A4D {
+        return None;
+    }
+    let lfanew = unsafe { core::ptr::read_unaligned((base + 0x3C) as *const i32) };
+    if !(0x40..=0x1000).contains(&lfanew) {
+        return None;
+    }
+    let nt = base.wrapping_add(lfanew as usize);
+    let pe_sig = unsafe { core::ptr::read_unaligned(nt as *const u32) };
+    if pe_sig != 0x0000_4550 {
+        return None;
+    }
+    let opt = nt + 24;
+    let opt_magic = unsafe { core::ptr::read_unaligned(opt as *const u16) };
+    if opt_magic != 0x010B {
+        return None;
+    }
+    let size_of_image = unsafe { core::ptr::read_unaligned((opt + 56) as *const u32) } as usize;
+    (size_of_image >= 0x1000).then_some((base, size_of_image))
+}
+
+#[inline]
+fn addr_in_bounds(addr: usize, len: usize, bounds: (usize, usize)) -> bool {
+    let (base, size) = bounds;
+    addr >= base && len <= size && (addr - base) <= size - len
+}
+
+#[inline]
+unsafe fn decode_e8_call_target(call_addr: usize, bounds: (usize, usize)) -> Option<usize> {
+    if !addr_in_bounds(call_addr, 5, bounds) {
+        return None;
+    }
+    let op = unsafe { *(call_addr as *const u8) };
+    if op != 0xE8 {
+        return None;
+    }
+    let rel = unsafe { core::ptr::read_unaligned((call_addr + 1) as *const i32) };
+    let target = (call_addr as u32).wrapping_add(5).wrapping_add(rel as u32) as usize;
+    addr_in_bounds(target, 8, bounds).then_some(target)
+}
+
+/// Structurally resolves `GetBaseLocalClient()`, `CClientState::m_pPureServerWhitelist` (`+0x3207C`),
+/// and `CPureServerWhitelist::IsInFullyPureMode()` (`+0x88`) from `VEngineClient013` slots 26/27 and
+/// `VEngineCvar007::FindCommand("sv_pure")` (`sv_pure_f` -> `CL_PrintPureServerWhitelist`), with zero
+/// hardcoded RVAs.
+unsafe fn resolve_pure_whitelist_introspection(
+    engine_client: *mut c_void,
+    cvar: *mut c_void,
+    engine_bounds: (usize, usize),
+) -> Option<PureWhitelistIntrospection> {
+    if engine_client.is_null() || cvar.is_null() {
+        return None;
+    }
+    let slot26 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_IN_GAME) } as usize;
+    let slot27 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_CONNECTED) } as usize;
+    let get_cl = unsafe { decode_e8_call_target(slot26, engine_bounds) }?;
+    if unsafe { decode_e8_call_target(slot27, engine_bounds) } != Some(get_cl) {
+        return None;
+    }
+
+    let raw_find = unsafe { vtable_fn(cvar, CVAR_SLOT_FIND_COMMAND) };
+    if raw_find.is_null() {
+        return None;
+    }
+    let find_cmd: CvarFindCommandFn = unsafe { core::mem::transmute(raw_find) };
+    let cmd = unsafe { find_cmd(cvar, c"sv_pure".as_ptr()) };
+    if cmd.is_null() {
+        return None;
+    }
+    // `sv_pure` uses `FnCommandCallback_t` (`m_bUsingNewCommandCallback == 1`, `m_bUsingCommandCallbackInterface == 0`).
+    let callback_flags = unsafe { *cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_FLAGS) };
+    if (callback_flags & 0x04) != 0 {
+        return None;
+    }
+    let sv_pure_fn =
+        unsafe { *(cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_V1) as *const usize) };
+    if !addr_in_bounds(sv_pure_fn, 0xE0, engine_bounds) {
+        return None;
+    }
+
+    for off in 0..0xD0usize {
+        if unsafe { decode_e8_call_target(sv_pure_fn + off, engine_bounds) } != Some(get_cl) {
+            continue;
+        }
+        for off2 in 5..0x28usize {
+            let Some(cand) =
+                (unsafe { decode_e8_call_target(sv_pure_fn + off + off2, engine_bounds) })
+            else {
+                continue;
+            };
+            if !addr_in_bounds(cand, 0x2C, engine_bounds) {
+                continue;
+            }
+            if unsafe { decode_e8_call_target(cand, engine_bounds) } != Some(get_cl) {
+                continue;
+            }
+            let b5 = unsafe { *((cand + 5) as *const u8) };
+            let b6 = unsafe { *((cand + 6) as *const u8) };
+            let b11 = unsafe { *((cand + 11) as *const u8) };
+            if b5 != 0x83 || b6 != 0xB8 || b11 != 0x00 {
+                continue;
+            }
+            let wl_off = unsafe { core::ptr::read_unaligned((cand + 7) as *const u32) } as usize;
+            if !(0x100..=0x100_000).contains(&wl_off) || !wl_off.is_multiple_of(4) {
+                continue;
+            }
+            for off3 in 12..0x24usize {
+                let op0 = unsafe { *((cand + off3) as *const u8) };
+                let op1 = unsafe { *((cand + off3 + 1) as *const u8) };
+                let disp =
+                    unsafe { core::ptr::read_unaligned((cand + off3 + 2) as *const u32) } as usize;
+                if op0 == 0x8B && op1 == 0x88 && disp == wl_off {
+                    if let Some(fully_pure_addr) =
+                        unsafe { decode_e8_call_target(cand + off3 + 6, engine_bounds) }
+                    {
+                        return Some(PureWhitelistIntrospection {
+                            get_base_local_client_fn: unsafe {
+                                core::mem::transmute::<usize, GetBaseLocalClientFn>(get_cl)
+                            },
+                            whitelist_ptr_offset: wl_off,
+                            is_in_fully_pure_mode_fn: unsafe {
+                                core::mem::transmute::<usize, PureWhitelistIsFullyPureFn>(
+                                    fully_pure_addr,
+                                )
+                            },
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Verifies `VFileSystem018::RegisterFileWhitelist` (`slot 92`) reads `CBaseFileSystem::m_pWhiteList`
+/// at `+0x10` (`8B 7E 10`, `mov edi, [esi + 0x10]`) as a secondary `sv_pure >= 1` fallback anchor.
+unsafe fn verify_fs_whitelist_ptr_layout(file_system: *mut c_void) -> bool {
+    let Some(fs_bounds) = (unsafe { query_pe32_image_bounds("filesystem_stdio.dll") }) else {
+        return false;
+    };
+    let slot_fn = unsafe { vtable_fn(file_system, FS_SLOT_REGISTER_FILE_WHITELIST) } as usize;
+    if !addr_in_bounds(slot_fn, 0x30, fs_bounds) {
+        return false;
+    }
+    for off in 0..0x2Cusize {
+        let p = (slot_fn + off) as *const u8;
+        if unsafe {
+            *p == 0x8B && *p.add(1) == 0x7E && *p.add(2) == (FS_WHITELIST_PTR_OFFSET as u8)
+        } {
+            return true;
+        }
+    }
+    false
+}
+
 /// Captured Source Engine interfaces and target window metadata.
 pub struct CapturedEngineContext {
     pub backend: SourceEngineBackend,
@@ -280,6 +485,10 @@ pub struct SourceEngineBackend {
     client_entity_list: *mut c_void,
     mem_alloc: *mut c_void,
     r_flushlod_fn: Option<ConCommandCallbackV1Fn>,
+    engine_bounds: Option<(usize, usize)>,
+    pure_whitelist: Option<PureWhitelistIntrospection>,
+    fs_whitelist_ptr_verified: bool,
+    net_messages_offset: Option<Option<usize>>,
     map_access_active: bool,
     mat_lock_active: bool,
     mat_lock_token: *mut c_void,
@@ -327,6 +536,11 @@ impl SourceEngineBackend {
 
         // Ensure engine ConCommands (`r_flushlod`, `update_addon_paths`) have been registered.
         let r_flushlod_fn = unsafe { resolve_r_flushlod_callback(cvar) }?;
+        let engine_bounds = unsafe { query_pe32_image_bounds("engine.dll") };
+        let pure_whitelist = engine_bounds.and_then(|bounds| unsafe {
+            resolve_pure_whitelist_introspection(engine_client, cvar, bounds)
+        });
+        let fs_whitelist_ptr_verified = unsafe { verify_fs_whitelist_ptr_layout(file_system) };
 
         Some(CapturedEngineContext {
             backend: Self {
@@ -338,6 +552,10 @@ impl SourceEngineBackend {
                 client_entity_list,
                 mem_alloc,
                 r_flushlod_fn: Some(r_flushlod_fn),
+                engine_bounds,
+                pure_whitelist,
+                fs_whitelist_ptr_verified,
+                net_messages_offset: None,
                 map_access_active: false,
                 mat_lock_active: false,
                 mat_lock_token: ptr::null_mut(),
@@ -442,6 +660,156 @@ impl SourceEngineBackend {
         unsafe { acp_ptr_to_utf8(ptr_c.cast::<u8>()) }
     }
 
+    fn query_sv_pure_level(&self, is_connected: bool) -> u8 {
+        if !is_connected {
+            return 0;
+        }
+        if let Some(ref pw) = self.pure_whitelist {
+            let cl = unsafe { (pw.get_base_local_client_fn)() };
+            if !cl.is_null() {
+                let whitelist_ptr = unsafe {
+                    *(cl.cast::<u8>().add(pw.whitelist_ptr_offset) as *const *const c_void)
+                };
+                if !whitelist_ptr.is_null() {
+                    let fully_pure = unsafe { (pw.is_in_fully_pure_mode_fn)(whitelist_ptr) };
+                    return if fully_pure { 2 } else { 1 };
+                }
+                return 0;
+            }
+        }
+        if self.fs_whitelist_ptr_verified && !self.file_system.is_null() {
+            let fs_wl = unsafe {
+                *(self.file_system.cast::<u8>().add(FS_WHITELIST_PTR_OFFSET)
+                    as *const *const c_void)
+            };
+            if !fs_wl.is_null() {
+                return 1;
+            }
+        }
+        0
+    }
+
+    unsafe fn resolve_netchan_messages_offset(&mut self, net_chan: *mut c_void) -> Option<usize> {
+        if let Some(cached) = self.net_messages_offset {
+            return cached;
+        }
+        let resolved = (|| {
+            let bounds = self.engine_bounds?;
+            let reg_fn = unsafe { vtable_fn(net_chan, NETCHAN_SLOT_REGISTER_MESSAGE) } as usize;
+            if !addr_in_bounds(reg_fn, 0x60, bounds) {
+                return None;
+            }
+            for off in 0..0x5Ausize {
+                let p = (reg_fn + off) as *const u8;
+                // `lea ecx, [ebx + disp32]` (`8D 8B <disp32>`, `engine.dll+0x1BA36E` -> `0x4210`)
+                if unsafe { *p == 0x8D && *p.add(1) == 0x8B } {
+                    let disp =
+                        unsafe { core::ptr::read_unaligned(p.add(2).cast::<u32>()) } as usize;
+                    if (0x100..=0x10_000).contains(&disp) && disp.is_multiple_of(4) {
+                        return Some(disp);
+                    }
+                }
+            }
+            None
+        })();
+        self.net_messages_offset = Some(resolved);
+        resolved
+    }
+
+    /// Reads the active server's `(m_bIsVanilla, m_szModeName)` directly from the live
+    /// `SVC_ServerInfo` instance registered in `CNetChan::m_NetMessages` (works both on initial
+    /// map connect and when attaching mid-match on dedicated or local listen servers).
+    fn query_server_info(&mut self, is_connected: bool) -> (bool, String) {
+        if !is_connected || self.engine_client.is_null() {
+            return (false, String::new());
+        }
+        unsafe {
+            let raw_fn = vtable_fn(self.engine_client, ENGINE_SLOT_GET_NET_CHANNEL_INFO);
+            if raw_fn.is_null() {
+                return (false, String::new());
+            }
+            let get_net_chan: EngineGetNetChannelInfoFn = core::mem::transmute(raw_fn);
+            let net_chan = get_net_chan(self.engine_client);
+            if net_chan.is_null() {
+                return (false, String::new());
+            }
+            let Some(vec_off) = self.resolve_netchan_messages_offset(net_chan) else {
+                return (false, String::new());
+            };
+            let vec_ref = &*(net_chan.cast::<u8>().add(vec_off) as *const CUtlVectorPtr);
+            if vec_ref.p_memory.is_null()
+                || vec_ref.size <= 0
+                || vec_ref.size > 64
+                || vec_ref.alloc_count < vec_ref.size
+            {
+                return (false, String::new());
+            }
+
+            let count = vec_ref.size as usize;
+            for idx in 0..count {
+                let msg = *vec_ref.p_memory.add(idx);
+                if msg.is_null() {
+                    continue;
+                }
+                let msg_vtable = *(msg as *const *const *const c_void);
+                if msg_vtable.is_null() {
+                    continue;
+                }
+                let get_type_raw = *msg_vtable.add(NETMSG_SLOT_GET_TYPE);
+                if get_type_raw.is_null() {
+                    continue;
+                }
+                let get_type: NetMsgGetIntFn = core::mem::transmute(get_type_raw);
+                if get_type(msg) != SVC_SERVER_INFO_TYPE {
+                    continue;
+                }
+
+                let get_size_raw = *msg_vtable.add(NETMSG_SLOT_GET_SIZE);
+                if get_size_raw.is_null() {
+                    continue;
+                }
+                let get_size: NetMsgGetIntFn = core::mem::transmute(get_size_raw);
+                if get_size(msg) != SVC_SERVER_INFO_SIZE {
+                    continue;
+                }
+
+                let get_name_raw = *msg_vtable.add(NETMSG_SLOT_GET_NAME);
+                if get_name_raw.is_null() {
+                    continue;
+                }
+                let get_name: NetMsgGetNameFn = core::mem::transmute(get_name_raw);
+                let name_ptr = get_name(msg).cast::<u8>();
+                if name_ptr.is_null()
+                    || core::slice::from_raw_parts(name_ptr, 15) != b"svc_ServerInfo\0"
+                {
+                    continue;
+                }
+
+                // Verify `SVC_ServerInfo::ReadFromBuffer` (`engine.dll+0x1D1E72..+0x1D1E8B`) has
+                // populated the internal string buffer pointers on this connection.
+                let mission_ptr =
+                    *(msg.cast::<u8>().add(SVC_SERVER_INFO_MISSION_PTR_OFFSET) as *const usize);
+                let mode_ptr =
+                    *(msg.cast::<u8>().add(SVC_SERVER_INFO_MODE_PTR_OFFSET) as *const usize);
+                let expected_mission =
+                    (msg as usize).wrapping_add(SVC_SERVER_INFO_MISSION_BUF_OFFSET);
+                let expected_mode = (msg as usize).wrapping_add(SVC_SERVER_INFO_MODE_BUF_OFFSET);
+                if mission_ptr != expected_mission || mode_ptr != expected_mode {
+                    return (false, String::new());
+                }
+
+                let is_vanilla = *msg.cast::<u8>().add(SVC_SERVER_INFO_IS_VANILLA_OFFSET) != 0;
+                let mode_buf = core::slice::from_raw_parts(
+                    msg.cast::<u8>().add(SVC_SERVER_INFO_MODE_BUF_OFFSET),
+                    SVC_SERVER_INFO_STR_BUF_LEN,
+                );
+                let game_mode = acp_bytes_to_utf8(mode_buf).trim().to_string();
+                return (is_vanilla, game_mode);
+            }
+        }
+        (false, String::new())
+    }
+
     /// Rebuilds per-model client buffers (`m_CachedBoneData`, `m_Attachments`, `m_flPoseParameter`,
     /// `m_pJiggleBones`, `m_pIk`, and weapon/player attachment indices) on every active
     /// `C_BaseAnimating` after `r_flushlod()` reloads `.mdl` headers.
@@ -497,21 +865,32 @@ impl EngineBackend for SourceEngineBackend {
     }
 
     fn observe_lightweight(&mut self) -> LightweightSessionState {
+        let is_connected = self.is_connected_call();
+        let sv_pure_level = self.query_sv_pure_level(is_connected);
+        let (server_vanilla_mode, _) = self.query_server_info(is_connected);
         LightweightSessionState {
-            is_connected: self.is_connected_call(),
+            is_connected,
             is_in_game: self.is_in_game_call(),
             level_name_short: self.level_name_short_call(),
+            sv_pure_level,
+            server_vanilla_mode,
         }
     }
 
     fn observe(&mut self) -> EngineObservation {
+        let is_connected = self.is_connected_call();
+        let sv_pure_level = self.query_sv_pure_level(is_connected);
+        let (server_vanilla_mode, game_mode) = self.query_server_info(is_connected);
         EngineObservation {
-            is_connected: self.is_connected_call(),
+            is_connected,
             is_in_game: self.is_in_game_call(),
             level_name: self.level_name_call(),
             level_name_short: self.level_name_short_call(),
             mod_dir: self.query_mod_dir(),
             mounted_vpks: self.query_mounted_vpks(),
+            sv_pure_level,
+            server_vanilla_mode,
+            game_mode,
         }
     }
 

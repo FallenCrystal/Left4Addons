@@ -459,6 +459,10 @@ export interface GameInstanceStatus {
   hookAttached: boolean;
   hookProtocolVersion?: number | null;
   currentMap?: string | null;
+  currentGameMode?: string | null;
+  svPureLevel?: number;
+  serverVanillaMode?: boolean;
+  addonsRestrictedByServer?: boolean;
   mountedVpkCount: number;
   mountedAddonVpks: string[];
   pendingMainMenuSync: boolean;
@@ -493,11 +497,31 @@ export function createDefaultGameInstanceStatus(): GameInstanceStatus {
     hookAttached: false,
     hookProtocolVersion: null,
     currentMap: null,
+    currentGameMode: null,
+    svPureLevel: 0,
+    serverVanillaMode: false,
+    addonsRestrictedByServer: false,
     mountedVpkCount: 0,
     mountedAddonVpks: [],
     pendingMainMenuSync: false,
     lastError: null,
   };
+}
+
+export function formatServerRestrictionReason(
+  status: Pick<GameInstanceStatus, 'currentGameMode' | 'serverVanillaMode' | 'svPureLevel'>,
+): string {
+  const parts: string[] = [];
+  if (status.serverVanillaMode) {
+    parts.push(
+      status.currentGameMode ? `${status.currentGameMode} RestrictAddons` : 'RestrictAddons',
+    );
+  }
+  const pureLevel = status.svPureLevel ?? 0;
+  if (pureLevel > 0) {
+    parts.push(`sv_pure ${pureLevel}`);
+  }
+  return parts.length > 0 ? parts.join(' + ') : 'RestrictAddons';
 }
 
 export interface AppConfig {

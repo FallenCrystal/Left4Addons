@@ -2888,6 +2888,69 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     ).toBeTruthy();
   });
 
+  it('surfaces server RestrictAddons / sv_pure status in TitleBar, Settings, and sync warnings', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const restrictedStatus: GameInstanceStatus = {
+      state: 'hook_ready',
+      phase: 'in_game',
+      pid: 14550,
+      exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: true,
+      hookAttached: true,
+      hookProtocolVersion: 3,
+      currentMap: 'c1m1_hotel',
+      currentGameMode: 'versus',
+      svPureLevel: 2,
+      serverVanillaMode: true,
+      addonsRestrictedByServer: true,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: true,
+      lastError: null,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') return restrictedStatus;
+      if (cmd === 'sync_game_hotplug') {
+        return {
+          applied: false,
+          phase: 'in_game',
+          unmountedVpks: [],
+          mountedVpks: [],
+          executedCommands: [],
+          deferredToMainMenu: true,
+          warnings: [
+            'Server restricts third-party addons (versus RestrictAddons + sv_pure 2): 3 addon(s) deferred until returning to Main Menu.',
+          ],
+        };
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    const restrictedPill = await screen.findByRole('button', {
+      name: /Addons Restricted/,
+    });
+    expect(restrictedPill.getAttribute('data-tone')).toBe('warning');
+    fireEvent.click(restrictedPill);
+
+    expect(await screen.findByText('Game Instance & Hot-Plug Runtime')).toBeTruthy();
+    expect(screen.getByText('In-Game (c1m1_hotel · versus)')).toBeTruthy();
+    expect(screen.getByText('sv_pure 2')).toBeTruthy();
+    expect(screen.getByText('Mode Addons Restricted')).toBeTruthy();
+    expect(
+      screen.getByText(/The current server restricts third-party addons \(versus RestrictAddons \+ sv_pure 2/),
+    ).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Force Reload / Sync In-Game' }));
+    expect(
+      await screen.findByText(/3 addon\(s\) deferred until returning to Main Menu/),
+    ).toBeTruthy();
+  });
+
   it('keeps zh and en localization key trees strictly synchronized', () => {
     function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
       const keys: string[] = [];

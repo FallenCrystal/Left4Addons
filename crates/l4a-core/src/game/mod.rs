@@ -273,6 +273,10 @@ impl GameInstanceManager {
             hook_attached: false,
             hook_protocol_version: None,
             current_map: None,
+            current_game_mode: None,
+            sv_pure_level: 0,
+            server_vanilla_mode: false,
+            addons_restricted_by_server: false,
             mounted_vpk_count: 0,
             mounted_addon_vpks: Vec::new(),
             pending_main_menu_sync: false,
@@ -340,52 +344,27 @@ impl GameInstanceManager {
                 st.manually_detached_pid = None;
                 GameInstanceStatus {
                     state: GameInstanceState::Stopped,
-                    phase: GameSessionPhase::Unknown,
-                    pid: None,
-                    exe_path: None,
                     resolved_exe_path,
                     hook_dll_staged,
-                    insecure_mode: false,
-                    hook_attached: false,
-                    hook_protocol_version: None,
-                    current_map: None,
-                    mounted_vpk_count: 0,
-                    mounted_addon_vpks: Vec::new(),
-                    pending_main_menu_sync: false,
-                    last_error: None,
+                    ..Default::default()
                 }
             }
             DiscoveredGameProcess::ElevationRequired { pid, exe_path } => GameInstanceStatus {
                 state: GameInstanceState::ElevationRequired,
-                phase: GameSessionPhase::Unknown,
                 pid: Some(pid),
                 exe_path,
                 resolved_exe_path,
                 hook_dll_staged,
-                insecure_mode: false,
-                hook_attached: false,
-                hook_protocol_version: None,
-                current_map: None,
-                mounted_vpk_count: 0,
-                mounted_addon_vpks: Vec::new(),
-                pending_main_menu_sync: false,
                 last_error: Some("游戏进程权限高于当前程序，无法读取参数或挂载 Hook".into()),
+                ..Default::default()
             },
             DiscoveredGameProcess::SecuredInstance { pid, exe_path } => GameInstanceStatus {
                 state: GameInstanceState::RunningSecured,
-                phase: GameSessionPhase::Unknown,
                 pid: Some(pid),
                 exe_path,
                 resolved_exe_path,
                 hook_dll_staged,
-                insecure_mode: false,
-                hook_attached: false,
-                hook_protocol_version: None,
-                current_map: None,
-                mounted_vpk_count: 0,
-                mounted_addon_vpks: Vec::new(),
-                pending_main_menu_sync: false,
-                last_error: None,
+                ..Default::default()
             },
             DiscoveredGameProcess::InsecureInstance {
                 pid,
@@ -398,19 +377,12 @@ impl GameInstanceManager {
                 } else if !engine_ready {
                     GameInstanceStatus {
                         state: GameInstanceState::WaitingForEngine,
-                        phase: GameSessionPhase::Unknown,
                         pid: Some(pid),
                         exe_path,
                         resolved_exe_path,
                         hook_dll_staged,
                         insecure_mode: true,
-                        hook_attached: false,
-                        hook_protocol_version: None,
-                        current_map: None,
-                        mounted_vpk_count: 0,
-                        mounted_addon_vpks: Vec::new(),
-                        pending_main_menu_sync: false,
-                        last_error: None,
+                        ..Default::default()
                     }
                 } else {
                     let manually_detached = {
@@ -425,37 +397,24 @@ impl GameInstanceManager {
                             Ok(snapshot) => self.status_from_snapshot(cfg, exe_path, &snapshot),
                             Err(err) => GameInstanceStatus {
                                 state: GameInstanceState::Error,
-                                phase: GameSessionPhase::Unknown,
                                 pid: Some(pid),
                                 exe_path,
                                 resolved_exe_path,
                                 hook_dll_staged,
                                 insecure_mode: true,
-                                hook_attached: false,
-                                hook_protocol_version: None,
-                                current_map: None,
-                                mounted_vpk_count: 0,
-                                mounted_addon_vpks: Vec::new(),
-                                pending_main_menu_sync: false,
                                 last_error: Some(err.to_string()),
+                                ..Default::default()
                             },
                         }
                     } else {
                         GameInstanceStatus {
                             state: GameInstanceState::RunningInsecureUnattached,
-                            phase: GameSessionPhase::Unknown,
                             pid: Some(pid),
                             exe_path,
                             resolved_exe_path,
                             hook_dll_staged,
                             insecure_mode: true,
-                            hook_attached: false,
-                            hook_protocol_version: None,
-                            current_map: None,
-                            mounted_vpk_count: 0,
-                            mounted_addon_vpks: Vec::new(),
-                            pending_main_menu_sync: false,
-                            last_error: None,
+                            ..Default::default()
                         }
                     }
                 }
@@ -478,13 +437,15 @@ impl GameInstanceManager {
                 .or_else(|| exe_path.clone());
 
         let loading_prefix = cfg.loading_dir.replace('/', "\\").to_ascii_lowercase();
+        let workshop_prefix = cfg.workshop_dir.replace('/', "\\").to_ascii_lowercase();
         let mounted_addon_vpks: Vec<String> = snapshot
             .mounted_vpks
             .iter()
             .filter(|p| {
                 let norm = p.replace('/', "\\").to_ascii_lowercase();
-                if !loading_prefix.is_empty() {
-                    norm.starts_with(&loading_prefix)
+                if !loading_prefix.is_empty() || !workshop_prefix.is_empty() {
+                    (!loading_prefix.is_empty() && norm.starts_with(&loading_prefix))
+                        || (!workshop_prefix.is_empty() && norm.starts_with(&workshop_prefix))
                 } else {
                     norm.contains("\\addons\\")
                 }
@@ -504,6 +465,15 @@ impl GameInstanceManager {
             hook_protocol_version: Some(snapshot.protocol_version),
             current_map: (!snapshot.level_name_short.trim().is_empty())
                 .then(|| snapshot.level_name_short.clone()),
+            current_game_mode: (snapshot.is_connected && !snapshot.game_mode.trim().is_empty())
+                .then(|| snapshot.game_mode.trim().to_string()),
+            sv_pure_level: if snapshot.is_connected {
+                snapshot.sv_pure_level
+            } else {
+                0
+            },
+            server_vanilla_mode: snapshot.is_connected && snapshot.server_vanilla_mode,
+            addons_restricted_by_server: snapshot.addons_restricted_by_server(),
             mounted_vpk_count: snapshot.mounted_vpks.len(),
             mounted_addon_vpks,
             pending_main_menu_sync: snapshot.dirty_in_game,

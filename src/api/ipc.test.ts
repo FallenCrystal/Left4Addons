@@ -636,6 +636,23 @@ describe('v2 IPC client wrapper', () => {
     expect(reattached.hookAttached).toBe(true);
     expect(reattached.mountedVpkCount).toBe(7);
 
+    // Launching into a default Versus match enforces RestrictAddons and blocks mounting third-party addons
+    previewEngine.reset();
+    const versusLaunched = await previewEngine.launchGameInsecure({
+      map: 'c1m1_hotel',
+      extraArgs: '+mp_gamemode versus +sv_pure 1',
+    });
+    expect(versusLaunched.currentGameMode).toBe('versus');
+    expect(versusLaunched.serverVanillaMode).toBe(true);
+    expect(versusLaunched.svPureLevel).toBe(1);
+    expect(versusLaunched.addonsRestrictedByServer).toBe(true);
+    expect(versusLaunched.mountedVpkCount).toBe(0);
+
+    await previewEngine.toggleAddons(['ws:3120481120'], true);
+    const afterVersusToggle = await previewEngine.getGameInstanceStatus();
+    expect(afterVersusToggle.mountedVpkCount).toBe(0);
+    expect(afterVersusToggle.pendingMainMenuSync).toBe(true);
+
     unsubscribe();
   });
 

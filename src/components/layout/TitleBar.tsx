@@ -11,7 +11,11 @@ import {
   ShieldAlert,
   X,
 } from 'lucide-react';
-import { isTauriRuntime, type GameInstanceStatus } from '../../api/ipc';
+import {
+  formatServerRestrictionReason,
+  isTauriRuntime,
+  type GameInstanceStatus,
+} from '../../api/ipc';
 import { LoadingIndicator } from '../m3/primitives';
 
 export interface TitleBarProps {
@@ -182,22 +186,37 @@ export function TitleBar({
     }
 
     if (state === 'hook_ready') {
-      const tooltip = t('game.titlebarHookTooltip', {
-        count: gameStatus.mountedVpkCount,
-        phase: phaseLabel,
-      });
+      const restricted = Boolean(gameStatus.addonsRestrictedByServer);
+      const restrictionReason = formatServerRestrictionReason(gameStatus);
+      const tooltip = restricted
+        ? t('game.titlebarHookRestrictedTooltip', {
+            reason: restrictionReason,
+            count: gameStatus.mountedVpkCount,
+            phase: phaseLabel,
+          })
+        : t('game.titlebarHookTooltip', {
+            count: gameStatus.mountedVpkCount,
+            phase: phaseLabel,
+          });
       return (
         <div className="l4a-titlebar-game-group">
           <button
             type="button"
             className="l4a-titlebar-game-pill"
-            data-tone="ready"
+            data-tone={restricted ? 'warning' : 'ready'}
             data-tooltip={tooltip}
             onClick={onOpenGameSettings}
           >
-            <span className="l4a-titlebar-game-dot" aria-hidden="true" />
+            {restricted ? (
+              <ShieldAlert size={12} />
+            ) : (
+              <span className="l4a-titlebar-game-dot" aria-hidden="true" />
+            )}
             <span>{t('game.titlebarHookReady')}</span>
-            <span className="l4a-titlebar-game-meta">· {phaseLabel}</span>
+            <span className="l4a-titlebar-game-meta">
+              · {phaseLabel}
+              {restricted ? ` · ${t('game.titlebarRestrictedTag')}` : ''}
+            </span>
           </button>
         </div>
       );

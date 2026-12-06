@@ -75,6 +75,9 @@ impl MockGameHookBridge {
                     mod_dir: String::new(),
                     mounted_vpks: Vec::new(),
                     dirty_in_game: false,
+                    sv_pure_level: 0,
+                    server_vanilla_mode: false,
+                    game_mode: String::new(),
                 },
                 calls: Vec::new(),
                 held_vpk_handles: Vec::new(),
@@ -113,6 +116,18 @@ impl MockGameHookBridge {
         } else {
             format!("maps/{map_code}.bsp")
         };
+        if !is_connected {
+            guard.snapshot.sv_pure_level = 0;
+            guard.snapshot.server_vanilla_mode = false;
+            guard.snapshot.game_mode.clear();
+        }
+    }
+
+    pub fn set_server_policy(&self, sv_pure_level: u8, server_vanilla_mode: bool, game_mode: &str) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.snapshot.sv_pure_level = sv_pure_level;
+        guard.snapshot.server_vanilla_mode = server_vanilla_mode;
+        guard.snapshot.game_mode = game_mode.to_string();
     }
 
     pub fn set_hold_real_os_locks(&self, hold: bool) {
@@ -269,6 +284,23 @@ impl GameHookBridge for MockGameHookBridge {
             hints: hints.clone(),
         });
 
+        let restricted = guard.snapshot.addons_restricted_by_server();
+        let effective_mounts: Vec<String> = if restricted {
+            mount_vpks
+                .iter()
+                .filter(|m| {
+                    guard
+                        .snapshot
+                        .mounted_vpks
+                        .iter()
+                        .any(|existing| paths_eq(existing, m))
+                })
+                .cloned()
+                .collect()
+        } else {
+            mount_vpks.to_vec()
+        };
+
         for u in unmount_vpks {
             guard.snapshot.mounted_vpks.retain(|m| !paths_eq(m, u));
             guard
@@ -277,7 +309,7 @@ impl GameHookBridge for MockGameHookBridge {
         }
 
         let mut mounted_now: Vec<String> = Vec::new();
-        for m in mount_vpks.iter().rev() {
+        for m in effective_mounts.iter().rev() {
             guard
                 .snapshot
                 .mounted_vpks
@@ -304,23 +336,31 @@ impl GameHookBridge for MockGameHookBridge {
         let warnings = Vec::new();
         let deferred_to_main_menu = if guard.snapshot.is_connected {
             guard.snapshot.dirty_in_game = true;
-            if hints.has_models || hints.has_materials || hints.force_full_reload {
-                executed_commands.push("r_flushlod; mat_reloadallmaterials".to_string());
-            }
-            if hints.has_scripts_or_hud || hints.force_full_reload {
-                executed_commands.push(
-                    "cl_engine_reload_rosetta; cc_reload; gameinstructor_reload_lessons"
-                        .to_string(),
-                );
-            } else if hints.has_models || hints.has_materials {
-                executed_commands.push("cl_engine_reload_rosetta".to_string());
-            }
-            if hints.has_missions_or_modes || hints.force_full_reload {
-                executed_commands.push("mission_reload".to_string());
-            }
-            if hints.has_sounds || hints.force_full_reload {
-                executed_commands
-                    .push("cl_soundemitter_reload; sv_soundemitter_reload; snd_async_flush".into());
+            let did_effective_change =
+                !restricted || !unmount_vpks.is_empty() || !mounted_now.is_empty();
+            if did_effective_change {
+                if hints.has_models
+                    || hints.has_materials
+                    || (!restricted && hints.force_full_reload)
+                {
+                    executed_commands.push("r_flushlod; mat_reloadallmaterials".to_string());
+                }
+                if hints.has_scripts_or_hud || (!restricted && hints.force_full_reload) {
+                    executed_commands.push(
+                        "cl_engine_reload_rosetta; cc_reload; gameinstructor_reload_lessons"
+                            .to_string(),
+                    );
+                } else if hints.has_models || hints.has_materials {
+                    executed_commands.push("cl_engine_reload_rosetta".to_string());
+                }
+                if hints.has_missions_or_modes || (!restricted && hints.force_full_reload) {
+                    executed_commands.push("mission_reload".to_string());
+                }
+                if hints.has_sounds || (!restricted && hints.force_full_reload) {
+                    executed_commands.push(
+                        "cl_soundemitter_reload; sv_soundemitter_reload; snd_async_flush".into(),
+                    );
+                }
             }
             true
         } else {

@@ -48,6 +48,19 @@ export function normalizeGameInstanceStatus(raw: unknown): GameInstanceStatus | 
     typeof obj.mountedVpkCount === 'number' && Number.isFinite(obj.mountedVpkCount)
       ? Math.max(0, Math.trunc(obj.mountedVpkCount))
       : mountedAddonVpks.length;
+  const currentGameMode =
+    typeof obj.currentGameMode === 'string' && obj.currentGameMode.trim().length > 0
+      ? obj.currentGameMode.trim()
+      : null;
+  const svPureLevel =
+    typeof obj.svPureLevel === 'number' && Number.isFinite(obj.svPureLevel)
+      ? Math.max(0, Math.min(2, Math.trunc(obj.svPureLevel)))
+      : 0;
+  const serverVanillaMode = Boolean(obj.serverVanillaMode);
+  const addonsRestrictedByServer =
+    typeof obj.addonsRestrictedByServer === 'boolean'
+      ? obj.addonsRestrictedByServer
+      : phase === 'in_game' && (serverVanillaMode || svPureLevel > 0);
 
   return {
     state: obj.state as GameInstanceState,
@@ -63,6 +76,10 @@ export function normalizeGameInstanceStatus(raw: unknown): GameInstanceStatus | 
         ? obj.hookProtocolVersion
         : null,
     currentMap: typeof obj.currentMap === 'string' ? obj.currentMap : null,
+    currentGameMode,
+    svPureLevel,
+    serverVanillaMode,
+    addonsRestrictedByServer,
     mountedVpkCount,
     mountedAddonVpks,
     pendingMainMenuSync: Boolean(obj.pendingMainMenuSync),
@@ -185,10 +202,10 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       if (manualSyncInFlightRef.current) {
         return;
       }
-      if (report.deferredToMainMenu) {
-        notify(tRef.current('game.toastHotplugDeferred'));
-      } else if (report.warnings.length > 0) {
+      if (report.warnings.length > 0) {
         notify(report.warnings[0]);
+      } else if (report.deferredToMainMenu) {
+        notify(tRef.current('game.toastHotplugDeferred'));
       }
     },
     [notify, tRef],
@@ -278,10 +295,10 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
         const report = normalizeHotplugSyncReport(raw);
         if (report) {
           setLastHotplugReport(report);
-          if (report.deferredToMainMenu) {
-            notify(tRef.current('game.toastHotplugDeferred'));
-          } else if (report.warnings.length > 0) {
+          if (report.warnings.length > 0) {
             notify(report.warnings[0]);
+          } else if (report.deferredToMainMenu) {
+            notify(tRef.current('game.toastHotplugDeferred'));
           } else {
             notify(
               tRef.current('game.toastHotplugSynced', {

@@ -752,7 +752,10 @@ export const en = {
     titlebarElevationRequired: 'Elevation Required',
     titlebarError: 'Hot-Plug Error',
     titlebarOpenSettings: 'Game & Hot-Plug Settings',
+    titlebarRestrictedTag: 'Addons Restricted',
     titlebarHookTooltip: '{{count}} addon VPKs mounted · {{phase}} (click for hot-plug panel)',
+    titlebarHookRestrictedTooltip:
+      'Server restricts third-party addons ({{reason}}) · {{count}} VPKs mounted · {{phase}} (click for details)',
     state: {
       stopped: 'Stopped',
       launching: 'Launching',
@@ -784,6 +787,10 @@ export const en = {
       insecureBadge: '-insecure Mode',
       protocolBadge: 'Protocol v{{version}}',
       pendingMainMenuBadge: 'Pending Main Menu Sync',
+      svPureBadge: 'sv_pure {{level}}',
+      serverVanillaBadge: 'Mode Addons Restricted',
+      serverRestrictedNote:
+        'The current server restricts third-party addons ({{reason}}, such as default Versus addonconfig.cfg RestrictAddons or sv_pure). Restricted replacement addons will not be live-mounted during this match; disk changes are saved and will sync automatically upon returning to the Main Menu or joining an unrestricted mode.',
       securedSafetyNote:
         'A non-insecure game instance is running. For VAC account safety, Left4Addons never injects into or modifies VAC-secured processes.',
       elevationNote:

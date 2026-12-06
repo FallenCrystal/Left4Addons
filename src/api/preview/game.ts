@@ -31,6 +31,17 @@ function resolvePreviewExePath(config: AppConfig): string {
   return `${loading}${sep}left4dead2.exe`;
 }
 
+const DEFAULT_RESTRICTED_MODES = new Set(['versus', 'scavenge', 'mutation12', 'mutation15']);
+
+function parsePreviewServerFlags(argsText: string): { mode: string; svPure: number } {
+  const modeMatch = argsText.match(/\+mp_gamemode\s+([A-Za-z0-9_-]+)/i);
+  const pureMatch = argsText.match(/\+sv_pure\s+([012])/i);
+  return {
+    mode: modeMatch?.[1]?.toLowerCase() ?? 'coop',
+    svPure: pureMatch?.[1] ? Number(pureMatch[1]) : 0,
+  };
+}
+
 export function computeEnabledAddonVpks(state: DashboardSnapshot): string[] {
   const out: string[] = [];
   for (const addon of state.addons) {
@@ -78,7 +89,13 @@ export class PreviewGameRuntime {
     const autoAttach = request.autoAttachHook ?? state.config.enableLiveHotplug;
     const map = request.map?.trim() || null;
     const phase: GameSessionPhase = map ? 'in_game' : 'main_menu';
-    const mountedAddonVpks = autoAttach ? computeEnabledAddonVpks(state) : [];
+    const combinedArgs = `${state.config.gameLaunchArgs} ${request.extraArgs ?? ''}`;
+    const { mode, svPure } = parsePreviewServerFlags(combinedArgs);
+    const serverVanillaMode = phase === 'in_game' && DEFAULT_RESTRICTED_MODES.has(mode);
+    const svPureLevel = phase === 'in_game' ? svPure : 0;
+    const addonsRestrictedByServer = phase === 'in_game' && (serverVanillaMode || svPureLevel > 0);
+    const mountedAddonVpks =
+      autoAttach && !addonsRestrictedByServer ? computeEnabledAddonVpks(state) : [];
 
     this.status = {
       state: autoAttach ? 'hook_ready' : 'running_insecure_unattached',
@@ -89,8 +106,12 @@ export class PreviewGameRuntime {
       hookDllStaged: true,
       insecureMode: true,
       hookAttached: autoAttach,
-      hookProtocolVersion: autoAttach ? 1 : null,
+      hookProtocolVersion: autoAttach ? 3 : null,
       currentMap: map,
+      currentGameMode: map ? mode : null,
+      svPureLevel,
+      serverVanillaMode,
+      addonsRestrictedByServer,
       mountedVpkCount: mountedAddonVpks.length,
       mountedAddonVpks,
       pendingMainMenuSync: false,
@@ -119,7 +140,7 @@ export class PreviewGameRuntime {
       phase: this.status.phase === 'unknown' ? 'main_menu' : this.status.phase,
       insecureMode: true,
       hookAttached: true,
-      hookProtocolVersion: 1,
+      hookProtocolVersion: 3,
       mountedVpkCount: mountedAddonVpks.length,
       mountedAddonVpks,
       pendingMainMenuSync: false,
@@ -158,7 +179,8 @@ export class PreviewGameRuntime {
       throw new IpcError('conflict', 'Game hot-plug hook is not attached');
     }
 
-    const desired = computeEnabledAddonVpks(state);
+    const restricted = Boolean(this.status.addonsRestrictedByServer);
+    const desired = restricted ? [] : computeEnabledAddonVpks(state);
     const prevSet = new Set(this.status.mountedAddonVpks);
     const desiredSet = new Set(desired);
 
@@ -167,15 +189,18 @@ export class PreviewGameRuntime {
     const changed = unmountedVpks.length > 0 || mountedVpks.length > 0 || forceFullReload;
     const inActiveMap =
       this.status.phase === 'in_game' || this.status.phase === 'loading_map';
-    const deferredToMainMenu = inActiveMap && changed;
-    const warnings = deferredToMainMenu
-      ? ['In-map session active: full search-path refresh queued for Main Menu return.']
+    const deferredToMainMenu = inActiveMap && (changed || restricted);
+    const warnings = restricted
+      ? [
+          'Server restricts third-party addons (RestrictAddons / sv_pure): disk changes saved for Main Menu sync.',
+        ]
       : [];
-    const executedCommands = changed
-      ? forceFullReload
-        ? ['update_addon_paths', 'mission_reload']
-        : ['update_addon_paths']
-      : [];
+    const executedCommands =
+      changed && (!restricted || unmountedVpks.length > 0)
+        ? forceFullReload && !restricted
+          ? ['update_addon_paths', 'mission_reload']
+          : ['update_addon_paths']
+        : [];
 
     this.status = {
       ...this.status,
@@ -217,7 +242,9 @@ export class PreviewGameRuntime {
     const desired = computeEnabledAddonVpks(state);
     const prev = this.status.mountedAddonVpks;
     const same =
-      desired.length === prev.length && desired.every((item, idx) => item === prev[idx]);
+      !this.status.addonsRestrictedByServer &&
+      desired.length === prev.length &&
+      desired.every((item, idx) => item === prev[idx]);
     if (!same) {
       this.syncHotplug(state, false, emit);
     }

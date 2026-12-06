@@ -15,8 +15,9 @@ mod dll_runtime;
 pub use dll_runtime::{DllMain, L4AGameHookUnhook};
 
 pub use engine_ops::{
-    dispatch_rpc_json_line, normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend,
-    EngineObservation, HookStateMachine, LightweightSessionState,
+    dispatch_rpc_json_line, format_server_restriction_warning, normalize_win_path, vpk_match_key,
+    vpk_paths_equivalent, EngineBackend, EngineObservation, HookStateMachine,
+    LightweightSessionState,
 };
 pub use l4a_protocol::{
     has_insecure_launch_flag, hook_failed_event_name, hook_instance_mutex_name, hook_pipe_name,
@@ -47,6 +48,9 @@ mod tests {
         level_name_short: String,
         mod_dir: String,
         mounted_vpks: Vec<String>,
+        sv_pure_level: u8,
+        server_vanilla_mode: bool,
+        game_mode: String,
         disk_files: HashSet<String>,
         executed_cmds: Vec<String>,
         models_and_materials_reloaded_count: usize,
@@ -108,6 +112,9 @@ mod tests {
                 level_name_short: self.level_name_short.clone(),
                 mod_dir: self.mod_dir.clone(),
                 mounted_vpks: self.mounted_vpks.clone(),
+                sv_pure_level: self.sv_pure_level,
+                server_vanilla_mode: self.server_vanilla_mode,
+                game_mode: self.game_mode.clone(),
             }
         }
 
@@ -602,6 +609,95 @@ mod tests {
             &machine.backend().mounted_vpks[1],
             &new_rifle
         ));
+    }
+
+    #[test]
+    fn versus_vanilla_and_sv_pure_suppress_mounts_evict_on_mode_switch_and_restore_in_coop() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        let pak01 =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+        let new_skin =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
+                .to_string();
+
+        // 1. Default Versus match (`server_vanilla_mode = true`, `game_mode = "versus"`):
+        //    `ShouldLoadAddons(1, ...)` leaves only `pak01_dir.vpk` mounted.
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name = "maps/c1m1_hotel.bsp".to_string();
+        backend.level_name_short = "c1m1_hotel".to_string();
+        backend.server_vanilla_mode = true;
+        backend.game_mode = "versus".to_string();
+        backend.mounted_vpks = vec![pak01.clone()];
+
+        let mut machine = HookStateMachine::new(backend, true);
+        let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![new_skin.clone()],
+            desired_enabled_addon_vpks: vec![new_skin.clone()],
+            hints: HotplugReloadHints {
+                has_models: true,
+                has_materials: true,
+                has_sounds: true,
+                has_scripts_or_hud: true,
+                ..Default::default()
+            },
+        });
+
+        match resp {
+            HookRpcResponse::HotplugApplied { report, snapshot } => {
+                assert!(snapshot.addons_restricted_by_server());
+                assert!(snapshot.server_vanilla_mode);
+                assert_eq!(snapshot.game_mode, "versus");
+                assert!(report.mounted_vpks.is_empty());
+                assert_eq!(snapshot.mounted_vpks, vec![pak01.clone()]);
+                // No VPK was mounted or unmounted, so no pointless model/sound reload hitch ran!
+                assert!(report.executed_commands.is_empty());
+                assert_eq!(machine.backend().models_and_materials_reloaded_count, 0);
+                assert!(report.deferred_to_main_menu);
+                assert!(snapshot.dirty_in_game);
+                assert!(report
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("versus") && w.contains("RestrictAddons")));
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // 2. Chapter transition inside Versus (`c1m1_hotel` -> `c1m2_streets`):
+        //    `new_skin` MUST remain unmounted even though `dirty_in_game` is true!
+        {
+            let b = machine.backend_mut();
+            b.level_name = "maps/c1m2_streets.bsp".to_string();
+            b.level_name_short = "c1m2_streets".to_string();
+        }
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks, vec![pak01.clone()]);
+        assert_eq!(machine.backend().models_and_materials_reloaded_count, 0);
+
+        // 3. Server switches mode to unrestricted Coop (`server_vanilla_mode = false`, `sv_pure = 0`)
+        //    on the SAME map (`c1m2_streets`): `tick_reconcile` automatically mounts `new_skin`!
+        {
+            let b = machine.backend_mut();
+            b.server_vanilla_mode = false;
+            b.game_mode = "coop".to_string();
+        }
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks.len(), 2);
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &new_skin
+        ));
+        assert_eq!(machine.backend().models_and_materials_reloaded_count, 1);
+
+        // 4. Server activates `sv_pure 2`: `tick_reconcile` immediately evicts `new_skin` and flushes models!
+        {
+            let b = machine.backend_mut();
+            b.sv_pure_level = 2;
+        }
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks, vec![pak01]);
+        assert_eq!(machine.backend().models_and_materials_reloaded_count, 2);
     }
 
     #[cfg(windows)]

@@ -41,6 +41,7 @@ fn stage_game_hook() -> Result<(), String> {
 
     println!("cargo:rerun-if-changed=../crates/l4a-game-hook/Cargo.toml");
     println!("cargo:rerun-if-changed=../crates/l4a-game-hook/src");
+    println!("cargo:rerun-if-changed=../crates/l4a-protocol/src");
 
     let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?);

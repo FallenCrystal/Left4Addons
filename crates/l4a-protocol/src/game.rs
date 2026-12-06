@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 跨进程组件管理 Hook 协议版本。宿主与进程内 DLL 版本不一致时，宿主应触发安全卸载并重注新版 DLL。
-pub const HOOK_PROTOCOL_VERSION: u32 = 2;
+pub const HOOK_PROTOCOL_VERSION: u32 = 3;
 
 /// 进程内 32 位 DLL 暴露给远程安全脱钩兜底的导出符号名（`extern "system" fn(*mut c_void) -> u32`）。
 pub const HOOK_UNHOOK_EXPORT_NAME: &str = "L4AGameHookUnhook";
@@ -135,6 +135,14 @@ pub struct GameInstanceStatus {
     pub hook_protocol_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_map: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_game_mode: Option<String>,
+    #[serde(default)]
+    pub sv_pure_level: u8,
+    #[serde(default)]
+    pub server_vanilla_mode: bool,
+    #[serde(default)]
+    pub addons_restricted_by_server: bool,
     #[serde(default)]
     pub mounted_vpk_count: usize,
     #[serde(default)]
@@ -242,6 +250,12 @@ pub struct HookRuntimeSnapshot {
     pub mounted_vpks: Vec<String>,
     #[serde(default)]
     pub dirty_in_game: bool,
+    #[serde(default)]
+    pub sv_pure_level: u8,
+    #[serde(default)]
+    pub server_vanilla_mode: bool,
+    #[serde(default)]
+    pub game_mode: String,
 }
 
 impl HookRuntimeSnapshot {
@@ -253,6 +267,12 @@ impl HookRuntimeSnapshot {
         } else {
             GameSessionPhase::MainMenu
         }
+    }
+
+    /// 当前连接的服务器是否通过 `addonconfig.cfg` (`SVC_ServerInfo::m_bIsVanilla` / `RestrictAddons`，
+    /// 如默认对抗/清道夫/写实对抗或 `l4d2_addons_eclipse`) 或 `sv_pure` (`1`/`2`) 禁止第三方替换模组。
+    pub fn addons_restricted_by_server(&self) -> bool {
+        self.is_connected && (self.server_vanilla_mode || self.sv_pure_level > 0)
     }
 }
 

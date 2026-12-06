@@ -153,6 +153,23 @@ pub fn inspect_vpk_mount_scope(path: &Path) -> Result<VpkMountScope, VpkReadErro
     Ok(scope)
 }
 
+/// Server-enforced custom content / purity policy observed from `SVC_ServerInfo` and
+/// `CClientState::m_pPureServerWhitelist`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ServerAddonPolicy {
+    /// `true` when `SVC_ServerInfo::m_bIsVanilla` is set (`cfg/addonconfig.cfg` `RestrictAddons == 1`,
+    /// e.g. default `versus`, `scavenge`, `mutation15`, or server plugins such as `l4d2_addons_eclipse`).
+    pub server_vanilla_mode: bool,
+    /// Active server `sv_pure` level (`0` = no whitelist, `1` = `pure_server_whitelist.txt`, `2` = strict Steam-only).
+    pub sv_pure_level: u8,
+}
+
+impl ServerAddonPolicy {
+    pub fn restricts_third_party_addons(&self) -> bool {
+        self.server_vanilla_mode || self.sv_pure_level > 0
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InGameVpkMountPlan {
     /// VPKs eligible to be mounted in `m_VPKFiles` for the currently active map.
@@ -160,9 +177,15 @@ pub struct InGameVpkMountPlan {
     /// Enabled campaign/mode VPKs intentionally left unmounted in the current map so bundled
     /// campaign-scoped asset overrides (such as custom pain pills/weapons) do not leak across maps.
     pub deferred_selective_vpks: Vec<String>,
+    /// Enabled third-party VPKs suppressed because the active server enforces `RestrictAddons`
+    /// (`SVC_ServerInfo::m_bIsVanilla`) or `sv_pure` (`1`/`2`).
+    pub deferred_server_restricted_vpks: Vec<String>,
     /// Currently mounted pure campaign/BSP VPKs belonging to a *different* campaign (populated when
     /// `evict_stray_campaigns == true` during manual full resync to heal polluted sessions).
     pub stray_mounted_campaign_vpks: Vec<String>,
+    /// Currently mounted third-party VPKs that violate the active server's `RestrictAddons` or
+    /// `sv_pure` policy and must be unmounted from `m_VPKFiles`.
+    pub restricted_mounted_vpks: Vec<String>,
 }
 
 fn same_vpk_path(a: &str, b: &str) -> bool {
@@ -171,12 +194,7 @@ fn same_vpk_path(a: &str, b: &str) -> bool {
 }
 
 /// Filters candidate in-game `mount_vpks` according to `engine.dll!ShouldLoadAddons`'s selective
-/// campaign/mode rules:
-/// - Global addons (`!has_missions && !has_modes && !has_bsp_maps` and not a multi-part campaign
-///   companion sharing `addoninfo.txt` CRC with an enabled mission VPK) ALWAYS mount in every map.
-/// - Selective campaign/companion/mode/BSP VPKs only mount if `current_map` is a custom map belonging
-///   to that campaign (or if `ShouldLoadAddons` already mounted a mode/campaign VPK for this session
-///   and `evict_stray_campaigns` is `false`).
+/// campaign/mode rules under an unrestricted server (`ServerAddonPolicy::default()`).
 pub fn plan_in_game_vpk_mounts(
     candidates: &[String],
     all_enabled_vpks: &[String],
@@ -184,27 +202,93 @@ pub fn plan_in_game_vpk_mounts(
     current_map: &str,
     evict_stray_campaigns: bool,
 ) -> InGameVpkMountPlan {
+    plan_in_game_vpk_mounts_with_policy(
+        candidates,
+        all_enabled_vpks,
+        already_mounted_vpks,
+        current_map,
+        evict_stray_campaigns,
+        ServerAddonPolicy::default(),
+    )
+}
+
+/// Filters candidate in-game `mount_vpks` according to both:
+/// 1. Server purity / competitive restrictions (`SVC_ServerInfo::m_bIsVanilla` from `addonconfig.cfg`
+///    `RestrictAddons` and `sv_pure` `1`/`2`), and
+/// 2. `engine.dll!ShouldLoadAddons`'s selective campaign/companion/mode scoping:
+///    - Global addons (`eAddonType == 0`: skins, models, materials, sounds, scripts, HUD) mount in
+///      every map when unrestricted, and are **completely blocked** (and evicted if mounted) when
+///      `policy.restricts_third_party_addons()` is `true` — matching `ShouldLoadAddons(1, ...)`
+///      (`engine.dll+0x17B8CC`) and preventing `CLC_FileCRCCheck` pure-server kicks.
+///    - Selective campaign/companion/BSP VPKs (`eAddonType == 1`) only mount when `current_map` is a
+///      custom map belonging to that campaign (under `server_vanilla_mode`, custom campaigns still run
+///      their own `.bsp`/assets per `addonconfig.cfg`, whereas on official Valve maps `c1m1`..`c14m2`
+///      zero third-party VPKs mount; under `sv_pure == 2`, only an already-mounted active custom map
+///      VPK is preserved).
+pub fn plan_in_game_vpk_mounts_with_policy(
+    candidates: &[String],
+    all_enabled_vpks: &[String],
+    already_mounted_vpks: &[String],
+    current_map: &str,
+    evict_stray_campaigns: bool,
+    policy: ServerAddonPolicy,
+) -> InGameVpkMountPlan {
+    let restricts_addons = policy.restricts_third_party_addons();
     let map_norm = current_map.trim().to_ascii_lowercase();
     if map_norm.is_empty() {
+        if restricts_addons {
+            let mut restricted_mounted = Vec::new();
+            for mounted in already_mounted_vpks {
+                if (candidates.iter().any(|c| same_vpk_path(c, mounted))
+                    || all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted)))
+                    && !restricted_mounted
+                        .iter()
+                        .any(|m: &String| same_vpk_path(m, mounted))
+                {
+                    restricted_mounted.push(mounted.clone());
+                }
+            }
+            return InGameVpkMountPlan {
+                mount_vpks: Vec::new(),
+                deferred_server_restricted_vpks: candidates.to_vec(),
+                restricted_mounted_vpks: restricted_mounted,
+                ..Default::default()
+            };
+        }
         return InGameVpkMountPlan {
             mount_vpks: candidates.to_vec(),
             ..Default::default()
         };
     }
 
-    let mut inspected: Vec<(String, Option<VpkMountScope>, bool)> =
-        Vec::with_capacity(candidates.len());
+    // Build evaluation list: all explicit `candidates` (`is_candidate = true`), plus (when server
+    // restricts addons) any `already_mounted_vpks` entry known to be a managed enabled addon so stale
+    // mounted skins/replacements are always evicted even during incremental syncs.
+    let mut eval_items: Vec<(String, bool)> =
+        candidates.iter().map(|c| (c.clone(), true)).collect();
+    if restricts_addons {
+        for mounted in already_mounted_vpks {
+            if !eval_items.iter().any(|(p, _)| same_vpk_path(p, mounted))
+                && all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted))
+            {
+                eval_items.push((mounted.clone(), false));
+            }
+        }
+    }
+
+    let mut inspected: Vec<(String, Option<VpkMountScope>, bool, bool)> =
+        Vec::with_capacity(eval_items.len());
     let mut candidate_companion_crcs: HashSet<u32> = HashSet::new();
 
-    for path_str in candidates {
+    for (path_str, is_candidate) in eval_items {
         let is_mounted = already_mounted_vpks
             .iter()
-            .any(|m| same_vpk_path(m, path_str));
-        if is_mounted && !evict_stray_campaigns {
-            inspected.push((path_str.clone(), None, true));
+            .any(|m| same_vpk_path(m, &path_str));
+        if is_mounted && !evict_stray_campaigns && !restricts_addons {
+            inspected.push((path_str, None, true, is_candidate));
             continue;
         }
-        let scope = inspect_vpk_mount_scope(Path::new(path_str)).ok();
+        let scope = inspect_vpk_mount_scope(Path::new(&path_str)).ok();
         if let Some(ref sc) = scope {
             if !sc.has_missions && !sc.has_modes && !sc.has_bsp_maps {
                 if let Some(crc) = sc.addoninfo_crc {
@@ -212,7 +296,7 @@ pub fn plan_in_game_vpk_mounts(
                 }
             }
         }
-        inspected.push((path_str.clone(), scope, is_mounted));
+        inspected.push((path_str, scope, is_mounted, is_candidate));
     }
 
     // Lazily resolve multi-part companion CRCs (`engine.dll` `+0x17D486`) only when needed.
@@ -274,10 +358,19 @@ pub fn plan_in_game_vpk_mounts(
     let official_map = is_official_valve_map(&map_norm);
     let mut plan = InGameVpkMountPlan::default();
 
-    for (path_str, maybe_scope, is_mounted) in inspected {
+    for (path_str, maybe_scope, is_mounted, is_candidate) in inspected {
         let Some(scope) = maybe_scope else {
-            // Already mounted and `evict_stray_campaigns == false`.
-            plan.mount_vpks.push(path_str);
+            // Already mounted, `!evict_stray_campaigns`, and `!restricts_addons` (or unreadable VPK):
+            if restricts_addons {
+                if is_mounted {
+                    plan.restricted_mounted_vpks.push(path_str.clone());
+                }
+                if is_candidate {
+                    plan.deferred_server_restricted_vpks.push(path_str);
+                }
+            } else if is_candidate {
+                plan.mount_vpks.push(path_str);
+            }
             continue;
         };
 
@@ -293,8 +386,17 @@ pub fn plan_in_game_vpk_mounts(
             scope.has_missions || scope.has_bsp_maps || companion_maps.is_some();
 
         if !is_campaign_or_bsp && !scope.has_modes {
-            // Normal global addon (`eAddonType == 0`): mount in all maps.
-            plan.mount_vpks.push(path_str);
+            // Global third-party addon (`eAddonType == 0`: skins, models, materials, sounds, scripts, HUD):
+            if restricts_addons {
+                if is_mounted {
+                    plan.restricted_mounted_vpks.push(path_str.clone());
+                }
+                if is_candidate {
+                    plan.deferred_server_restricted_vpks.push(path_str);
+                }
+            } else if is_candidate {
+                plan.mount_vpks.push(path_str);
+            }
             continue;
         }
 
@@ -303,12 +405,36 @@ pub fn plan_in_game_vpk_mounts(
                 || companion_maps.is_some_and(|codes| codes.iter().any(|c| c == &map_norm)));
 
         if scope.has_modes {
-            // Mutation mode VPK (`eAddonType == 2`): preserve if `ShouldLoadAddons` mounted it for
-            // the current game mode, or if playing a custom map explicitly bundled with it.
-            if is_mounted || matches_custom_map {
-                plan.mount_vpks.push(path_str);
+            // Mutation mode VPK (`eAddonType == 2`):
+            let allowed_in_mode = if policy.sv_pure_level >= 2 {
+                is_mounted && matches_custom_map
+            } else if restricts_addons {
+                // Under `server_vanilla_mode` / `sv_pure 1`, only preserve if `ShouldLoadAddons`
+                // natively mounted this custom mode VPK for the active server session.
+                is_mounted
             } else {
-                plan.deferred_selective_vpks.push(path_str);
+                is_mounted || matches_custom_map
+            };
+
+            if allowed_in_mode {
+                if is_candidate {
+                    plan.mount_vpks.push(path_str);
+                }
+            } else {
+                if is_mounted && (restricts_addons || evict_stray_campaigns) {
+                    if restricts_addons {
+                        plan.restricted_mounted_vpks.push(path_str.clone());
+                    } else {
+                        plan.stray_mounted_campaign_vpks.push(path_str.clone());
+                    }
+                }
+                if is_candidate {
+                    if restricts_addons {
+                        plan.deferred_server_restricted_vpks.push(path_str);
+                    } else {
+                        plan.deferred_selective_vpks.push(path_str);
+                    }
+                }
             }
             continue;
         }
@@ -317,13 +443,28 @@ pub fn plan_in_game_vpk_mounts(
         let has_known_custom_maps = !scope.custom_map_codes.is_empty()
             || companion_maps.is_some_and(|codes| !codes.is_empty());
 
-        if matches_custom_map || (is_mounted && !official_map && !has_known_custom_maps) {
-            plan.mount_vpks.push(path_str);
+        let allowed_campaign = if policy.sv_pure_level >= 2 {
+            // Strict `sv_pure 2`: only preserve an already-mounted custom map VPK for the active custom map.
+            is_mounted && matches_custom_map
         } else {
-            if is_mounted && evict_stray_campaigns {
-                plan.stray_mounted_campaign_vpks.push(path_str.clone());
+            matches_custom_map || (is_mounted && !official_map && !has_known_custom_maps)
+        };
+
+        if allowed_campaign {
+            if is_candidate {
+                plan.mount_vpks.push(path_str);
             }
-            plan.deferred_selective_vpks.push(path_str);
+        } else {
+            if is_mounted && (evict_stray_campaigns || restricts_addons) {
+                if restricts_addons {
+                    plan.restricted_mounted_vpks.push(path_str.clone());
+                } else {
+                    plan.stray_mounted_campaign_vpks.push(path_str.clone());
+                }
+            }
+            if is_candidate {
+                plan.deferred_selective_vpks.push(path_str);
+            }
         }
     }
 
@@ -760,5 +901,71 @@ mod tests {
             plan_evict.stray_mounted_campaign_vpks,
             vec![yichang_vpk.to_string_lossy().into_owned()]
         );
+
+        // Under default Versus (`server_vanilla_mode: true`) on official map `c2m1_highway`:
+        // ALL third-party addons (including global `ak47_skin.vpk`) are blocked, and any previously
+        // mounted global skin is scheduled for eviction (`restricted_mounted_vpks`)!
+        let ak47_str = ak47_skin.to_string_lossy().into_owned();
+        let plan_versus_official = plan_in_game_vpk_mounts_with_policy(
+            &all_enabled,
+            &all_enabled,
+            std::slice::from_ref(&ak47_str),
+            "c2m1_highway",
+            false,
+            ServerAddonPolicy {
+                server_vanilla_mode: true,
+                sv_pure_level: 0,
+            },
+        );
+        assert!(plan_versus_official.mount_vpks.is_empty());
+        assert_eq!(
+            plan_versus_official.deferred_server_restricted_vpks,
+            vec![ak47_str.clone()]
+        );
+        assert_eq!(
+            plan_versus_official.restricted_mounted_vpks,
+            vec![ak47_str.clone()]
+        );
+
+        // Under default Versus (`server_vanilla_mode: true`) on custom campaign map `lb_m1`:
+        // Active campaign (`lb_part1` + companion `lb_content`) stays allowed per `addonconfig.cfg`,
+        // while global replacement `ak47_skin` is still blocked!
+        let plan_versus_custom_map = plan_in_game_vpk_mounts_with_policy(
+            &all_enabled,
+            &all_enabled,
+            &[],
+            "lb_m1",
+            false,
+            ServerAddonPolicy {
+                server_vanilla_mode: true,
+                sv_pure_level: 0,
+            },
+        );
+        assert_eq!(
+            plan_versus_custom_map.mount_vpks,
+            vec![
+                lb_part1.to_string_lossy().into_owned(),
+                lb_content.to_string_lossy().into_owned(),
+            ]
+        );
+        assert_eq!(
+            plan_versus_custom_map.deferred_server_restricted_vpks,
+            vec![ak47_str.clone()]
+        );
+
+        // Under `sv_pure 2` even with incremental empty `candidates`, already-mounted `ak47_skin` is evicted!
+        let plan_sv_pure_2 = plan_in_game_vpk_mounts_with_policy(
+            &[],
+            &all_enabled,
+            std::slice::from_ref(&ak47_str),
+            "c1m1_hotel",
+            false,
+            ServerAddonPolicy {
+                server_vanilla_mode: false,
+                sv_pure_level: 2,
+            },
+        );
+        assert!(plan_sv_pure_2.mount_vpks.is_empty());
+        assert_eq!(plan_sv_pure_2.restricted_mounted_vpks, vec![ak47_str]);
     }
 }
