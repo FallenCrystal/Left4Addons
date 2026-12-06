@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest';
 import type { AddonSummary } from '../api/ipc';
 import {
   extractWorkshopIdInput,
+  extractWorkshopLinkId,
   formatAddonDisplayName,
   formatBundleMemberLabel,
   formatBytes,
   formatSpeed,
   getFileBaseName,
+  matchesAddonSearch,
   previewFilenameByRules,
   resolveAddonMetadataTitle,
   stripLeadingBracketPrefixes,
@@ -48,15 +50,28 @@ describe('format utilities', () => {
     expect(formatSpeed(1024 * 1024 * 12.5)).toBe('12.5 MB/s');
   });
 
-  it('validates positive u64 workshop IDs from numbers, Steam HTTPS URLs, and steam:// URIs', () => {
+  it('validates positive u64 workshop IDs from numbers, #ids, Steam HTTPS/schemeless URLs, and steam:// URIs', () => {
     expect(extractWorkshopIdInput('2814104912')).toBe('2814104912');
+    expect(extractWorkshopIdInput('#2814104912')).toBe('2814104912');
     expect(extractWorkshopIdInput('00042')).toBe('42');
+    expect(extractWorkshopIdInput('#00042')).toBe('42');
     expect(
       extractWorkshopIdInput('https://steamcommunity.com/sharedfiles/filedetails/?id=3499001245'),
     ).toBe('3499001245');
+    expect(
+      extractWorkshopLinkId('steamcommunity.com/workshop/filedetails/?searchtext=coop&id=3499001245'),
+    ).toBe('3499001245');
     expect(extractWorkshopIdInput('steam://url/CommunityFilePage/2814104912')).toBe('2814104912');
+    expect(extractWorkshopIdInput('https://steamcommunity.com/groups/example?id=42')).toBeNull();
+    expect(
+      extractWorkshopIdInput('https://example.test/steamcommunity.com/sharedfiles/filedetails/?id=42'),
+    ).toBeNull();
+    expect(
+      extractWorkshopIdInput('https://steamcommunity.com/sharedfiles/filedetails/?id=42extra'),
+    ).toBeNull();
     expect(extractWorkshopIdInput('0')).toBeNull();
     expect(extractWorkshopIdInput('000')).toBeNull();
+    expect(extractWorkshopIdInput('#0')).toBeNull();
     expect(extractWorkshopIdInput('18446744073709551616')).toBeNull();
     expect(extractWorkshopIdInput('not-a-valid-id')).toBeNull();
   });
@@ -221,5 +236,49 @@ describe('format utilities', () => {
       notAttempted: 1,
       hasIssue: true,
     });
+  });
+
+  it('matches addons directly by map ID, .bsp filename, console map command, #id, and Workshop URL', () => {
+    const addon = makeSampleAddon({
+      workshopId: '2814104912',
+      title: 'Chernobyl: Chapter One',
+      maps: [
+        { code: 'chernobyl01_docks', name: 'Pripyat Docks' },
+        { code: 'c99m2_reactor', name: 'Reactor Core' },
+      ],
+    });
+
+    expect(matchesAddonSearch(addon, 'chernobyl01_docks')).toBe(true);
+    expect(matchesAddonSearch(addon, 'c99m2')).toBe(true);
+    expect(matchesAddonSearch(addon, 'c99m2_reactor.bsp')).toBe(true);
+    expect(matchesAddonSearch(addon, 'maps/c99m2_reactor.bsp')).toBe(true);
+    expect(matchesAddonSearch(addon, 'maps\\chernobyl01_docks.bsp')).toBe(true);
+    expect(matchesAddonSearch(addon, 'map chernobyl01_docks')).toBe(true);
+    expect(matchesAddonSearch(addon, 'map c99')).toBe(true);
+    expect(matchesAddonSearch(addon, 'map "chernobyl01_docks" coop')).toBe(true);
+    expect(matchesAddonSearch(addon, 'changelevel c99m2_reactor.bsp')).toBe(true);
+    expect(matchesAddonSearch(addon, 'changelevel2 c99m2_reactor')).toBe(true);
+    expect(matchesAddonSearch(addon, 'ss_map chernobyl01_docks versus')).toBe(true);
+    expect(matchesAddonSearch(addon, '#2814104912')).toBe(true);
+    expect(matchesAddonSearch(addon, '#0002814104912')).toBe(true);
+    expect(matchesAddonSearch(addon, '0002814104912')).toBe(true);
+    expect(
+      matchesAddonSearch(
+        addon,
+        'https://steamcommunity.com/sharedfiles/filedetails/?id=2814104912',
+      ),
+    ).toBe(true);
+
+    // Non-command phrase starting with "map " must not falsely match a map code containing only the second word
+    const packAddon = makeSampleAddon({
+      title: 'Urban Props',
+      maps: [{ code: 'c99m2_pack', name: 'Storage Yard' }],
+    });
+    expect(matchesAddonSearch(packAddon, 'map pack')).toBe(false);
+    expect(matchesAddonSearch(packAddon, 'map c99m2_pack')).toBe(true);
+
+    // Under title redaction, map code remains searchable while map display name does not leak
+    expect(matchesAddonSearch(addon, 'c99m2_reactor', { redactTitle: true })).toBe(true);
+    expect(matchesAddonSearch(addon, 'Reactor Core', { redactTitle: true })).toBe(false);
   });
 });

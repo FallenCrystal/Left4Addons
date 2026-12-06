@@ -61,7 +61,21 @@ impl L4aEngine {
 
     pub async fn search_workshop(&self, query: &SearchQuery) -> Result<SearchResponse, CoreError> {
         let resolver = self.resolver.read().unwrap().clone();
-        let (resp, _) = resolver.search(query).await?;
+        let (mut resp, _) = resolver.search(query).await?;
+        for item in &mut resp.items {
+            dedup_dependencies(item.workshop_id, &mut item.dependencies);
+            for dep in &mut item.dependencies {
+                let has_title = dep
+                    .title
+                    .as_deref()
+                    .is_some_and(|title| !title.trim().is_empty());
+                if !has_title {
+                    if let Ok(Some(cached)) = self.db.cached_workshop_title(dep.workshop_id) {
+                        dep.title = Some(cached);
+                    }
+                }
+            }
+        }
         Ok(resp)
     }
 

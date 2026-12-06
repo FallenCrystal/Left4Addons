@@ -53,32 +53,54 @@ function normalizePositiveU64(digits: string): string | null {
   }
 }
 
-export function extractWorkshopIdInput(raw: string): string | null {
+export function extractWorkshopLinkId(raw: string): string | null {
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-
-  const direct = normalizePositiveU64(trimmed);
-  if (direct) return direct;
+  if (!trimmed || /[\\\s\p{Cc}]/u.test(trimmed)) return null;
 
   const steamProtoMatch = trimmed.match(/^steam:\/\/url\/CommunityFilePage\/(\d+)\/?$/i);
   if (steamProtoMatch) {
     return normalizePositiveU64(steamProtoMatch[1]);
   }
 
+  let candidate: string;
+  if (/^https?:\/\//i.test(trimmed)) {
+    candidate = trimmed;
+  } else if (/^(?:www\.)?steamcommunity\.com\//i.test(trimmed)) {
+    candidate = `https://${trimmed}`;
+  } else {
+    return null;
+  }
+
   try {
-    const parsed = new URL(trimmed);
-    const id = Array.from(parsed.searchParams)
-      .find(([key]) => key.toLowerCase() === 'id')?.[1].trim();
-    if (id) {
+    const parsed = new URL(candidate);
+    if (parsed.username || parsed.password || parsed.port) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'steamcommunity.com' && host !== 'www.steamcommunity.com') {
+      return null;
+    }
+    const path = parsed.pathname.replace(/\/$/, '').toLowerCase();
+    if (path !== '/sharedfiles/filedetails' && path !== '/workshop/filedetails') {
+      return null;
+    }
+    const id = Array.from(parsed.searchParams).find(([key]) => key.toLowerCase() === 'id')?.[1];
+    if (id !== undefined) {
       return normalizePositiveU64(id);
     }
   } catch {
-    const match = trimmed.match(/[?&]id=(\d+)/i);
-    if (match) {
-      return normalizePositiveU64(match[1]);
-    }
+    return null;
   }
   return null;
+}
+
+export function extractWorkshopIdInput(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  const numericCandidate = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
+  const direct = normalizePositiveU64(numericCandidate);
+  if (direct) return direct;
+
+  return extractWorkshopLinkId(trimmed);
 }
 
 export function getFileBaseName(path?: string | null): string {
@@ -316,8 +338,9 @@ export function matchesAddonSearch(
   needle: string,
   redaction?: AddonSearchRedactionOptions,
 ): boolean {
-  const q = needle.trim().toLowerCase();
-  if (!q) return true;
+  const raw = needle.trim();
+  if (!raw) return true;
+  const q = raw.toLowerCase();
   if (!redaction?.redactTitle) {
     if (addon.title.toLowerCase().includes(q)) return true;
     if (addon.addonTitle?.toLowerCase().includes(q)) return true;
@@ -327,14 +350,35 @@ export function matchesAddonSearch(
     }
   }
   if (!redaction?.redactMeta && addon.author?.toLowerCase().includes(q)) return true;
-  if (addon.workshopId?.toLowerCase().includes(q)) return true;
+  if (addon.workshopId) {
+    const widLower = addon.workshopId.toLowerCase();
+    if (widLower.includes(q)) return true;
+    if (q.startsWith('#') && q.length > 1 && widLower.includes(q.slice(1))) return true;
+    const parsedId = extractWorkshopIdInput(raw);
+    if (parsedId && addon.workshopId === parsedId) return true;
+  }
   if (addon.categories.some((c) => c.toLowerCase().includes(q))) return true;
+  const mapPathNormalized = q.replace(/^(?:.*[\\/])?maps[\\/]/, '');
+  const hasMapPathOrExt = mapPathNormalized !== q || mapPathNormalized.endsWith('.bsp');
+  const bspStem = hasMapPathOrExt ? mapPathNormalized.replace(/\.bsp$/, '') : null;
+  const consoleMapMatch = q.match(
+    /^(?:map|changelevel2?|ss_map)\s+["']?([^\s"']+?)(?:\.bsp)?["']?(?:\s+(?:coop|versus|survival|scavenge|realism|mutation\w*))?\s*$/,
+  );
+  const consoleMapCode = consoleMapMatch
+    ? consoleMapMatch[1].replace(/^(?:.*[\\/])?maps[\\/]/, '')
+    : null;
   if (
-    addon.maps.some(
-      (m) =>
-        m.code.toLowerCase().includes(q) ||
-        (!redaction?.redactTitle && m.name.toLowerCase().includes(q)),
-    )
+    addon.maps.some((m) => {
+      const codeLower = m.code.toLowerCase();
+      return (
+        codeLower.includes(q) ||
+        (bspStem !== null && bspStem.length > 0 && codeLower.includes(bspStem)) ||
+        (consoleMapCode !== null &&
+          consoleMapCode.length > 0 &&
+          codeLower.startsWith(consoleMapCode)) ||
+        (!redaction?.redactTitle && m.name.toLowerCase().includes(q))
+      );
+    })
   ) {
     return true;
   }

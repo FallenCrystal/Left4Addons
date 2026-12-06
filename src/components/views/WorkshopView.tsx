@@ -50,6 +50,7 @@ import {
   buildSteamProtocolUrl,
   buildWorkshopUrl,
   extractWorkshopIdInput,
+  extractWorkshopLinkId,
   formatBytes,
   formatCompactNumber,
   formatTimestamp,
@@ -80,13 +81,32 @@ const WORKSHOP_TAGS = [
   'UI',
 ] as const;
 
+function isUntypedDirectWorkshopQuery(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (extractWorkshopLinkId(trimmed) !== null) return true;
+  const parsedId = extractWorkshopIdInput(trimmed);
+  if (parsedId === null) return false;
+  return trimmed.startsWith('#') || /^\d{6,}$/.test(trimmed);
+}
+
+function isMalformedDirectWorkshopQuery(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed || extractWorkshopIdInput(trimmed) !== null) return false;
+  return (
+    trimmed.startsWith('#') ||
+    /^\d+$/.test(trimmed) ||
+    /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ||
+    /^(?:www\.)?steamcommunity\.com(?:\/|$)/i.test(trimmed)
+  );
+}
+
 export interface WorkshopViewProps {
   addons: AddonSummary[];
   collections: TrackedCollectionRecord[];
   liveDownloads: Record<string, LiveDownloadState>;
   busy?: boolean;
   onSearch: (query: SearchQuery) => Promise<SearchResponse>;
-  onFetchItem: (workshopId: string) => Promise<WorkshopItemRecord | null>;
   onCheckDependencies?: (
     workshopId: string,
     options?: { silent?: boolean },
@@ -101,7 +121,6 @@ export interface WorkshopViewProps {
   ) => Promise<TrackedCollectionRecord | null>;
   onOpenSourcesSettings: () => void;
   onOpenExternal: (url: string) => void;
-  onInvalidId: () => void;
   onNotify: (msg: string) => void;
 }
 
@@ -111,7 +130,6 @@ export function WorkshopView({
   liveDownloads,
   busy = false,
   onSearch,
-  onFetchItem,
   onCheckDependencies,
   onImportSubscribed,
   onDownload,
@@ -120,7 +138,6 @@ export function WorkshopView({
   onTrackCollection,
   onOpenSourcesSettings,
   onOpenExternal,
-  onInvalidId,
   onNotify,
 }: WorkshopViewProps) {
   const { t, i18n } = useTranslation();
@@ -130,6 +147,7 @@ export function WorkshopView({
   const [searchParams, setSearchParams] = useState<{
     query: string;
     fileType: WorkshopFileType;
+    untypedDirect: boolean;
     tag?: string;
     sort: string;
     page: number;
@@ -137,6 +155,7 @@ export function WorkshopView({
   }>({
     query: '',
     fileType: 'item',
+    untypedDirect: false,
     tag: undefined,
     sort: 'relevance',
     page: 1,
@@ -149,8 +168,6 @@ export function WorkshopView({
       setSearchParams((prev) => (prev.page === 1 ? prev : { ...prev, page: 1 }));
     }
   }
-  const [directInput, setDirectInput] = useState('');
-  const [directBusy, setDirectBusy] = useState(false);
   const [trackingCollectionIds, setTrackingCollectionIds] = useState<Set<string>>(() => new Set());
   const [searchResult, setSearchResult] = useState<{
     reqKey: string;
@@ -212,7 +229,6 @@ export function WorkshopView({
   }, [activeItem, depCheckState]);
 
   const searchSeqRef = useRef(0);
-  const directInspectSeqRef = useRef(0);
   const reqKey = JSON.stringify({ ...searchParams, language: searchLanguage });
 
   const localByWorkshopId = useMemo(() => {
@@ -232,15 +248,27 @@ export function WorkshopView({
     searchSeqRef.current += 1;
     const seq = searchSeqRef.current;
     let active = true;
+    const trimmed = searchParams.query.trim();
+    const normalizedQuery =
+      trimmed && /^(?:www\.)?steamcommunity\.com\//i.test(trimmed) && extractWorkshopLinkId(trimmed)
+        ? `https://${trimmed}`
+        : trimmed || undefined;
+    const effectiveQueryFileType = searchParams.untypedDirect
+      ? undefined
+      : isUntypedDirectWorkshopQuery(trimmed)
+        ? searchParams.fileType
+        : searchParams.fileType === 'item'
+          ? undefined
+          : searchParams.fileType;
 
     void onSearch({
-      query: searchParams.query.trim() || undefined,
+      query: normalizedQuery,
       tag: searchParams.tag,
       sort: searchParams.sort === 'relevance' ? undefined : searchParams.sort,
       page: searchParams.page,
       pageSize: 24,
       language: searchLanguage,
-      fileType: searchParams.fileType === 'item' ? undefined : searchParams.fileType,
+      fileType: effectiveQueryFileType,
     })
       .then((res) => {
         if (!active || seq !== searchSeqRef.current) return;
@@ -281,7 +309,7 @@ export function WorkshopView({
   } = filterCtx;
   const [showingFilteredCards, setShowingFilteredCards] = useState(false);
 
-  const filterResetKey = `${searchParams.query}|${searchParams.fileType}|${searchParams.tag ?? ''}|${searchParams.sort}|${searchParams.page}`;
+  const filterResetKey = `${searchParams.query}|${searchParams.fileType}|${searchParams.untypedDirect}|${searchParams.tag ?? ''}|${searchParams.sort}|${searchParams.page}`;
   const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
   if (trackedFilterResetKey !== filterResetKey) {
     setTrackedFilterResetKey(filterResetKey);
@@ -532,66 +560,6 @@ export function WorkshopView({
     }
   };
 
-  const handleDirectAction = async (kind: 'inspect' | 'download' | 'track') => {
-    const id = extractWorkshopIdInput(directInput);
-    if (!id) {
-      onInvalidId();
-      return;
-    }
-    if (kind === 'download') {
-      if (liveDownloads[id]) {
-        return;
-      }
-      const local = localByWorkshopId.get(id);
-      if (local?.installState === 'installed' && !local.updateAvailable) {
-        onNotify(t('workshop.status.installed'));
-        return;
-      }
-      const safeLocalTitle =
-        local && !isLinkedWorkshopTitleRedacted(id, local, local.title, filterCtx)
-          ? local.title
-          : undefined;
-      setDirectInput('');
-      void (local?.installState === 'installed'
-        ? onUpdate(id, safeLocalTitle)
-        : onDownload(id, safeLocalTitle));
-      return;
-    }
-    if (kind === 'track' && (busy || trackedIds.has(id) || trackingCollectionIds.has(id))) {
-      return;
-    }
-    setDirectBusy(true);
-    try {
-      if (kind === 'inspect') {
-        const seq = ++directInspectSeqRef.current;
-        const item = await onFetchItem(id);
-        if (item && seq === directInspectSeqRef.current) {
-          setActiveItem(item);
-          setDirectInput('');
-        }
-      } else {
-        setTrackingCollectionIds((prev) => {
-          const next = new Set(prev);
-          next.add(id);
-          return next;
-        });
-        try {
-          const tracked = await onTrackCollection(id, true);
-          if (tracked) setDirectInput('');
-        } finally {
-          setTrackingCollectionIds((prev) => {
-            if (!prev.has(id)) return prev;
-            const next = new Set(prev);
-            next.delete(id);
-            return next;
-          });
-        }
-      }
-    } finally {
-      setDirectBusy(false);
-    }
-  };
-
   const handleImportSubscribed = async () => {
     const ids = await onImportSubscribed();
     if (!ids) return;
@@ -712,6 +680,12 @@ export function WorkshopView({
     );
   };
 
+  const displayedFileType: WorkshopFileType =
+    !loading && searchParams.untypedDirect && displayedItems.length === 1
+      ? displayedItems[0].fileType
+      : searchParams.fileType;
+  const malformedDirectSubmitted = isMalformedDirectWorkshopQuery(searchParams.query);
+
   return (
     <div className="l4a-view">
       <header className="l4a-view-header">
@@ -719,15 +693,26 @@ export function WorkshopView({
           className="md-search-bar"
           onSubmit={(e) => {
             e.preventDefault();
-            setSearchParams((prev) => ({
-              ...prev,
-              query: draftQuery,
-              page: 1,
-              retryNonce:
-                prev.query === draftQuery && prev.page === 1
-                  ? prev.retryNonce + 1
-                  : prev.retryNonce,
-            }));
+            const isUntypedDirect = isUntypedDirectWorkshopQuery(draftQuery);
+            setSearchParams((prev) => {
+              const nextFileType: WorkshopFileType = isUntypedDirect ? 'item' : prev.fileType;
+              const nextTag = isUntypedDirect ? undefined : prev.tag;
+              const unchanged =
+                prev.query === draftQuery &&
+                prev.page === 1 &&
+                prev.fileType === nextFileType &&
+                prev.untypedDirect === isUntypedDirect &&
+                prev.tag === nextTag;
+              return {
+                ...prev,
+                query: draftQuery,
+                fileType: nextFileType,
+                untypedDirect: isUntypedDirect,
+                tag: nextTag,
+                page: 1,
+                retryNonce: unchanged ? prev.retryNonce + 1 : prev.retryNonce,
+              };
+            });
           }}
         >
           <Search
@@ -747,7 +732,12 @@ export function WorkshopView({
               label={t('common.clear')}
               onClick={() => {
                 setDraftQuery('');
-                setSearchParams((prev) => ({ ...prev, query: '', page: 1 }));
+                setSearchParams((prev) => ({
+                  ...prev,
+                  query: '',
+                  untypedDirect: false,
+                  page: 1,
+                }));
               }}
             >
               <X size={16} />
@@ -781,62 +771,20 @@ export function WorkshopView({
         >
           {t('workshop.importSubscribed')}
         </Button>
-
-        <div
-          className="md-search-bar"
-          style={{ flex: '0 1 340px', minWidth: 230, height: 40, paddingRight: 6 }}
-        >
-          <input
-            className="md-search-input md-mono"
-            style={{ fontSize: 13 }}
-            value={directInput}
-            onChange={(e) => setDirectInput(e.target.value)}
-            placeholder={t('workshop.directPlaceholder')}
-            aria-label={t('workshop.directPlaceholder')}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') {
-                e.preventDefault();
-                void handleDirectAction('inspect');
-              }
-            }}
-          />
-          <IconButton
-            size="sm"
-            label={t('workshop.directInspect')}
-            disabled={directBusy || !directInput.trim()}
-            onClick={() => void handleDirectAction('inspect')}
-          >
-            <Eye size={15} />
-          </IconButton>
-          <IconButton
-            size="sm"
-            variant="tonal"
-            label={t('workshop.directDownload')}
-            disabled={directBusy || !directInput.trim()}
-            onClick={() => void handleDirectAction('download')}
-          >
-            <Download size={15} />
-          </IconButton>
-          <IconButton
-            size="sm"
-            label={t('workshop.directTrack')}
-            disabled={busy || directBusy || !directInput.trim()}
-            onClick={() => void handleDirectAction('track')}
-          >
-            <BookmarkPlus size={15} />
-          </IconButton>
-        </div>
       </header>
 
       <div className="l4a-view-toolbar">
         <SegmentedButton<WorkshopFileType>
           ariaLabel={t('workshop.contentType')}
-          value={searchParams.fileType}
-          onChange={(next) =>
+          value={displayedFileType}
+          onChange={(next) => {
+            if (next === displayedFileType) return;
             setSearchParams((prev) =>
-              prev.fileType === next ? prev : { ...prev, fileType: next, page: 1 },
-            )
-          }
+              prev.fileType === next && !prev.untypedDirect
+                ? prev
+                : { ...prev, fileType: next, untypedDirect: false, page: 1 },
+            );
+          }}
           options={[
             { value: 'item', label: t('workshop.type.item') },
             { value: 'collection', label: t('workshop.type.collection') },
@@ -896,10 +844,14 @@ export function WorkshopView({
             icon={<Store size={26} />}
             title={
               searchError.unsupported
-                ? t('workshop.searchUnavailable')
+                ? malformedDirectSubmitted
+                  ? t('toast.invalidWorkshopId')
+                  : t('workshop.searchUnavailable')
                 : t('workshop.searchFailed')
             }
-            description={searchError.unsupported ? undefined : searchError.message}
+            description={
+              searchError.unsupported ? t('workshop.searchUnavailableDesc') : searchError.message
+            }
             action={
               <div className="l4a-row-wrap">
                 {!searchError.unsupported && (
@@ -1153,10 +1105,7 @@ export function WorkshopView({
       <SideSheet
         open={Boolean(activeItem)}
         title={activeDisplayTitle}
-        onClose={() => {
-          directInspectSeqRef.current += 1;
-          setActiveItem(null);
-        }}
+        onClose={() => setActiveItem(null)}
         footer={
           activeItem && (
             <>

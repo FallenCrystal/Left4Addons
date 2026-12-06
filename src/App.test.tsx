@@ -63,10 +63,17 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     cleanup();
   });
 
-  it('renders library items and navigates across all 5 M3 rail destinations', async () => {
+  it('renders library items, searches directly by map ID without a Map toggle, and navigates across all 5 M3 rail destinations', async () => {
     render(<App />);
 
     expect(await screen.findByText('Chernobyl: Chapter One')).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Map' })).toBeNull();
+
+    const libSearch = screen.getByPlaceholderText('Title, author, ID, map ID, filename');
+    fireEvent.change(libSearch, { target: { value: 'l4d2_chernobyl_01.bsp' } });
+    expect(screen.getByText('Chernobyl: Chapter One')).toBeTruthy();
+    expect(screen.queryByText('Yama Campaign Remastered')).toBeNull();
+    fireEvent.change(libSearch, { target: { value: '' } });
 
     fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
     expect(await screen.findByRole('tab', { name: /Bundles/ })).toBeTruthy();
@@ -78,7 +85,8 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect((await screen.findAllByText('Dummy Overwritten')).length).toBeGreaterThan(0);
 
     fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-    expect(await screen.findByPlaceholderText('Search Workshop')).toBeTruthy();
+    expect(await screen.findByPlaceholderText('Search Workshop, ID, or URL')).toBeTruthy();
+    expect(screen.queryByPlaceholderText('Workshop ID or URL')).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     expect(await screen.findByText('Manual Addons Directory (addons)')).toBeTruthy();
@@ -175,7 +183,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.keyDown(window, { key: 'Escape' });
 
     fireEvent.click(within(scope).getByRole('button', { name: /^All/ }));
-    fireEvent.change(screen.getByPlaceholderText('Title, author, ID, filename'), {
+    fireEvent.change(screen.getByPlaceholderText('Title, author, ID, map ID, filename'), {
       target: { value: visiblePart.title },
     });
     const bundleSwitch = screen.getByRole('switch', { name: bundle.name });
@@ -433,7 +441,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
 
     // Searching for one bundle member's exact Workshop ID keeps the bundle card visible,
     // but excludes the non-matching sibling (Chernobyl Assets Pack) from batch actions!
-    const searchInput = screen.getByPlaceholderText('Title, author, ID, filename');
+    const searchInput = screen.getByPlaceholderText('Title, author, ID, map ID, filename');
     fireEvent.change(searchInput, { target: { value: '2814104912' } });
     expect(screen.getByRole('button', { name: 'Chernobyl: Chapter One' })).toBeTruthy();
     expect(screen.getByText('1 selected')).toBeTruthy();
@@ -1155,7 +1163,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(screen.queryByText('Tactical M4A1 SOPMOD')).toBeNull();
     expect(screen.getByText('Sensitive title hidden · #3120481120')).toBeTruthy();
 
-    const searchInput = screen.getByPlaceholderText('Title, author, ID, filename');
+    const searchInput = screen.getByPlaceholderText('Title, author, ID, map ID, filename');
     fireEvent.change(searchInput, { target: { value: 'SOPMOD' } });
     expect(screen.queryByText('Sensitive title hidden · #3120481120')).toBeNull();
 
@@ -1977,27 +1985,36 @@ describe('Left4Addons v2 Material 3 frontend', () => {
         };
       }
       if (cmd === 'search_workshop') {
+        const searchQuery = args?.query as { query?: string } | undefined;
+        if (searchQuery?.query === '99887766') {
+          return {
+            items: [
+              {
+                workshopId: '99887766',
+                fileType: 'item',
+                status: 'active',
+                title: 'Unverified Explicit Mod Title',
+                description: 'Unverified Explicit Description Body',
+                creatorName: 'SecretAuthorName',
+                tags: ['Survivors'],
+                dependencies: [],
+                collectionChildren: [],
+                source: 'catalog_server',
+                fetchedAt: '2026-11-26T00:00:00Z',
+              },
+            ],
+            total: 1,
+            page: 1,
+            pageSize: 24,
+            source: 'catalog_server',
+          };
+        }
         return { items: [], total: 0, page: 1, pageSize: 24, source: 'catalog_server' };
-      }
-      if (cmd === 'fetch_workshop_item') {
-        return {
-          workshopId: '99887766',
-          fileType: 'item',
-          status: 'active',
-          title: 'Unverified Explicit Mod Title',
-          description: 'Unverified Explicit Description Body',
-          creatorName: 'SecretAuthorName',
-          tags: ['Survivors'],
-          dependencies: [],
-          collectionChildren: [],
-          source: 'catalog_server',
-          fetchedAt: '2026-11-26T00:00:00Z',
-        };
       }
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as Array<{ targetKey: string; revisionHint?: string }>) ?? [];
         if (targets.some((t) => t.targetKey === 'ws:99887766')) {
-          // Keep Direct Inspect evaluation pending so SideSheet renders while unverified!
+          // Keep evaluation pending so card renders while unverified!
           return new Promise(() => {});
         }
         return {
@@ -2060,24 +2077,27 @@ describe('Left4Addons v2 Material 3 frontend', () => {
         .value,
     ).toBe('/tmp/unsaved-custom-loading-dir');
 
-    // 2. Navigate to Workshop and Direct Inspect an unverified item under blur_card
+    // 2. Navigate to Workshop and search Workshop ID 99887766 under blur_card while pending
     fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-    const directInput = await screen.findByPlaceholderText('Workshop ID or URL');
-    fireEvent.change(directInput, { target: { value: '99887766' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    const wsSearchInput = await screen.findByPlaceholderText('Search Workshop, ID, or URL');
+    fireEvent.change(wsSearchInput, { target: { value: '99887766' } });
+    fireEvent.submit(wsSearchInput.closest('form')!);
 
-    const sheet = await screen.findByRole('dialog');
-    expect(within(sheet).getByText(/Sensitive title hidden · #99887766/)).toBeTruthy();
-    expect(within(sheet).queryByText('Unverified Explicit Mod Title')).toBeNull();
-    expect(within(sheet).queryByText('SecretAuthorName')).toBeNull();
-    expect(within(sheet).queryByText('Unverified Explicit Description Body')).toBeNull();
-    expect(within(sheet).queryByRole('button', { name: /show text/i })).toBeNull();
+    const pendingTitleEl = await screen.findByText('Unverified Explicit Mod Title');
+    const card = pendingTitleEl.closest('article')!;
+    expect(card.getAttribute('data-blur-card')).toBe('true');
+    expect(card.getAttribute('data-pending-eval')).toBe('true');
+    expect(card.querySelector('.l4a-blur-card-inner')?.hasAttribute('inert')).toBe(true);
+    expect(card.querySelector('.l4a-blur-card-inner')?.getAttribute('aria-hidden')).toBe('true');
+    expect(screen.queryByRole('button', { name: 'Unverified Explicit Mod Title' })).toBeNull();
+    expect(within(card).queryByText('Unverified Explicit Description Body')).toBeNull();
+    expect(within(card).queryByRole('button', { name: /show text/i })).toBeNull();
   });
 
   it.each([
     ['notice', 'Content check failed · Show text'],
     ['as_flagged', 'Sensitive · Click to show text'],
-  ] as const)('reveals directly inspected Workshop text after a partial check (%s)', async (
+  ] as const)('reveals Workshop ID search result text after a partial check (%s)', async (
     failureDisplay,
     revealLabel,
   ) => {
@@ -2095,45 +2115,68 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     const workshopId = '66778899';
     const title = 'Direct Inspect Preview';
     const description = 'Description for the directly inspected item';
-    const fetchItem = vi.spyOn(previewEngine, 'fetchWorkshopItem').mockResolvedValue({
-      workshopId,
-      fileType: 'item',
-      status: 'active',
-      title,
-      description,
-      previewUrl: 'https://example.test/gore-cover.jpg',
-      previews: [{ previewType: 0, url: 'error://gallery-unavailable' }],
-      tags: [],
-      dependencies: [],
-      collectionChildren: [],
-      source: 'catalog_server',
-      fetchedAt: '2026-11-26T00:00:00Z',
-    });
+    const originalSearch = previewEngine.searchWorkshop.bind(previewEngine);
+    const searchSpy = vi
+      .spyOn(previewEngine, 'searchWorkshop')
+      .mockImplementation(async (query) => {
+        if (query.query === workshopId) {
+          return {
+            items: [
+              {
+                workshopId,
+                fileType: 'item',
+                status: 'active',
+                title,
+                description,
+                previewUrl: 'https://example.test/gore-cover.jpg',
+                previews: [{ previewType: 0, url: 'error://gallery-unavailable' }],
+                tags: [],
+                dependencies: [],
+                collectionChildren: [],
+                source: 'catalog_server',
+                fetchedAt: '2026-11-26T00:00:00Z',
+              },
+            ],
+            total: 1,
+            page: 1,
+            pageSize: 24,
+            source: 'catalog_server',
+          };
+        }
+        return originalSearch(query);
+      });
 
     try {
       render(<App />);
       await screen.findByText('Chernobyl: Chapter One');
       fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-      const directInput = await screen.findByPlaceholderText('Workshop ID or URL');
-      fireEvent.change(directInput, { target: { value: workshopId } });
-      fireEvent.keyDown(directInput, { key: 'Enter' });
+      const wsSearchInput = await screen.findByPlaceholderText('Search Workshop, ID, or URL');
+      fireEvent.change(wsSearchInput, { target: { value: workshopId } });
+      fireEvent.submit(wsSearchInput.closest('form')!);
 
-      const sheet = within(await screen.findByRole('dialog'));
-      const reveal = await sheet.findByRole('button', { name: revealLabel });
-      expect(sheet.queryByText(title)).toBeNull();
-      expect(sheet.queryByText(description)).toBeNull();
-      expect(sheet.queryByText('Flagged Sensitive Content')).toBeNull();
+      const reveal = await screen.findByRole('button', { name: revealLabel });
+      const card = reveal.closest('article')!;
+      expect(card.getAttribute('data-blur-card')).toBe('true');
+      expect(card.querySelector('.l4a-blur-card-inner')?.hasAttribute('inert')).toBe(true);
+      expect(screen.queryByRole('button', { name: title })).toBeNull();
+      expect(screen.queryByText(description)).toBeNull();
 
       fireEvent.click(reveal);
+      expect(card.getAttribute('data-blur-card')).toBe('false');
+      expect(screen.getByRole('button', { name: title })).toBeTruthy();
+      expect(screen.getByText(description)).toBeTruthy();
+
+      fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+      const sheet = within(await screen.findByRole('dialog'));
       expect(sheet.getByRole('heading', { name: title })).toBeTruthy();
       expect(sheet.getByText(description)).toBeTruthy();
       expect(sheet.getByAltText(title).closest('[data-blurred="true"]')).toBeTruthy();
     } finally {
-      fetchItem.mockRestore();
+      searchSpy.mockRestore();
     }
   });
 
-  it('shields flagged Direct Inspect text in WorkshopView until explicitly revealed and redacts AddonPicker author under blur_card', async () => {
+  it('shields flagged Workshop URL search text until explicitly revealed and redacts AddonPicker author under blur_card', async () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.collapseCampaignBundles = false;
@@ -2149,24 +2192,35 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     snapshot.filterPolicySignature = sig;
 
     invokeMock.mockImplementation(
-      async (cmd: string, args?: { targets?: FilterEvaluationTarget[] }) => {
+      async (
+        cmd: string,
+        args?: { targets?: FilterEvaluationTarget[]; query?: { query?: string } },
+      ) => {
         if (cmd === 'search_workshop') {
+          if (args?.query?.query?.includes('66778899')) {
+            return {
+              items: [
+                {
+                  workshopId: '66778899',
+                  fileType: 'item',
+                  status: 'active',
+                  title: 'Explicit Flagged Direct Mod',
+                  description: 'Explicit Flagged Direct Description',
+                  creatorName: 'ExplicitCreator',
+                  tags: ['ExplicitTag'],
+                  dependencies: [],
+                  collectionChildren: [],
+                  source: 'catalog_server',
+                  fetchedAt: '2026-11-26T00:00:00Z',
+                },
+              ],
+              total: 1,
+              page: 1,
+              pageSize: 24,
+              source: 'catalog_server',
+            };
+          }
           return { items: [], total: 0, page: 1, pageSize: 24, source: 'catalog_server' };
-        }
-        if (cmd === 'fetch_workshop_item') {
-          return {
-            workshopId: '66778899',
-            fileType: 'item',
-            status: 'active',
-            title: 'Explicit Flagged Direct Mod',
-            description: 'Explicit Flagged Direct Description',
-            creatorName: 'ExplicitCreator',
-            tags: ['ExplicitTag'],
-            dependencies: [],
-            collectionChildren: [],
-            source: 'catalog_server',
-            fetchedAt: '2026-11-26T00:00:00Z',
-          };
         }
         if (cmd === 'evaluate_filter_items') {
           const targets = args?.targets ?? [];
@@ -2220,23 +2274,33 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(within(groupDialog).queryByText('HiddenPickerAuthor')).toBeNull();
     fireEvent.keyDown(window, { key: 'Escape' });
 
-    // 2. Workshop Direct Inspect of a flagged mod shields sensitive text until user clicks reveal button
+    // 2. Workshop URL search of a flagged mod shields sensitive text until user clicks reveal button
     fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-    const directInput = await screen.findByPlaceholderText('Workshop ID or URL');
-    fireEvent.change(directInput, { target: { value: '66778899' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    const wsSearchInput = await screen.findByPlaceholderText('Search Workshop, ID, or URL');
+    fireEvent.change(wsSearchInput, {
+      target: { value: 'https://steamcommunity.com/sharedfiles/filedetails/?id=66778899' },
+    });
+    fireEvent.submit(wsSearchInput.closest('form')!);
 
-    const sheet = await screen.findByRole('dialog');
-    const revealBtn = await within(sheet).findByRole('button', {
+    const revealBtn = await screen.findByRole('button', {
       name: /Sensitive · Click to show text/,
     });
-    expect(within(sheet).queryByText('Explicit Flagged Direct Mod')).toBeNull();
-    expect(within(sheet).queryByText('ExplicitCreator')).toBeNull();
-    expect(within(sheet).queryByText('Explicit Flagged Direct Description')).toBeNull();
+    const flaggedCard = revealBtn.closest('article')!;
+    expect(flaggedCard.getAttribute('data-blur-card')).toBe('true');
+    expect(flaggedCard.querySelector('.l4a-blur-card-inner')?.hasAttribute('inert')).toBe(true);
+    expect(screen.queryByRole('button', { name: 'Explicit Flagged Direct Mod' })).toBeNull();
+    expect(screen.queryByText('Explicit Flagged Direct Description')).toBeNull();
 
-    // Clicking the reveal button exposes the text cleanly
+    // Clicking the reveal button exposes the text cleanly and allows inspecting details
     fireEvent.click(revealBtn);
-    expect(await within(sheet).findByText('Explicit Flagged Direct Mod')).toBeTruthy();
+    expect(flaggedCard.getAttribute('data-blur-card')).toBe('false');
+    expect(screen.getByRole('button', { name: 'Explicit Flagged Direct Mod' })).toBeTruthy();
+    expect(screen.getByText('ExplicitCreator')).toBeTruthy();
+    expect(screen.getByText('Explicit Flagged Direct Description')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    const sheet = await screen.findByRole('dialog');
+    expect(within(sheet).getByText('Explicit Flagged Direct Mod')).toBeTruthy();
     expect(within(sheet).getByText('ExplicitCreator')).toBeTruthy();
     expect(within(sheet).getByText('Explicit Flagged Direct Description')).toBeTruthy();
   });
@@ -2746,5 +2810,40 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     await waitFor(() => {
       expect(downloadArgs).toEqual([{ workshopId: '660002', titleHint: undefined }]);
     });
+  });
+
+  it('prevents collapsed campaign bundle search from leaking a redacted member bundle.name while still matching map IDs', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.collapseCampaignBundles = true;
+    const nowIso = '2026-11-25T00:00:00Z';
+    // Redact text on member addons[0] ("Chernobyl: Chapter One"), leaving sibling addons[1] ("Chernobyl Assets Pack") clean
+    snapshot.filterExclusions = [
+      {
+        addonId: 'ws:2814104912',
+        displayLevel: 'hide_text',
+        bindFingerprint: true,
+        boundFingerprint: snapshot.addons[0].contentHash,
+        currentFingerprint: snapshot.addons[0].contentHash,
+        fingerprintValid: true,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      },
+    ];
+    invokeMock.mockResolvedValue(snapshot);
+
+    render(<App />);
+    // Collapsed bundle card uses redacted fallback label instead of raw bundle.name
+    await screen.findByText('Sensitive title hidden · #2814104912');
+    expect(screen.queryByText('Chernobyl: Chapter One')).toBeNull();
+
+    const searchInput = screen.getByPlaceholderText('Title, author, ID, map ID, filename');
+    // Searching the redacted part ("Chapter One") must NOT match via raw bundle.name
+    fireEvent.change(searchInput, { target: { value: 'Chapter One' } });
+    expect(screen.queryByText('Sensitive title hidden · #2814104912')).toBeNull();
+
+    // Searching by map code ("l4d2_chernobyl_01") still finds the collapsed bundle card
+    fireEvent.change(searchInput, { target: { value: 'l4d2_chernobyl_01' } });
+    expect(screen.getByText('Sensitive title hidden · #2814104912')).toBeTruthy();
   });
 });

@@ -434,9 +434,10 @@ impl ServerRepo {
         let Some(parsed) = parsed else {
             return self.browse_items(conn, &filters, sort, limit, offset, cancel);
         };
+        let is_hash_exact = target == LocalSearchTarget::All && parsed.raw_trimmed.starts_with('#');
         if let Some(id) = parsed
             .exact_workshop_id
-            .filter(|_| parsed.numeric_prefix.is_none())
+            .filter(|_| parsed.numeric_prefix.is_none() || is_hash_exact)
         {
             return Self::search_exact_id(conn, &filters, sort, id, offset);
         }

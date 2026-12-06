@@ -74,6 +74,7 @@ impl WorkshopProvider for SteamWebApiProvider {
 
         let now = Utc::now();
         let mut outcomes = Vec::with_capacity(ids.len());
+        let mut had_transient_failure = false;
 
         for chunk in ids.chunks(STEAM_WEB_API_BATCH_SIZE) {
             let mut params = Vec::with_capacity(chunk.len() + 1);
@@ -135,6 +136,24 @@ impl WorkshopProvider for SteamWebApiProvider {
 
                 match entry.get("result").and_then(Value::as_i64) {
                     Some(1) => {
+                        let consumer_app_id = entry
+                            .get("consumer_app_id")
+                            .or_else(|| entry.get("consumer_appid"))
+                            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()));
+                        if let Some(app_id) = consumer_app_id.filter(|&id| id > 0) {
+                            if app_id != u64::from(l4a_protocol::L4D2_APP_ID) {
+                                outcomes.push(WorkshopFetchOutcome::Removed {
+                                    workshop_id: wid,
+                                    source: MetadataSource::SteamWebApi,
+                                    observed_at: now,
+                                    reason: Some(format!(
+                                        "非求生之路 2 创意工坊条目 (consumer_app_id={app_id})"
+                                    )),
+                                });
+                                continue;
+                            }
+                        }
+
                         let title = entry
                             .get("title")
                             .and_then(Value::as_str)
@@ -192,6 +211,37 @@ impl WorkshopProvider for SteamWebApiProvider {
                             })
                             .unwrap_or_default();
 
+                        let is_collection = entry
+                            .get("filetype")
+                            .or_else(|| entry.get("file_type"))
+                            .is_some_and(|v| {
+                                v.as_u64() == Some(2)
+                                    || v.as_str().is_some_and(|s| {
+                                        s == "2" || s.eq_ignore_ascii_case("collection")
+                                    })
+                            });
+                        let file_type = if is_collection {
+                            WorkshopFileType::Collection
+                        } else {
+                            WorkshopFileType::Item
+                        };
+                        let collection_children = if is_collection {
+                            entry
+                                .get("children")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|c| {
+                                            c.get("publishedfileid").and_then(Value::as_str)
+                                        })
+                                        .filter_map(|s| WorkshopId::from_str(s).ok())
+                                        .collect()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            Vec::new()
+                        };
+
                         let fetched_at = Utc
                             .timestamp_opt(now.timestamp(), 0)
                             .single()
@@ -200,7 +250,7 @@ impl WorkshopProvider for SteamWebApiProvider {
                         outcomes.push(WorkshopFetchOutcome::Found {
                             item: WorkshopItemRecord {
                                 workshop_id: wid,
-                                file_type: WorkshopFileType::Item,
+                                file_type,
                                 status: WorkshopItemStatus::Active,
                                 title,
                                 description,
@@ -214,7 +264,7 @@ impl WorkshopProvider for SteamWebApiProvider {
                                 time_updated,
                                 tags,
                                 dependencies: Vec::new(),
-                                collection_children: Vec::new(),
+                                collection_children,
                                 subscriptions: entry.get("subscriptions").and_then(Value::as_u64),
                                 favorites: entry.get("favorited").and_then(Value::as_u64),
                                 source: MetadataSource::SteamWebApi,
@@ -234,19 +284,27 @@ impl WorkshopProvider for SteamWebApiProvider {
                         observed_at: now,
                         reason: Some("Steam Web API result=15 (AccessDenied)".into()),
                     }),
-                    // 超时或缺少状态的条目由其他数据源补查，或留待下次重试。
-                    _ => {}
+                    // 超时或缺少状态的条目在批量查询时由其他数据源补查；若整批全部失败则返回错误。
+                    _ => {
+                        had_transient_failure = true;
+                    }
                 }
             }
+        }
+
+        if outcomes.is_empty() && had_transient_failure {
+            return Err(WorkshopError::Provider(
+                "Steam Web API 条目状态暂时不可用".into(),
+            ));
         }
 
         Ok(outcomes)
     }
 
-    async fn fetch_collection(
+    async fn fetch_collection_children(
         &self,
         collection_id: WorkshopId,
-    ) -> Result<WorkshopCollectionRecord, WorkshopError> {
+    ) -> Result<(WorkshopItemStatus, Vec<WorkshopId>), WorkshopError> {
         let url = format!(
             "{}/ISteamRemoteStorage/GetCollectionDetails/v1/",
             self.base_url
@@ -320,6 +378,15 @@ impl WorkshopProvider for SteamWebApiProvider {
             })
             .unwrap_or_default();
 
+        Ok((col_status, child_ids))
+    }
+
+    async fn fetch_collection(
+        &self,
+        collection_id: WorkshopId,
+    ) -> Result<WorkshopCollectionRecord, WorkshopError> {
+        let (mut col_status, mut child_ids) = self.fetch_collection_children(collection_id).await?;
+
         let outcomes = if col_status == WorkshopItemStatus::Active {
             let mut query_ids = vec![collection_id];
             query_ids.extend(child_ids.iter().copied());
@@ -327,13 +394,32 @@ impl WorkshopProvider for SteamWebApiProvider {
         } else {
             Vec::new()
         };
-        let mut by_id: HashMap<WorkshopId, WorkshopItemRecord> = outcomes
-            .into_iter()
-            .filter_map(|o| match o {
-                WorkshopFetchOutcome::Found { item } => Some((item.workshop_id, item)),
-                _ => None,
-            })
-            .collect();
+        let mut collection_rejected = false;
+        let mut by_id: HashMap<WorkshopId, WorkshopItemRecord> = HashMap::new();
+        for outcome in outcomes {
+            match outcome {
+                WorkshopFetchOutcome::Found { item } => {
+                    by_id.insert(item.workshop_id, item);
+                }
+                WorkshopFetchOutcome::Removed { workshop_id, .. }
+                    if workshop_id == collection_id =>
+                {
+                    col_status = WorkshopItemStatus::Removed;
+                    collection_rejected = true;
+                }
+                WorkshopFetchOutcome::PrivateOrUnavailable { workshop_id, .. }
+                    if workshop_id == collection_id =>
+                {
+                    col_status = WorkshopItemStatus::PrivateOrUnavailable;
+                    collection_rejected = true;
+                }
+                _ => {}
+            }
+        }
+        if collection_rejected {
+            child_ids.clear();
+            by_id.clear();
+        }
 
         let col_meta = by_id.remove(&collection_id);
         let items: Vec<WorkshopItemRecord> =

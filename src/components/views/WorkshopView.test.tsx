@@ -27,7 +27,6 @@ function renderWorkshop(onSearch: (query: SearchQuery) => Promise<SearchResponse
       collections={[]}
       liveDownloads={{}}
       onSearch={onSearch}
-      onFetchItem={async () => null}
       onImportSubscribed={async () => null}
       onDownload={async () => null}
       onUpdate={async () => null}
@@ -35,7 +34,6 @@ function renderWorkshop(onSearch: (query: SearchQuery) => Promise<SearchResponse
       onTrackCollection={async () => null}
       onOpenSourcesSettings={() => {}}
       onOpenExternal={() => {}}
-      onInvalidId={() => {}}
       onNotify={() => {}}
     />,
   );
@@ -150,7 +148,7 @@ describe('WorkshopView', () => {
     expect(screen.getByText('1 / 2')).toBeTruthy();
 
     // Submit a new query before page 2 finishes; resolve newer query first, then stale page 2.
-    const input = screen.getByPlaceholderText('Search Workshop');
+    const input = screen.getByPlaceholderText('Search Workshop, ID, or URL');
     fireEvent.change(input, { target: { value: 'yama' } });
     fireEvent.submit(input.closest('form')!);
     await waitFor(() => expect(resolvers.length).toBe(3));
@@ -207,6 +205,9 @@ describe('WorkshopView', () => {
     cleanup();
     renderWorkshop(onSearch);
     await screen.findByText('Search unavailable');
+    expect(
+      screen.getByText('You can still enter a Workshop ID or Steam link above'),
+    ).toBeTruthy();
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
   });
 
@@ -253,7 +254,6 @@ describe('WorkshopView', () => {
         collections={[]}
         liveDownloads={{}}
         onSearch={onSearch}
-        onFetchItem={async () => null}
         onImportSubscribed={async () => null}
         onDownload={async () => null}
         onUpdate={async () => null}
@@ -261,7 +261,6 @@ describe('WorkshopView', () => {
         onTrackCollection={onTrackCollection}
         onOpenSourcesSettings={() => {}}
         onOpenExternal={() => {}}
-        onInvalidId={() => {}}
         onNotify={() => {}}
       />,
     );
@@ -293,6 +292,59 @@ describe('WorkshopView', () => {
     await screen.findByText('Campaign 1');
     expect(calls.at(-1)?.fileType).toBeUndefined();
     expect(calls.at(-1)?.page).toBe(1);
+  });
+
+  it('recognizes Workshop IDs and Steam links in the single main search bar and clears stale filters', async () => {
+    const calls: SearchQuery[] = [];
+    const onSearch = vi.fn(async (query: SearchQuery): Promise<SearchResponse> => {
+      calls.push(query);
+      return {
+        items: [sampleRecord(2814104912)],
+        total: 1,
+        page: 1,
+        pageSize: 24,
+        source: 'steam_web_api',
+      };
+    });
+
+    renderWorkshop(onSearch);
+    await screen.findByText('Campaign 2814104912');
+
+    // Only one search textbox exists in WorkshopView
+    expect(screen.getAllByRole('textbox')).toHaveLength(1);
+
+    // Activate Collection tab + Weapons tag, then submit a short keyword number (1911) -> keeps tag
+    const contentGroup = screen.getByRole('group', { name: 'Content type' });
+    fireEvent.click(
+      Array.from(contentGroup.querySelectorAll('button')).find(
+        (btn) => btn.textContent === 'Collection',
+      )!,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Weapons' }));
+
+    const input = screen.getByPlaceholderText('Search Workshop, ID, or URL');
+    fireEvent.change(input, { target: { value: '1911' } });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => {
+      expect(calls.at(-1)).toMatchObject({
+        query: '1911',
+        tag: 'Weapons',
+        fileType: 'collection',
+      });
+    });
+
+    // Submitting a schemeless Steam Workshop link normalizes to https:// and clears stale tag/collection filters
+    fireEvent.change(input, {
+      target: { value: 'steamcommunity.com/sharedfiles/filedetails/?id=2814104912' },
+    });
+    fireEvent.submit(input.closest('form')!);
+    await waitFor(() => {
+      expect(calls.at(-1)).toMatchObject({
+        query: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2814104912',
+      });
+    });
+    expect(calls.at(-1)?.tag).toBeUndefined();
+    expect(calls.at(-1)?.fileType).toBeUndefined();
   });
 
   it('discovers collections by name when fileType=collection in preview Workshop search and honors title-only numeric queries', async () => {
@@ -354,7 +406,6 @@ describe('WorkshopView', () => {
         collections={[]}
         liveDownloads={{}}
         onSearch={onSearch}
-        onFetchItem={async () => null}
         onCheckDependencies={onCheckDependencies}
         onImportSubscribed={async () => null}
         onDownload={onDownload}
@@ -363,7 +414,6 @@ describe('WorkshopView', () => {
         onTrackCollection={async () => null}
         onOpenSourcesSettings={() => {}}
         onOpenExternal={() => {}}
-        onInvalidId={() => {}}
         onNotify={() => {}}
       />,
     );
@@ -376,5 +426,104 @@ describe('WorkshopView', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Download missing (2)' }));
     expect(onDownload).toHaveBeenCalledWith('5001', 'Base Textures Pack');
     expect(onDownload).toHaveBeenCalledWith('5002', 'Custom Soundscript Pack');
+  });
+
+  it('reflects Collection on SegmentedButton for untyped direct collection hits and surfaces Invalid Workshop ID on malformed direct inputs when unsupported', async () => {
+    const calls: SearchQuery[] = [];
+    const onSearch = vi.fn(async (query: SearchQuery): Promise<SearchResponse> => {
+      calls.push(query);
+      if (query.query === 'https://steamcommunity.com/sharedfiles/filedetails/?id=3499001245') {
+        if (query.fileType === 'item') {
+          return { items: [], total: 0, page: 1, pageSize: 24, source: 'steam_web_api' };
+        }
+        return {
+          items: [
+            {
+              workshopId: '3499001245',
+              fileType: 'collection',
+              status: 'active',
+              title: 'Friday Coop Essential Pack',
+              description: 'Curated co-op campaigns.',
+              tags: ['Campaigns'],
+              previews: [],
+              dependencies: [],
+              collectionChildren: ['2814104912'],
+              source: 'steam_web_api',
+              fetchedAt: '2026-11-24T00:00:00Z',
+            },
+          ],
+          total: 1,
+          page: 1,
+          pageSize: 24,
+          source: 'steam_web_api',
+        };
+      }
+      throw new IpcError('unsupported', 'Current source does not support search');
+    });
+
+    renderWorkshop(onSearch);
+    await screen.findByText('Search unavailable');
+
+    const input = screen.getByPlaceholderText('Search Workshop, ID, or URL');
+    fireEvent.change(input, {
+      target: { value: 'https://steamcommunity.com/sharedfiles/filedetails/?id=3499001245' },
+    });
+    fireEvent.submit(input.closest('form')!);
+
+    await screen.findByText('Friday Coop Essential Pack');
+    expect(calls.at(-1)?.fileType).toBeUndefined();
+
+    const contentGroup = screen.getByRole('group', { name: 'Content type' });
+    const collectionBtn = Array.from(contentGroup.querySelectorAll('button')).find(
+      (btn) => btn.textContent === 'Collection',
+    )!;
+    const itemBtn = Array.from(contentGroup.querySelectorAll('button')).find(
+      (btn) => btn.textContent === 'Item',
+    )!;
+    expect(collectionBtn.getAttribute('aria-pressed')).toBe('true');
+
+    // Clicking Item explicitly filters the direct URL with fileType='item'
+    fireEvent.click(itemBtn);
+    await screen.findByText('No matches');
+    expect(calls.at(-1)?.fileType).toBe('item');
+
+    // Malformed #0 and non-detail Steam URL show Invalid Workshop ID instead of generic Search unavailable
+    fireEvent.change(input, { target: { value: '#0' } });
+    fireEvent.submit(input.closest('form')!);
+    await screen.findByText('Invalid Workshop ID');
+    expect(
+      screen.getByText('You can still enter a Workshop ID or Steam link above'),
+    ).toBeTruthy();
+
+    fireEvent.change(input, {
+      target: { value: 'https://steamcommunity.com/app/550/workshop/' },
+    });
+    fireEvent.submit(input.closest('form')!);
+    await screen.findByText('Invalid Workshop ID');
+
+    // Submitting an untyped direct ID from Collection tab resets SegmentedButton to Item and keeps Collection clickable
+    fireEvent.click(collectionBtn);
+    fireEvent.change(input, { target: { value: '2814104912' } });
+    onSearch.mockImplementationOnce(async () => ({
+      items: [],
+      total: 0,
+      page: 1,
+      pageSize: 24,
+      source: 'steam_web_api',
+    }));
+    fireEvent.submit(input.closest('form')!);
+    await screen.findByText('No matches');
+    expect(itemBtn.getAttribute('aria-pressed')).toBe('true');
+
+    onSearch.mockImplementationOnce(async (q) => ({
+      items: q.fileType === 'collection' ? [sampleRecord(2814104912)] : [],
+      total: q.fileType === 'collection' ? 1 : 0,
+      page: 1,
+      pageSize: 24,
+      source: 'catalog_server',
+    }));
+    fireEvent.click(collectionBtn);
+    await screen.findByText('Campaign 2814104912');
+    expect(calls.at(-1)?.fileType).toBe('collection');
   });
 });

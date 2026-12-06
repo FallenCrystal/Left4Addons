@@ -2,7 +2,7 @@ use crate::error::WorkshopError;
 use async_trait::async_trait;
 use l4a_protocol::{
     MetadataSource, SearchQuery, SearchResponse, WorkshopCollectionRecord, WorkshopFetchOutcome,
-    WorkshopId,
+    WorkshopId, WorkshopItemStatus,
 };
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -34,6 +34,14 @@ pub trait WorkshopProvider: Send + Sync {
             "{} 不支持查询合集",
             self.name()
         )))
+    }
+
+    async fn fetch_collection_children(
+        &self,
+        collection_id: WorkshopId,
+    ) -> Result<(WorkshopItemStatus, Vec<WorkshopId>), WorkshopError> {
+        let col = self.fetch_collection(collection_id).await?;
+        Ok((col.status, col.child_ids))
     }
 
     async fn search(&self, _query: &SearchQuery) -> Result<SearchResponse, WorkshopError> {

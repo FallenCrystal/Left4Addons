@@ -155,6 +155,104 @@ string_id_type!(ProfileId);
 string_id_type!(IssueId);
 string_id_type!(TaskId);
 
+fn parse_positive_ascii_workshop_id(raw: &str) -> Option<WorkshopId> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>()
+        .ok()
+        .and_then(|id| WorkshopId::new(id).ok())
+}
+
+fn parse_steamcommunity_http_rest(rest: &str) -> Option<WorkshopId> {
+    let without_fragment = rest.split('#').next()?;
+    let (authority_and_path, query) = without_fragment.split_once('?')?;
+    let (authority, path_no_slash) = authority_and_path.split_once('/')?;
+    if !authority.eq_ignore_ascii_case("steamcommunity.com")
+        && !authority.eq_ignore_ascii_case("www.steamcommunity.com")
+    {
+        return None;
+    }
+    let path = path_no_slash.strip_suffix('/').unwrap_or(path_no_slash);
+    if !path.eq_ignore_ascii_case("sharedfiles/filedetails")
+        && !path.eq_ignore_ascii_case("workshop/filedetails")
+    {
+        return None;
+    }
+    for pair in query.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.eq_ignore_ascii_case("id") {
+            return parse_positive_ascii_workshop_id(val);
+        }
+    }
+    None
+}
+
+/// 从 Steam 创意工坊网页链接（含无协议前缀的 `steamcommunity.com/...`）或 `steam://url/CommunityFilePage/<id>` 中安全提取 `WorkshopId`。
+pub fn extract_steam_workshop_url_id(raw: &str) -> Option<WorkshopId> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\\')
+        || trimmed
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        return None;
+    }
+
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        if scheme.eq_ignore_ascii_case("steam") {
+            if rest.contains('?') || rest.contains('#') {
+                return None;
+            }
+            let rest = rest.strip_suffix('/').unwrap_or(rest);
+            let (host, path) = rest.split_once('/')?;
+            if !host.eq_ignore_ascii_case("url") {
+                return None;
+            }
+            let (page, id) = path.rsplit_once('/')?;
+            if !page.eq_ignore_ascii_case("CommunityFilePage") {
+                return None;
+            }
+            return parse_positive_ascii_workshop_id(id);
+        }
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return None;
+        }
+        return parse_steamcommunity_http_rest(rest);
+    }
+
+    if trimmed
+        .get(..19)
+        .is_some_and(|p| p.eq_ignore_ascii_case("steamcommunity.com/"))
+        || trimmed
+            .get(..23)
+            .is_some_and(|p| p.eq_ignore_ascii_case("www.steamcommunity.com/"))
+    {
+        return parse_steamcommunity_http_rest(trimmed);
+    }
+
+    None
+}
+
+/// 《求生之路 2》(Left 4 Dead 2) Steam AppID。
+pub const L4D2_APP_ID: u32 = 550;
+
+/// 将无协议前缀的 `steamcommunity.com/...` 工坊详情链接标准化为完整 `https://` URL。
+pub fn normalize_steam_workshop_url_query(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.contains("://") {
+        return None;
+    }
+    if extract_steam_workshop_url_id(trimmed).is_some() {
+        return Some(format!("https://{trimmed}"));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -180,5 +278,49 @@ mod tests {
         let wid = WorkshopId::new(42).unwrap();
         assert_eq!(AddonId::from_workshop_id(wid).as_str(), "ws:42");
         assert_eq!(AddonId::from_content_hash(" AbCd ").as_str(), "hash:abcd");
+    }
+
+    #[test]
+    fn steam_workshop_url_parser_validates_hosts_paths_and_ids() {
+        for valid in [
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=42",
+            "http://www.steamcommunity.com/workshop/filedetails?searchtext=coop&ID=00042#comments",
+            "steamcommunity.com/sharedfiles/filedetails/?id=42",
+            "WWW.STEAMCOMMUNITY.COM/workshop/filedetails/?id=42",
+            "steam://url/CommunityFilePage/42",
+            "STEAM://url/CommunityFilePage/00042/",
+        ] {
+            assert_eq!(
+                extract_steam_workshop_url_id(valid),
+                Some(WorkshopId(42)),
+                "expected valid URL: {valid}"
+            );
+        }
+        for invalid in [
+            "https://steamcommunity.com/groups/example?id=42",
+            "https://example.test/steamcommunity.com/sharedfiles/filedetails/?id=42",
+            "example.test/steamcommunity.com/sharedfiles/filedetails/?id=42",
+            "https://user@steamcommunity.com/sharedfiles/filedetails/?id=42",
+            "https://steamcommunity.com:8080/sharedfiles/filedetails/?id=42",
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=42extra",
+            "https://steamcommunity.com/sharedfiles/filedetails/?id=0",
+            "steam://url/CommunityFilePage/42?extra=1",
+        ] {
+            assert_eq!(
+                extract_steam_workshop_url_id(invalid),
+                None,
+                "expected invalid URL: {invalid}"
+            );
+        }
+        assert_eq!(
+            normalize_steam_workshop_url_query("steamcommunity.com/sharedfiles/filedetails/?id=42"),
+            Some("https://steamcommunity.com/sharedfiles/filedetails/?id=42".to_string())
+        );
+        assert_eq!(
+            normalize_steam_workshop_url_query(
+                "https://steamcommunity.com/sharedfiles/filedetails/?id=42"
+            ),
+            None
+        );
     }
 }

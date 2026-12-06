@@ -366,8 +366,24 @@ impl SteamBridge for DynamicSteamBridge {
         .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
 
         let arr = val.as_array().cloned().unwrap_or_default();
+        let now = Utc::now();
         let mut outcomes = Vec::with_capacity(arr.len());
         for raw in arr {
+            if sdk_value_is_foreign_app(&raw) {
+                if let Some(wid) = raw
+                    .get("publishedfileid")
+                    .and_then(Value::as_str)
+                    .and_then(|s| WorkshopId::from_str(s).ok())
+                {
+                    outcomes.push(WorkshopFetchOutcome::Removed {
+                        workshop_id: wid,
+                        source: MetadataSource::SteamworksSdk,
+                        observed_at: now,
+                        reason: Some("非求生之路 2 创意工坊条目".to_string()),
+                    });
+                }
+                continue;
+            }
             if let Some(item) = parse_sdk_item_value(&raw) {
                 outcomes.push(WorkshopFetchOutcome::Found { item });
             }
@@ -386,6 +402,20 @@ impl SteamBridge for DynamicSteamBridge {
         })
         .await
         .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
+
+        if val.get("collection").is_some_and(sdk_value_is_foreign_app) {
+            return Ok(WorkshopCollectionRecord {
+                collection_id,
+                status: WorkshopItemStatus::Removed,
+                title: None,
+                description: None,
+                preview_url: None,
+                child_ids: Vec::new(),
+                items: Vec::new(),
+                source: MetadataSource::SteamworksSdk,
+                fetched_at: Utc::now(),
+            });
+        }
 
         let title = val
             .get("collection")
@@ -512,7 +542,17 @@ impl SteamBridge for DynamicSteamBridge {
     }
 }
 
+fn sdk_value_is_foreign_app(val: &Value) -> bool {
+    val.get("consumer_app_id")
+        .or_else(|| val.get("consumer_appid"))
+        .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()))
+        .is_some_and(|app_id| app_id > 0 && app_id != u64::from(l4a_protocol::L4D2_APP_ID))
+}
+
 pub fn parse_sdk_item_value(val: &Value) -> Option<WorkshopItemRecord> {
+    if sdk_value_is_foreign_app(val) {
+        return None;
+    }
     let raw_id = val.get("publishedfileid")?.as_str()?;
     let workshop_id = WorkshopId::from_str(raw_id).ok()?;
     let title = val
@@ -753,4 +793,33 @@ fn invoke_raw_string(api: &BridgeApi, request: Option<&str>) -> Result<String, S
         (api.free_string)(ptr);
     }
     Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sdk_item_value_accepts_l4d2_or_unset_and_rejects_other_apps() {
+        let l4d2 = parse_sdk_item_value(&json!({
+            "publishedfileid": "2814104912",
+            "consumer_app_id": 550,
+            "title": "L4D2 Campaign"
+        }));
+        assert!(l4d2.is_some());
+
+        let unset = parse_sdk_item_value(&json!({
+            "publishedfileid": "2814104912",
+            "consumer_app_id": null,
+            "title": "Unset App ID"
+        }));
+        assert!(unset.is_some());
+
+        let foreign = parse_sdk_item_value(&json!({
+            "publishedfileid": "400099999",
+            "consumer_app_id": 4000,
+            "title": "Garry's Mod Addon"
+        }));
+        assert!(foreign.is_none());
+    }
 }

@@ -7,7 +7,6 @@ use super::{
     MIN_COMPACT_PREFIX_LEN, MIN_CREATOR_PREFIX_LEN, MIN_PINYIN_LEN, MIN_PREFIX_LEN,
 };
 use std::collections::HashSet;
-use url::Url;
 
 pub fn parse_query(raw: &str) -> Option<ParsedQuery> {
     let trimmed = raw.trim();
@@ -334,54 +333,7 @@ fn parse_query_terms(raw: &str, exact_only_words: &HashSet<String>) -> Vec<Query
 }
 
 fn extract_steam_url_id(raw: &str) -> Option<u64> {
-    let (scheme, _) = raw.split_once("://")?;
-    if !["http", "https", "steam"]
-        .iter()
-        .any(|supported| scheme.eq_ignore_ascii_case(supported))
-        || raw.contains('\\')
-        || raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-    {
-        return None;
-    }
-
-    let url = Url::parse(raw).ok()?;
-    if !url.username().is_empty() || url.password().is_some() || url.port().is_some() {
-        return None;
-    }
-    let host = url.host_str()?;
-    let path = url.path().strip_suffix('/').unwrap_or(url.path());
-    match url.scheme() {
-        "http" | "https"
-            if matches!(host, "steamcommunity.com" | "www.steamcommunity.com")
-                && ["/sharedfiles/filedetails", "/workshop/filedetails"]
-                    .iter()
-                    .any(|workshop_path| path.eq_ignore_ascii_case(workshop_path)) =>
-        {
-            let (_, id) = url
-                .query_pairs()
-                .find(|(key, _)| key.eq_ignore_ascii_case("id"))?;
-            parse_positive_id(&id)
-        }
-        "steam"
-            if host.eq_ignore_ascii_case("url")
-                && url.query().is_none()
-                && url.fragment().is_none() =>
-        {
-            let (page, id) = path.rsplit_once('/')?;
-            if !page.eq_ignore_ascii_case("/CommunityFilePage") {
-                return None;
-            }
-            parse_positive_id(id)
-        }
-        _ => None,
-    }
-}
-
-fn parse_positive_id(id: &str) -> Option<u64> {
-    if !id.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    id.parse::<u64>().ok().filter(|id| *id > 0)
+    l4a_protocol::extract_steam_workshop_url_id(raw).map(|wid| wid.as_u64())
 }
 
 fn query_terms_compact_all(terms: &[QueryTerm]) -> String {

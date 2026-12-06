@@ -8,7 +8,6 @@ import {
   Layers,
   List,
   ListFilter,
-  Map as MapIcon,
   RefreshCw,
   Search,
   X,
@@ -30,8 +29,6 @@ import type {
 export interface LibraryToolbarProps {
   query: string;
   onQueryChange: (next: string) => void;
-  mapMode: boolean;
-  onToggleMapMode: () => void;
   sortBy: LibrarySort;
   onSortChange: (next: LibrarySort) => void;
   layout: 'grid' | 'list';
@@ -60,8 +57,6 @@ export interface LibraryToolbarProps {
 export function LibraryToolbar({
   query,
   onQueryChange,
-  mapMode,
-  onToggleMapMode,
   sortBy,
   onSortChange,
   layout,
@@ -100,9 +95,7 @@ export function LibraryToolbar({
             className="md-search-input"
             value={query}
             onChange={(e) => onQueryChange(e.target.value)}
-            placeholder={
-              mapMode ? t('library.mapSearchPlaceholder') : t('library.searchPlaceholder')
-            }
+            placeholder={t('library.searchPlaceholder')}
             aria-label={t('common.search')}
           />
           {query && (
@@ -110,12 +103,6 @@ export function LibraryToolbar({
               <X size={16} />
             </IconButton>
           )}
-          <FilterChip
-            label={t('library.mapMode')}
-            selected={mapMode}
-            icon={<MapIcon size={14} />}
-            onClick={onToggleMapMode}
-          />
         </div>
 
         <Select<LibrarySort>

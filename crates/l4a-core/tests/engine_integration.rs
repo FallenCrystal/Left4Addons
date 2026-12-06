@@ -2773,3 +2773,43 @@ async fn hydration_sidecar_cover_utf8_category_and_ttl_regressions() {
     assert_eq!(bytes, minimal_png);
     assert_eq!(hits.load(Ordering::SeqCst), previous_hits + 1);
 }
+
+#[tokio::test]
+async fn search_workshop_deduplicates_dependencies_and_hydrates_cached_titles() {
+    let dir = tempdir().unwrap();
+    let bridge = Arc::new(MockSteamBridge::new(true));
+    let parent_id = WorkshopId(950001);
+    let dep_id = WorkshopId(950002);
+
+    let mut parent = item_record(
+        parent_id.0,
+        "Parent Campaign",
+        1_700_000_000,
+        vec![parent_id.0, dep_id.0, dep_id.0],
+    );
+    for dep in &mut parent.dependencies {
+        dep.title = None;
+    }
+    bridge.insert_item(parent);
+
+    let engine = make_engine(dir.path(), AppConfig::default(), bridge);
+    let cached_dep = item_record(dep_id.0, "Cached Shared Materials", 1_700_000_000, vec![]);
+    engine
+        .db()
+        .upsert_workshop_snapshot(&cached_dep, false)
+        .unwrap();
+
+    let resp = engine
+        .search_workshop(&SearchQuery {
+            query: Some("https://steamcommunity.com/sharedfiles/filedetails/?id=950001".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(resp.items.len(), 1);
+    let deps = &resp.items[0].dependencies;
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0].workshop_id, dep_id);
+    assert_eq!(deps[0].title.as_deref(), Some("Cached Shared Materials"));
+}

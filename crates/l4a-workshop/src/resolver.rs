@@ -1,8 +1,9 @@
 use crate::error::WorkshopError;
 use crate::provider::WorkshopProvider;
 use l4a_protocol::{
-    MetadataSource, SearchQuery, SearchResponse, WorkshopCollectionRecord, WorkshopFetchOutcome,
-    WorkshopId, WorkshopItemRecord,
+    extract_steam_workshop_url_id, MetadataSource, SearchQuery, SearchResponse,
+    WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopFileType, WorkshopId,
+    WorkshopItemRecord, WorkshopItemStatus,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -80,7 +81,8 @@ impl WorkshopResolver {
             if self.policy.enrich_missing_file_url && caps.provides_file_url {
                 for (id, outcome) in &results {
                     if let WorkshopFetchOutcome::Found { item } = outcome {
-                        if item.file_url.is_none() {
+                        if item.file_type != WorkshopFileType::Collection && item.file_url.is_none()
+                        {
                             query_ids.insert(*id);
                         }
                     }
@@ -89,7 +91,10 @@ impl WorkshopResolver {
             if self.policy.enrich_missing_dependencies && caps.provides_dependencies {
                 for (id, outcome) in &results {
                     if let WorkshopFetchOutcome::Found { item } = outcome {
-                        if item.dependencies.is_empty() && !deps_authoritative.contains(id) {
+                        if item.file_type != WorkshopFileType::Collection
+                            && item.dependencies.is_empty()
+                            && !deps_authoritative.contains(id)
+                        {
                             query_ids.insert(*id);
                         }
                     }
@@ -211,10 +216,32 @@ impl WorkshopResolver {
         )))
     }
 
+    async fn fetch_collection_children(
+        &self,
+        collection_id: WorkshopId,
+    ) -> Result<(WorkshopItemStatus, Vec<WorkshopId>, Vec<String>), WorkshopError> {
+        let mut warnings = Vec::new();
+        for provider in &self.providers {
+            if !provider.capabilities().fetch_collection {
+                continue;
+            }
+            match provider.fetch_collection_children(collection_id).await {
+                Ok((status, child_ids)) => return Ok((status, child_ids, warnings)),
+                Err(WorkshopError::ScraperNotImplemented(_)) => continue,
+                Err(err) => warnings.push(format!("{}: {err}", provider.name())),
+            }
+        }
+        Err(WorkshopError::Provider(format!(
+            "所有数据源均无法查询合集条目 {collection_id}: {}",
+            warnings.join("; ")
+        )))
+    }
+
     pub async fn search(
         &self,
         query: &SearchQuery,
     ) -> Result<(SearchResponse, Vec<String>), WorkshopError> {
+        let direct_query = parse_direct_workshop_query(query);
         let mut warnings = Vec::new();
         let mut attempted = false;
         let mut last_error: Option<WorkshopError> = None;
@@ -227,6 +254,44 @@ impl WorkshopResolver {
                     for item in &mut resp.items {
                         normalize_item_urls(item);
                     }
+                    if let Some(direct) = direct_query {
+                        let wid = direct.workshop_id();
+                        let should_supplement = query.page.max(1) == 1
+                            && !resp.items.iter().any(|item| item.workshop_id == wid)
+                            && (resp.items.is_empty() || direct.is_explicit_or_long());
+                        if should_supplement {
+                            let supplement_providers: Vec<Arc<dyn WorkshopProvider>> = self
+                                .providers
+                                .iter()
+                                .filter(|p| {
+                                    let caps = p.capabilities();
+                                    !caps.search && (caps.fetch_items || caps.fetch_collection)
+                                })
+                                .cloned()
+                                .collect();
+                            if !supplement_providers.is_empty() {
+                                let supplement =
+                                    Self::new(supplement_providers, self.policy.clone());
+                                if let Ok((mut direct_resp, mut direct_warnings)) =
+                                    supplement.resolve_direct_workshop_id(wid, query).await
+                                {
+                                    warnings.append(&mut direct_warnings);
+                                    if !direct_resp.items.is_empty() {
+                                        if resp.items.is_empty() {
+                                            return Ok((direct_resp, warnings));
+                                        }
+                                        let exact_item = direct_resp.items.remove(0);
+                                        resp.items.insert(0, exact_item);
+                                        resp.total = resp.total.saturating_add(1);
+                                        let max_len = resp.page_size.max(1) as usize;
+                                        if resp.items.len() > max_len {
+                                            resp.items.truncate(max_len);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                     return Ok((resp, warnings));
                 }
                 Err(WorkshopError::ScraperNotImplemented(_)) => continue,
@@ -237,6 +302,33 @@ impl WorkshopResolver {
                 }
             }
         }
+
+        if let Some(direct) = direct_query {
+            let wid = direct.workshop_id();
+            let fallback_providers: Vec<Arc<dyn WorkshopProvider>> = self
+                .providers
+                .iter()
+                .filter(|p| {
+                    let caps = p.capabilities();
+                    (!attempted || !caps.search) && (caps.fetch_items || caps.fetch_collection)
+                })
+                .cloned()
+                .collect();
+            if !fallback_providers.is_empty() {
+                let fallback = Self::new(fallback_providers, self.policy.clone());
+                match fallback.resolve_direct_workshop_id(wid, query).await {
+                    Ok((resp, mut direct_warnings)) => {
+                        warnings.append(&mut direct_warnings);
+                        return Ok((resp, warnings));
+                    }
+                    Err(err) if !attempted => return Err(err),
+                    Err(err) => {
+                        warnings.push(err.to_string());
+                    }
+                }
+            }
+        }
+
         if !attempted {
             return Err(WorkshopError::Unsupported(
                 "当前启用数据源不支持搜索".to_string(),
@@ -251,6 +343,197 @@ impl WorkshopResolver {
             "所有搜索数据源均失败: {}",
             warnings.join("; ")
         )))
+    }
+
+    async fn resolve_direct_workshop_id(
+        &self,
+        wid: WorkshopId,
+        query: &SearchQuery,
+    ) -> Result<(SearchResponse, Vec<String>), WorkshopError> {
+        let page = query.page.max(1);
+        let page_size = if query.page_size == 0 {
+            30
+        } else {
+            query.page_size.clamp(1, 100)
+        };
+        let fallback_source = self
+            .providers
+            .first()
+            .map(|p| p.source_kind())
+            .unwrap_or(MetadataSource::SteamWebApi);
+        let fetch_item_provider_count = self
+            .providers
+            .iter()
+            .filter(|p| p.capabilities().fetch_items)
+            .count();
+        let has_collection_provider = self
+            .providers
+            .iter()
+            .any(|p| p.capabilities().fetch_collection);
+        let has_collection_only_provider = self.providers.iter().any(|p| {
+            let caps = p.capabilities();
+            caps.fetch_collection && !caps.fetch_items
+        });
+
+        let (outcomes, mut warnings) = if fetch_item_provider_count > 0 {
+            self.fetch_items(&[wid]).await?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let all_item_providers_failed =
+            fetch_item_provider_count > 0 && warnings.len() >= fetch_item_provider_count;
+
+        let mut had_tombstone = false;
+        let mut found_item: Option<WorkshopItemRecord> = None;
+        for outcome in outcomes {
+            match outcome {
+                WorkshopFetchOutcome::Found { item } if item.workshop_id == wid => {
+                    if matches!(
+                        item.status,
+                        WorkshopItemStatus::Removed | WorkshopItemStatus::PrivateOrUnavailable
+                    ) {
+                        had_tombstone = true;
+                    } else {
+                        found_item = Some(item);
+                    }
+                }
+                WorkshopFetchOutcome::Removed { workshop_id, .. }
+                | WorkshopFetchOutcome::PrivateOrUnavailable { workshop_id, .. }
+                    if workshop_id == wid =>
+                {
+                    had_tombstone = true;
+                }
+                _ => {}
+            }
+        }
+
+        let mut col_lookup_failed = false;
+        if let Some(ref mut item) = found_item {
+            let may_be_collection = item.file_type == WorkshopFileType::Collection
+                || (item.file_url.is_none()
+                    && item.file_size.unwrap_or(0) == 0
+                    && item.dependencies.is_empty()
+                    && item.collection_children.is_empty());
+            if has_collection_provider && may_be_collection && item.collection_children.is_empty() {
+                match self.fetch_collection_children(wid).await {
+                    Ok((col_status, child_ids, col_warnings)) => {
+                        warnings.extend(col_warnings);
+                        if col_status == WorkshopItemStatus::Active
+                            && (item.file_type == WorkshopFileType::Collection
+                                || !child_ids.is_empty())
+                        {
+                            item.file_type = WorkshopFileType::Collection;
+                            item.collection_children = child_ids;
+                        }
+                    }
+                    Err(err) => {
+                        warnings.push(err.to_string());
+                    }
+                }
+            }
+        } else if !had_tombstone
+            && has_collection_provider
+            && (!all_item_providers_failed || has_collection_only_provider)
+        {
+            match self.fetch_collection(wid).await {
+                Ok((col, col_warnings)) => {
+                    warnings.extend(col_warnings);
+                    if col.status == WorkshopItemStatus::Active {
+                        found_item = Some(WorkshopItemRecord {
+                            workshop_id: wid,
+                            file_type: WorkshopFileType::Collection,
+                            status: WorkshopItemStatus::Active,
+                            title: col.title.unwrap_or_else(|| format!("Collection #{wid}")),
+                            description: col.description,
+                            creator_steam_id: None,
+                            creator_name: None,
+                            preview_url: col.preview_url,
+                            previews: Vec::new(),
+                            file_url: None,
+                            file_size: None,
+                            time_created: None,
+                            time_updated: None,
+                            tags: Vec::new(),
+                            dependencies: Vec::new(),
+                            collection_children: col.child_ids,
+                            subscriptions: None,
+                            favorites: None,
+                            source: col.source,
+                            fetched_at: col.fetched_at,
+                        });
+                    } else {
+                        had_tombstone = true;
+                    }
+                }
+                Err(err) => {
+                    col_lookup_failed = true;
+                    if fetch_item_provider_count == 0 || all_item_providers_failed {
+                        warnings.push(err.to_string());
+                    }
+                }
+            }
+        }
+
+        if found_item.is_none()
+            && !had_tombstone
+            && (all_item_providers_failed || (fetch_item_provider_count == 0 && col_lookup_failed))
+        {
+            return Err(WorkshopError::Provider(format!(
+                "所有数据源均无法查询条目 {wid}: {}",
+                warnings.join("; ")
+            )));
+        }
+
+        let Some(mut item) = found_item else {
+            return Ok((
+                SearchResponse {
+                    items: Vec::new(),
+                    total: 0,
+                    page,
+                    page_size,
+                    source: fallback_source,
+                },
+                warnings,
+            ));
+        };
+
+        normalize_item_urls(&mut item);
+        let source = item.source;
+        let matches_filters = query
+            .file_type
+            .is_none_or(|expected| item.file_type == expected)
+            && query
+                .tag
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .is_none_or(|tag| item.tags.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+            && query.status.is_none_or(|expected| item.status == expected);
+
+        if !matches_filters {
+            return Ok((
+                SearchResponse {
+                    items: Vec::new(),
+                    total: 0,
+                    page,
+                    page_size,
+                    source,
+                },
+                warnings,
+            ));
+        }
+
+        let items = if page == 1 { vec![item] } else { Vec::new() };
+        Ok((
+            SearchResponse {
+                items,
+                total: 1,
+                page,
+                page_size,
+                source,
+            },
+            warnings,
+        ))
     }
 
     fn needs_enrichment(
@@ -273,10 +556,11 @@ impl WorkshopResolver {
 
         results.iter().any(|(id, outcome)| match outcome {
             WorkshopFetchOutcome::Found { item } => {
-                (can_fill_url && item.file_url.is_none())
-                    || (can_fill_deps
-                        && item.dependencies.is_empty()
-                        && !deps_authoritative.contains(id))
+                item.file_type != WorkshopFileType::Collection
+                    && ((can_fill_url && item.file_url.is_none())
+                        || (can_fill_deps
+                            && item.dependencies.is_empty()
+                            && !deps_authoritative.contains(id)))
             }
             WorkshopFetchOutcome::PrivateOrUnavailable { .. } => has_sdk,
             WorkshopFetchOutcome::Removed { .. } => false,
@@ -285,6 +569,9 @@ impl WorkshopResolver {
 }
 
 fn merge_item_fields(existing: &mut WorkshopItemRecord, incoming: WorkshopItemRecord) {
+    if incoming.file_type == WorkshopFileType::Collection {
+        existing.file_type = WorkshopFileType::Collection;
+    }
     let incoming_newer = match (existing.time_updated, incoming.time_updated) {
         (Some(e), Some(i)) => i > e,
         (None, Some(_)) => true,
@@ -353,6 +640,61 @@ fn merge_item_fields(existing: &mut WorkshopItemRecord, incoming: WorkshopItemRe
     if existing.collection_children.is_empty() && !incoming.collection_children.is_empty() {
         existing.collection_children = incoming.collection_children;
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirectWorkshopQuery {
+    Explicit(WorkshopId),
+    BareId { id: WorkshopId, digit_len: usize },
+}
+
+impl DirectWorkshopQuery {
+    fn workshop_id(self) -> WorkshopId {
+        match self {
+            Self::Explicit(id) | Self::BareId { id, .. } => id,
+        }
+    }
+
+    fn is_explicit_or_long(self) -> bool {
+        match self {
+            Self::Explicit(_) => true,
+            Self::BareId { digit_len, .. } => digit_len >= 6,
+        }
+    }
+}
+
+fn parse_positive_workshop_id(raw: &str) -> Option<WorkshopId> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>()
+        .ok()
+        .and_then(|id| WorkshopId::new(id).ok())
+}
+
+fn parse_direct_workshop_query(query: &SearchQuery) -> Option<DirectWorkshopQuery> {
+    let raw = query.query.as_deref()?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(wid) = extract_steam_workshop_url_id(raw) {
+        return Some(DirectWorkshopQuery::Explicit(wid));
+    }
+    let non_all_target = query
+        .search_target
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|t| !t.is_empty() && !t.eq_ignore_ascii_case("all") && t != "0");
+    if non_all_target {
+        return None;
+    }
+    if let Some(digits) = raw.strip_prefix('#') {
+        return parse_positive_workshop_id(digits).map(DirectWorkshopQuery::Explicit);
+    }
+    parse_positive_workshop_id(raw).map(|id| DirectWorkshopQuery::BareId {
+        id,
+        digit_len: raw.len(),
+    })
 }
 
 /// 清理工坊链接，保留显式协议供请求端按镜像和 HTTPS 设置处理。

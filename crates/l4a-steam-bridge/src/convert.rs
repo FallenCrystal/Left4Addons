@@ -23,6 +23,7 @@ pub(crate) fn query_result_to_json(
 
     json!({
         "publishedfileid": item.published_file_id.0.to_string(),
+        "consumer_app_id": item.consumer_app_id.map(|id| id.0),
         "title": item.title,
         "description": item.description,
         "short_description": item.description,
