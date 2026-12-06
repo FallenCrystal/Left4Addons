@@ -11,6 +11,7 @@ import type { BatchDialogPayload, NotifyOptions, SnackbarItem } from './controll
 import { getClient } from './controller/types';
 import { useAddonActions } from './controller/useAddonActions';
 import { useContentFilter } from './controller/useContentFilter';
+import { useGameInstance } from './controller/useGameInstance';
 import { useLiveDownloads } from './controller/useLiveDownloads';
 import { useOrganizeActions } from './controller/useOrganizeActions';
 
@@ -303,6 +304,12 @@ export function useAppController(onOpenReconcile?: () => void) {
     ],
   );
 
+  const gameInstance = useGameInstance({
+    client,
+    tRef,
+    notify,
+  });
+
   const liveDownloadController = useLiveDownloads({
     client,
     snapshot,
@@ -314,6 +321,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     isWorkshopTitleRedacted,
     onFilterVerdictsUpdated: contentFilter.handleFilterVerdictsUpdated,
     onLocalFilterStatusChanged: contentFilter.handleLocalFilterStatusChanged,
+    onGameInstanceStatusChanged: gameInstance.handleGameInstanceStatusChanged,
+    onAddonHotplugApplied: gameInstance.handleAddonHotplugApplied,
   });
 
   const { registerWorkshopItems } = contentFilter;
@@ -463,6 +472,14 @@ export function useAppController(onOpenReconcile?: () => void) {
     evaluateSandboxTarget: contentFilter.evaluateSandboxTarget,
     upsertFilterExclusion: contentFilter.upsertFilterExclusion,
     deleteFilterExclusion: contentFilter.deleteFilterExclusion,
+    gameStatus: gameInstance.gameStatus,
+    gameBusy: gameInstance.gameBusy,
+    lastHotplugReport: gameInstance.lastHotplugReport,
+    refreshGameStatus: gameInstance.refreshGameStatus,
+    launchGameInsecure: gameInstance.launchGameInsecure,
+    attachGameHook: gameInstance.attachGameHook,
+    detachGameHook: gameInstance.detachGameHook,
+    syncGameHotplug: gameInstance.syncGameHotplug,
   };
 }
 

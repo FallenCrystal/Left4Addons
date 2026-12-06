@@ -1,9 +1,13 @@
+pub mod addonlist;
 pub mod dummy;
 pub mod kv;
 pub mod metadata;
 pub mod reader;
 pub mod writer;
 
+pub use addonlist::{
+    classify_vpk_entry_paths, inspect_vpk_reload_hints, normalize_addonlist_key, AddonListFile,
+};
 pub use dummy::{generate_dummy_vpk, inspect_dummy_vpk, DummyInspection, DummyMetadata, DummySpec};
 pub use kv::{parse_key_values, KvValue};
 pub use metadata::{

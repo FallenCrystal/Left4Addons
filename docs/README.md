@@ -13,6 +13,7 @@
 6. [06-grouping-model.md](./architecture/06-grouping-model.md) — 新四层分组模型（Bundles / Tracked Collections / User Groups / Loadout Profiles）
 7. [07-catalog-backend.md](./architecture/07-catalog-backend.md) — `l4a-server` 创意工坊信息管理/缓存后端、可信玩家 Token 与冲突裁决
 8. [08-testing-strategy.md](./architecture/08-testing-strategy.md) — 测试金字塔、Mock 注入边界与全量验证指令
+9. [09-insecure-game-hook-hotplug.md](./architecture/09-insecure-game-hook-hotplug.md) — `-insecure` 游戏实例组件管理 Hook、跨位宽注入与事务级动态热插拔架构
 
 ### 2. 架构决策记录 (`docs/adr/`)
 - [ADR-001](./adr/ADR-001-workspace-and-hexagonal-architecture.md): 多 Crate Workspace 与六边形架构

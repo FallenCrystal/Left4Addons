@@ -13,6 +13,9 @@ import type {
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
   FilterTokenStatus,
+  GameInstanceStatus,
+  HotplugSyncReport,
+  LaunchGameRequest,
   LoadoutProfile,
   LocalFilterDeploymentStatus,
   ProfileApplyReport,
@@ -39,6 +42,7 @@ import {
   upsertPreviewFilterExclusion,
 } from './preview/filter';
 import { createInitialSnapshot } from './preview/fixtures';
+import { PreviewGameRuntime } from './preview/game';
 import {
   applyPreviewProfile,
   applyPreviewRenames,
@@ -67,11 +71,13 @@ class PreviewEngine {
   private listeners = new Set<(event: CoreEvent) => void>();
   private activeDownloads = new Map<string, PreviewDownloadToken>();
   private filterRuntime = new PreviewFilterRuntime();
+  private gameRuntime = new PreviewGameRuntime();
 
   reset(): void {
     this.state = createInitialSnapshot();
     this.activeDownloads.clear();
     this.filterRuntime.reset();
+    this.gameRuntime.reset();
   }
 
   private cloneSnapshot(): DashboardSnapshot {
@@ -148,7 +154,7 @@ class PreviewEngine {
   }
 
   async downloadWorkshopItem(workshopId: string, titleHint?: string): Promise<AddonSummary> {
-    return runPreviewTransfer(
+    const summary = await runPreviewTransfer(
       this.state,
       this.activeDownloads,
       this.emit,
@@ -156,10 +162,12 @@ class PreviewEngine {
       'install',
       titleHint,
     );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return summary;
   }
 
   async updateWorkshopItem(workshopId: string, titleHint?: string): Promise<AddonSummary> {
-    return runPreviewTransfer(
+    const summary = await runPreviewTransfer(
       this.state,
       this.activeDownloads,
       this.emit,
@@ -167,6 +175,8 @@ class PreviewEngine {
       'update',
       titleHint,
     );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return summary;
   }
 
   async cancelDownload(workshopId: string): Promise<boolean> {
@@ -208,18 +218,24 @@ class PreviewEngine {
     issueId: string,
     action: ReconcileAction,
   ): Promise<DashboardSnapshot> {
-    return resolvePreviewReconcileIssue(this.state, this.emit, issueId, action);
+    const snapshot = resolvePreviewReconcileIssue(this.state, this.emit, issueId, action);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return snapshot;
   }
 
   async resolveReconcileIssuesBatch(items: ReconcileBatchItem[]): Promise<ReconcileBatchReport> {
-    return resolvePreviewReconcileIssuesBatch(this.state, this.emit, items);
+    const report = resolvePreviewReconcileIssuesBatch(this.state, this.emit, items);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async moveAddons(
     addonIds: string[],
     targetDirType: AddonDirType,
   ): Promise<AddonBatchReport> {
-    return movePreviewAddons(this.state, this.emit, addonIds, targetDirType);
+    const report = movePreviewAddons(this.state, this.emit, addonIds, targetDirType);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async toggleAddons(
@@ -227,7 +243,9 @@ class PreviewEngine {
     enabled: boolean,
     allowWorkshopDir = false,
   ): Promise<AddonBatchReport> {
-    return togglePreviewAddons(this.state, this.emit, addonIds, enabled, allowWorkshopDir);
+    const report = togglePreviewAddons(this.state, this.emit, addonIds, enabled, allowWorkshopDir);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async previewRename(
@@ -240,7 +258,9 @@ class PreviewEngine {
   async applyRenames(
     renames: [addonId: string, fileName: string][],
   ): Promise<AddonBatchReport> {
-    return applyPreviewRenames(this.state, this.emit, renames);
+    const report = applyPreviewRenames(this.state, this.emit, renames);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async deleteAddons(
@@ -248,7 +268,15 @@ class PreviewEngine {
     deleteDiskFile: boolean,
     purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    return deletePreviewAddons(this.state, this.emit, addonIds, deleteDiskFile, purgeKnownRecord);
+    const report = deletePreviewAddons(
+      this.state,
+      this.emit,
+      addonIds,
+      deleteDiskFile,
+      purgeKnownRecord,
+    );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async safeDeleteObsoleteDependency(
@@ -256,13 +284,15 @@ class PreviewEngine {
     deleteDiskFile: boolean,
     purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    return safeDeletePreviewObsoleteDependency(
+    const report = safeDeletePreviewObsoleteDependency(
       this.state,
       this.emit,
       workshopId,
       deleteDiskFile,
       purgeKnownRecord,
     );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async rebuildBundles(): Promise<BundleRecord[]> {
@@ -320,7 +350,9 @@ class PreviewEngine {
   }
 
   async applyProfile(profileId: string): Promise<ProfileApplyReport> {
-    return applyPreviewProfile(this.state, this.emit, profileId);
+    const report = applyPreviewProfile(this.state, this.emit, profileId);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async searchByMapCode(query: string): Promise<AddonSummary[]> {
@@ -414,6 +446,26 @@ class PreviewEngine {
 
   async deleteFilterExclusion(addonId: AddonId): Promise<DashboardSnapshot> {
     return deletePreviewFilterExclusion(this.state, this.emit, addonId);
+  }
+
+  async getGameInstanceStatus(): Promise<GameInstanceStatus> {
+    return this.gameRuntime.getStatus(this.state);
+  }
+
+  async launchGameInsecure(request: LaunchGameRequest = {}): Promise<GameInstanceStatus> {
+    return this.gameRuntime.launchInsecure(this.state, request, this.emit);
+  }
+
+  async attachGameHook(): Promise<GameInstanceStatus> {
+    return this.gameRuntime.attachHook(this.state, this.emit);
+  }
+
+  async detachGameHook(): Promise<GameInstanceStatus> {
+    return this.gameRuntime.detachHook(this.state, this.emit);
+  }
+
+  async syncGameHotplug(forceFullReload = false): Promise<HotplugSyncReport> {
+    return this.gameRuntime.syncHotplug(this.state, forceFullReload, this.emit);
   }
 }
 

@@ -76,6 +76,127 @@
   transform: translateY(0) scale(1);
 }
 
+.l4a-titlebar-right {
+  display: inline-flex;
+  align-items: center;
+  height: 100%;
+  gap: 8px;
+  padding-right: 8px;
+  flex-shrink: 0;
+}
+
+.l4a-titlebar[data-desktop='true'] .l4a-titlebar-right {
+  padding-right: 0;
+}
+
+.l4a-titlebar-game-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-right: 4px;
+}
+
+.l4a-titlebar-game-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 75%, transparent);
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-titlebar-game-pill:hover:not(:disabled) {
+  background-color: var(--md-sys-color-surface-container-highest);
+}
+
+.l4a-titlebar-game-pill:focus-visible,
+.l4a-titlebar-game-gear:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 1px;
+}
+
+.l4a-titlebar-game-pill:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.l4a-titlebar-game-pill[data-tone='ready'] {
+  background-color: color-mix(in srgb, #2e7d32 18%, var(--md-sys-color-surface-container-high));
+  border-color: color-mix(in srgb, #2e7d32 45%, var(--md-sys-color-outline-variant));
+  color: var(--md-sys-color-on-surface);
+}
+
+.l4a-titlebar-game-pill[data-tone='secondary'] {
+  background-color: var(--md-sys-color-secondary-container);
+  border-color: transparent;
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.l4a-titlebar-game-pill[data-tone='tertiary'] {
+  background-color: var(--md-sys-color-tertiary-container);
+  border-color: transparent;
+  color: var(--md-sys-color-on-tertiary-container);
+}
+
+.l4a-titlebar-game-pill[data-tone='warning'] {
+  background-color: color-mix(in srgb, #ed6c02 18%, var(--md-sys-color-surface-container-high));
+  border-color: color-mix(in srgb, #ed6c02 48%, var(--md-sys-color-outline-variant));
+  color: var(--md-sys-color-on-surface);
+}
+
+.l4a-titlebar-game-pill[data-tone='error'] {
+  background-color: var(--md-sys-color-error-container);
+  border-color: transparent;
+  color: var(--md-sys-color-on-error-container);
+}
+
+.l4a-titlebar-game-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 9999px;
+  background-color: #34a853;
+  box-shadow: 0 0 0 2px color-mix(in srgb, #34a853 28%, transparent);
+  flex-shrink: 0;
+}
+
+.l4a-titlebar-game-meta {
+  opacity: 0.78;
+  font-size: 11px;
+}
+
+.l4a-titlebar-game-gear {
+  width: 26px;
+  height: 26px;
+  padding: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 0;
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-titlebar-game-gear:hover {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 9%, transparent);
+  color: var(--md-sys-color-on-surface);
+}
+
 .l4a-window-controls {
   display: inline-flex;
   align-items: stretch;

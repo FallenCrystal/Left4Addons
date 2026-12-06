@@ -1,5 +1,6 @@
 mod covers;
 mod filter;
+mod game;
 mod hydration;
 mod operations;
 mod transfers;
@@ -20,6 +21,7 @@ use crate::download_gate::DownloadGate;
 use crate::error::CoreError;
 use crate::filter::evaluator::CatalogScoringState;
 use crate::filter::{LocalFilterManager, TokenVault};
+use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
 use crate::reconcile::auto_resolve_by_policy;
 use crate::scanner::scan_workspace;
@@ -81,6 +83,8 @@ pub struct L4aEngine {
     hydration_pending: AtomicBool,
     hydration_backoff: Mutex<HashMap<WorkshopId, (u32, Instant)>>,
     local_filter: Arc<LocalFilterManager>,
+    pub(crate) game_manager: Arc<GameInstanceManager>,
+    game_monitor_cancel: CancellationToken,
     token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
@@ -126,6 +130,14 @@ impl L4aEngine {
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| paths.runtime_dir.clone());
+        #[cfg(windows)]
+        let game_bridge: Arc<dyn GameHookBridge> =
+            Arc::new(crate::game::win32::WindowsGameHookBridge::new(
+                exe_dir.clone(),
+                paths.hook_cache_dir.clone(),
+            ));
+        #[cfg(not(windows))]
+        let game_bridge: Arc<dyn GameHookBridge> = Arc::new(NullGameHookBridge);
         let dynamic_bridge = Arc::new(DynamicSteamBridge::new(
             exe_dir,
             !config.disable_steamworks_sdk,
@@ -138,6 +150,7 @@ impl L4aEngine {
         }
         let resolver = build_resolver_from_config(&config, mirror.clone(), steam_bridge.clone());
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
+        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
         let token_vault = TokenVault::default_for_paths(&paths);
         let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
@@ -161,6 +174,8 @@ impl L4aEngine {
             hydration_pending: AtomicBool::new(false),
             hydration_backoff: Mutex::new(HashMap::new()),
             local_filter,
+            game_manager,
+            game_monitor_cancel: CancellationToken::new(),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -174,10 +189,33 @@ impl L4aEngine {
     pub fn with_dependencies(
         paths: AppPaths,
         db: Arc<LocalDb>,
+        config: AppConfig,
+        mirror: Arc<MirrorRouter>,
+        steam_bridge: Arc<dyn SteamBridge>,
+        resolver: Arc<WorkshopResolver>,
+        events: Arc<dyn EventSink>,
+    ) -> Result<Self, CoreError> {
+        Self::with_dependencies_and_game_hook(
+            paths,
+            db,
+            config,
+            mirror,
+            steam_bridge,
+            resolver,
+            Arc::new(NullGameHookBridge),
+            events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_dependencies_and_game_hook(
+        paths: AppPaths,
+        db: Arc<LocalDb>,
         mut config: AppConfig,
         mirror: Arc<MirrorRouter>,
         steam_bridge: Arc<dyn SteamBridge>,
         resolver: Arc<WorkshopResolver>,
+        game_bridge: Arc<dyn GameHookBridge>,
         events: Arc<dyn EventSink>,
     ) -> Result<Self, CoreError> {
         paths.ensure_dirs()?;
@@ -188,6 +226,7 @@ impl L4aEngine {
         sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
         mirror.set_https_only(config.https_only);
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
+        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
         let token_vault = TokenVault::default_for_paths(&paths);
         let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
@@ -210,6 +249,8 @@ impl L4aEngine {
             hydration_pending: AtomicBool::new(false),
             hydration_backoff: Mutex::new(HashMap::new()),
             local_filter,
+            game_manager,
+            game_monitor_cancel: CancellationToken::new(),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -388,14 +429,17 @@ impl L4aEngine {
         sanitize_filter_config(&mut next.filter, next.https_only)?;
         save_config(&self.paths.settings_path, &next)?;
         let filter_cache = self.filter_cache.lock().unwrap();
-        let (dirs_changed, filter_params_changed) = {
+        let (dirs_changed, filter_params_changed, game_cfg_changed) = {
             let mut guard = self.config.write().unwrap();
             self.mirror.set_https_only(next.https_only);
             let changed =
                 guard.loading_dir != next.loading_dir || guard.workshop_dir != next.workshop_dir;
             let params_changed = guard.filter.local_params != next.filter.local_params;
+            let game_changed = changed
+                || guard.game_exe_path != next.game_exe_path
+                || guard.enable_live_hotplug != next.enable_live_hotplug;
             *guard = next.clone();
-            (changed, params_changed)
+            (changed, params_changed, game_changed)
         };
         self.local_filter
             .set_desired_params(&next.filter.local_params);
@@ -422,6 +466,9 @@ impl L4aEngine {
             None
         };
         drop(workspace);
+        if game_cfg_changed {
+            let _ = self.game_manager.refresh_status(&next);
+        }
         if let Some(err) = watch_error {
             self.events.emit(CoreEvent::WatchError {
                 message: format!("重新绑定目录监听失败: {err}"),
@@ -548,7 +595,36 @@ impl L4aEngine {
         self.steam_bridge.capabilities().await
     }
 
+    pub fn start_game_monitor(self: &Arc<Self>) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let engine = Arc::downgrade(self);
+            let cancel = self.game_monitor_cancel.clone();
+            handle.spawn(async move {
+                loop {
+                    let Some(strong) = engine.upgrade() else {
+                        break;
+                    };
+                    let cfg = strong.config();
+                    let manager = strong.game_manager.clone();
+                    drop(strong);
+
+                    let _ = tokio::task::spawn_blocking(move || {
+                        let _ = manager.refresh_status(&cfg);
+                    })
+                    .await;
+
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                    }
+                }
+            });
+        }
+    }
+
     pub async fn shutdown(&self) {
+        self.game_monitor_cancel.cancel();
         self.local_filter.shutdown().await;
         self.steam_bridge.shutdown().await;
     }

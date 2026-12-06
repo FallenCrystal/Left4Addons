@@ -253,6 +253,96 @@ pub fn find_l4d2_addons_in_library(lib_dir: &Path) -> Option<PathBuf> {
     current.is_dir().then_some(current)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct L4d2GamePaths {
+    pub game_root: PathBuf,
+    pub exe_path: PathBuf,
+    pub mod_dir: PathBuf,
+    pub addons_dir: PathBuf,
+    pub workshop_dir: PathBuf,
+    pub addonlist_path: PathBuf,
+}
+
+fn find_child_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
+    let direct = dir.join(name);
+    if direct.exists() {
+        return Some(direct);
+    }
+    let entries = fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        if let Ok(entry_name) = entry.file_name().into_string() {
+            if entry_name.eq_ignore_ascii_case(name) {
+                return Some(entry.path());
+            }
+        }
+    }
+    None
+}
+
+fn paths_from_game_root(game_root: &Path, explicit_exe: Option<PathBuf>) -> Option<L4d2GamePaths> {
+    if !game_root.is_dir() {
+        return None;
+    }
+    let exe_path = match explicit_exe {
+        Some(exe) if exe.is_file() => exe,
+        _ => find_child_case_insensitive(game_root, "left4dead2.exe").filter(|p| p.is_file())?,
+    };
+    let mod_dir = find_child_case_insensitive(game_root, "left4dead2")
+        .unwrap_or_else(|| game_root.join("left4dead2"));
+    let addons_dir =
+        find_child_case_insensitive(&mod_dir, "addons").unwrap_or_else(|| mod_dir.join("addons"));
+    let workshop_dir = find_child_case_insensitive(&addons_dir, "workshop")
+        .unwrap_or_else(|| addons_dir.join("workshop"));
+    let addonlist_path = find_child_case_insensitive(&mod_dir, "addonlist.txt")
+        .unwrap_or_else(|| mod_dir.join("addonlist.txt"));
+    Some(L4d2GamePaths {
+        game_root: game_root.to_path_buf(),
+        exe_path,
+        mod_dir,
+        addons_dir,
+        workshop_dir,
+        addonlist_path,
+    })
+}
+
+/// 根据配置的 `left4dead2.exe` 或 `loading_dir` (`.../Left 4 Dead 2/left4dead2/addons`) 解析完整游戏目录结构。
+pub fn resolve_l4d2_game_paths(
+    loading_dir: &Path,
+    configured_exe: Option<&str>,
+) -> Option<L4d2GamePaths> {
+    if let Some(raw_exe) = configured_exe.map(str::trim).filter(|s| !s.is_empty()) {
+        let exe = PathBuf::from(raw_exe);
+        if exe.is_file() {
+            if let Some(root) = exe.parent().map(Path::to_path_buf) {
+                if let Some(paths) = paths_from_game_root(&root, Some(exe)) {
+                    return Some(paths);
+                }
+            }
+        } else if exe.is_dir() {
+            if let Some(paths) = paths_from_game_root(&exe, None) {
+                return Some(paths);
+            }
+        }
+    }
+
+    if !loading_dir.as_os_str().is_empty() {
+        for ancestor in loading_dir.ancestors() {
+            if let Some(paths) = paths_from_game_root(ancestor, None) {
+                return Some(paths);
+            }
+        }
+        return None;
+    }
+
+    let detected_addons = detect_l4d2_addons_path()?;
+    for ancestor in Path::new(&detected_addons).ancestors() {
+        if let Some(paths) = paths_from_game_root(ancestor, None) {
+            return Some(paths);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,5 +399,29 @@ mod tests {
             .join("addons");
         fs::create_dir_all(&addons).unwrap();
         assert_eq!(find_l4d2_addons_in_library(dir.path()), Some(addons));
+    }
+
+    #[test]
+    fn resolves_game_paths_from_loading_dir_and_explicit_exe() {
+        let dir = tempdir().unwrap();
+        let game_root = dir.path().join("Left 4 Dead 2");
+        let addons = game_root.join("left4dead2").join("addons");
+        let workshop = addons.join("workshop");
+        fs::create_dir_all(&workshop).unwrap();
+        let exe = game_root.join("left4dead2.exe");
+        fs::write(&exe, b"MZ").unwrap();
+
+        let resolved = resolve_l4d2_game_paths(&addons, None).unwrap();
+        assert_eq!(resolved.game_root, game_root);
+        assert_eq!(resolved.exe_path, exe);
+        assert_eq!(resolved.addons_dir, addons);
+        assert_eq!(resolved.workshop_dir, workshop);
+        assert_eq!(
+            resolved.addonlist_path,
+            game_root.join("left4dead2").join("addonlist.txt")
+        );
+
+        let via_exe = resolve_l4d2_game_paths(Path::new(""), exe.to_str()).unwrap();
+        assert_eq!(via_exe, resolved);
     }
 }

@@ -3,6 +3,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   DashboardSnapshot,
   FilterItemVerdict,
+  GameInstanceStatus,
+  HotplugSyncReport,
   LocalFilterDeploymentStatus,
   WorkshopDependency,
 } from '../../api/ipc';
@@ -37,6 +39,8 @@ export interface UseLiveDownloadsParams {
     cacheGeneration?: number,
   ) => void;
   onLocalFilterStatusChanged?: (status: LocalFilterDeploymentStatus) => void;
+  onGameInstanceStatusChanged?: (status: GameInstanceStatus) => void;
+  onAddonHotplugApplied?: (report: HotplugSyncReport) => void;
 }
 
 export function useLiveDownloads({
@@ -50,6 +54,8 @@ export function useLiveDownloads({
   isWorkshopTitleRedacted,
   onFilterVerdictsUpdated,
   onLocalFilterStatusChanged,
+  onGameInstanceStatusChanged,
+  onAddonHotplugApplied,
 }: UseLiveDownloadsParams) {
   const [liveDownloads, setLiveDownloads] = useState<Record<string, LiveDownloadState>>({});
   const [rawMissingDepPrompts, setRawMissingDepPrompts] = useState<MissingDependencyPrompt[]>([]);
@@ -266,6 +272,10 @@ export function useLiveDownloads({
           onFilterVerdictsUpdated?.(ev.verdicts, ev.policySignature ?? undefined, ev.cacheGeneration);
         } else if (ev.type === 'local_filter_status_changed') {
           onLocalFilterStatusChanged?.(ev.status);
+        } else if (ev.type === 'game_instance_status_changed') {
+          onGameInstanceStatusChanged?.(ev.status);
+        } else if (ev.type === 'addon_hotplug_applied') {
+          onAddonHotplugApplied?.(ev.report);
         }
       })
       .then((fn) => {
@@ -287,7 +297,9 @@ export function useLiveDownloads({
   }, [
     client,
     notify,
+    onAddonHotplugApplied,
     onFilterVerdictsUpdated,
+    onGameInstanceStatusChanged,
     onLocalFilterStatusChanged,
     onOpenReconcileRef,
     refresh,

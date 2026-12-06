@@ -14,6 +14,7 @@ pub struct AppPaths {
     pub cache_dir: PathBuf,
     pub image_cache_dir: PathBuf,
     pub download_cache_dir: PathBuf,
+    pub hook_cache_dir: PathBuf,
     pub filters_dir: PathBuf,
     pub filter_repo_dir: PathBuf,
     pub filter_venv_dir: PathBuf,
@@ -35,6 +36,7 @@ impl AppPaths {
             db_path: root.join("l4a_v2.db"),
             image_cache_dir: cache_dir.join("images"),
             download_cache_dir: cache_dir.join("downloading"),
+            hook_cache_dir: cache_dir.join("hook"),
             filter_repo_dir: filters_dir.join("Left4Filters"),
             filter_venv_dir: filters_dir.join("venv"),
             filter_webgpu_venv_dir: filters_dir.join("venv-webgpu"),
@@ -51,6 +53,7 @@ impl AppPaths {
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.image_cache_dir)?;
         fs::create_dir_all(&self.download_cache_dir)?;
+        fs::create_dir_all(&self.hook_cache_dir)?;
         fs::create_dir_all(&self.filters_dir)?;
         Ok(())
     }

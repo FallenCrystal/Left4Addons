@@ -6,6 +6,7 @@ use std::process::Command;
 
 fn main() {
     println!("cargo:rerun-if-env-changed=L4A_STAGE_STEAM_BRIDGE");
+    println!("cargo:rerun-if-env-changed=L4A_STAGE_GAME_HOOK");
     tauri_build::build();
 
     if env::var("L4A_STAGE_STEAM_BRIDGE").as_deref() == Ok("1") {
@@ -13,6 +14,85 @@ fn main() {
             println!("cargo:warning=failed to stage Steam bridge runtime files: {err}");
         }
     }
+
+    let stage_hook_env = env::var("L4A_STAGE_GAME_HOOK").ok();
+    let should_stage_hook = match stage_hook_env.as_deref() {
+        Some("1") => true,
+        Some("0") => false,
+        _ => cfg!(windows) && env::var("TARGET").is_ok_and(|t| t.contains("windows")),
+    };
+    if should_stage_hook {
+        if let Err(err) = stage_game_hook() {
+            println!("cargo:warning=failed to stage 32-bit L4D2 game hook DLL: {err}");
+        }
+    }
+}
+
+fn stage_game_hook() -> Result<(), String> {
+    let target = env::var("TARGET").map_err(|e| e.to_string())?;
+    if !target.contains("windows") {
+        return Ok(());
+    }
+    let hook_target = if target.contains("gnu") {
+        "i686-pc-windows-gnu"
+    } else {
+        "i686-pc-windows-msvc"
+    };
+
+    println!("cargo:rerun-if-changed=../crates/l4a-game-hook/Cargo.toml");
+    println!("cargo:rerun-if-changed=../crates/l4a-game-hook/src");
+
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?);
+    let workspace_dir = manifest_dir
+        .parent()
+        .ok_or_else(|| "failed to resolve workspace root".to_string())?;
+    let hook_manifest = workspace_dir
+        .join("crates")
+        .join("l4a-game-hook")
+        .join("Cargo.toml");
+    let hook_target_dir = manifest_dir.join("target").join("game-hook");
+    let profile = env::var("PROFILE").map_err(|e| e.to_string())?;
+
+    let profile_args: Vec<&str> = match profile.as_str() {
+        "debug" => Vec::new(),
+        "release" => vec!["--release"],
+        other => vec!["--profile", other],
+    };
+
+    let status = Command::new(cargo)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&hook_manifest)
+        .arg("--target")
+        .arg(hook_target)
+        .args(profile_args)
+        .arg("--target-dir")
+        .arg(&hook_target_dir)
+        .status()
+        .map_err(|e| format!("failed to invoke cargo for l4a-game-hook: {e}"))?;
+
+    if !status.success() {
+        return Err(format!("l4a-game-hook build failed with status {status}"));
+    }
+
+    let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| e.to_string())?);
+    let app_profile_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().and_then(OsStr::to_str) == Some(profile.as_str()))
+        .ok_or_else(|| "failed to resolve Cargo profile directory".to_string())?
+        .to_path_buf();
+
+    let hook_dir = app_profile_dir.join("hook");
+    fs::create_dir_all(&hook_dir).map_err(|e| e.to_string())?;
+
+    let hook_output_dir = hook_target_dir.join(hook_target).join(&profile);
+    copy_if_newer(
+        &hook_output_dir.join("l4a_game_hook.dll"),
+        &hook_dir.join("l4a-game-hook.dll"),
+    )?;
+
+    Ok(())
 }
 
 fn stage_steam_bridge() -> Result<(), String> {

@@ -1,0 +1,68 @@
+# 09. `-insecure` 游戏实例组件管理 Hook 与动态热插拔架构
+
+## 1. 背景：为何外部文件改名与 `addonlist.txt` 无法在运行期热插拔
+
+对《求生之路 2》（32 位进程 `left4dead2.exe`）二进制模块的反汇编验证揭示了两个底层限制：
+
+1. **`CPackedStore` 独占句柄缓存锁死物理 `.vpk` 文件（`filesystem_stdio.dll`）**：
+   - L4D2 将所有 `.vpk`（含官方分卷与 `addons/` 下的第三方模组包）挂载于 `CBaseFileSystem::m_VPKFiles`（`CFileSystem_Stdio + 0x1CC`）。
+   - 引擎启动执行 `FileSystem_UpdateAddonPaths` 读取 `addoninfo.txt` / `missions/*.txt` 时，`CPackedStore::GetDataFileHandle`（`filesystem_stdio.dll+0x2D7B0`）调用 `CreateFileA(..., GENERIC_READ, FILE_SHARE_READ /* 0x1 */, ...)` 打开每个已启用 `.vpk`，**未携带 `FILE_SHARE_DELETE` (`0x4`)**，且该 Win32 `HANDLE` 常驻于 512 槽内联缓存直至 `CPackedStore::~CPackedStore()` 析构。
+   - 因此，游戏运行期间外部管理器对已启用 `.vpk` 执行重命名（`.vpk` -> `.vpk.disabled`、批量改名、目录迁移）或覆盖/删除时，Windows NT 直接返回 `ERROR_SHARING_VIOLATION`（OS error 32）。
+2. **对局内 `update_addon_paths` 静默失效（`engine.dll`）**：
+   - 控制台命令 `update_addon_paths`（`engine.dll+0x17D850`）与 `unload_all_addons`（`+0x17D870`）在入口处检查客户端状态 `cl.m_nSignonState < 2`（`SIGNONSTATE_CONNECTED`）。
+   - 一旦玩家处于任意本地单机地图或服务器对局中（`m_nSignonState >= 2`），上述命令直接 `ret` 沦为空操作；且后续章节切换或退回主菜单触发 `ShouldLoadAddons`（`+0x17B770`）时，引擎仍按旧版 `g_AddonInfo` 列表重排挂载顺序。
+
+---
+
+## 2. 双重 `-insecure` 硬性安全门禁（VAC 安全边界）
+
+Left4Addons **绝不**向未携带 `-insecure` 启动参数的正版受保护实例注入任何代码或申请写内存权限：
+
+1. **宿主侧门禁（64 位 `l4a-core::game::win32`）**：
+   - 通过 `NtQueryInformationProcess(ProcessWow64Information = 26)` 读取目标 32 位进程的 `PEB32` -> `RTL_USER_PROCESS_PARAMETERS32 + 0x40` 命令行，使用 `l4a_protocol::has_insecure_launch_flag` 按引号与空白词法边界精确匹配独立的 `-insecure` 标志。
+   - 若缺失 `-insecure`，状态机立即标记为 `RunningSecured`，绝不调用 `OpenProcess(PROCESS_VM_WRITE | PROCESS_CREATE_THREAD)`，并在 UI 顶栏与设置页给出琥珀色受保护提示。
+2. **进程内自检门禁（32 位 `l4a-game-hook` DLL）**：
+   - 工作线程启动首行即检查进程内 `GetCommandLineW()` 是否含独立 `-insecure` 参数；若不满足，立即置位 `Local\L4AGameHookFailed_<pid>` 并执行 `FreeLibraryAndExitThread(hModule, 0)`，不触碰任何引擎接口或窗口钩子。
+
+---
+
+## 3. 跨位宽架构与无冲突主线程派发
+
+```mermaid
+sequenceDiagram
+    participant UI as React UI / Tauri (x64)
+    participant Core as L4aEngine + GameInstanceManager (x64)
+    participant Pipe as Named Pipe Left4AddonsHook_<pid>
+    participant Hook as l4a-game-hook.dll (x86 in left4dead2.exe)
+    participant FS as VFileSystem018 / VEngineClient013
+
+    UI->>Core: toggle_addons / apply_profile / move / rename / delete / update
+    Core->>Pipe: 1. UnmountVpks([target.vpk])
+    Pipe->>Hook: PostMessage(Valve001, WM_NULL) -> PollInputState (帧边界主线程)
+    Hook->>FS: AsyncFinishAll -> RemoveVPKFile(path) -> ~CPackedStore() -> CloseHandle()
+    Hook-->>Core: Unmounted (句柄锁已释放)
+    Core->>Core: 2. FileChanges::run (原子重命名/替换/Dummy v2 + SQLite 提交，过滤 Dummy 占位包)
+    Core->>Pipe: 3. ApplyHotplug(unmount, mount_real_vpks, desired_enabled, ReloadHints)
+    Pipe->>Hook: 帧边界主线程执行
+    alt 主菜单 (m_nSignonState < 2)
+        Hook->>FS: ExecuteClientCmd("update_addon_paths; mission_reload")
+    else 对局内 (m_nSignonState >= 2)
+        Hook->>FS: BeginMapAccess() + MaterialSystem->Lock() + ReorderOrAddVPKFile(mount, PATH_ADD_TO_HEAD = 0)
+        Hook->>FS: UncacheAllMaterials -> r_flushlod (Studio_ReloadModels) -> CacheUsedMaterials -> CHLClient[87]
+        Hook->>FS: MaterialSystem->Unlock() -> ReloadTextures() -> EndMapAccess()
+        Hook->>FS: 音效/字幕/Rosetta 刷新 (规避对局内 CStatsCrawl 除零的 hud_reloadscheme，退回主菜单时补跑)
+    end
+    Hook-->>Core: HotplugApplied (HotplugSyncReport)
+    Core-->>UI: CoreEvent::AddonHotplugApplied & GameInstanceStatusChanged
+```
+
+### 关键工程设计点
+- **64 位宿主 -> 32 位目标安全注入**：`l4a-core::game::pe_exports` 直接解析目标进程内 32 位 `kernel32.dll` 的 `IMAGE_EXPORT_DIRECTORY`（含 `SizeOfImage` 边界检查与转发导出过滤）获取 32 位 `LoadLibraryW` 地址，配合三态模块枚举（仅在 `ModulePresence::Absent` 时注入，杜绝模块引用计数累加）。
+- **纯净帧边界主线程钩子（与 `L4Tweak` 等工具零冲突共存）**：不使用运行在 `ntdll!KiUserCallbackDispatcher` 内核回调栈内的 `WH_GETMESSAGE`（避免 `0xC000041D` 包装异常），也不覆盖 `GWLP_WNDPROC` 或 `ISurface::RunFrame`，而是替换 `InputSystemVersion001` 槽位 9（`IInputSystem::PollInputState`，位于 `PeekMessageA` 结束后、`CEngine::Frame` 之前的主循环干净帧边界，主菜单与对局内每帧均触发），配合原子在途计数排空实现安全热脱钩。
+- **`PATH_ADD_TO_HEAD (0)` 优先级与模型/材质校验和原子刷新**：
+  - 自定义 `.vpk` 一律以 `PATH_ADD_TO_HEAD = 0` 头插于 `m_VPKFiles` 头部（优先于 `update\pak01_dir.vpk` .. `left4dead2\pak01_dir.vpk`），且宿主严格过滤掉 `DummyV1`/`DummyV2` 占位包不予挂载。
+  - 对局中热插拔模型或材质包时，严格对齐引擎底层锁序：在 `BeginMapAccess()` 保护下先加 `MaterialSystem->Lock()` 暂停 DX9/Vulkan (DXVK) 渲染队列，执行 `UncacheAllMaterials()` -> 同步调用 `r_flushlod`（`CModelLoader::Studio_ReloadModels(true)` 清空客户端/服务端实体 `CStudioHdr` 并以 `0x7FFFFF7B` 同时驱逐 `MDLCACHE_STUDIOHDR` 与 `MDLCACHE_STUDIOHWDATA`，杜绝 `GetHardwareData failed` 校验和崩溃）-> 遍历 `VClientEntityList003` 全部活动 `C_BaseAnimating` 调用 `OnNewModel()`（按新模型的 `numbones` 扩容 `m_CachedBoneData`、`m_Attachments` 与摇晃骨骼，防止骨骼数增加的替换模型在 `SetupBones` 中越界踩坏 `tier0` 堆头）-> `CacheUsedMaterials()` -> `CHLClient::vslot[87]()`；随后**先释放 `MaterialSystem->Unlock()` 再执行 `ReloadTextures()`**（避免 `ForceSingleThreaded()` 在持锁期间将 `m_ThreadMode` 置 0 导致多核渲染 `mat_queue_mode 2` 锁计数失衡），最后释放 `EndMapAccess()`。
+- **对局内安全防崩与跨章节状态保持**：
+  - 对局内严格禁用 `hud_reloadscheme`（L4D2 `client.dll+0x2C1B20` 的 `CStatsCrawl::ApplySchemeSettings` 在对局内因 `m_iTotalHeight == 0` 必现 `0xC0000094` 整数除零并被 Steam Breakpad 静默转储退出），音频刷新采用引擎原生 `snd_async_flush`（`CAsyncWavDataCache::Flush(0)`）替代会销毁重建 `mss32.dll` `MSSAsync` 线程并抛出 `0x406D1388` 线程命名异常的 `snd_restart`；HUD 贴图（`.vtf`）仍由 `ReloadTextures()` 实时热替换，`.res` 布局文件则在退回主菜单时自动补刷 `hud_reloadscheme`。
+  - 对局中禁止卸载当前正在游玩的 `.bsp` 地图所属模组（`AddonSummary.maps` 命中 `GetLevelNameShort()` 时提前拦截提示）。
+  - 对局内热插拔后置位 `dirty_in_game`：章节切换触发 `ShouldLoadAddons` 后自动按头插优先级补齐 `desired_enabled_addon_vpks` 挂载；退回主菜单（`IsConnected()` 由 `true` 变 `false`）首帧自动补跑 `update_addon_paths; mission_reload`（若涉及脚本/HUD 则含 `hud_reloadscheme`）完成引擎元数据全量收敛。

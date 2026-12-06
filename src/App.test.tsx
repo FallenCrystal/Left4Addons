@@ -2,11 +2,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import './i18n';
 import { setAppLanguage } from './i18n';
+import { en } from './i18n/en';
+import { zh } from './i18n/zh';
 import type {
   AppConfig,
   CoreEvent,
   DashboardSnapshot,
   FilterEvaluationTarget,
+  GameInstanceStatus,
 } from './api/ipc';
 import { previewEngine } from './api/previewStore';
 import { App } from './App';
@@ -2746,5 +2749,95 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     await waitFor(() => {
       expect(downloadArgs).toEqual([{ workshopId: '660002', titleHint: undefined }]);
     });
+  });
+
+  it('launches -insecure game from TitleBar, syncs hot-plug on profile switch, and detaches/reattaches cleanly', async () => {
+    render(<App />);
+
+    const launchBtn = await screen.findByRole('button', { name: 'Launch (-insecure)' });
+    fireEvent.click(launchBtn);
+
+    const readyPill = await screen.findByRole('button', { name: /Hot-Plug Ready/ });
+    expect(readyPill.textContent).toContain('Main Menu');
+
+    // Switch to Organize -> Profiles and apply Vanilla+ preset; mounted VPK count should live-update to 3 (2 loading + 1 workshop)
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    fireEvent.click(await screen.findByRole('tab', { name: /Profiles/ }));
+    const applyButtons = await screen.findAllByRole('button', { name: 'Apply' });
+    fireEvent.click(applyButtons[1]);
+    await waitFor(async () => {
+      const status = await previewEngine.getGameInstanceStatus();
+      expect(status.mountedVpkCount).toBe(3);
+    });
+
+    // Click TitleBar Hot-Plug Ready badge to jump directly to Settings -> Game & Hot-Plug
+    fireEvent.click(screen.getByRole('button', { name: /Hot-Plug Ready/ }));
+    expect(await screen.findByText('Game Instance & Hot-Plug Runtime')).toBeTruthy();
+    expect(screen.getByText('3 mounted')).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Force Reload / Sync In-Game' }));
+    expect(await screen.findByText(/In-game hot-reload synced/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Safe Unhook' }));
+    expect(await screen.findByText('-insecure Running (Unattached)')).toBeTruthy();
+
+    // TitleBar now offers one-click Attach Hook
+    const attachBtns = screen.getAllByRole('button', { name: 'Attach Hook' });
+    fireEvent.click(attachBtns[0]);
+    expect(await screen.findByRole('button', { name: /Hot-Plug Ready/ })).toBeTruthy();
+  });
+
+  it('displays VAC-safety untouched warning when a secured non-insecure game instance is detected', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const securedStatus: GameInstanceStatus = {
+      state: 'running_secured',
+      phase: 'unknown',
+      pid: 9988,
+      exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: false,
+      hookAttached: false,
+      hookProtocolVersion: null,
+      currentMap: null,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') return securedStatus;
+      return snapshot;
+    });
+
+    render(<App />);
+    const securedPill = await screen.findByRole('button', {
+      name: /VAC-Secured Running · Untouched/,
+    });
+    fireEvent.click(securedPill);
+
+    expect(await screen.findByText('Game Instance & Hot-Plug Runtime')).toBeTruthy();
+    expect(
+      screen.getByText(/Left4Addons never injects into or modifies VAC-secured processes/),
+    ).toBeTruthy();
+  });
+
+  it('keeps zh and en localization key trees strictly synchronized', () => {
+    function collectKeys(obj: Record<string, unknown>, prefix = ''): string[] {
+      const keys: string[] = [];
+      for (const [k, v] of Object.entries(obj)) {
+        const next = prefix ? `${prefix}.${k}` : k;
+        if (v && typeof v === 'object' && !Array.isArray(v)) {
+          keys.push(...collectKeys(v as Record<string, unknown>, next));
+        } else {
+          keys.push(next);
+        }
+      }
+      return keys.sort();
+    }
+
+    expect(collectKeys(zh)).toEqual(collectKeys(en));
   });
 });

@@ -433,9 +433,79 @@ export interface FilterEvaluationBatchResponse {
   items: FilterEvaluationItemResult[];
 }
 
+export const DEFAULT_GAME_LAUNCH_ARGS = '-novid -console';
+
+export type GameInstanceState =
+  | 'stopped'
+  | 'launching'
+  | 'waiting_for_engine'
+  | 'running_secured'
+  | 'elevation_required'
+  | 'running_insecure_unattached'
+  | 'connecting_hook'
+  | 'hook_ready'
+  | 'error';
+
+export type GameSessionPhase = 'unknown' | 'main_menu' | 'loading_map' | 'in_game';
+
+export interface GameInstanceStatus {
+  state: GameInstanceState;
+  phase: GameSessionPhase;
+  pid?: number | null;
+  exePath?: string | null;
+  resolvedExePath?: string | null;
+  hookDllStaged: boolean;
+  insecureMode: boolean;
+  hookAttached: boolean;
+  hookProtocolVersion?: number | null;
+  currentMap?: string | null;
+  mountedVpkCount: number;
+  mountedAddonVpks: string[];
+  pendingMainMenuSync: boolean;
+  lastError?: string | null;
+}
+
+export interface LaunchGameRequest {
+  extraArgs?: string | null;
+  map?: string | null;
+  autoAttachHook?: boolean | null;
+}
+
+export interface HotplugSyncReport {
+  applied: boolean;
+  phase: GameSessionPhase;
+  unmountedVpks: string[];
+  mountedVpks: string[];
+  executedCommands: string[];
+  deferredToMainMenu: boolean;
+  warnings: string[];
+}
+
+export function createDefaultGameInstanceStatus(): GameInstanceStatus {
+  return {
+    state: 'stopped',
+    phase: 'unknown',
+    pid: null,
+    exePath: null,
+    resolvedExePath: null,
+    hookDllStaged: false,
+    insecureMode: false,
+    hookAttached: false,
+    hookProtocolVersion: null,
+    currentMap: null,
+    mountedVpkCount: 0,
+    mountedAddonVpks: [],
+    pendingMainMenuSync: false,
+    lastError: null,
+  };
+}
+
 export interface AppConfig {
   loadingDir: string;
   workshopDir: string;
+  gameExePath?: string | null;
+  gameLaunchArgs: string;
+  enableLiveHotplug: boolean;
   downloadConcurrency: number;
   maxDownloadRetries: number;
   enableDummyBypass: boolean;
@@ -608,13 +678,15 @@ export type CoreEvent =
     }
   | { type: 'reconcile_issues_detected'; count: number }
   | { type: 'watch_error'; message: string }
-  | {
-      type: 'filter_verdicts_updated';
-      verdicts: FilterItemVerdict[];
-      policySignature?: string | null;
-      cacheGeneration?: number;
-    }
-  | { type: 'local_filter_status_changed'; status: LocalFilterDeploymentStatus };
+    | {
+        type: 'filter_verdicts_updated';
+        verdicts: FilterItemVerdict[];
+        policySignature?: string | null;
+        cacheGeneration?: number;
+      }
+    | { type: 'local_filter_status_changed'; status: LocalFilterDeploymentStatus }
+    | { type: 'game_instance_status_changed'; status: GameInstanceStatus }
+    | { type: 'addon_hotplug_applied'; report: HotplugSyncReport };
 
 export class IpcError extends Error {
   constructor(readonly code: string, message: string) {
@@ -908,6 +980,28 @@ export async function upsertFilterExclusion(
 
 export async function deleteFilterExclusion(addonId: AddonId): Promise<DashboardSnapshot> {
   return invokeCommand<DashboardSnapshot>('delete_filter_exclusion', { addonId });
+}
+
+export async function getGameInstanceStatus(): Promise<GameInstanceStatus> {
+  return invokeCommand<GameInstanceStatus>('get_game_instance_status');
+}
+
+export async function launchGameInsecure(
+  request: LaunchGameRequest = {},
+): Promise<GameInstanceStatus> {
+  return invokeCommand<GameInstanceStatus>('launch_game_insecure', { request });
+}
+
+export async function attachGameHook(): Promise<GameInstanceStatus> {
+  return invokeCommand<GameInstanceStatus>('attach_game_hook');
+}
+
+export async function detachGameHook(): Promise<GameInstanceStatus> {
+  return invokeCommand<GameInstanceStatus>('detach_game_hook');
+}
+
+export async function syncGameHotplug(forceFullReload = false): Promise<HotplugSyncReport> {
+  return invokeCommand<HotplugSyncReport>('sync_game_hotplug', { forceFullReload });
 }
 
 export async function subscribeCoreEvents(

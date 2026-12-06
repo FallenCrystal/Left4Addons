@@ -1,0 +1,780 @@
+//! Target-independent VPK path normalization, hotplug reload planner,
+//! session state reconciler, and JSON RPC state machine.
+
+use core::ops::{Deref, DerefMut};
+use std::collections::HashSet;
+
+use l4a_protocol::{
+    HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport,
+    HOOK_PROTOCOL_VERSION,
+};
+use serde::{Deserialize, Serialize};
+
+pub const MAIN_MENU_SYNC_CMD: &str = "update_addon_paths; mission_reload";
+pub const MAIN_MENU_DEFERRED_HUD_SYNC_CMD: &str =
+    "update_addon_paths; mission_reload; hud_reloadscheme";
+pub const MAIN_MENU_EXTRA_RELOAD_CMD: &str =
+    "hud_reloadscheme; cc_reload; cl_soundemitter_reload; snd_async_flush";
+// CRITICAL (`client.dll+0x2C1B20` `CStatsCrawl::ApplySchemeSettings` `idiv [esi+0x210]`):
+// `hud_reloadscheme` MUST NEVER be executed while `is_connected == true`! In-game, `CStatsCrawl`
+// is instantiated on the viewport with `m_iTotalHeight == 0` and unconditionally crashes L4D2
+// with `0xC0000094` (`STATUS_INTEGER_DIVIDE_BY_ZERO`). HUD `.vtf` textures still hot-reload live
+// via `ReloadTextures()`, while `.res` VGUI layout reloads are deferred to Main Menu return.
+pub const IN_GAME_POST_RELOAD_BASE_CMD: &str = "cl_engine_reload_rosetta";
+pub const IN_GAME_SCRIPTS_HUD_RELOAD_CMD: &str =
+    "cl_engine_reload_rosetta; cc_reload; gameinstructor_reload_lessons";
+pub const IN_GAME_MISSION_RELOAD_CMD: &str = "mission_reload";
+// CRITICAL (`mss32.dll+0x500D6` `RaiseException(0x406D1388)` `SetThreadName("MSSAsync")`):
+// Valve's `ShouldLoadAddons` (+0x17B976) flushes VPK audio via `CAsyncWavDataCache::Flush(0)`
+// (`snd_async_flush`, `engine.dll+0x37D60`), NEVER `snd_restart`! `snd_restart` tears down the
+// Miles audio device and spawns a new `"MSSAsync"` thread whose buggy `SetUnhandledExceptionFilter`
+// `0x406D1388` kills the process whenever a Win32 debugger (such as `L4TweakLoader`) is attached.
+pub const IN_GAME_SOUNDS_RELOAD_CMD: &str =
+    "cl_soundemitter_reload; sv_soundemitter_reload; snd_async_flush";
+pub const MODEL_AND_MAT_RELOAD_PSEUDO_CMD: &str = "r_flushlod; mat_reloadallmaterials";
+
+pub const WARNING_MAPS_DEFERRED: &str =
+    "检测到地图资源 (.bsp/.nav)：已登记热挂载，返回主菜单或切换地图后将自动刷新战役列表";
+
+/// Lightweight engine session state sampled during periodic 250ms main-thread ticks.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct LightweightSessionState {
+    pub is_connected: bool,
+    pub is_in_game: bool,
+    pub level_name_short: String,
+}
+
+/// Full engine runtime observation including `MOD` path and mounted `CPackedStore` VPK list.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EngineObservation {
+    pub is_connected: bool,
+    pub is_in_game: bool,
+    pub level_name: String,
+    pub level_name_short: String,
+    pub mod_dir: String,
+    pub mounted_vpks: Vec<String>,
+}
+
+/// Abstraction over 32-bit Source Engine interfaces (`VFileSystem018`, `VEngineClient013`,
+/// `VMaterialSystem080`, `VEngineCvar007`, `VClient016`), enabling thorough host-side unit testing
+/// on 64-bit Windows & Linux.
+pub trait EngineBackend {
+    fn pid(&self) -> u32;
+
+    fn observe(&mut self) -> EngineObservation;
+
+    fn observe_lightweight(&mut self) -> LightweightSessionState {
+        let obs = self.observe();
+        LightweightSessionState {
+            is_connected: obs.is_connected,
+            is_in_game: obs.is_in_game,
+            level_name_short: obs.level_name_short,
+        }
+    }
+
+    /// Quiesces async VPK I/O (`AsyncFinishAll(0)` + `BeginMapAccess()`) and optionally locks
+    /// `IMaterialSystem::Lock()` when performing direct model/material reloads in-game.
+    fn begin_filesystem_mutation(&mut self, lock_render_thread: bool);
+
+    /// Idempotently releases `IMaterialSystem::Unlock(token)` while keeping `BeginMapAccess()` held.
+    fn unlock_render_thread(&mut self);
+
+    /// Releases `IMaterialSystem::Unlock(token)` (if still locked) and `EndMapAccess()`.
+    fn end_filesystem_mutation(&mut self);
+
+    /// Mounts `path` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`) ahead of `pak01_dir.vpk`.
+    fn add_vpk_head(&mut self, path: &str);
+
+    /// Moves or mounts `path` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`) ahead of `pak01_dir.vpk`.
+    fn reorder_or_add_vpk_head(&mut self, path: &str);
+
+    fn remove_vpk(&mut self, path: &str);
+
+    fn execute_client_cmd(&mut self, cmd: &str);
+
+    /// Executes the `ShouldLoadAddons` model-safe & material-safe reload sequence while
+    /// `begin_filesystem_mutation(true)` holds `IMaterialSystem::Lock()`:
+    /// `UncacheAllMaterials()` -> synchronous `r_flushlod()` (`Studio_ReloadModels(true)`) ->
+    /// `CacheUsedMaterials()` -> `CHLClient::vslot[87]()`.
+    fn reload_models_and_materials_locked(&mut self);
+
+    /// Releases `IMaterialSystem::Unlock(token)` first (so `ForceSingleThreaded()` never mutates
+    /// `m_ThreadMode` while `Lock()` is held under `mat_queue_mode 2`) and executes
+    /// `IMaterialSystem::ReloadTextures()` while `BeginMapAccess()` remains active.
+    fn reload_textures_unlocked(&mut self);
+
+    fn path_exists_on_disk(&self, path: &str) -> bool;
+}
+
+/// Normalizes a Windows file path to Source Engine `VFileSystem018` conventions:
+/// - Strips extended-length `\\?\UNC\` / `\\?\` prefixes produced by `std::fs::canonicalize`
+/// - Converts `/` to `\`
+/// - Collapses duplicate `\` separators (preserving leading UNC `\\`)
+/// - Trims trailing `\` except on drive roots (`C:\`)
+pub fn normalize_win_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut replaced: String = trimmed
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+
+    let upper_prefix: String = replaced
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if upper_prefix.starts_with(r"\\?\UNC\") {
+        replaced = format!(r"\\{}", &replaced[8..]);
+    } else if replaced.starts_with(r"\\?\") {
+        replaced = replaced[4..].to_string();
+    }
+
+    let is_unc = replaced.starts_with(r"\\");
+    let mut out = String::with_capacity(replaced.len());
+    let mut prev_backslash = false;
+
+    for (idx, ch) in replaced.chars().enumerate() {
+        if ch == '\\' {
+            if is_unc && idx < 2 {
+                out.push('\\');
+                prev_backslash = idx == 1;
+                continue;
+            }
+            if !prev_backslash {
+                out.push('\\');
+                prev_backslash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_backslash = false;
+        }
+    }
+
+    while out.len() > 3 && out.ends_with('\\') {
+        let bytes = out.as_bytes();
+        if out.len() == 3 && bytes[1] == b':' {
+            break;
+        }
+        out.pop();
+    }
+
+    out
+}
+
+/// Matches `engine.dll!ShouldLoadAddons` VPK path casing (`g:\steamlibrary\...\left4dead2\addons\File.vpk`):
+/// `filesystem_stdio.dll`'s `AddVPKFile`, `ReorderOrAddVPKFile`, and `RemoveVPKFile` all compare `m_VPKFiles`
+/// entries using case-sensitive `strcmp` (`+0x241F0`), while `ShouldLoadAddons` always lowercases the directory
+/// prefix and preserves only the filename casing. Lowercasing the directory prefix prevents duplicate
+/// `CPackedStore` mounts (which otherwise double map-load I/O and execute `scriptedmode_addon.nut` twice,
+/// triggering infinite `ScriptMode_Init` recursion in addons such as `Left4Lib` + `Admin System`).
+pub fn canonicalize_engine_vpk_path(raw: &str) -> String {
+    let norm = normalize_win_path(raw);
+    match norm.rfind('\\') {
+        Some(sep_idx) => {
+            let dir_lower = norm[..=sep_idx].to_lowercase();
+            format!("{dir_lower}{}", &norm[sep_idx + 1..])
+        }
+        None => norm,
+    }
+}
+
+/// Canonical case-folded key used to compare and deduplicate VPK paths.
+/// Also normalizes `_dir.vpk` to `.vpk` so multi-chunk `_dir.vpk` pack names match base `.vpk` queries.
+pub fn vpk_match_key(path: &str) -> String {
+    let norm = normalize_win_path(path).to_lowercase();
+    if let Some(stem) = norm.strip_suffix("_dir.vpk") {
+        format!("{stem}.vpk")
+    } else {
+        norm
+    }
+}
+
+pub fn vpk_paths_equivalent(a: &str, b: &str) -> bool {
+    let ka = vpk_match_key(a);
+    let kb = vpk_match_key(b);
+    !ka.is_empty() && ka == kb
+}
+
+fn dedup_normalized_paths(paths: &[String]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(paths.len());
+    for raw in paths {
+        let norm = normalize_win_path(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        let key = vpk_match_key(&norm);
+        if seen.insert(key) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// RAII guard guaranteeing `end_filesystem_mutation` runs even on early return or panic unwind.
+struct FilesystemMutationScope<'a, B: EngineBackend>(&'a mut HookStateMachine<B>);
+
+impl<B: EngineBackend> Deref for FilesystemMutationScope<'_, B> {
+    type Target = HookStateMachine<B>;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+    }
+}
+
+impl<B: EngineBackend> DerefMut for FilesystemMutationScope<'_, B> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+    }
+}
+
+impl<B: EngineBackend> Drop for FilesystemMutationScope<'_, B> {
+    fn drop(&mut self) {
+        self.0.backend.end_filesystem_mutation();
+    }
+}
+
+/// Stateful coordinator running on L4D2's main thread.
+pub struct HookStateMachine<B: EngineBackend> {
+    backend: B,
+    insecure_verified: bool,
+    dirty_in_game: bool,
+    dirty_hud_in_game: bool,
+    pending_transition_reload: bool,
+    was_connected: bool,
+    last_level_name_short: String,
+    session_unmounted_vpks: Vec<String>,
+    desired_enabled_addon_vpks: Vec<String>,
+}
+
+impl<B: EngineBackend> HookStateMachine<B> {
+    pub fn new(mut backend: B, insecure_verified: bool) -> Self {
+        let initial = backend.observe_lightweight();
+        let last_level_name_short = if initial.is_connected {
+            initial.level_name_short
+        } else {
+            String::new()
+        };
+        Self {
+            backend,
+            insecure_verified,
+            dirty_in_game: false,
+            dirty_hud_in_game: false,
+            pending_transition_reload: false,
+            was_connected: initial.is_connected,
+            last_level_name_short,
+            session_unmounted_vpks: Vec::new(),
+            desired_enabled_addon_vpks: Vec::new(),
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
+    }
+
+    pub fn is_dirty_in_game(&self) -> bool {
+        self.dirty_in_game
+    }
+
+    pub fn session_unmounted_vpks(&self) -> &[String] {
+        &self.session_unmounted_vpks
+    }
+
+    pub fn desired_enabled_addon_vpks(&self) -> &[String] {
+        &self.desired_enabled_addon_vpks
+    }
+
+    fn enter_mutation_scope(&mut self, lock_render_thread: bool) -> FilesystemMutationScope<'_, B> {
+        self.backend.begin_filesystem_mutation(lock_render_thread);
+        FilesystemMutationScope(self)
+    }
+
+    fn reload_models_materials_and_textures(&mut self) {
+        self.backend.reload_models_and_materials_locked();
+        self.backend.reload_textures_unlocked();
+    }
+
+    fn build_snapshot(&self, obs: &EngineObservation) -> HookRuntimeSnapshot {
+        HookRuntimeSnapshot {
+            pid: self.backend.pid(),
+            protocol_version: HOOK_PROTOCOL_VERSION,
+            insecure_verified: self.insecure_verified,
+            is_connected: obs.is_connected,
+            is_in_game: obs.is_in_game,
+            level_name: obs.level_name.clone(),
+            level_name_short: obs.level_name_short.clone(),
+            mod_dir: normalize_win_path(&obs.mod_dir),
+            mounted_vpks: obs
+                .mounted_vpks
+                .iter()
+                .map(|p| normalize_win_path(p))
+                .collect(),
+            dirty_in_game: self.dirty_in_game,
+        }
+    }
+
+    fn add_session_unmounted(&mut self, norm_path: &str) {
+        let key = vpk_match_key(norm_path);
+        if key.is_empty() {
+            return;
+        }
+        self.desired_enabled_addon_vpks
+            .retain(|existing| vpk_match_key(existing) != key);
+        if !self
+            .session_unmounted_vpks
+            .iter()
+            .any(|existing| vpk_match_key(existing) == key)
+        {
+            self.session_unmounted_vpks.push(norm_path.to_string());
+        }
+    }
+
+    fn remove_from_session_unmounted(&mut self, norm_path: &str) {
+        let key = vpk_match_key(norm_path);
+        self.session_unmounted_vpks
+            .retain(|existing| vpk_match_key(existing) != key);
+    }
+
+    /// Mounts/reorders an ordered slice `[v0, v1, ..., vN]` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`)
+    /// by iterating in reverse so `v0` ends up at `m_VPKFiles[0]` (highest priority), ahead of `pak01_dir.vpk`.
+    /// Canonicalizes directory prefixes to lowercase and purges any differently-cased `strcmp` duplicates.
+    fn mount_ordered_at_head(&mut self, ordered_paths: &[String], currently_mounted: &[String]) {
+        for path in ordered_paths.iter().rev() {
+            if !self.backend.path_exists_on_disk(path) {
+                continue;
+            }
+            let canonical = canonicalize_engine_vpk_path(path);
+            let final_path = if currently_mounted.iter().any(|m| m == &canonical) {
+                canonical
+            } else if let Some(existing_lower_dir) = currently_mounted.iter().find(|m| {
+                vpk_paths_equivalent(m, &canonical)
+                    && m.rfind('\\')
+                        .is_some_and(|idx| m[..idx].chars().all(|c| !c.is_ascii_uppercase()))
+            }) {
+                existing_lower_dir.clone()
+            } else {
+                canonical
+            };
+
+            for mounted in currently_mounted {
+                if vpk_paths_equivalent(mounted, &final_path) && mounted != &final_path {
+                    self.backend.remove_vpk(mounted);
+                }
+            }
+            self.backend.reorder_or_add_vpk_head(&final_path);
+        }
+    }
+
+    /// Builds the unified ordered addon list `[v0, ..., vN]` to place at `m_VPKFiles` HEAD.
+    fn build_target_head_order(&self, norm_mounts: &[String]) -> Vec<String> {
+        if self.desired_enabled_addon_vpks.is_empty() {
+            return norm_mounts.to_vec();
+        }
+        let mut out = self.desired_enabled_addon_vpks.clone();
+        let mut seen: HashSet<String> = out.iter().map(|p| vpk_match_key(p)).collect();
+        for mount in norm_mounts {
+            let k = vpk_match_key(mount);
+            if seen.insert(k) {
+                out.push(mount.clone());
+            }
+        }
+        out
+    }
+
+    /// Unmounts all requested VPKs by calling `RemoveVPKFile` on both the normalized caller path
+    /// and any case-insensitively matching entry from `GetVPKFileNames()`.
+    fn unmount_paths_internal(
+        &mut self,
+        requested: &[String],
+        currently_mounted: &[String],
+        record_session_unmount: bool,
+    ) -> Vec<String> {
+        let normalized_requests = dedup_normalized_paths(requested);
+        if normalized_requests.is_empty() {
+            return Vec::new();
+        }
+
+        let mut unmounted = Vec::new();
+        for norm in &normalized_requests {
+            let mut matched_mounted: Vec<String> = Vec::new();
+            for mounted in currently_mounted {
+                if vpk_paths_equivalent(mounted, norm) {
+                    matched_mounted.push(mounted.clone());
+                }
+            }
+
+            self.backend.remove_vpk(norm);
+            for exact_mounted in &matched_mounted {
+                if exact_mounted != norm {
+                    self.backend.remove_vpk(exact_mounted);
+                }
+            }
+
+            if record_session_unmount {
+                self.add_session_unmounted(norm);
+            }
+
+            if !matched_mounted.is_empty() {
+                unmounted.push(norm.clone());
+            }
+        }
+
+        unmounted
+    }
+
+    /// Periodic ~250ms main-thread reconciliation:
+    /// 1. When returning to Main Menu (`!is_connected`) after in-game hotplugging (`dirty_in_game`),
+    ///    runs `update_addon_paths; mission_reload` (outside any `IMaterialSystem` lock!) so
+    ///    `engine.dll`'s `g_AddonInfo` & `addonlist.txt` catch up.
+    /// 2. When transitioning to a new map (`level_name_short` changed while `is_connected` and `dirty_in_game`),
+    ///    re-applies `RemoveVPKFile` on `session_unmounted_vpks` and reverse-order `ReorderOrAddVPKFile(..., 0)`
+    ///    on `desired_enabled_addon_vpks` to counter `ShouldLoadAddons` using stale `g_AddonInfo`,
+    ///    and flushes/reloads models & materials once `is_in_game` so no stale `studiohdr_t` survives.
+    pub fn tick_reconcile(&mut self) {
+        let state = self.backend.observe_lightweight();
+
+        if self.dirty_in_game {
+            if !state.is_connected {
+                // Main Menu Return Auto-Sync (m_nSignonState < 2) — do NOT hold MaterialSystem::Lock here!
+                let sync_cmd = if self.dirty_hud_in_game {
+                    MAIN_MENU_DEFERRED_HUD_SYNC_CMD
+                } else {
+                    MAIN_MENU_SYNC_CMD
+                };
+                self.backend.execute_client_cmd(sync_cmd);
+                self.dirty_in_game = false;
+                self.dirty_hud_in_game = false;
+                self.pending_transition_reload = false;
+                self.session_unmounted_vpks.clear();
+                self.was_connected = false;
+                self.last_level_name_short.clear();
+                return;
+            }
+
+            let new_map = state.level_name_short.trim();
+            if !new_map.is_empty()
+                && !new_map.eq_ignore_ascii_case(self.last_level_name_short.trim())
+            {
+                let obs = self.backend.observe();
+                let to_unmount = self.session_unmounted_vpks.clone();
+                let desired = self.desired_enabled_addon_vpks.clone();
+                {
+                    let mut scope = self.enter_mutation_scope(state.is_in_game);
+                    let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                    scope.mount_ordered_at_head(&desired, &obs.mounted_vpks);
+                    if state.is_in_game {
+                        scope.reload_models_materials_and_textures();
+                        scope.pending_transition_reload = false;
+                    } else {
+                        scope.pending_transition_reload = true;
+                    }
+                }
+                self.last_level_name_short = new_map.to_string();
+            } else if self.pending_transition_reload && state.is_in_game {
+                let obs = self.backend.observe();
+                let to_unmount = self.session_unmounted_vpks.clone();
+                let desired = self.desired_enabled_addon_vpks.clone();
+                {
+                    let mut scope = self.enter_mutation_scope(true);
+                    let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                    scope.mount_ordered_at_head(&desired, &obs.mounted_vpks);
+                    scope.reload_models_materials_and_textures();
+                    scope.pending_transition_reload = false;
+                }
+            }
+        } else if state.is_connected {
+            let new_map = state.level_name_short.trim();
+            if !new_map.is_empty() {
+                self.last_level_name_short = new_map.to_string();
+            }
+        } else {
+            self.last_level_name_short.clear();
+        }
+
+        self.was_connected = state.is_connected;
+    }
+
+    pub fn handle_request(&mut self, request: HookRpcRequest) -> HookRpcResponse {
+        match request {
+            HookRpcRequest::GetStatus => {
+                let obs = self.backend.observe();
+                let snapshot = self.build_snapshot(&obs);
+                HookRpcResponse::Status { snapshot }
+            }
+            HookRpcRequest::UnmountVpks { paths } => {
+                let obs_before = self.backend.observe();
+                let unmounted_vpks = {
+                    let mut scope = self.enter_mutation_scope(false);
+                    scope.unmount_paths_internal(&paths, &obs_before.mounted_vpks, true)
+                };
+                let obs_after = self.backend.observe();
+                let snapshot = self.build_snapshot(&obs_after);
+                HookRpcResponse::Unmounted {
+                    unmounted_vpks,
+                    snapshot,
+                }
+            }
+            HookRpcRequest::ApplyHotplug {
+                unmount_vpks,
+                mount_vpks,
+                desired_enabled_addon_vpks,
+                hints,
+            } => self.apply_hotplug(
+                &unmount_vpks,
+                &mount_vpks,
+                &desired_enabled_addon_vpks,
+                &hints,
+            ),
+            HookRpcRequest::Shutdown => HookRpcResponse::ShuttingDown,
+        }
+    }
+
+    fn update_desired_list(
+        &mut self,
+        norm_mounts: &[String],
+        norm_desired: &[String],
+        norm_unmounts: &[String],
+    ) {
+        for mount in norm_mounts {
+            self.remove_from_session_unmounted(mount);
+        }
+        for desired in norm_desired {
+            self.remove_from_session_unmounted(desired);
+        }
+
+        if !norm_desired.is_empty() {
+            let unmount_keys: HashSet<String> =
+                norm_unmounts.iter().map(|p| vpk_match_key(p)).collect();
+            let mount_keys: HashSet<String> =
+                norm_mounts.iter().map(|p| vpk_match_key(p)).collect();
+            self.desired_enabled_addon_vpks = norm_desired
+                .iter()
+                .filter(|p| {
+                    let k = vpk_match_key(p);
+                    !unmount_keys.contains(&k) || mount_keys.contains(&k)
+                })
+                .cloned()
+                .collect();
+        } else {
+            for unmount in norm_unmounts {
+                let uk = vpk_match_key(unmount);
+                self.desired_enabled_addon_vpks
+                    .retain(|existing| vpk_match_key(existing) != uk);
+            }
+            for mount in norm_mounts {
+                let mk = vpk_match_key(mount);
+                if !self
+                    .desired_enabled_addon_vpks
+                    .iter()
+                    .any(|existing| vpk_match_key(existing) == mk)
+                {
+                    self.desired_enabled_addon_vpks.push(mount.clone());
+                }
+            }
+        }
+    }
+
+    fn apply_hotplug(
+        &mut self,
+        unmount_vpks: &[String],
+        mount_vpks: &[String],
+        desired_enabled_addon_vpks: &[String],
+        hints: &HotplugReloadHints,
+    ) -> HookRpcResponse {
+        let obs_before = self.backend.observe();
+        let norm_unmounts = dedup_normalized_paths(unmount_vpks);
+        let norm_mounts = dedup_normalized_paths(mount_vpks);
+        let norm_desired = dedup_normalized_paths(desired_enabled_addon_vpks);
+        let needs_model_or_mat_reload =
+            hints.has_models || hints.has_materials || hints.force_full_reload;
+
+        let mut report = HotplugSyncReport {
+            applied: true,
+            ..Default::default()
+        };
+
+        if !obs_before.is_connected {
+            // Main Menu (m_nSignonState < 2):
+            // 1. Unmount requested VPKs first inside BeginMapAccess..EndMapAccess (do NOT hold
+            //    MaterialSystem::Lock across ExecuteClientCmd("update_addon_paths")!).
+            {
+                let mut scope = self.enter_mutation_scope(false);
+                report.unmounted_vpks =
+                    scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, true);
+                scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
+            }
+
+            // 2. Queue native update_addon_paths; mission_reload to rebuild addonlist.txt & g_AddonInfo.
+            self.backend.execute_client_cmd(MAIN_MENU_SYNC_CMD);
+            report
+                .executed_commands
+                .push(MAIN_MENU_SYNC_CMD.to_string());
+
+            if hints.has_scripts_or_hud || hints.has_sounds || hints.force_full_reload {
+                self.backend.execute_client_cmd(MAIN_MENU_EXTRA_RELOAD_CMD);
+                report
+                    .executed_commands
+                    .push(MAIN_MENU_EXTRA_RELOAD_CMD.to_string());
+            }
+
+            // 3. Ensure lingering unmounts stay unmounted, enforce exact reverse-order HEAD priority
+            //    for desired/mounted VPKs, and run model/material reload if hinted.
+            let mount_keys: HashSet<String> =
+                norm_mounts.iter().map(|p| vpk_match_key(p)).collect();
+            let obs_mid = self.backend.observe();
+            let lingering_unmounts: Vec<String> = norm_unmounts
+                .iter()
+                .filter(|p| !mount_keys.contains(&vpk_match_key(p)))
+                .cloned()
+                .collect();
+            let head_order = self.build_target_head_order(&norm_mounts);
+
+            if !lingering_unmounts.is_empty() || !head_order.is_empty() || needs_model_or_mat_reload
+            {
+                let mut scope = self.enter_mutation_scope(needs_model_or_mat_reload);
+                if !lingering_unmounts.is_empty() {
+                    let _ = scope.unmount_paths_internal(
+                        &lingering_unmounts,
+                        &obs_mid.mounted_vpks,
+                        false,
+                    );
+                }
+                scope.mount_ordered_at_head(&head_order, &obs_mid.mounted_vpks);
+                if needs_model_or_mat_reload {
+                    scope.reload_models_materials_and_textures();
+                    report
+                        .executed_commands
+                        .push(MODEL_AND_MAT_RELOAD_PSEUDO_CMD.to_string());
+                }
+            }
+
+            self.dirty_in_game = false;
+            self.dirty_hud_in_game = false;
+            self.pending_transition_reload = false;
+            self.was_connected = false;
+            self.last_level_name_short.clear();
+            self.session_unmounted_vpks.clear();
+            report.deferred_to_main_menu = false;
+        } else {
+            // In Local Map / Server (m_nSignonState >= 2): update_addon_paths is a silent no-op!
+            // Hold AsyncFinishAll(0) + BeginMapAccess() + MaterialSystem::Lock() across VPK unmount
+            // + reverse-order HEAD mount + ShouldLoadAddons model/material reload, then release
+            // MaterialSystem::Unlock() BEFORE ReloadTextures() (`ForceSingleThreaded()`), and finally
+            // EndMapAccess() on scope drop.
+            {
+                let mut scope = self.enter_mutation_scope(true);
+                report.unmounted_vpks =
+                    scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, true);
+                scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
+
+                let head_order = scope.build_target_head_order(&norm_mounts);
+                scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
+
+                if needs_model_or_mat_reload {
+                    scope.reload_models_materials_and_textures();
+                    report
+                        .executed_commands
+                        .push(MODEL_AND_MAT_RELOAD_PSEUDO_CMD.to_string());
+                }
+            }
+
+            self.dirty_in_game = true;
+            if hints.has_scripts_or_hud || hints.force_full_reload {
+                self.dirty_hud_in_game = true;
+            }
+            self.pending_transition_reload = false;
+            self.was_connected = true;
+            if !obs_before.level_name_short.trim().is_empty() {
+                self.last_level_name_short = obs_before.level_name_short.trim().to_string();
+            }
+            report.deferred_to_main_menu = true;
+
+            // Post-unlock console commands (`cl_engine_reload_rosetta` + hinted subsystems; NEVER `hud_reloadscheme` in-game!).
+            if hints.has_scripts_or_hud || hints.force_full_reload {
+                self.backend
+                    .execute_client_cmd(IN_GAME_SCRIPTS_HUD_RELOAD_CMD);
+                report
+                    .executed_commands
+                    .push(IN_GAME_SCRIPTS_HUD_RELOAD_CMD.to_string());
+            } else if needs_model_or_mat_reload {
+                self.backend
+                    .execute_client_cmd(IN_GAME_POST_RELOAD_BASE_CMD);
+                report
+                    .executed_commands
+                    .push(IN_GAME_POST_RELOAD_BASE_CMD.to_string());
+            }
+
+            if hints.has_missions_or_modes || hints.force_full_reload {
+                self.backend.execute_client_cmd(IN_GAME_MISSION_RELOAD_CMD);
+                report
+                    .executed_commands
+                    .push(IN_GAME_MISSION_RELOAD_CMD.to_string());
+            }
+            if hints.has_sounds || hints.force_full_reload {
+                self.backend.execute_client_cmd(IN_GAME_SOUNDS_RELOAD_CMD);
+                report
+                    .executed_commands
+                    .push(IN_GAME_SOUNDS_RELOAD_CMD.to_string());
+            }
+            if hints.has_maps {
+                report.warnings.push(WARNING_MAPS_DEFERRED.to_string());
+            }
+        }
+
+        let obs_after = self.backend.observe();
+        for path in &norm_mounts {
+            if obs_after
+                .mounted_vpks
+                .iter()
+                .any(|m| vpk_paths_equivalent(m, path))
+            {
+                report.mounted_vpks.push(path.clone());
+            }
+        }
+
+        let snapshot = self.build_snapshot(&obs_after);
+        report.phase = snapshot.session_phase();
+
+        HookRpcResponse::HotplugApplied { report, snapshot }
+    }
+}
+
+/// Parses a single newline-delimited JSON RPC request frame and returns the serialized JSON line
+/// (without trailing `\n`) plus a boolean indicating whether `Shutdown` was requested.
+pub fn dispatch_rpc_json_line<B: EngineBackend>(
+    machine: &mut HookStateMachine<B>,
+    line: &str,
+) -> (String, bool) {
+    let trimmed = line.trim();
+    match serde_json::from_str::<HookRpcRequest>(trimmed) {
+        Ok(req) => {
+            let is_shutdown = matches!(req, HookRpcRequest::Shutdown);
+            let resp = machine.handle_request(req);
+            let json = serde_json::to_string(&resp).unwrap_or_else(|err| {
+                format!(
+                    r#"{{"status":"error","code":"serialize_error","message":{}}}"#,
+                    serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"error\"".into())
+                )
+            });
+            (json, is_shutdown)
+        }
+        Err(err) => {
+            let resp = HookRpcResponse::Error {
+                code: "invalid_request".to_string(),
+                message: format!("invalid HookRpcRequest JSON: {err}"),
+            };
+            let json = serde_json::to_string(&resp).unwrap_or_else(|_| {
+                r#"{"status":"error","code":"invalid_request","message":"invalid JSON"}"#.into()
+            });
+            (json, false)
+        }
+    }
+}

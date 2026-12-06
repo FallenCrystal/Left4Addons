@@ -1,0 +1,471 @@
+use l4a_core::db::LocalDb;
+use l4a_core::game::mock::{MockGameHookBridge, MockHookCall};
+use l4a_core::game::DiscoveredGameProcess;
+use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine};
+use l4a_mirror::MirrorRouter;
+use l4a_protocol::{
+    AppConfig, CoreEvent, GameInstanceState, GameSessionPhase, LaunchGameRequest, LoadoutProfile,
+    ProfileId, WorkshopId,
+};
+use l4a_steam::MockSteamBridge;
+use l4a_vpk::{generate_dummy_vpk, write_vpk, AddonListFile, DummySpec, VpkFileToWrite};
+use l4a_workshop::{
+    SourceRoutingPolicy, SteamBridgeProvider, WebScraperPlaceholderProvider, WorkshopResolver,
+};
+use std::fs;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use tempfile::tempdir;
+
+#[derive(Default)]
+struct RecordedEvents(Mutex<Vec<CoreEvent>>);
+
+impl RecordedEvents {
+    fn drain(&self) -> Vec<CoreEvent> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+impl EventSink for RecordedEvents {
+    fn emit(&self, event: CoreEvent) {
+        self.0.lock().unwrap().push(event);
+    }
+}
+
+fn write_custom_vpk(
+    path: &Path,
+    title: &str,
+    map_code: Option<&str>,
+    include_material: bool,
+    include_sound: bool,
+    include_model: bool,
+) {
+    let campaign_flag = if map_code.is_some() { "1" } else { "0" };
+    let addoninfo = format!(
+        "\"AddonInfo\"\n{{\n    \"addonSteamAppID\" \"550\"\n    \"addonversion\" \"1.0\"\n    \"addontitle\" \"{title}\"\n    \"addonauthor\" \"Tester\"\n    \"addonContent_Campaign\" \"{campaign_flag}\"\n}}\n"
+    );
+    let mut entries = vec![VpkFileToWrite {
+        ext: "txt".into(),
+        path: "".into(),
+        filename: "addoninfo".into(),
+        content: addoninfo.into_bytes(),
+    }];
+    if let Some(code) = map_code {
+        let mission = format!(
+            "\"mission\"\n{{\n    \"Name\" \"{code}\"\n    \"modes\"\n    {{\n        \"coop\"\n        {{\n            \"1\" {{ \"Map\" \"{code}\" \"DisplayName\" \"{title}\" }}\n        }}\n    }}\n}}\n"
+        );
+        entries.push(VpkFileToWrite {
+            ext: "txt".into(),
+            path: "missions".into(),
+            filename: code.into(),
+            content: mission.into_bytes(),
+        });
+        entries.push(VpkFileToWrite {
+            ext: "bsp".into(),
+            path: "maps".into(),
+            filename: code.into(),
+            content: b"FAKE_BSP".to_vec(),
+        });
+    }
+    if include_material {
+        entries.push(VpkFileToWrite {
+            ext: "vmt".into(),
+            path: "materials/models/weapons".into(),
+            filename: "skin".into(),
+            content: b"VertexLitGeneric {}".to_vec(),
+        });
+    }
+    if include_sound {
+        entries.push(VpkFileToWrite {
+            ext: "wav".into(),
+            path: "sound/weapons".into(),
+            filename: "shot".into(),
+            content: b"RIFF....WAVE".to_vec(),
+        });
+    }
+    if include_model {
+        entries.push(VpkFileToWrite {
+            ext: "mdl".into(),
+            path: "models/weapons".into(),
+            filename: "v_rifle".into(),
+            content: b"IDST0".to_vec(),
+        });
+    }
+    write_vpk(path, &entries).unwrap();
+}
+
+fn setup_fake_game_layout(root: &Path) -> (std::path::PathBuf, std::path::PathBuf, AppConfig) {
+    let game_root = root.join("Left 4 Dead 2");
+    let mod_dir = game_root.join("left4dead2");
+    let loading_dir = mod_dir.join("addons");
+    let workshop_dir = loading_dir.join("workshop");
+    fs::create_dir_all(&workshop_dir).unwrap();
+    let exe_path = game_root.join("left4dead2.exe");
+    fs::write(&exe_path, b"MZ_FAKE_L4D2").unwrap();
+    fs::write(mod_dir.join("addonlist.txt"), "\"AddonList\"\n{\n}\n").unwrap();
+
+    let cfg = AppConfig {
+        loading_dir: loading_dir.to_string_lossy().into_owned(),
+        workshop_dir: workshop_dir.to_string_lossy().into_owned(),
+        enable_live_hotplug: true,
+        ..Default::default()
+    };
+    (exe_path, mod_dir, cfg)
+}
+
+fn make_engine_with_hook(
+    root: &Path,
+    config: AppConfig,
+    hook_bridge: Arc<MockGameHookBridge>,
+    events: Arc<RecordedEvents>,
+) -> L4aEngine {
+    let paths = AppPaths::from_runtime_dir(root.join("runtime"));
+    let db = Arc::new(LocalDb::open(&paths.db_path).unwrap());
+    let mirror = Arc::new(MirrorRouter::empty());
+    let steam_bridge = Arc::new(MockSteamBridge::new(false));
+    let resolver = Arc::new(WorkshopResolver::new(
+        vec![
+            Arc::new(WebScraperPlaceholderProvider::placeholder()),
+            Arc::new(SteamBridgeProvider::new(steam_bridge.clone())),
+        ],
+        SourceRoutingPolicy::default(),
+    ));
+    L4aEngine::with_dependencies_and_game_hook(
+        paths,
+        db,
+        config,
+        mirror,
+        steam_bridge,
+        resolver,
+        hook_bridge,
+        events,
+    )
+    .unwrap()
+}
+
+#[test]
+fn hotplug_releases_os_file_locks_on_toggle_profile_rename_and_delete() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    let skin_vpk = addons_dir.join("ak47_skin.vpk");
+    let sound_disabled = addons_dir.join("gun_sound.vpk.disabled");
+    write_custom_vpk(&skin_vpk, "AK47 Skin", None, true, false, false);
+    write_custom_vpk(&sound_disabled, "Gun Sound", None, false, true, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[skin_vpk.to_string_lossy().into_owned()]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    let snap = engine.scan().unwrap();
+    assert_eq!(snap.addons.len(), 2);
+
+    let skin_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "AK47 Skin")
+        .unwrap()
+        .id
+        .clone();
+    let sound_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Gun Sound")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. 禁用被模拟游戏句柄锁定的 ak47_skin.vpk：若未先调用 UnmountVpks 释放锁，Windows 上将报 OS error 32
+    let toggle_report = engine
+        .toggle_addons(std::slice::from_ref(&skin_id), false, false)
+        .unwrap();
+    assert!(toggle_report.refresh_error.is_none());
+    assert!(addons_dir.join("ak47_skin.vpk.disabled").is_file());
+
+    let calls = hook.calls();
+    assert!(calls
+        .iter()
+        .any(|c| matches!(c, MockHookCall::UnmountVpks { pid: 5500, paths } if !paths.is_empty())));
+    assert!(calls.iter().any(|c| matches!(c, MockHookCall::ApplyHotplug { pid: 5500, unmount_vpks, .. } if unmount_vpks.len() == 1)));
+
+    // 2. 通过预设方案一键热切换启用 gun_sound.vpk（同时保持 ak47_skin 禁用）
+    let profile = engine
+        .save_profile(LoadoutProfile {
+            id: ProfileId::new("sound-only").unwrap(),
+            name: "Sound Only".into(),
+            description: String::new(),
+            enabled_addon_ids: vec![sound_id.clone()],
+        })
+        .unwrap();
+    let profile_report = engine.apply_profile(&profile.id).unwrap();
+    assert_eq!(profile_report.enabled_count, 1);
+    assert!(addons_dir.join("gun_sound.vpk").is_file());
+
+    // 主菜单下应同步更新 addonlist.txt
+    let addonlist =
+        AddonListFile::parse(&fs::read_to_string(mod_dir.join("addonlist.txt")).unwrap());
+    assert_eq!(addonlist.entries, vec![("gun_sound.vpk".to_string(), true)]);
+
+    // 3. 在线重命名已挂载且锁定的 gun_sound.vpk -> custom_sound.vpk
+    let rename_report = engine
+        .apply_renames(&[(sound_id.clone(), "custom_sound.vpk".to_string())])
+        .unwrap();
+    assert!(rename_report.refresh_error.is_none());
+    assert!(addons_dir.join("custom_sound.vpk").is_file());
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("custom_sound.vpk")));
+
+    // 4. 在线删除已挂载且锁定的 custom_sound.vpk
+    let del_report = engine
+        .delete_addons(std::slice::from_ref(&sound_id), true, true)
+        .unwrap();
+    assert!(del_report.refresh_error.is_none());
+    assert!(!addons_dir.join("custom_sound.vpk").exists());
+    assert!(hook.snapshot().mounted_vpks.is_empty());
+
+    let recorded = events.drain();
+    assert!(recorded
+        .iter()
+        .any(|ev| matches!(ev, CoreEvent::AddonHotplugApplied { .. })));
+    assert!(recorded
+        .iter()
+        .any(|ev| matches!(ev, CoreEvent::GameInstanceStatusChanged { .. })));
+}
+
+#[test]
+fn in_game_hotplug_guards_active_bsp_and_triggers_targeted_subsystem_reloads() {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    let campaign_vpk = addons_dir.join("uz_crash.vpk");
+    let model_skin_disabled = addons_dir.join("rifle_pack.vpk.disabled");
+    write_custom_vpk(
+        &campaign_vpk,
+        "Crash Course Custom",
+        Some("uz_crash_m1"),
+        false,
+        false,
+        false,
+    );
+    write_custom_vpk(&model_skin_disabled, "Rifle Pack", None, true, true, true);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 6600,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "uz_crash_m1");
+    hook.mount_and_lock_vpks(&[campaign_vpk.to_string_lossy().into_owned()]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    let snap = engine.scan().unwrap();
+
+    let campaign_id = snap
+        .addons
+        .iter()
+        .find(|a| a.maps.iter().any(|m| m.code == "uz_crash_m1"))
+        .unwrap()
+        .id
+        .clone();
+    let rifle_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Rifle Pack")
+        .unwrap()
+        .id
+        .clone();
+
+    // 对局内禁止禁用当前正在运行的地图包
+    let err = engine
+        .toggle_addons(std::slice::from_ref(&campaign_id), false, false)
+        .unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(msg) if msg.contains("uz_crash_m1")));
+    assert!(campaign_vpk.is_file());
+
+    // 对局内启用材质+音效+模型模组应实时头插挂载 VPK（排在 pak01_dir.vpk 之前）并执行 r_flushlod 同步重建模型缓存
+    let vanilla_pak = dir
+        .path()
+        .join("Left 4 Dead 2")
+        .join("left4dead2")
+        .join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+    hook.mount_and_lock_vpks(&[vanilla_pak.to_string_lossy().into_owned()]);
+
+    // 同时在 workshop/ 放置一个 Dummy v2 占位包，验证热插拔绝不会把 Dummy 占位包挂载进 m_VPKFiles
+    let dummy_vpk = addons_dir.join("workshop").join("2619178067.vpk");
+    generate_dummy_vpk(
+        &campaign_vpk,
+        &dummy_vpk,
+        &DummySpec {
+            workshop_id: WorkshopId::new(2619178067).unwrap(),
+            original_hash: "deadbeef".into(),
+            original_size: 128,
+            original_time_updated: Some(1_700_000_000),
+        },
+    )
+    .unwrap();
+    engine.scan().unwrap();
+
+    events.drain();
+    engine
+        .toggle_addons(std::slice::from_ref(&rifle_id), true, false)
+        .unwrap();
+    let status = engine.get_game_instance_status();
+    assert_eq!(status.state, GameInstanceState::HookReady);
+    assert_eq!(status.phase, GameSessionPhase::InGame);
+    assert_eq!(status.current_map.as_deref(), Some("uz_crash_m1"));
+    assert!(status.pending_main_menu_sync);
+
+    let snap_after_enable = hook.snapshot();
+    assert!(
+        snap_after_enable.mounted_vpks[0].ends_with("rifle_pack.vpk"),
+        "newly hot-plugged addon must be mounted at index 0 ahead of pak01_dir.vpk"
+    );
+    assert!(
+        !snap_after_enable
+            .mounted_vpks
+            .iter()
+            .any(|p| p.contains("2619178067.vpk")),
+        "Dummy v2 placeholder VPK must never be mounted into m_VPKFiles"
+    );
+
+    let hotplug_events: Vec<_> = events
+        .drain()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            CoreEvent::AddonHotplugApplied { report } => Some(report),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(hotplug_events.len(), 1);
+    let report = &hotplug_events[0];
+    assert!(report.deferred_to_main_menu);
+    assert!(report
+        .executed_commands
+        .iter()
+        .any(|c| c.contains("r_flushlod") && c.contains("mat_reloadallmaterials")));
+    assert!(report
+        .executed_commands
+        .iter()
+        .any(|c| c.contains("snd_async_flush")));
+
+    // 再次禁用该含 .mdl 的武器模组时，同样必须触发 r_flushlod 清空旧 studiohdr_t 缓存以防 GetHardwareData 校验和崩溃
+    events.drain();
+    engine
+        .toggle_addons(std::slice::from_ref(&rifle_id), false, false)
+        .unwrap();
+    let disable_events: Vec<_> = events
+        .drain()
+        .into_iter()
+        .filter_map(|ev| match ev {
+            CoreEvent::AddonHotplugApplied { report } => Some(report),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(disable_events.len(), 1);
+    assert!(disable_events[0]
+        .executed_commands
+        .iter()
+        .any(|c| c.contains("r_flushlod")));
+    assert!(!hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.contains("2619178067.vpk")));
+}
+
+#[tokio::test]
+async fn secured_game_is_never_injected_and_launch_detach_reattach_lifecycle_works() {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let hook = Arc::new(MockGameHookBridge::new());
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events);
+
+    // 1. 检测到未带 -insecure 的正常正版实例：严格拒绝注入
+    hook.set_process(DiscoveredGameProcess::SecuredInstance {
+        pid: 9001,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+    });
+    let secured_status = engine.get_game_instance_status();
+    assert_eq!(secured_status.state, GameInstanceState::RunningSecured);
+    assert!(!secured_status.insecure_mode);
+    assert!(!secured_status.hook_attached);
+
+    let attach_err = engine.attach_game_hook().await.unwrap_err();
+    assert!(matches!(attach_err, CoreError::Unsupported(_)));
+    assert!(hook.calls().is_empty());
+
+    #[cfg(windows)]
+    {
+        let locked_vpk = Path::new(&engine.config().loading_dir).join("locked_by_vac.vpk");
+        write_custom_vpk(&locked_vpk, "Locked Mod", None, true, false, false);
+        let snap = engine.scan().unwrap();
+        let locked_id = snap.addons[0].id.clone();
+        hook.set_hold_real_os_locks(true);
+        hook.mount_and_lock_vpks(&[locked_vpk.to_string_lossy().into_owned()]);
+        let report = engine
+            .toggle_addons(std::slice::from_ref(&locked_id), false, false)
+            .unwrap();
+        // 单项文件占用应记录在 batch report 的 Failed 中（不注入受保护实例）
+        assert_eq!(report.items.len(), 1);
+        assert!(matches!(
+            &report.items[0].outcome,
+            l4a_protocol::AddonOperationOutcome::Failed { error } if error.message.contains("-insecure")
+        ));
+        hook.set_hold_real_os_locks(false);
+    }
+
+    // 2. 游戏退出后，通过管理器一键以 -insecure 启动并挂载 Hook
+    hook.set_process(DiscoveredGameProcess::NotRunning);
+    let launch_status = engine
+        .launch_game_insecure(LaunchGameRequest {
+            extra_args: Some("-novid".into()),
+            map: Some("c2m1_highway".into()),
+            auto_attach_hook: Some(true),
+        })
+        .await
+        .unwrap();
+    assert_eq!(launch_status.state, GameInstanceState::Launching);
+    assert!(hook.calls().iter().any(|c| matches!(
+        c,
+        MockHookCall::SpawnInsecureGame { args, .. }
+            if args.iter().any(|a| a == "-insecure") && args.iter().any(|a| a == "c2m1_highway")
+    )));
+
+    let attached_status = engine.get_game_instance_status();
+    assert_eq!(attached_status.state, GameInstanceState::HookReady);
+    assert!(attached_status.hook_attached);
+
+    // 3. 手动强制同步热重载
+    let manual_sync = engine.sync_game_hotplug(true).await.unwrap();
+    assert!(manual_sync.applied);
+
+    // 4. 手动安全脱钩后，同一 PID 不应被后台轮询自动重注，直到用户显式点击重新挂载
+    let detached = engine.detach_game_hook().await.unwrap();
+    assert_eq!(detached.state, GameInstanceState::RunningInsecureUnattached);
+    assert!(!detached.hook_attached);
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::RunningInsecureUnattached
+    );
+
+    let reattached = engine.attach_game_hook().await.unwrap();
+    assert_eq!(reattached.state, GameInstanceState::HookReady);
+    assert!(reattached.hook_attached);
+}

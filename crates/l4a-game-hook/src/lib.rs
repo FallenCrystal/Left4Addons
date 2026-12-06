@@ -1,0 +1,656 @@
+//! Left 4 Dead 2 (`-insecure`) 32-bit in-process addon management & hot-plugging hook.
+
+pub mod engine_ops;
+
+#[cfg(windows)]
+pub mod win_util;
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+mod source_sdk;
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+mod dll_runtime;
+
+#[cfg(all(windows, target_pointer_width = "32"))]
+pub use dll_runtime::{DllMain, L4AGameHookUnhook};
+
+pub use engine_ops::{
+    dispatch_rpc_json_line, normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend,
+    EngineObservation, HookStateMachine, LightweightSessionState,
+};
+pub use l4a_protocol::{
+    has_insecure_launch_flag, hook_failed_event_name, hook_instance_mutex_name, hook_pipe_name,
+    hook_ready_event_name, hook_unhook_event_name, HookRpcRequest, HookRpcResponse,
+    HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION,
+    HOOK_UNHOOK_EXPORT_NAME,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use l4a_protocol::GameSessionPhase;
+
+    use super::*;
+    use crate::engine_ops::{
+        IN_GAME_MISSION_RELOAD_CMD, IN_GAME_POST_RELOAD_BASE_CMD, IN_GAME_SCRIPTS_HUD_RELOAD_CMD,
+        IN_GAME_SOUNDS_RELOAD_CMD, MAIN_MENU_DEFERRED_HUD_SYNC_CMD, MAIN_MENU_EXTRA_RELOAD_CMD,
+        MAIN_MENU_SYNC_CMD, MODEL_AND_MAT_RELOAD_PSEUDO_CMD, WARNING_MAPS_DEFERRED,
+    };
+
+    #[derive(Default)]
+    struct MockEngineBackend {
+        pid: u32,
+        is_connected: bool,
+        is_in_game: bool,
+        level_name: String,
+        level_name_short: String,
+        mod_dir: String,
+        mounted_vpks: Vec<String>,
+        disk_files: HashSet<String>,
+        executed_cmds: Vec<String>,
+        models_and_materials_reloaded_count: usize,
+        textures_reloaded_unlocked_count: usize,
+        remove_calls: Vec<String>,
+        reorder_or_add_head_calls: Vec<String>,
+        mutation_depth: usize,
+        render_lock_depth: usize,
+        mutation_begins: usize,
+        mutation_ends: usize,
+    }
+
+    impl MockEngineBackend {
+        fn new_main_menu() -> Self {
+            let mut b = Self {
+                pid: 4242,
+                is_connected: false,
+                is_in_game: false,
+                level_name: String::new(),
+                level_name_short: String::new(),
+                mod_dir: r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2".to_string(),
+                // Match real L4D2 ShouldLoadAddons order: custom addons at HEAD [0..k], pak01_dir.vpk after!
+                mounted_vpks: vec![
+                    r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk"
+                        .to_string(),
+                    r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk"
+                        .to_string(),
+                ],
+                ..Default::default()
+            };
+            b.add_disk_file(
+                r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk",
+            );
+            b.add_disk_file(
+                r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk",
+            );
+            b
+        }
+
+        fn add_disk_file(&mut self, p: &str) {
+            self.disk_files.insert(vpk_match_key(p));
+        }
+
+        fn remove_disk_file(&mut self, p: &str) {
+            self.disk_files.remove(&vpk_match_key(p));
+        }
+    }
+
+    impl EngineBackend for MockEngineBackend {
+        fn pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn observe(&mut self) -> EngineObservation {
+            EngineObservation {
+                is_connected: self.is_connected,
+                is_in_game: self.is_in_game,
+                level_name: self.level_name.clone(),
+                level_name_short: self.level_name_short.clone(),
+                mod_dir: self.mod_dir.clone(),
+                mounted_vpks: self.mounted_vpks.clone(),
+            }
+        }
+
+        fn begin_filesystem_mutation(&mut self, lock_render_thread: bool) {
+            self.mutation_depth += 1;
+            self.mutation_begins += 1;
+            if lock_render_thread {
+                self.render_lock_depth += 1;
+            }
+        }
+
+        fn unlock_render_thread(&mut self) {
+            if self.render_lock_depth > 0 {
+                self.render_lock_depth -= 1;
+            }
+        }
+
+        fn end_filesystem_mutation(&mut self) {
+            assert!(
+                self.mutation_depth > 0,
+                "unbalanced end_filesystem_mutation"
+            );
+            self.mutation_depth -= 1;
+            self.mutation_ends += 1;
+            self.unlock_render_thread();
+        }
+
+        fn add_vpk_head(&mut self, path: &str) {
+            assert!(
+                self.mutation_depth > 0,
+                "add_vpk_head called outside filesystem mutation scope"
+            );
+            let norm = normalize_win_path(path);
+            if !self
+                .mounted_vpks
+                .iter()
+                .any(|m| vpk_paths_equivalent(m, &norm))
+            {
+                self.mounted_vpks.insert(0, norm);
+            }
+        }
+
+        fn reorder_or_add_vpk_head(&mut self, path: &str) {
+            assert!(
+                self.mutation_depth > 0,
+                "reorder_or_add_vpk_head called outside filesystem mutation scope"
+            );
+            let norm = normalize_win_path(path);
+            self.reorder_or_add_head_calls.push(norm.clone());
+            self.mounted_vpks
+                .retain(|m| !vpk_paths_equivalent(m, &norm));
+            self.mounted_vpks.insert(0, norm);
+        }
+
+        fn remove_vpk(&mut self, path: &str) {
+            assert!(
+                self.mutation_depth > 0,
+                "remove_vpk called outside filesystem mutation scope"
+            );
+            self.remove_calls.push(path.to_string());
+            self.mounted_vpks.retain(|m| !vpk_paths_equivalent(m, path));
+        }
+
+        fn execute_client_cmd(&mut self, cmd: &str) {
+            // Verify we NEVER hold MaterialSystem::Lock() across ExecuteClientCmd("update_addon_paths")!
+            if cmd.contains("update_addon_paths") {
+                assert_eq!(
+                    self.render_lock_depth, 0,
+                    "must NOT hold MaterialSystem::Lock across update_addon_paths!"
+                );
+            }
+            // Verify we NEVER execute `hud_reloadscheme` in-game (`CStatsCrawl` divide-by-zero `0xC0000094`)!
+            if self.is_connected {
+                assert!(
+                    !cmd.contains("hud_reloadscheme"),
+                    "must NEVER execute hud_reloadscheme while is_connected == true: {cmd}"
+                );
+            }
+            // Verify we NEVER execute `snd_restart` (`mss32.dll` `MSSAsync` `0x406D1388` debugger termination)!
+            assert!(
+                !cmd.contains("snd_restart"),
+                "must use snd_async_flush instead of snd_restart: {cmd}"
+            );
+            self.executed_cmds.push(cmd.to_string());
+
+            // Simulate engine.dll's ShouldLoadAddons at Main Menu (!is_connected):
+            // mounts all .vpk files currently on disk under addons\ at HEAD ahead of pak01_dir.vpk!
+            if !self.is_connected && cmd.contains("update_addon_paths") {
+                let addon_prefix = format!("{}\\addons\\", vpk_match_key(&self.mod_dir));
+                let mut disk_addons: Vec<String> = self
+                    .disk_files
+                    .iter()
+                    .filter(|k| k.starts_with(&addon_prefix) && k.ends_with(".vpk"))
+                    .cloned()
+                    .collect();
+                disk_addons.sort();
+                self.mounted_vpks
+                    .retain(|m| !vpk_match_key(m).starts_with(&addon_prefix));
+                for addon in disk_addons.into_iter().rev() {
+                    self.mounted_vpks.insert(0, addon);
+                }
+            }
+        }
+
+        fn reload_models_and_materials_locked(&mut self) {
+            assert!(
+                self.mutation_depth > 0 && self.render_lock_depth > 0,
+                "reload_models_and_materials_locked MUST hold both map access and render-thread lock!"
+            );
+            self.models_and_materials_reloaded_count += 1;
+        }
+
+        fn reload_textures_unlocked(&mut self) {
+            self.unlock_render_thread();
+            assert!(
+                self.mutation_depth > 0,
+                "reload_textures_unlocked MUST hold BeginMapAccess!"
+            );
+            assert_eq!(
+                self.render_lock_depth, 0,
+                "reload_textures_unlocked MUST NOT hold MaterialSystem::Lock (ForceSingleThreaded hazard)!"
+            );
+            self.textures_reloaded_unlocked_count += 1;
+        }
+
+        fn path_exists_on_disk(&self, path: &str) -> bool {
+            self.disk_files.contains(&vpk_match_key(path))
+        }
+    }
+
+    #[test]
+    fn path_normalization_handles_verbatim_unc_and_slashes() {
+        assert_eq!(
+            normalize_win_path(r"\\?\G:/SteamLibrary//steamapps\common\Left 4 Dead 2\left4dead2\"),
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2"
+        );
+        assert_eq!(
+            normalize_win_path(r"\\?\UNC\nas\share//l4d2\addons\mod.vpk"),
+            r"\\nas\share\l4d2\addons\mod.vpk"
+        );
+        assert_eq!(normalize_win_path("G:/"), r"G:\");
+        assert!(vpk_paths_equivalent(
+            r"\\?\g:\l4d2\left4dead2\addons\[战役] 黑色狂欢节_dir.vpk",
+            r"G:/L4D2/left4dead2/addons/[战役] 黑色狂欢节.VPK"
+        ));
+    }
+
+    #[test]
+    fn unmount_vpks_matches_case_insensitively_and_tracks_session_unmounts() {
+        let backend = MockEngineBackend::new_main_menu();
+        let mut machine = HookStateMachine::new(backend, true);
+
+        let resp = machine.handle_request(HookRpcRequest::UnmountVpks {
+            paths: vec![
+                r"\\?\g:/steamlibrary/steamapps/common/left 4 dead 2/left4dead2/addons/OLD_MOD.VPK"
+                    .into(),
+            ],
+        });
+
+        match resp {
+            HookRpcResponse::Unmounted {
+                unmounted_vpks,
+                snapshot,
+            } => {
+                assert_eq!(unmounted_vpks.len(), 1);
+                assert_eq!(snapshot.mounted_vpks.len(), 1);
+                assert!(snapshot.mounted_vpks[0].ends_with("pak01_dir.vpk"));
+                assert_eq!(machine.session_unmounted_vpks().len(), 1);
+                assert_eq!(machine.backend().mutation_depth, 0);
+                assert_eq!(
+                    machine.backend().mutation_begins,
+                    machine.backend().mutation_ends
+                );
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn main_menu_hotplug_runs_update_addon_paths_and_mounts_ahead_of_pak01() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.remove_disk_file(
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk",
+        );
+
+        let mut machine = HookStateMachine::new(backend, true);
+        let new_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
+                .to_string();
+        let old_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk"
+                .to_string();
+
+        let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![old_vpk],
+            mount_vpks: vec![new_vpk.clone()],
+            desired_enabled_addon_vpks: vec![new_vpk.clone()],
+            hints: HotplugReloadHints {
+                has_materials: true,
+                has_scripts_or_hud: true,
+                ..Default::default()
+            },
+        });
+
+        match resp {
+            HookRpcResponse::HotplugApplied { report, snapshot } => {
+                assert!(report.applied);
+                assert_eq!(report.phase, GameSessionPhase::MainMenu);
+                assert!(!report.deferred_to_main_menu);
+                assert!(!snapshot.dirty_in_game);
+                assert_eq!(report.unmounted_vpks.len(), 1);
+                assert_eq!(report.mounted_vpks, vec![new_vpk.clone()]);
+                // Verify custom addon VPK is at index 0 AHEAD of pak01_dir.vpk!
+                assert!(vpk_paths_equivalent(&snapshot.mounted_vpks[0], &new_vpk));
+                assert!(snapshot.mounted_vpks[1].ends_with("pak01_dir.vpk"));
+                assert!(report
+                    .executed_commands
+                    .contains(&MAIN_MENU_SYNC_CMD.into()));
+                assert!(report
+                    .executed_commands
+                    .contains(&MAIN_MENU_EXTRA_RELOAD_CMD.into()));
+                assert!(report
+                    .executed_commands
+                    .contains(&MODEL_AND_MAT_RELOAD_PSEUDO_CMD.into()));
+                assert_eq!(machine.backend().models_and_materials_reloaded_count, 1);
+                assert_eq!(machine.backend().mutation_depth, 0);
+                assert_eq!(machine.backend().render_lock_depth, 0);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn in_game_hotplug_preserves_head_priority_order_reloads_models_live_and_survives_transition() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name = "maps/c1m1_hotel.bsp".to_string();
+        backend.level_name_short = "c1m1_hotel".to_string();
+
+        let old_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk"
+                .to_string();
+        let high_prio_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\high_prio_gl.vpk"
+                .to_string();
+        let low_prio_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
+                .to_string();
+        backend.add_disk_file(&high_prio_vpk);
+
+        let mut machine = HookStateMachine::new(backend, true);
+        let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![old_vpk.clone()],
+            mount_vpks: vec![high_prio_vpk.clone(), low_prio_vpk.clone()],
+            desired_enabled_addon_vpks: vec![high_prio_vpk.clone(), low_prio_vpk.clone()],
+            hints: HotplugReloadHints {
+                has_materials: true,
+                has_sounds: true,
+                has_scripts_or_hud: true,
+                has_missions_or_modes: true,
+                has_models: true,
+                has_maps: true,
+                force_full_reload: false,
+            },
+        });
+
+        match resp {
+            HookRpcResponse::HotplugApplied { report, snapshot } => {
+                assert!(report.applied);
+                assert_eq!(report.phase, GameSessionPhase::InGame);
+                assert!(report.deferred_to_main_menu);
+                assert!(snapshot.dirty_in_game);
+                assert_eq!(
+                    report.executed_commands,
+                    vec![
+                        MODEL_AND_MAT_RELOAD_PSEUDO_CMD,
+                        IN_GAME_SCRIPTS_HUD_RELOAD_CMD,
+                        IN_GAME_MISSION_RELOAD_CMD,
+                        IN_GAME_SOUNDS_RELOAD_CMD,
+                    ]
+                );
+                // Models hot-swap live via Studio_ReloadModels(true), so only maps emit a deferred warning!
+                assert_eq!(report.warnings, vec![WARNING_MAPS_DEFERRED]);
+                // Verify exact HEAD priority order: [high_prio_vpk, low_prio_vpk, pak01_dir.vpk]!
+                assert_eq!(snapshot.mounted_vpks.len(), 3);
+                assert!(vpk_paths_equivalent(
+                    &snapshot.mounted_vpks[0],
+                    &high_prio_vpk
+                ));
+                assert!(vpk_paths_equivalent(
+                    &snapshot.mounted_vpks[1],
+                    &low_prio_vpk
+                ));
+                assert!(snapshot.mounted_vpks[2].ends_with("pak01_dir.vpk"));
+                assert!(!snapshot
+                    .mounted_vpks
+                    .iter()
+                    .any(|m| vpk_paths_equivalent(m, &old_vpk)));
+                assert_eq!(machine.backend().models_and_materials_reloaded_count, 1);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Also test model-only swap without scripts_or_hud: must emit IN_GAME_POST_RELOAD_BASE_CMD!
+        let resp_model_only = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![high_prio_vpk.clone()],
+            desired_enabled_addon_vpks: vec![high_prio_vpk.clone(), low_prio_vpk.clone()],
+            hints: HotplugReloadHints {
+                has_models: true,
+                ..Default::default()
+            },
+        });
+        if let HookRpcResponse::HotplugApplied { report, .. } = resp_model_only {
+            assert_eq!(
+                report.executed_commands,
+                vec![
+                    MODEL_AND_MAT_RELOAD_PSEUDO_CMD,
+                    IN_GAME_POST_RELOAD_BASE_CMD
+                ]
+            );
+            assert!(report.warnings.is_empty());
+        } else {
+            panic!("expected HotplugApplied");
+        }
+
+        // Simulate chapter transition c1m1_hotel -> c1m2_streets where engine's ShouldLoadAddons
+        // re-mounts old_vpk at head and drops hotplugged addons from stale g_AddonInfo.
+        {
+            let b = machine.backend_mut();
+            b.level_name = "maps/c1m2_streets.bsp".to_string();
+            b.level_name_short = "c1m2_streets".to_string();
+            b.mounted_vpks = vec![
+                old_vpk.clone(),
+                r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk"
+                    .to_string(),
+            ];
+        }
+
+        machine.tick_reconcile();
+        assert!(machine.is_dirty_in_game());
+        assert_eq!(machine.backend().mounted_vpks.len(), 3);
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &high_prio_vpk
+        ));
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[1],
+            &low_prio_vpk
+        ));
+        assert!(machine.backend().mounted_vpks[2].ends_with("pak01_dir.vpk"));
+        assert_eq!(machine.backend().models_and_materials_reloaded_count, 3);
+        assert_eq!(machine.backend().textures_reloaded_unlocked_count, 3);
+
+        // Now simulate player disconnecting back to Main Menu: auto-sync must fire without render lock
+        // and include deferred `hud_reloadscheme` because `has_scripts_or_hud` was hotplugged in-game!
+        {
+            let b = machine.backend_mut();
+            b.remove_disk_file(&old_vpk);
+            b.is_connected = false;
+            b.is_in_game = false;
+            b.level_name.clear();
+            b.level_name_short.clear();
+            b.executed_cmds.clear();
+        }
+
+        machine.tick_reconcile();
+        assert!(!machine.is_dirty_in_game());
+        assert!(machine.session_unmounted_vpks().is_empty());
+        assert_eq!(
+            machine.backend().executed_cmds,
+            vec![MAIN_MENU_DEFERRED_HUD_SYNC_CMD]
+        );
+        assert_eq!(machine.backend().mutation_depth, 0);
+        assert_eq!(machine.backend().render_lock_depth, 0);
+    }
+
+    #[test]
+    fn json_rpc_line_dispatcher_handles_errors_and_shutdown() {
+        let backend = MockEngineBackend::new_main_menu();
+        let mut machine = HookStateMachine::new(backend, true);
+
+        let (bad_json, should_stop) = dispatch_rpc_json_line(&mut machine, "{not-json");
+        assert!(!should_stop);
+        let parsed_err: HookRpcResponse = serde_json::from_str(&bad_json).unwrap();
+        assert!(
+            matches!(parsed_err, HookRpcResponse::Error { code, .. } if code == "invalid_request")
+        );
+
+        let (shut_json, should_stop) = dispatch_rpc_json_line(&mut machine, r#"{"op":"shutdown"}"#);
+        assert!(should_stop);
+        let parsed_shut: HookRpcResponse = serde_json::from_str(&shut_json).unwrap();
+        assert_eq!(parsed_shut, HookRpcResponse::ShuttingDown);
+    }
+
+    #[cfg(windows)]
+    mod win_tests {
+        use std::io::{BufRead, BufReader, Write};
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::System::Threading::{GetCurrentProcessId, SetEvent};
+
+        use super::*;
+        use crate::win_util::{
+            acp_bytes_to_utf8, create_hook_pipe_instance, create_manual_reset_event,
+            current_process_user_sid_sddl, run_overlapped_pipe_server, utf8_to_acp_cstring,
+        };
+
+        static PIPE_NONCE: AtomicU32 = AtomicU32::new(1);
+
+        #[test]
+        fn acp_round_trip_and_user_sid_sddl_work() {
+            let sid = current_process_user_sid_sddl().expect("current process user SID");
+            assert!(sid.starts_with("S-1-5-"));
+
+            let ascii = r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\a.vpk";
+            let encoded = utf8_to_acp_cstring(ascii).unwrap();
+            assert_eq!(encoded.last(), Some(&0));
+            assert_eq!(acp_bytes_to_utf8(&encoded), ascii);
+        }
+
+        #[test]
+        fn overlapped_named_pipe_executes_rpc_and_shutdown() {
+            let pid = unsafe { GetCurrentProcessId() };
+            let nonce = PIPE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let pipe_name = format!(r"\\.\pipe\Left4AddonsHook_Test_{pid}_{nonce}");
+
+            let initial_pipe = create_hook_pipe_instance(&pipe_name).expect("create test pipe");
+            let unhook_event =
+                std::sync::Arc::new(create_manual_reset_event(false, None).expect("unhook event"));
+            let unhook_srv = std::sync::Arc::clone(&unhook_event);
+
+            let pipe_name_srv = pipe_name.clone();
+            let srv_thread = std::thread::spawn(move || {
+                let backend = MockEngineBackend::new_main_menu();
+                let mut machine = HookStateMachine::new(backend, true);
+                run_overlapped_pipe_server(
+                    &pipe_name_srv,
+                    initial_pipe,
+                    &unhook_srv,
+                    || false,
+                    |line| dispatch_rpc_json_line(&mut machine, line),
+                );
+            });
+
+            struct JoinOnDrop {
+                unhook: std::sync::Arc<crate::win_util::HandleGuard>,
+                handle: Option<std::thread::JoinHandle<()>>,
+            }
+            impl Drop for JoinOnDrop {
+                fn drop(&mut self) {
+                    unsafe {
+                        let _ = SetEvent(self.unhook.raw());
+                    }
+                    if let Some(h) = self.handle.take() {
+                        let _ = h.join();
+                    }
+                }
+            }
+            let mut guard = JoinOnDrop {
+                unhook: std::sync::Arc::clone(&unhook_event),
+                handle: Some(srv_thread),
+            };
+
+            // Connect first client: GetStatus, then disconnect (verifies reconnect instance handoff!)
+            {
+                let mut client = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_name)
+                    .expect("connect client 1");
+                writeln!(client, r#"{{"op":"get_status"}}"#).unwrap();
+                client.flush().unwrap();
+
+                let mut reader = BufReader::new(client);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let resp: HookRpcResponse = serde_json::from_str(line.trim()).unwrap();
+                assert!(
+                    matches!(resp, HookRpcResponse::Status { snapshot } if snapshot.pid == 4242 && snapshot.protocol_version == HOOK_PROTOCOL_VERSION)
+                );
+            }
+
+            // Connect second client immediately: Shutdown
+            {
+                let mut client = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&pipe_name)
+                    .expect("connect client 2");
+                writeln!(client, r#"{{"op":"shutdown"}}"#).unwrap();
+                client.flush().unwrap();
+
+                let mut reader = BufReader::new(client);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let resp: HookRpcResponse = serde_json::from_str(line.trim()).unwrap();
+                assert_eq!(resp, HookRpcResponse::ShuttingDown);
+            }
+
+            guard
+                .handle
+                .take()
+                .unwrap()
+                .join()
+                .expect("server thread exited cleanly");
+        }
+
+        #[test]
+        fn unhook_event_interrupts_idle_pipe_accept_within_50ms() {
+            let pid = unsafe { GetCurrentProcessId() };
+            let nonce = PIPE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let pipe_name = format!(r"\\.\pipe\Left4AddonsHook_CancelTest_{pid}_{nonce}");
+
+            let initial_pipe = create_hook_pipe_instance(&pipe_name).expect("create test pipe");
+            let unhook_event =
+                std::sync::Arc::new(create_manual_reset_event(false, None).expect("unhook event"));
+            let unhook_srv = std::sync::Arc::clone(&unhook_event);
+
+            let pipe_name_srv = pipe_name.clone();
+            let srv_thread = std::thread::spawn(move || {
+                run_overlapped_pipe_server(
+                    &pipe_name_srv,
+                    initial_pipe,
+                    &unhook_srv,
+                    || false,
+                    |_line| unreachable!(),
+                );
+            });
+
+            std::thread::sleep(Duration::from_millis(30));
+            let t0 = Instant::now();
+            unsafe {
+                let _ = SetEvent(unhook_event.raw());
+            }
+            srv_thread.join().expect("server cancelled promptly");
+            assert!(
+                t0.elapsed() < Duration::from_millis(200),
+                "CancelIoEx took {:?}",
+                t0.elapsed()
+            );
+        }
+    }
+}

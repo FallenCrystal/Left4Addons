@@ -224,6 +224,11 @@ export function App() {
     setDestination('settings');
   }, []);
 
+  const openGameSettings = useCallback(() => {
+    setSettingsSection('game');
+    setDestination('settings');
+  }, []);
+
   const filterContextValue = useMemo(
     () => ({
       filterConfig: ctrl.filterConfig,
@@ -302,7 +307,15 @@ export function App() {
   return (
     <ContentFilterContext.Provider value={filterContextValue}>
       <div className="l4a-shell">
-      <TitleBar activityLabel={activityLabel} isPreview={!ctrl.isTauri} />
+      <TitleBar
+        activityLabel={activityLabel}
+        isPreview={!ctrl.isTauri}
+        gameStatus={ctrl.gameStatus}
+        gameBusy={ctrl.gameBusy}
+        onLaunchGame={() => void ctrl.launchGameInsecure()}
+        onAttachGameHook={() => void ctrl.attachGameHook()}
+        onOpenGameSettings={openGameSettings}
+      />
 
       <NavigationRail
         active={destination}
@@ -503,6 +516,14 @@ export function App() {
             onUpsertFilterExclusion={ctrl.upsertFilterExclusion}
             onDeleteFilterExclusion={ctrl.deleteFilterExclusion}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
+            gameStatus={ctrl.gameStatus}
+            gameBusy={ctrl.gameBusy}
+            lastHotplugReport={ctrl.lastHotplugReport}
+            onRefreshGameStatus={ctrl.refreshGameStatus}
+            onLaunchGameInsecure={ctrl.launchGameInsecure}
+            onAttachGameHook={ctrl.attachGameHook}
+            onDetachGameHook={ctrl.detachGameHook}
+            onSyncGameHotplug={ctrl.syncGameHotplug}
           />
         )}
       </main>

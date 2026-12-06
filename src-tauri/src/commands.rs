@@ -1,6 +1,7 @@
 use crate::audit::{
-    audited, batch_summary, filter_batch_summary, filter_status_summary, no_summary,
-    profile_summary, reconcile_summary, search_summary, sync_summary, OP_TARGET,
+    audited, batch_summary, filter_batch_summary, filter_status_summary, game_status_summary,
+    hotplug_summary, no_summary, profile_summary, reconcile_summary, search_summary, sync_summary,
+    OP_TARGET,
 };
 use crate::TauriState;
 use l4a_core::{validate_external_url, CoreError};
@@ -9,11 +10,11 @@ use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonId, AddonSummary, AppConfig, BundleId, BundleRecord,
     DashboardSnapshot, DependencyCheckResult, DeployLocalFilterRequest, DesktopError,
     DesktopErrorCode, FilterCacheClearResult, FilterEvaluationBatchResponse,
-    FilterEvaluationTarget, FilterTokenStatus, GroupId, IssueId, LoadoutProfile,
-    LocalFilterDeploymentStatus, ProfileApplyReport, ProfileId, ReconcileAction,
-    ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig, SearchQuery,
-    SearchResponse, SyncReport, TaskId, TrackedCollectionRecord, UpsertFilterExclusionRequest,
-    UserGroup, WorkshopId, WorkshopItemRecord,
+    FilterEvaluationTarget, FilterTokenStatus, GameInstanceStatus, GroupId, HotplugSyncReport,
+    IssueId, LaunchGameRequest, LoadoutProfile, LocalFilterDeploymentStatus, ProfileApplyReport,
+    ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem,
+    RenameRuleConfig, SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
+    UpsertFilterExclusionRequest, UserGroup, WorkshopId, WorkshopItemRecord,
 };
 use l4a_steam::SteamCapabilities;
 use std::io;
@@ -891,6 +892,74 @@ pub async fn delete_filter_exclusion(
         format!("addon_id={addon_id}"),
         no_summary,
         async { state.engine.delete_filter_exclusion(&addon_id) },
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn get_game_instance_status(
+    state: State<'_, TauriState>,
+) -> Result<GameInstanceStatus, DesktopError> {
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || engine.get_game_instance_status())
+        .await
+        .map_err(|err| CoreError::Io(io::Error::other(err)).into())
+}
+
+#[tauri::command]
+pub async fn launch_game_insecure(
+    request: LaunchGameRequest,
+    state: State<'_, TauriState>,
+) -> Result<GameInstanceStatus, DesktopError> {
+    audited(
+        "launch_game_insecure",
+        format!(
+            "map={:?} auto_attach_hook={:?}",
+            request.map, request.auto_attach_hook
+        ),
+        game_status_summary,
+        state.engine.launch_game_insecure(request),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn attach_game_hook(
+    state: State<'_, TauriState>,
+) -> Result<GameInstanceStatus, DesktopError> {
+    audited(
+        "attach_game_hook",
+        String::new(),
+        game_status_summary,
+        state.engine.attach_game_hook(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn detach_game_hook(
+    state: State<'_, TauriState>,
+) -> Result<GameInstanceStatus, DesktopError> {
+    audited(
+        "detach_game_hook",
+        String::new(),
+        game_status_summary,
+        state.engine.detach_game_hook(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn sync_game_hotplug(
+    force_full_reload: Option<bool>,
+    state: State<'_, TauriState>,
+) -> Result<HotplugSyncReport, DesktopError> {
+    let force_full = force_full_reload.unwrap_or(false);
+    audited(
+        "sync_game_hotplug",
+        format!("force_full_reload={force_full}"),
+        hotplug_summary,
+        state.engine.sync_game_hotplug(force_full),
     )
     .await
 }

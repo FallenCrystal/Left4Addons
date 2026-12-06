@@ -157,6 +157,7 @@ pub fn run() {
             tracing::info!(runtime_dir = %runtime_dir.display(), "L4A v2 engine initialized");
 
             spawn_workshop_hydration(&engine);
+            engine.start_game_monitor();
 
             let watcher_engine = engine.clone();
             if let Err(err) = engine.start_watcher(Arc::new(move || {
@@ -223,6 +224,11 @@ pub fn run() {
             commands::clear_filter_cache,
             commands::upsert_filter_exclusion,
             commands::delete_filter_exclusion,
+            commands::get_game_instance_status,
+            commands::launch_game_insecure,
+            commands::attach_game_hook,
+            commands::detach_game_hook,
+            commands::sync_game_hotplug,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

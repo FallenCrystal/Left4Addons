@@ -2541,6 +2541,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "l4a-game-hook"
+version = "2.0.0-alpha.1"
+dependencies = [
+ "l4a-protocol",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "l4a-logging"
 version = "2.0.0-alpha.1"
 dependencies = [

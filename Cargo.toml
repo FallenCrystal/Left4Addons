@@ -10,6 +10,7 @@ members = [
     "crates/l4a-core",
     "crates/l4a-server",
     "crates/l4a-steam-bridge",
+    "crates/l4a-game-hook",
     "src-tauri",
 ]
 default-members = [
