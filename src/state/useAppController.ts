@@ -42,7 +42,6 @@ export function useAppController(onOpenReconcile?: () => void) {
   const client = useMemo(() => getClient(isTauri), [isTauri]);
 
   const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [snapshotVersion, setSnapshotVersion] = useState(0);
   const [initError, setInitError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [scanning, setScanning] = useState(false);
@@ -84,7 +83,6 @@ export function useAppController(onOpenReconcile?: () => void) {
   const publishSnapshot = useCallback((next: DashboardSnapshot) => {
     snapshotRef.current = next;
     setSnapshot(next);
-    setSnapshotVersion((v) => v + 1);
     setInitError(null);
   }, []);
 
@@ -389,7 +387,6 @@ export function useAppController(onOpenReconcile?: () => void) {
   return {
     isTauri,
     snapshot,
-    snapshotVersion,
     initError,
     loading,
     scanning,
@@ -441,10 +438,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     deleteProfile: organizeActions.deleteProfile,
     applyProfile: organizeActions.applyProfile,
     searchWorkshop: addonActions.searchWorkshop,
-    fetchWorkshopItem: addonActions.fetchWorkshopItem,
     checkWorkshopDependencies: addonActions.checkWorkshopDependencies,
     getSubscribedWorkshopIds: addonActions.getSubscribedWorkshopIds,
-    searchByMapCode: addonActions.searchByMapCode,
     openExternalUrl: addonActions.openExternalUrl,
     openInFileManager: addonActions.openInFileManager,
     filterConfig: contentFilter.filterConfig,

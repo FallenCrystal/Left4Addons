@@ -376,3 +376,388 @@ async fn catalog_backend_search_deadline_accommodates_steam_timeout_and_sqlite_f
     assert_eq!(resp.total, 1);
     assert_eq!(resp.items[0].workshop_id, WorkshopId(777001));
 }
+
+#[tokio::test]
+async fn resolver_search_resolves_workshop_ids_and_links_via_sdk_and_web_api_without_catalog() {
+    let sdk = Arc::new(MockSteamBridge::new(true));
+    let item_id = WorkshopId::new(2814104912).unwrap();
+    let dep_id = WorkshopId::new(2814105100).unwrap();
+    sdk.insert_item(WorkshopItemRecord {
+        workshop_id: item_id,
+        file_type: WorkshopFileType::Item,
+        status: WorkshopItemStatus::Active,
+        title: "Chernobyl: Chapter One".into(),
+        description: Some("SDK campaign".into()),
+        creator_steam_id: None,
+        creator_name: Some("ChernobylTeam".into()),
+        preview_url: None,
+        previews: Vec::new(),
+        file_url: None,
+        file_size: Some(8192),
+        time_created: None,
+        time_updated: Some(1700001000),
+        tags: vec!["Campaigns".into()],
+        dependencies: vec![WorkshopDependency {
+            workshop_id: dep_id,
+            title: None,
+            required: true,
+        }],
+        collection_children: Vec::new(),
+        subscriptions: Some(1200),
+        favorites: None,
+        source: MetadataSource::SteamworksSdk,
+        fetched_at: Utc::now(),
+    });
+
+    let app = Router::new()
+        .route(
+            "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+            post(|Form(params): Form<HashMap<String, String>>| async move {
+                let id = params
+                    .get("publishedfileids[0]")
+                    .cloned()
+                    .unwrap_or_default();
+                if id == "2814104912" {
+                    Json(json!({
+                        "response": {
+                            "publishedfiledetails": [{
+                                "publishedfileid": "2814104912",
+                                "result": 1,
+                                "filetype": 0,
+                                "title": "Chernobyl: Chapter One",
+                                "file_url": "https://cdn.example/chernobyl.vpk",
+                                "file_size": 8192,
+                                "tags": [{"tag": "Campaigns"}]
+                            }]
+                        }
+                    }))
+                } else if id == "3499001245" {
+                    Json(json!({
+                        "response": {
+                            "publishedfiledetails": [{
+                                "publishedfileid": "3499001245",
+                                "result": 1,
+                                "filetype": 2,
+                                "title": "Friday Coop Pack",
+                                "tags": [{"tag": "Campaigns"}]
+                            }]
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "response": {
+                            "publishedfiledetails": [{
+                                "publishedfileid": id,
+                                "result": 9
+                            }]
+                        }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/ISteamRemoteStorage/GetCollectionDetails/v1/",
+            post(|Form(params): Form<HashMap<String, String>>| async move {
+                let id = params
+                    .get("publishedfileids[0]")
+                    .cloned()
+                    .unwrap_or_default();
+                if id == "3499001245" {
+                    Json(json!({
+                        "response": {
+                            "collectiondetails": [{
+                                "publishedfileid": "3499001245",
+                                "result": 1,
+                                "children": [
+                                    {"publishedfileid": "2814104912"}
+                                ]
+                            }]
+                        }
+                    }))
+                } else {
+                    Json(json!({
+                        "response": {
+                            "collectiondetails": [{
+                                "publishedfileid": id,
+                                "result": 9
+                            }]
+                        }
+                    }))
+                }
+            }),
+        );
+    let base_url = start_router(app).await;
+
+    let resolver = WorkshopResolver::new(
+        vec![
+            Arc::new(SteamBridgeProvider::new(sdk)),
+            Arc::new(SteamWebApiProvider::with_base_url(
+                base_url.clone(),
+                Arc::new(MirrorRouter::empty()),
+            )),
+        ],
+        SourceRoutingPolicy::default(),
+    );
+
+    // Empty browse and plain keywords remain Unsupported without a search-capable Catalog provider
+    assert!(matches!(
+        resolver.search(&SearchQuery::default()).await,
+        Err(WorkshopError::Unsupported(_))
+    ));
+    assert!(matches!(
+        resolver
+            .search(&SearchQuery {
+                query: Some("chernobyl".into()),
+                ..SearchQuery::default()
+            })
+            .await,
+        Err(WorkshopError::Unsupported(_))
+    ));
+
+    // Direct IDs and Steam Workshop URLs resolve and enrich via SDK + Web API
+    for raw_q in [
+        "2814104912",
+        "#2814104912",
+        "0002814104912",
+        "https://steamcommunity.com/sharedfiles/filedetails/?id=2814104912&searchtext=coop",
+        "steamcommunity.com/workshop/filedetails/?id=2814104912",
+        "steam://url/CommunityFilePage/2814104912/",
+    ] {
+        let (resp, _) = resolver
+            .search(&SearchQuery {
+                query: Some(raw_q.into()),
+                ..SearchQuery::default()
+            })
+            .await
+            .unwrap_or_else(|e| panic!("direct query {raw_q} failed: {e}"));
+        assert_eq!(resp.total, 1, "query={raw_q}");
+        assert_eq!(resp.items[0].workshop_id, item_id);
+        assert_eq!(resp.items[0].dependencies.len(), 1);
+        assert_eq!(
+            resp.items[0].file_url.as_deref(),
+            Some("https://cdn.example/chernobyl.vpk")
+        );
+    }
+
+    // Collection link resolves with WorkshopFileType::Collection and child IDs populated
+    let (col_resp, _) = resolver
+        .search(&SearchQuery {
+            query: Some("https://steamcommunity.com/sharedfiles/filedetails/?id=3499001245".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(col_resp.total, 1);
+    assert_eq!(col_resp.items[0].file_type, WorkshopFileType::Collection);
+    assert_eq!(col_resp.items[0].collection_children, vec![item_id]);
+
+    // Also falls back cleanly when a configured Catalog Server fails on a direct Workshop ID/link
+    let broken_catalog = Router::new().route(
+        "/api/v1/items/search",
+        get(|| async { (StatusCode::BAD_GATEWAY, "catalog offline") }),
+    );
+    let broken_catalog_url = start_router(broken_catalog).await;
+    let hybrid_resolver = WorkshopResolver::new(
+        vec![
+            Arc::new(CatalogBackendProvider::new(
+                broken_catalog_url,
+                Arc::new(MirrorRouter::empty()),
+            )),
+            Arc::new(SteamWebApiProvider::with_base_url(
+                base_url,
+                Arc::new(MirrorRouter::empty()),
+            )),
+        ],
+        SourceRoutingPolicy::default(),
+    );
+    let (fallback_resp, fallback_warnings) = hybrid_resolver
+        .search(&SearchQuery {
+            query: Some("2814104912".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(fallback_resp.total, 1);
+    assert_eq!(fallback_resp.items[0].workshop_id, item_id);
+    assert!(!fallback_warnings.is_empty());
+}
+
+#[tokio::test]
+async fn resolver_supplements_catalog_200_empty_direct_queries_and_distinguishes_tombstone_from_error(
+) {
+    let sdk = Arc::new(MockSteamBridge::new(true));
+    let private_id = WorkshopId::new(777000111).unwrap();
+    sdk.insert_item(WorkshopItemRecord {
+        workshop_id: private_id,
+        file_type: WorkshopFileType::Item,
+        status: WorkshopItemStatus::Active,
+        title: "Friends-Only Coop Campaign".into(),
+        description: Some("Visible via SDK".into()),
+        creator_steam_id: None,
+        creator_name: Some("FriendAuthor".into()),
+        preview_url: None,
+        previews: Vec::new(),
+        file_url: None,
+        file_size: Some(4096),
+        time_created: None,
+        time_updated: Some(1700002000),
+        tags: vec!["Campaigns".into()],
+        dependencies: Vec::new(),
+        collection_children: Vec::new(),
+        subscriptions: None,
+        favorites: None,
+        source: MetadataSource::SteamworksSdk,
+        fetched_at: Utc::now(),
+    });
+
+    let seen_catalog_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_catalog_clone = Arc::clone(&seen_catalog_queries);
+    let catalog_app = Router::new()
+        .route(
+            "/api/v1/items/search",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let seen = Arc::clone(&seen_catalog_clone);
+                async move {
+                    if let Some(q) = params.get("q") {
+                        seen.lock().unwrap().push(q.clone());
+                    }
+                    // Public Catalog Server omits friends-only / unlisted items with 200 OK empty
+                    Json(json!({
+                        "items": [],
+                        "total": 0,
+                        "page": 1,
+                        "pageSize": 24,
+                        "source": "catalog_server"
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/api/v1/items/batch",
+            post(|| async {
+                panic!(
+                    "Catalog /api/v1/items/batch must not be re-queried during search supplement"
+                );
+                #[allow(unreachable_code)]
+                Json(json!({ "items": [] }))
+            }),
+        );
+    let catalog_url = start_router(catalog_app).await;
+
+    let web_app = Router::new().route(
+        "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+        post(|Form(params): Form<HashMap<String, String>>| async move {
+            let id = params
+                .get("publishedfileids[0]")
+                .cloned()
+                .unwrap_or_default();
+            if id == "400099999" {
+                Json(json!({
+                    "response": {
+                        "publishedfiledetails": [{
+                            "publishedfileid": "400099999",
+                            "consumer_app_id": 4000,
+                            "result": 1,
+                            "title": "Garry's Mod Addon"
+                        }]
+                    }
+                }))
+            } else {
+                Json(json!({
+                    "response": {
+                        "publishedfiledetails": [{
+                            "publishedfileid": id,
+                            "result": 9
+                        }]
+                    }
+                }))
+            }
+        }),
+    );
+    let web_url = start_router(web_app).await;
+
+    let resolver = WorkshopResolver::new(
+        vec![
+            Arc::new(CatalogBackendProvider::new(
+                catalog_url,
+                Arc::new(MirrorRouter::empty()),
+            )),
+            Arc::new(SteamBridgeProvider::new(sdk)),
+            Arc::new(SteamWebApiProvider::with_base_url(
+                web_url,
+                Arc::new(MirrorRouter::empty()),
+            )),
+        ],
+        SourceRoutingPolicy::default(),
+    );
+
+    // Schemeless URL is normalized to https:// for CatalogBackendProvider AND supplemented via SDK when Catalog returns 200 empty
+    let (resp, _) = resolver
+        .search(&SearchQuery {
+            query: Some("steamcommunity.com/sharedfiles/filedetails/?id=777000111".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(resp.total, 1);
+    assert_eq!(resp.items[0].workshop_id, private_id);
+    assert_eq!(resp.items[0].title, "Friends-Only Coop Campaign");
+    assert_eq!(
+        seen_catalog_queries.lock().unwrap().as_slice(),
+        &["https://steamcommunity.com/sharedfiles/filedetails/?id=777000111".to_string()]
+    );
+
+    // Non-L4D2 Workshop items (consumer_app_id != 550) are filtered out as Removed rather than injected
+    let (foreign_resp, _) = resolver
+        .search(&SearchQuery {
+            query: Some("400099999".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(foreign_resp.items.is_empty());
+    assert_eq!(foreign_resp.total, 0);
+
+    // Tombstoned (Removed: result=9) direct ID returns Ok with empty items rather than Err
+    let (removed_resp, _) = resolver
+        .search(&SearchQuery {
+            query: Some("999888777".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(removed_resp.items.is_empty());
+    assert_eq!(removed_resp.total, 0);
+
+    // When all direct lookup providers fail with transport/HTTP errors (no tombstone), resolver surfaces Err without redundant GetCollectionDetails call
+    let dead_web = Router::new()
+        .route(
+            "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
+            post(|| async { (StatusCode::BAD_GATEWAY, "steam down") }),
+        )
+        .route(
+            "/ISteamRemoteStorage/GetCollectionDetails/v1/",
+            post(|| async {
+                panic!("GetCollectionDetails must not be called when all item providers already failed");
+                #[allow(unreachable_code)]
+                (StatusCode::BAD_GATEWAY, "steam down")
+            }),
+        );
+    let dead_web_url = start_router(dead_web).await;
+    let failing_resolver = WorkshopResolver::new(
+        vec![Arc::new(SteamWebApiProvider::with_base_url(
+            dead_web_url,
+            Arc::new(MirrorRouter::empty()),
+        ))],
+        SourceRoutingPolicy::default(),
+    );
+    assert!(matches!(
+        failing_resolver
+            .search(&SearchQuery {
+                query: Some("2814104912".into()),
+                ..SearchQuery::default()
+            })
+            .await,
+        Err(WorkshopError::Provider(_))
+    ));
+}

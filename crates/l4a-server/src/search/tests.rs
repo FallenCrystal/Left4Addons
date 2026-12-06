@@ -123,20 +123,28 @@ fn bbcode_stripping_removes_urls_and_img_tags_while_keeping_anchor_text() {
 
 #[test]
 fn steam_workshop_url_extracts_exact_id() {
-    let q = parse_query(
+    for raw_url in [
         "https://steamcommunity.com/sharedfiles/filedetails/?id=2396847377&searchtext=foo",
-    )
-    .unwrap();
-    assert_eq!(q.exact_workshop_id, Some(2396847377));
-    assert!(q.terms.is_empty());
-    assert_eq!(
-        score_primary_candidate(&q, 2396847377, "广州增城", None),
-        Some(MatchRank {
-            tier: 0,
-            sub_rank: 0
-        })
-    );
-    assert!(score_primary_candidate(&q, 1, "foo", None).is_none());
+        "steamcommunity.com/workshop/filedetails/?searchtext=foo&id=2396847377",
+        "www.steamcommunity.com/sharedfiles/filedetails?id=002396847377#comments",
+        "steam://url/CommunityFilePage/2396847377/",
+    ] {
+        let q = parse_query(raw_url).unwrap();
+        assert_eq!(q.exact_workshop_id, Some(2396847377), "url={raw_url}");
+        assert!(q.terms.is_empty(), "url={raw_url}");
+        assert_eq!(
+            score_primary_candidate(&q, 2396847377, "广州增城", None),
+            Some(MatchRank {
+                tier: 0,
+                sub_rank: 0
+            })
+        );
+        assert!(score_primary_candidate(&q, 1, "foo", None).is_none());
+    }
+
+    // Non-Workshop Steam URLs must not extract a Workshop ID
+    let group_q = parse_query("https://steamcommunity.com/groups/example?id=2396847377").unwrap();
+    assert_eq!(group_q.exact_workshop_id, None);
 }
 
 #[test]

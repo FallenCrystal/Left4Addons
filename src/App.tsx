@@ -377,7 +377,6 @@ export function App() {
                 true,
               );
             }}
-            snapshotVersion={ctrl.snapshotVersion}
             liveDownloads={ctrl.liveDownloads}
             externalFilter={externalFilter}
             onClearExternalFilter={() => setExternalFilter(null)}
@@ -385,7 +384,6 @@ export function App() {
             syncing={ctrl.syncing}
             onSync={() => void handleSyncAndNotify()}
             onScan={() => void ctrl.scan()}
-            onSearchMapCode={ctrl.searchByMapCode}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
             onToggleSingle={handleToggleSingle}
             onBatchToggle={handleBatchToggle}
@@ -463,7 +461,6 @@ export function App() {
             liveDownloads={ctrl.liveDownloads}
             busy={ctrl.busy}
             onSearch={ctrl.searchWorkshop}
-            onFetchItem={ctrl.fetchWorkshopItem}
             onCheckDependencies={ctrl.checkWorkshopDependencies}
             onImportSubscribed={ctrl.getSubscribedWorkshopIds}
             onDownload={ctrl.downloadWorkshopItem}
@@ -475,7 +472,6 @@ export function App() {
               setDestination('settings');
             }}
             onOpenExternal={(url) => setExternalUrl(url)}
-            onInvalidId={() => ctrl.notify(t('toast.invalidWorkshopId'), { tone: 'error' })}
             onNotify={(msg) => ctrl.notify(msg)}
           />
         )}

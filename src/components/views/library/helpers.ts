@@ -7,6 +7,7 @@ import type {
 import {
   getAddonSearchRedaction,
   isAddonTitleRedacted,
+  resolveBundleCoverPresentation,
   type FilterLookupSource,
 } from '../../../utils/contentFilter';
 import {
@@ -219,8 +220,6 @@ export interface BuildLibraryDisplayItemsParams {
   scope: LibraryScope;
   effectiveCategory: string;
   trimmedQuery: string;
-  mapMode: boolean;
-  mapMatchedIds: Set<string> | null;
   sortBy: LibrarySort;
   namePreference: AddonNamePreference;
   hiddenAddonIds?: ReadonlySet<string>;
@@ -237,8 +236,6 @@ export function buildLibraryDisplayItems({
   scope,
   effectiveCategory,
   trimmedQuery,
-  mapMode,
-  mapMatchedIds,
   sortBy,
   namePreference,
   hiddenAddonIds,
@@ -290,18 +287,6 @@ export function buildLibraryDisplayItems({
   const matchesQuery = (a: AddonSummary): boolean => {
     if (!trimmedQuery) return true;
     const redaction = filterCtx ? getAddonSearchRedaction(a, filterCtx) : undefined;
-    if (mapMode) {
-      const needle = trimmedQuery.toLowerCase();
-      if (redaction?.redactTitle) {
-        return a.maps.some((m) => m.code.toLowerCase().includes(needle));
-      }
-      if (mapMatchedIds !== null) {
-        return mapMatchedIds.has(a.id);
-      }
-      return a.maps.some(
-        (m) => m.code.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle),
-      );
-    }
     return matchesAddonSearch(a, trimmedQuery, redaction);
   };
 
@@ -346,15 +331,21 @@ export function buildLibraryDisplayItems({
       if (categoryMembers.length === 0) continue;
 
       const matchedMembers = categoryMembers.filter(matchesQuery);
-      const allCategoryMembersRedacted = Boolean(
-        filterCtx &&
-          categoryMembers.length > 0 &&
-          categoryMembers.every((m) => getAddonSearchRedaction(m, filterCtx).redactTitle),
-      );
+      const allKnownMembers = bundle.memberAddonIds
+        .map((id) => addonsById.get(id))
+        .filter((m): m is AddonSummary => Boolean(m));
+      const bundlePres = filterCtx
+        ? resolveBundleCoverPresentation(categoryMembers, filterCtx, {
+            allMembers: allKnownMembers,
+            bundleCoverImage: bundle.coverImage,
+            bundleName: bundle.name,
+            forceShowHiddenCards: !enforceHide,
+          })
+        : null;
+      const bundleTitleRedacted = Boolean(bundlePres?.redactTitle || bundlePres?.blurWholeCard);
       const bundleNameMatched =
         Boolean(trimmedQuery) &&
-        !mapMode &&
-        !allCategoryMembersRedacted &&
+        !bundleTitleRedacted &&
         bundle.name.toLowerCase().includes(trimmedQuery.toLowerCase());
 
       const shouldCollapse =
@@ -387,12 +378,16 @@ export function buildLibraryDisplayItems({
 
   const itemTitle = (entry: LibraryDisplayItem): string => {
     if (entry.kind === 'bundle') {
-      if (
-        filterCtx &&
-        entry.visibleMembers.length > 0 &&
-        entry.visibleMembers.every((m) => isAddonTitleRedacted(m, filterCtx))
-      ) {
-        return entry.visibleMembers.find((m) => m.workshopId)?.workshopId ?? entry.bundle.id;
+      if (filterCtx && entry.visibleMembers.length > 0) {
+        const pres = resolveBundleCoverPresentation(entry.visibleMembers, filterCtx, {
+          allMembers: entry.allMembers,
+          bundleCoverImage: entry.bundle.coverImage,
+          bundleName: entry.bundle.name,
+          forceShowHiddenCards: !enforceHide,
+        });
+        if (pres.redactTitle || pres.blurWholeCard) {
+          return entry.visibleMembers.find((m) => m.workshopId)?.workshopId ?? entry.bundle.id;
+        }
       }
       return entry.bundle.name;
     }

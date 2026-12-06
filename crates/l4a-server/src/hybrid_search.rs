@@ -505,7 +505,12 @@ impl HybridSearchService {
             .is_some_and(|p| p.exact_workshop_id.is_some() && p.numeric_prefix.is_none());
         let explicit_file_type = query.file_type.is_some();
         let search_target = parsed_steam_target(query.search_target.as_deref());
-        let bare_long_exact_id = (!is_pure_url && search_target.is_none())
+        let is_hash_exact_id = search_target.is_none()
+            && parsed
+                .as_ref()
+                .is_some_and(|p| p.raw_trimmed.starts_with('#') && p.exact_workshop_id.is_some());
+        let is_direct_exact = is_pure_url || is_hash_exact_id;
+        let bare_long_exact_id = (!is_direct_exact && search_target.is_none())
             .then(|| {
                 parsed
                     .as_ref()
@@ -523,7 +528,7 @@ impl HybridSearchService {
             .flatten();
 
         let mut query = query.clone();
-        if !is_pure_url && query.file_type.is_none() {
+        if !is_direct_exact && query.file_type.is_none() {
             query.file_type = Some(WorkshopFileType::Item);
         }
 
@@ -543,7 +548,7 @@ impl HybridSearchService {
             restriction_generation: self.repo.search_restriction_generation(),
         };
 
-        let exact_lookup_id = if is_pure_url {
+        let exact_lookup_id = if is_direct_exact {
             parsed
                 .as_ref()
                 .and_then(|p| p.exact_workshop_id)
@@ -556,12 +561,12 @@ impl HybridSearchService {
         let mut indexed_exact_id = None;
         if let Some(wid) = exact_lookup_id {
             match self.lookup_exact(wid, ctx, &cfg.sync).await? {
-                ExactLookup::Indexed | ExactLookup::LocalOnly if is_pure_url => {
+                ExactLookup::Indexed | ExactLookup::LocalOnly if is_direct_exact => {
                     return self
                         .run_local_only(&query, exact_untyped_id, SearchExecutionMode::LocalOnly)
                         .await;
                 }
-                ExactLookup::Unavailable if is_pure_url => {
+                ExactLookup::Unavailable if is_direct_exact => {
                     return self
                         .run_local_only(
                             &query,
@@ -570,7 +575,7 @@ impl HybridSearchService {
                         )
                         .await;
                 }
-                ExactLookup::Steam(observation) if is_pure_url => {
+                ExactLookup::Steam(observation) if is_direct_exact => {
                     let items = self
                         .apply_local_overlay(&query, ctx.app_id, observation.as_deref(), false)
                         .await?
@@ -3303,5 +3308,76 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(after_recover.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn hash_prefixed_id_and_schemeless_steam_url_resolve_untyped_exact_collections() {
+        use crate::config::CatalogConfig;
+        use crate::upstream::MockWorkshopUpstream;
+        use crate::{build_router, ServerState};
+        use axum::body::{to_bytes, Body};
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
+        let mut short_collection = unit_sample_item(42, "Short ID Coop Collection");
+        short_collection.file_type = WorkshopFileType::Collection;
+        repo.upsert_item(&short_collection, false, true).unwrap();
+
+        let mut cfg = CatalogConfig::default();
+        cfg.search.enable_hybrid_search = false;
+        let config_store = Arc::new(CatalogConfigStore::new(None, cfg));
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        let state = ServerState::with_components(config_store, repo, upstream);
+        let app = build_router(state);
+
+        // Both `#42` (<6 digits) and schemeless Steam Workshop URL match the collection without requiring fileType=collection
+        for uri in [
+            "/api/v1/items/search?q=%2342",
+            "/api/v1/items/search?q=steamcommunity.com/sharedfiles/filedetails/?id=42",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
+            let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+            let parsed: SearchResponse = serde_json::from_slice(&body).unwrap();
+            assert_eq!(parsed.total, 1, "uri={uri}");
+            assert_eq!(parsed.items[0].workshop_id, WorkshopId(42));
+            assert_eq!(parsed.items[0].file_type, WorkshopFileType::Collection);
+        }
+
+        // Explicit fileType=item excludes the collection even for `#42`
+        let filtered_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/items/search?q=%2342&fileType=item")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(filtered_resp.status(), StatusCode::OK);
+        let filtered_body = to_bytes(filtered_resp.into_body(), 64 * 1024)
+            .await
+            .unwrap();
+        let filtered_parsed: SearchResponse = serde_json::from_slice(&filtered_body).unwrap();
+        assert_eq!(filtered_parsed.total, 0);
+
+        // `#0` does not panic and returns 200 OK
+        let zero_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/items/search?q=%230")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(zero_resp.status(), StatusCode::OK);
     }
 }

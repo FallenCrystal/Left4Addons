@@ -39,7 +39,6 @@ export interface LibraryViewProps {
   namePreference?: AddonNamePreference;
   collapseBundles?: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
-  snapshotVersion: number;
   liveDownloads: Record<string, LiveDownloadState>;
   externalFilter: ExternalAddonFilter | null;
   onClearExternalFilter: () => void;
@@ -47,7 +46,6 @@ export interface LibraryViewProps {
   syncing: boolean;
   onSync: () => void;
   onScan: () => void;
-  onSearchMapCode: (query: string) => Promise<AddonSummary[]>;
   onSelectAddon: (addon: AddonSummary) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
   onBatchToggle: (addonIds: string[], enabled: boolean) => void;
@@ -68,7 +66,6 @@ export function LibraryView({
   namePreference = 'workshop_title',
   collapseBundles = true,
   onToggleCollapseBundles,
-  snapshotVersion,
   liveDownloads,
   externalFilter,
   onClearExternalFilter,
@@ -76,7 +73,6 @@ export function LibraryView({
   syncing,
   onSync,
   onScan,
-  onSearchMapCode,
   onSelectAddon,
   onToggleSingle,
   onBatchToggle,
@@ -92,11 +88,6 @@ export function LibraryView({
 }: LibraryViewProps) {
   const { t } = useTranslation();
   const [query, setQuery] = useState('');
-  const [mapMode, setMapMode] = useState(false);
-  const [mapResult, setMapResult] = useState<{
-    key: string;
-    ids: Set<string>;
-  } | null>(null);
   const [scope, setScope] = useState<LibraryScope>('all');
   const [category, setCategory] = useState<string>('All');
   const [sortBy, setSortBy] = useState<LibrarySort>('title');
@@ -107,31 +98,6 @@ export function LibraryView({
   const [bundleTab, setBundleTab] = useState<'members' | 'maps'>('members');
 
   const trimmedQuery = query.trim();
-  const mapQueryKey = `${snapshotVersion}:${trimmedQuery}`;
-
-  useEffect(() => {
-    if (!mapMode || !trimmedQuery) {
-      return;
-    }
-    let active = true;
-    const timer = window.setTimeout(() => {
-      void onSearchMapCode(trimmedQuery)
-        .then((matches) => {
-          if (!active) return;
-          setMapResult({ key: mapQueryKey, ids: new Set(matches.map((m) => m.id)) });
-        })
-        .catch(() => {
-          // Fall back cleanly to local map matching on IPC failure.
-        });
-    }, 150);
-    return () => {
-      active = false;
-      window.clearTimeout(timer);
-    };
-  }, [mapMode, trimmedQuery, mapQueryKey, onSearchMapCode]);
-
-  const mapMatchedIds =
-    mapMode && trimmedQuery && mapResult?.key === mapQueryKey ? mapResult.ids : null;
 
   const addonsById = useMemo(() => {
     const map = new Map<string, AddonSummary>();
@@ -207,8 +173,6 @@ export function LibraryView({
         scope,
         effectiveCategory,
         trimmedQuery,
-        mapMode,
-        mapMatchedIds,
         sortBy,
         namePreference,
         hiddenAddonIds,
@@ -224,8 +188,6 @@ export function LibraryView({
       scope,
       effectiveCategory,
       trimmedQuery,
-      mapMode,
-      mapMatchedIds,
       sortBy,
       namePreference,
       hiddenAddonIds,
@@ -376,8 +338,6 @@ export function LibraryView({
       <LibraryToolbar
         query={query}
         onQueryChange={setQuery}
-        mapMode={mapMode}
-        onToggleMapMode={() => setMapMode((v) => !v)}
         sortBy={sortBy}
         onSortChange={setSortBy}
         layout={layout}

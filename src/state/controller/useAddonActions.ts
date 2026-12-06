@@ -344,18 +344,6 @@ export function useAddonActions({
     [client, onClearFailedFilterEvaluations],
   );
 
-  const fetchWorkshopItem = useCallback(
-    async (workshopId: string) => {
-      try {
-        return await client.fetchWorkshopItem(workshopId);
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return null;
-      }
-    },
-    [client, notify],
-  );
-
   const checkWorkshopDependencies = useCallback(
     async (
       workshopId: string,
@@ -398,13 +386,6 @@ export function useAddonActions({
       return null;
     }
   }, [client, notify]);
-
-  const searchByMapCode = useCallback(
-    async (query: string) => {
-      return client.searchByMapCode(query);
-    },
-    [client],
-  );
 
   const openExternalUrl = useCallback(
     async (url: string): Promise<boolean> => {
@@ -449,10 +430,8 @@ export function useAddonActions({
     resolveIssue,
     resolveIssuesBatch,
     searchWorkshop,
-    fetchWorkshopItem,
     checkWorkshopDependencies,
     getSubscribedWorkshopIds,
-    searchByMapCode,
     openExternalUrl,
     openInFileManager,
   };

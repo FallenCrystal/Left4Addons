@@ -192,7 +192,9 @@ impl WorkshopProvider for CatalogBackendProvider {
         if let Some(ref q) = query.query {
             let trimmed = q.trim();
             if !trimmed.is_empty() {
-                params.push(("q", trimmed.to_string()));
+                let normalized = l4a_protocol::normalize_steam_workshop_url_query(trimmed)
+                    .unwrap_or_else(|| trimmed.to_string());
+                params.push(("q", normalized));
             }
         }
         if let Some(ref tag) = query.tag {
