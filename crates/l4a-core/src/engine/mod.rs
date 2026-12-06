@@ -23,7 +23,7 @@ use crate::filter::evaluator::CatalogScoringState;
 use crate::filter::{LocalFilterManager, TokenVault};
 use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
-use crate::reconcile::auto_resolve_by_policy;
+use crate::reconcile::{auto_resolve_by_policy, select_auto_policy_action};
 use crate::scanner::scan_workspace;
 use crate::watcher::AddonWatcher;
 pub(crate) use filter::FilterCacheState;
@@ -429,17 +429,31 @@ impl L4aEngine {
         sanitize_filter_config(&mut next.filter, next.https_only)?;
         save_config(&self.paths.settings_path, &next)?;
         let filter_cache = self.filter_cache.lock().unwrap();
-        let (dirs_changed, filter_params_changed, game_cfg_changed) = {
+        let (
+            dirs_changed,
+            filter_params_changed,
+            game_cfg_changed,
+            disabled_live_hotplug,
+            enabled_live_hotplug,
+        ) = {
             let mut guard = self.config.write().unwrap();
             self.mirror.set_https_only(next.https_only);
             let changed =
                 guard.loading_dir != next.loading_dir || guard.workshop_dir != next.workshop_dir;
             let params_changed = guard.filter.local_params != next.filter.local_params;
+            let disabled_hotplug = guard.enable_live_hotplug && !next.enable_live_hotplug;
+            let enabled_hotplug = !guard.enable_live_hotplug && next.enable_live_hotplug;
             let game_changed = changed
                 || guard.game_exe_path != next.game_exe_path
                 || guard.enable_live_hotplug != next.enable_live_hotplug;
             *guard = next.clone();
-            (changed, params_changed, game_changed)
+            (
+                changed,
+                params_changed,
+                game_changed,
+                disabled_hotplug,
+                enabled_hotplug,
+            )
         };
         self.local_filter
             .set_desired_params(&next.filter.local_params);
@@ -466,7 +480,13 @@ impl L4aEngine {
             None
         };
         drop(workspace);
-        if game_cfg_changed {
+        if disabled_live_hotplug {
+            if let Err(err) = self.game_manager.detach_manual(&next) {
+                tracing::warn!(error = %err, "Failed to detach game hook when disabling live hotplug");
+            }
+        } else if enabled_live_hotplug {
+            let _ = self.game_manager.on_live_hotplug_enabled(&next);
+        } else if game_cfg_changed {
             let _ = self.game_manager.refresh_status(&next);
         }
         if let Some(err) = watch_error {
@@ -521,7 +541,26 @@ impl L4aEngine {
         let cfg = self.config();
         scan_workspace(&self.db, &cfg, &self.paths.image_cache_dir)?;
         let issues = self.db.list_open_reconcile_issues()?;
-        auto_resolve_by_policy(&self.db, &cfg, &self.paths.image_cache_dir, &issues)?;
+        let auto_issue_ids: Vec<_> = issues
+            .iter()
+            .filter(|issue| select_auto_policy_action(&cfg, issue).is_some())
+            .map(|issue| issue.id.clone())
+            .collect();
+        if !auto_issue_ids.is_empty() {
+            let target = self.target_for_issues(&auto_issue_ids);
+            match self.run_with_vpk_hotplug(&cfg, target, || {
+                auto_resolve_by_policy(&self.db, &cfg, &self.paths.image_cache_dir, &issues)
+            }) {
+                Ok(_) => {}
+                Err(CoreError::Conflict(msg)) => {
+                    tracing::warn!(
+                        error = %msg,
+                        "Deferred automatic reconcile policy while VPK is actively in use in-game"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         self.refresh_bundles_logged();
         let snapshot = self.snapshot_locked()?;
         drop(workspace);

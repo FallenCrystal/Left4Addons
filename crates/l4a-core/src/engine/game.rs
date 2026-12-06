@@ -3,12 +3,14 @@ use crate::error::CoreError;
 use crate::game::DiscoveredGameProcess;
 use crate::ops::addon_path;
 use l4a_protocol::{
-    AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus, HookRuntimeSnapshot,
-    HotplugReloadHints, HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
+    head_mounted_vpks, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus,
+    HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport, InstallState, IssueId,
+    LaunchGameRequest,
 };
 use l4a_steam::resolve_l4d2_game_paths;
 use l4a_vpk::{
-    inspect_vpk_reload_hints, plan_in_game_vpk_mounts_with_policy, AddonListFile, ServerAddonPolicy,
+    inspect_vpk_reload_hints, normalize_addonlist_key, plan_in_game_vpk_mounts_with_policy,
+    AddonListFile, ServerAddonPolicy,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -255,7 +257,7 @@ impl L4aEngine {
         cfg: &AppConfig,
         target: &VpkMutationTarget,
     ) -> Result<PreparedHotplugTx, CoreError> {
-        let pre_enabled_vpks = self.collect_enabled_real_vpks()?;
+        let pre_enabled_vpks = self.collect_enabled_real_vpks_ordered(cfg, &[])?;
         let addons: HashMap<AddonId, AddonSummary> = self
             .db
             .list_addons()?
@@ -310,6 +312,8 @@ impl L4aEngine {
             DiscoveredGameProcess::SecuredInstance { .. }
         );
 
+        // 若启用了自动热插拔则尝试自动连接或复用会话；即使关闭了自动热插拔，若用户此前手动点击了“挂载 Hook”
+        // 使进程内 Hook 处于已挂载状态，也必须复用该会话执行预卸载以防撞上 CPackedStore 句柄锁 (OS error 32)。
         let active_session = if cfg.enable_live_hotplug {
             match self.game_manager.active_hook_session(cfg) {
                 Ok(session) => session,
@@ -319,7 +323,7 @@ impl L4aEngine {
                 }
             }
         } else {
-            None
+            self.game_manager.attached_hook_session_only(cfg)
         };
 
         let mut active_pid = None;
@@ -345,9 +349,10 @@ impl L4aEngine {
                 }
             }
 
-            // 对局中仅对当前已实际挂载的 VPK 采集卸载前重载提示；未在当前地图挂载的其他战役包禁用时无需刷新模型缓存
+            // 对局中仅对当前已在头部生效挂载的 VPK 采集卸载前重载提示；排在 pak01_dir 之后的队尾休眠战役包禁用时只需释放句柄，无需刷新模型缓存
+            let head_mounted = head_mounted_vpks(&snapshot.mounted_vpks);
             for path_str in &candidate_vpks {
-                if !snapshot.is_connected || path_in_list(&snapshot.mounted_vpks, path_str) {
+                if !snapshot.is_connected || path_in_list(head_mounted, path_str) {
                     if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
                         pre_hints.merge(&hints);
                     }
@@ -396,11 +401,20 @@ impl L4aEngine {
     }
 
     fn commit_vpk_hotplug(&self, cfg: &AppConfig, prepared: PreparedHotplugTx) {
-        let Ok(post_enabled_vpks) = self.collect_enabled_real_vpks() else {
+        let maybe_snap = prepared
+            .active_pid
+            .and_then(|pid| self.game_manager.bridge().query_attached(pid));
+        let fallback_head = maybe_snap
+            .as_ref()
+            .map(|s| head_mounted_vpks(&s.mounted_vpks))
+            .unwrap_or(&[]);
+
+        let Ok(post_enabled_vpks) = self.collect_enabled_real_vpks_ordered(cfg, fallback_head)
+        else {
             return;
         };
         let all_enabled_disk_vpks = self
-            .collect_all_enabled_disk_vpks()
+            .collect_all_enabled_disk_vpks_ordered(cfg, fallback_head)
             .unwrap_or_else(|_| post_enabled_vpks.clone());
 
         let mut unmounted_vpks: Vec<String> = prepared
@@ -425,8 +439,7 @@ impl L4aEngine {
             return;
         }
 
-        if let Some(pid) = prepared.active_pid.filter(|_| cfg.enable_live_hotplug) {
-            let maybe_snap = self.game_manager.bridge().query_attached(pid);
+        if let Some(pid) = prepared.active_pid.filter(|_| maybe_snap.is_some()) {
             let mut effective_mounts = mounted_vpks.clone();
             let mut deferred_selective_vpks = Vec::new();
             let mut deferred_restricted_vpks = Vec::new();
@@ -514,8 +527,19 @@ impl L4aEngine {
         if prepared.pre_unmounted_candidates.is_empty() {
             return;
         }
+        let maybe_snap = self.game_manager.bridge().query_attached(pid);
+        let fallback_head = maybe_snap
+            .as_ref()
+            .map(|s| {
+                if s.is_connected {
+                    head_mounted_vpks(&s.mounted_vpks)
+                } else {
+                    s.mounted_vpks.as_slice()
+                }
+            })
+            .unwrap_or(&[]);
         let desired = self
-            .collect_enabled_real_vpks()
+            .collect_enabled_real_vpks_ordered(cfg, fallback_head)
             .unwrap_or_else(|_| prepared.pre_enabled_vpks.clone());
         let mut still_on_disk: Vec<String> = prepared
             .pre_unmounted_candidates
@@ -523,7 +547,7 @@ impl L4aEngine {
             .filter(|p| path_in_list(&desired, p) && is_enabled_vpk_path(Path::new(p)))
             .cloned()
             .collect();
-        if let Some(snap) = self.game_manager.bridge().query_attached(pid) {
+        if let Some(ref snap) = maybe_snap {
             if snap.is_connected {
                 still_on_disk = plan_in_game_vpk_mounts_with_policy(
                     &still_on_disk,
@@ -531,7 +555,7 @@ impl L4aEngine {
                     &snap.mounted_vpks,
                     &snap.level_name_short,
                     false,
-                    policy_from_snapshot(&snap),
+                    policy_from_snapshot(snap),
                 )
                 .mount_vpks;
             }
@@ -550,22 +574,34 @@ impl L4aEngine {
         }
     }
 
-    fn collect_enabled_real_vpks(&self) -> Result<Vec<String>, CoreError> {
+    fn collect_enabled_real_vpks_ordered(
+        &self,
+        cfg: &AppConfig,
+        fallback_head_order: &[String],
+    ) -> Result<Vec<String>, CoreError> {
         let rows = self.db.list_physical_files()?;
-        Ok(rows
+        let mut paths: Vec<String> = rows
             .into_iter()
             .filter(|r| r.record.enabled && r.record.role == FileRole::RealAddon)
             .map(|r| r.record.path)
-            .collect())
+            .collect();
+        order_vpks_by_addonlist(cfg, &mut paths, fallback_head_order);
+        Ok(paths)
     }
 
-    fn collect_all_enabled_disk_vpks(&self) -> Result<Vec<String>, CoreError> {
+    fn collect_all_enabled_disk_vpks_ordered(
+        &self,
+        cfg: &AppConfig,
+        fallback_head_order: &[String],
+    ) -> Result<Vec<String>, CoreError> {
         let rows = self.db.list_physical_files()?;
-        Ok(rows
+        let mut paths: Vec<String> = rows
             .into_iter()
             .filter(|r| r.record.enabled)
             .map(|r| r.record.path)
-            .collect())
+            .collect();
+        order_vpks_by_addonlist(cfg, &mut paths, fallback_head_order);
+        Ok(paths)
     }
 
     fn sync_addonlist_if_present(&self, cfg: &AppConfig, enabled_full_paths: &[String]) {
@@ -582,38 +618,153 @@ impl L4aEngine {
     }
 }
 
-fn sync_addonlist_file_if_present(cfg: &AppConfig, enabled_full_paths: &[String]) {
-    let Some(game_paths) =
+fn resolve_addonlist_context(cfg: &AppConfig) -> Option<(PathBuf, PathBuf)> {
+    if let Some(game_paths) =
         resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
-    else {
-        return;
-    };
-    if !game_paths.addonlist_path.is_file() {
+    {
+        if game_paths.addonlist_path.is_file() {
+            return Some((game_paths.addonlist_path, game_paths.addons_dir));
+        }
+    }
+    let loading = Path::new(cfg.loading_dir.trim());
+    if !loading.as_os_str().is_empty() {
+        if let Some(mod_dir) = loading.parent() {
+            let candidate = mod_dir.join("addonlist.txt");
+            if candidate.is_file() {
+                return Some((candidate, loading.to_path_buf()));
+            }
+        }
+    }
+    None
+}
+
+fn relative_addonlist_key(
+    full: &str,
+    addons_prefix: &str,
+    loading_prefix: &str,
+    workshop_prefix: &str,
+) -> String {
+    let norm = full.replace('/', "\\");
+    if !addons_prefix.is_empty()
+        && norm.len() > addons_prefix.len() + 1
+        && norm[..addons_prefix.len()].eq_ignore_ascii_case(addons_prefix)
+        && norm.as_bytes()[addons_prefix.len()] == b'\\'
+    {
+        normalize_addonlist_key(&norm[addons_prefix.len() + 1..])
+    } else if !workshop_prefix.is_empty()
+        && norm.len() > workshop_prefix.len() + 1
+        && norm[..workshop_prefix.len()].eq_ignore_ascii_case(workshop_prefix)
+        && norm.as_bytes()[workshop_prefix.len()] == b'\\'
+    {
+        normalize_addonlist_key(&format!("workshop\\{}", &norm[workshop_prefix.len() + 1..]))
+    } else if !loading_prefix.is_empty()
+        && norm.len() > loading_prefix.len() + 1
+        && norm[..loading_prefix.len()].eq_ignore_ascii_case(loading_prefix)
+        && norm.as_bytes()[loading_prefix.len()] == b'\\'
+    {
+        normalize_addonlist_key(&norm[loading_prefix.len() + 1..])
+    } else if let Some(name) = Path::new(full).file_name().and_then(|n| n.to_str()) {
+        normalize_addonlist_key(name)
+    } else {
+        normalize_addonlist_key(&norm)
+    }
+}
+
+/// 按 `addonlist.txt` 的优先级顺序（第 0 项优先级最高，与 `engine.dll!ShouldLoadAddons` 一致）对磁盘 VPK 排序；
+/// 未出现在 `addonlist.txt` 中的条目退化参考当前头部挂载顺序 `fallback_head_order`，最后按相对路径字母序稳定兜底。
+fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_order: &[String]) {
+    if paths.len() <= 1 {
         return;
     }
-    let addons_prefix = game_paths
-        .addons_dir
+
+    let loading_prefix = cfg
+        .loading_dir
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let workshop_prefix = cfg
+        .workshop_dir
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+
+    let mut addons_prefix = String::new();
+    let mut addonlist_rank: HashMap<String, usize> = HashMap::new();
+    if let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg) {
+        addons_prefix = addons_dir
+            .to_string_lossy()
+            .replace('/', "\\")
+            .trim_end_matches('\\')
+            .to_string();
+        if let Ok(content) = std::fs::read_to_string(&addonlist_path) {
+            let parsed = AddonListFile::parse(&content);
+            for (idx, (key, _)) in parsed.entries.into_iter().enumerate() {
+                addonlist_rank
+                    .entry(key.to_ascii_lowercase())
+                    .or_insert(idx);
+            }
+        }
+    }
+
+    let mut fallback_rank: HashMap<String, usize> = HashMap::new();
+    if addonlist_rank.is_empty() && fallback_head_order.len() >= 2 {
+        for (idx, mounted) in fallback_head_order.iter().enumerate() {
+            let norm_lower = mounted.replace('/', "\\").to_ascii_lowercase();
+            fallback_rank.entry(norm_lower).or_insert(idx);
+        }
+    }
+
+    paths.sort_by_cached_key(|full| {
+        let rel = relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
+        let rel_lower = rel.to_ascii_lowercase();
+        let full_lower = full.replace('/', "\\").to_ascii_lowercase();
+        let r_addonlist = addonlist_rank
+            .get(&rel_lower)
+            .copied()
+            .unwrap_or(usize::MAX);
+        let r_fallback = fallback_rank
+            .get(&full_lower)
+            .copied()
+            .unwrap_or(usize::MAX);
+        (r_addonlist, r_fallback, rel_lower, full_lower)
+    });
+}
+
+fn sync_addonlist_file_if_present(cfg: &AppConfig, enabled_full_paths: &[String]) {
+    let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg) else {
+        return;
+    };
+    let addons_prefix = addons_dir
         .to_string_lossy()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let loading_prefix = cfg
+        .loading_dir
+        .trim()
+        .replace('/', "\\")
+        .trim_end_matches('\\')
+        .to_string();
+    let workshop_prefix = cfg
+        .workshop_dir
+        .trim()
         .replace('/', "\\")
         .trim_end_matches('\\')
         .to_string();
 
     let mut rel_vpks = Vec::with_capacity(enabled_full_paths.len());
     for full in enabled_full_paths {
-        let norm = full.replace('/', "\\");
-        if norm.len() > addons_prefix.len() + 1
-            && norm[..addons_prefix.len()].eq_ignore_ascii_case(&addons_prefix)
-            && norm.as_bytes()[addons_prefix.len()] == b'\\'
-        {
-            rel_vpks.push(norm[addons_prefix.len() + 1..].to_string());
-        } else if let Some(name) = Path::new(full).file_name().and_then(|n| n.to_str()) {
-            rel_vpks.push(name.to_string());
+        let rel = relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
+        if !rel.is_empty() {
+            rel_vpks.push(rel);
         }
     }
 
-    if let Err(err) = AddonListFile::sync_file(&game_paths.addonlist_path, &rel_vpks) {
+    if let Err(err) = AddonListFile::sync_file(&addonlist_path, &rel_vpks) {
         tracing::warn!(
-            path = %game_paths.addonlist_path.display(),
+            path = %addonlist_path.display(),
             error = %err,
             "Failed to sync addonlist.txt"
         );
@@ -643,17 +794,27 @@ impl GameSyncCtx {
             .query_attached(pid)
             .ok_or_else(|| CoreError::Conflict("组件管理 Hook 尚未就绪".into()))?;
 
+        let active_mounted = if snapshot.is_connected {
+            head_mounted_vpks(&snapshot.mounted_vpks)
+        } else {
+            snapshot.mounted_vpks.as_slice()
+        };
+
         let all_physical = self.db.list_physical_files()?;
-        let all_enabled_disk_vpks: Vec<String> = all_physical
+        let mut all_enabled_disk_vpks: Vec<String> = all_physical
             .iter()
             .filter(|r| r.record.enabled)
             .map(|r| r.record.path.clone())
             .collect();
-        let post_enabled_vpks: Vec<String> = all_physical
+        order_vpks_by_addonlist(&self.config, &mut all_enabled_disk_vpks, active_mounted);
+
+        let mut post_enabled_vpks: Vec<String> = all_physical
             .into_iter()
             .filter(|r| r.record.enabled && r.record.role == FileRole::RealAddon)
             .map(|r| r.record.path)
             .collect();
+        order_vpks_by_addonlist(&self.config, &mut post_enabled_vpks, active_mounted);
+
         if !snapshot.is_connected {
             sync_addonlist_file_if_present(&self.config, &all_enabled_disk_vpks);
         }
@@ -688,7 +849,7 @@ impl GameSyncCtx {
         } else {
             post_enabled_vpks
                 .iter()
-                .filter(|disk_vpk| !path_in_list(&snapshot.mounted_vpks, disk_vpk))
+                .filter(|disk_vpk| !path_in_list(active_mounted, disk_vpk))
                 .cloned()
                 .collect()
         };
@@ -728,6 +889,9 @@ impl GameSyncCtx {
             }
         }
         for p in &to_unmount {
+            if snapshot.is_connected && !path_in_list(active_mounted, p) {
+                continue;
+            }
             let candidate = Path::new(p);
             let fallback_disabled = PathBuf::from(format!("{p}.disabled"));
             let hint_path = if candidate.is_file() {

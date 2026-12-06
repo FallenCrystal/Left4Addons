@@ -1,7 +1,8 @@
 use super::{DiscoveredGameProcess, GameHookBridge};
 use crate::error::CoreError;
 use l4a_protocol::{
-    HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION,
+    head_mounted_vpks, is_official_base_pak01_vpk, HookRuntimeSnapshot, HotplugReloadHints,
+    HotplugSyncReport, HOOK_PROTOCOL_VERSION,
 };
 use std::fs::File;
 use std::path::Path;
@@ -36,6 +37,7 @@ struct Inner {
     hook_dll_staged: bool,
     process: DiscoveredGameProcess,
     attached: bool,
+    attach_error: Option<String>,
     snapshot: HookRuntimeSnapshot,
     calls: Vec<MockHookCall>,
     held_vpk_handles: Vec<(String, File)>,
@@ -64,6 +66,7 @@ impl MockGameHookBridge {
                 hook_dll_staged: true,
                 process: DiscoveredGameProcess::NotRunning,
                 attached: false,
+                attach_error: None,
                 snapshot: HookRuntimeSnapshot {
                     pid: 4242,
                     protocol_version: HOOK_PROTOCOL_VERSION,
@@ -139,6 +142,16 @@ impl MockGameHookBridge {
     }
 
     pub fn mount_and_lock_vpks(&self, paths: &[String]) {
+        self.mount_and_lock_vpks_internal(paths, false);
+    }
+
+    /// 模拟单机/本地建主（`sv.IsActive() != 0`）下 `engine.dll!ShouldLoadAddons`（`+0x17B917`）将非当前地图的
+    /// 战役/模式包以 `PATH_ADD_TO_TAIL (1)` 挂载在官方 `pak01_dir.vpk` 之后的行为。
+    pub fn mount_tail_and_lock_vpks(&self, paths: &[String]) {
+        self.mount_and_lock_vpks_internal(paths, true);
+    }
+
+    fn mount_and_lock_vpks_internal(&self, paths: &[String], force_tail: bool) {
         let mut guard = self.inner.lock().unwrap();
         for p in paths {
             if !guard
@@ -147,7 +160,11 @@ impl MockGameHookBridge {
                 .iter()
                 .any(|existing| paths_eq(existing, p))
             {
-                guard.snapshot.mounted_vpks.push(p.clone());
+                if force_tail || is_official_base_pak01_vpk(p) {
+                    guard.snapshot.mounted_vpks.push(p.clone());
+                } else {
+                    guard.snapshot.mounted_vpks.insert(0, p.clone());
+                }
             }
             if guard.hold_real_os_locks
                 && !guard
@@ -160,6 +177,10 @@ impl MockGameHookBridge {
                 }
             }
         }
+    }
+
+    pub fn set_attach_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().attach_error = err;
     }
 
     pub fn calls(&self) -> Vec<MockHookCall> {
@@ -216,9 +237,12 @@ impl GameHookBridge for MockGameHookBridge {
                 if !*engine_ready {
                     return Err(CoreError::Conflict("游戏引擎尚未完成初始化".into()));
                 }
+                guard.calls.push(MockHookCall::EnsureAttached { pid });
+                if let Some(ref err) = guard.attach_error {
+                    return Err(CoreError::Conflict(err.clone()));
+                }
                 guard.attached = true;
                 guard.snapshot.pid = pid;
-                guard.calls.push(MockHookCall::EnsureAttached { pid });
                 Ok(guard.snapshot.clone())
             }
             DiscoveredGameProcess::SecuredInstance { .. } => Err(CoreError::Unsupported(
@@ -285,16 +309,11 @@ impl GameHookBridge for MockGameHookBridge {
         });
 
         let restricted = guard.snapshot.addons_restricted_by_server();
+        let head_before = head_mounted_vpks(&guard.snapshot.mounted_vpks);
         let effective_mounts: Vec<String> = if restricted {
             mount_vpks
                 .iter()
-                .filter(|m| {
-                    guard
-                        .snapshot
-                        .mounted_vpks
-                        .iter()
-                        .any(|existing| paths_eq(existing, m))
-                })
+                .filter(|m| head_before.iter().any(|existing| paths_eq(existing, m)))
                 .cloned()
                 .collect()
         } else {
@@ -309,27 +328,84 @@ impl GameHookBridge for MockGameHookBridge {
         }
 
         let mut mounted_now: Vec<String> = Vec::new();
-        for m in effective_mounts.iter().rev() {
-            guard
-                .snapshot
-                .mounted_vpks
-                .retain(|existing| !paths_eq(existing, m));
-            guard.snapshot.mounted_vpks.insert(0, m.clone());
+        for m in &effective_mounts {
             if !mounted_now.iter().any(|existing| paths_eq(existing, m)) {
                 mounted_now.push(m.clone());
             }
-            if guard.hold_real_os_locks
-                && !guard
+        }
+
+        if guard.snapshot.is_connected {
+            let head_len = head_mounted_vpks(&guard.snapshot.mounted_vpks).len();
+            let current_head = guard.snapshot.mounted_vpks[..head_len].to_vec();
+            let tail_from_pak01 = guard.snapshot.mounted_vpks[head_len..].to_vec();
+
+            let mut new_head: Vec<String> = Vec::new();
+            if !restricted {
+                for desired in desired_enabled_addon_vpks {
+                    let eligible = effective_mounts.iter().any(|m| paths_eq(m, desired))
+                        || current_head.iter().any(|h| paths_eq(h, desired));
+                    if eligible && !new_head.iter().any(|existing| paths_eq(existing, desired)) {
+                        new_head.push(desired.clone());
+                    }
+                }
+            }
+            for m in &effective_mounts {
+                if !new_head.iter().any(|existing| paths_eq(existing, m)) {
+                    new_head.push(m.clone());
+                }
+            }
+            for h in &current_head {
+                if !new_head.iter().any(|existing| paths_eq(existing, h)) {
+                    new_head.push(h.clone());
+                }
+            }
+
+            let mut rebuilt = new_head;
+            rebuilt.extend(tail_from_pak01);
+            guard.snapshot.mounted_vpks = rebuilt;
+        } else {
+            let official_tail: Vec<String> = guard
+                .snapshot
+                .mounted_vpks
+                .iter()
+                .filter(|p| is_official_base_pak01_vpk(p))
+                .cloned()
+                .collect();
+            let mut rebuilt = if desired_enabled_addon_vpks.is_empty() {
+                let head_len = head_mounted_vpks(&guard.snapshot.mounted_vpks).len();
+                let mut cur = guard.snapshot.mounted_vpks[..head_len].to_vec();
+                for m in effective_mounts.iter().rev() {
+                    cur.retain(|existing| !paths_eq(existing, m));
+                    cur.insert(0, m.clone());
+                }
+                cur
+            } else {
+                desired_enabled_addon_vpks.to_vec()
+            };
+            rebuilt.extend(official_tail);
+            guard.snapshot.mounted_vpks = rebuilt;
+        }
+
+        if guard.hold_real_os_locks {
+            let to_lock: Vec<String> = guard
+                .snapshot
+                .mounted_vpks
+                .iter()
+                .filter(|p| !is_official_base_pak01_vpk(p))
+                .cloned()
+                .collect();
+            for m in to_lock {
+                if !guard
                     .held_vpk_handles
                     .iter()
-                    .any(|(locked, _)| paths_eq(locked, m))
-            {
-                if let Ok(file) = open_without_share_delete(Path::new(m)) {
-                    guard.held_vpk_handles.push((m.clone(), file));
+                    .any(|(locked, _)| paths_eq(locked, &m))
+                {
+                    if let Ok(file) = open_without_share_delete(Path::new(&m)) {
+                        guard.held_vpk_handles.push((m, file));
+                    }
                 }
             }
         }
-        mounted_now.reverse();
 
         let phase = guard.snapshot.session_phase();
         let mut executed_commands = Vec::new();
@@ -365,7 +441,6 @@ impl GameHookBridge for MockGameHookBridge {
             true
         } else {
             guard.snapshot.dirty_in_game = false;
-            guard.snapshot.mounted_vpks = desired_enabled_addon_vpks.to_vec();
             executed_commands.push("update_addon_paths; mission_reload".to_string());
             false
         };

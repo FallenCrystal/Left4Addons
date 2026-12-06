@@ -93,9 +93,37 @@ pub struct WindowsGameHookBridge {
 
 impl WindowsGameHookBridge {
     pub fn new(exe_dir: PathBuf, hook_cache_dir: PathBuf) -> Self {
-        Self {
+        let bridge = Self {
             exe_dir,
             hook_cache_dir,
+        };
+        bridge.prune_stale_cached_hook_dlls(None);
+        bridge
+    }
+
+    fn prune_stale_cached_hook_dlls(&self, keep_pid: Option<u32>) {
+        let Ok(entries) = fs::read_dir(&self.hook_cache_dir) else {
+            return;
+        };
+        let active_pids = enumerate_l4d2_pids();
+        for entry in entries.flatten() {
+            let Ok(file_name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let lower = file_name.to_ascii_lowercase();
+            let Some(pid_str) = lower
+                .strip_prefix("l4a_game_hook_")
+                .and_then(|s| s.strip_suffix(".dll"))
+            else {
+                continue;
+            };
+            let Ok(cached_pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+            if keep_pid == Some(cached_pid) || active_pids.contains(&cached_pid) {
+                continue;
+            }
+            let _ = fs::remove_file(entry.path());
         }
     }
 
@@ -686,12 +714,14 @@ impl GameHookBridge for WindowsGameHookBridge {
         })?;
 
         fs::create_dir_all(&self.hook_cache_dir)?;
+        self.prune_stale_cached_hook_dlls(Some(pid));
         let runtime_dll = self.runtime_dll_path(pid);
         let runtime_dll_name = runtime_dll
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("l4a_game_hook.dll")
             .to_string();
+        let failed_name = hook_failed_event_name(pid);
 
         match query_module_presence(pid, &runtime_dll_name) {
             ModulePresence::Unknown => {
@@ -700,7 +730,13 @@ impl GameHookBridge for WindowsGameHookBridge {
                 ));
             }
             ModulePresence::Present { .. } => {
-                // 模块已在进程中，直接等待命名管道就绪，绝不二次 LoadLibrary 累加引用计数
+                // 模块已在进程中：若此前进入安全熔断驻留态则立即快速失败，否则等待命名管道就绪，绝不二次 LoadLibrary 累加引用计数
+                if is_named_event_signaled(&failed_name) {
+                    return Err(CoreError::Conflict(
+                        "进程内组件管理 Hook 已处于安全旁路驻留状态（可能与其他覆盖了输入虚表的插件冲突），请重启游戏后再试"
+                            .into(),
+                    ));
+                }
             }
             ModulePresence::Absent => {
                 fs::copy(&source_dll, &runtime_dll)?;
@@ -809,7 +845,6 @@ impl GameHookBridge for WindowsGameHookBridge {
         }
 
         let ready_name = hook_ready_event_name(pid);
-        let failed_name = hook_failed_event_name(pid);
         let deadline = Instant::now() + Duration::from_secs(15);
 
         while Instant::now() < deadline {
@@ -925,11 +960,18 @@ impl GameHookBridge for WindowsGameHookBridge {
             }
         }
 
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let failed_name = hook_failed_event_name(pid);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline {
             if matches!(query_any_hook_module(pid), ModulePresence::Absent) {
                 let _ = fs::remove_file(self.runtime_dll_path(pid));
                 return Ok(());
+            }
+            if is_named_event_signaled(&failed_name) {
+                return Err(CoreError::Conflict(
+                    "检测到第三方模块覆盖了 Hook 虚表链，已切换为安全旁路驻留模式（重启游戏后彻底释放）"
+                        .into(),
+                ));
             }
             thread::sleep(Duration::from_millis(80));
         }

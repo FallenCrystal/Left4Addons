@@ -5,8 +5,8 @@ use core::ops::{Deref, DerefMut};
 use std::collections::HashSet;
 
 use l4a_protocol::{
-    HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport,
-    HOOK_PROTOCOL_VERSION,
+    head_mounted_vpks, HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot, HotplugReloadHints,
+    HotplugSyncReport, HOOK_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -475,13 +475,15 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
     /// Builds the ordered addon list `[v0, ..., vN]` to place at `m_VPKFiles` HEAD while in-game
     /// (`is_connected == true`), strictly preserving `engine.dll!ShouldLoadAddons` selective
-    /// campaign/mode unmounting:
-    /// - NEVER mounts entries from `desired_enabled_addon_vpks` that are neither already mounted in
-    ///   `currently_mounted` nor explicitly requested in `active_mounts` (preventing unrelated
-    ///   custom campaigns such as `宜昌市V5.01.vpk` from having their bundled models/assets force-mounted
-    ///   into other maps).
-    /// - Preserves the exact relative priority of `(currently_mounted ∪ active_mounts) \ unmounting`
-    ///   according to `desired_enabled_addon_vpks`.
+    /// campaign/mode scoping on both dedicated servers (`!sv.IsActive()`, where inactive campaigns
+    /// are unmounted) and local singleplayer/listen servers (`sv.IsActive() != 0`, where
+    /// `+0x17B917` mounts inactive campaigns at `PATH_ADD_TO_TAIL = 1` *behind* `pak01_dir.vpk`):
+    /// - Only treats entries in `head_mounted_vpks(currently_mounted)` (ahead of the first official
+    ///   `pak01_dir.vpk`) as active in-map mounts, NEVER hoisting tail-mounted dormant campaigns
+    ///   ahead of `pak01_dir.vpk`.
+    /// - Preserves the exact relative priority of `(head_mounted ∪ active_mounts) \ unmounting`
+    ///   according to `desired_enabled_addon_vpks` (falling back to existing `head_mounted` order
+    ///   for any active mounts not listed in `desired_enabled_addon_vpks`).
     fn build_in_game_head_order(
         &self,
         active_mounts: &[String],
@@ -491,12 +493,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
         if self.desired_enabled_addon_vpks.is_empty() {
             return active_mounts.to_vec();
         }
+        let head_mounted = head_mounted_vpks(currently_mounted);
         let mount_keys: HashSet<String> = active_mounts.iter().map(|p| vpk_match_key(p)).collect();
-        let mounted_keys: HashSet<String> =
-            currently_mounted.iter().map(|p| vpk_match_key(p)).collect();
+        let head_mounted_keys: HashSet<String> =
+            head_mounted.iter().map(|p| vpk_match_key(p)).collect();
         let unmount_keys: HashSet<String> = unmounting.iter().map(|p| vpk_match_key(p)).collect();
 
-        let mut out = Vec::with_capacity(active_mounts.len() + currently_mounted.len());
+        let mut out = Vec::with_capacity(active_mounts.len() + head_mounted.len());
         let mut seen = HashSet::new();
 
         for desired in &self.desired_enabled_addon_vpks {
@@ -505,7 +508,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 continue;
             }
             let eligible = mount_keys.contains(&k)
-                || (mounted_keys.contains(&k) && !unmount_keys.contains(&k));
+                || (head_mounted_keys.contains(&k) && !unmount_keys.contains(&k));
             if eligible && seen.insert(k) {
                 out.push(desired.clone());
             }
@@ -610,10 +613,14 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     to_evict.extend(self.session_mounted_vpks.iter().cloned());
                     let to_evict = dedup_normalized_paths(&to_evict);
                     if !to_evict.is_empty() {
+                        let head_before = head_mounted_vpks(&obs.mounted_vpks);
                         let mut scope = self.enter_mutation_scope(state.is_in_game);
                         let evicted =
                             scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
-                        if !evicted.is_empty() {
+                        let evicted_from_head = evicted
+                            .iter()
+                            .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
+                        if evicted_from_head {
                             if state.is_in_game {
                                 scope.reload_models_materials_and_textures();
                                 scope.pending_transition_reload = false;
@@ -629,23 +636,34 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 } else {
                     let to_unmount = self.session_unmounted_vpks.clone();
                     let session_mounts = self.session_mounted_vpks.clone();
-                    let head_order = self.build_in_game_head_order(
-                        &session_mounts,
-                        &obs.mounted_vpks,
-                        &to_unmount,
-                    );
-                    {
+                    if !to_unmount.is_empty() || !session_mounts.is_empty() {
+                        let head_before = head_mounted_vpks(&obs.mounted_vpks);
+                        let head_order = self.build_in_game_head_order(
+                            &session_mounts,
+                            &obs.mounted_vpks,
+                            &to_unmount,
+                        );
                         let mut scope = self.enter_mutation_scope(state.is_in_game);
-                        let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                        let unmounted =
+                            scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                        let unmounted_from_head = unmounted
+                            .iter()
+                            .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
                         if !session_mounts.is_empty() {
                             scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
                         }
-                        if state.is_in_game {
-                            scope.reload_models_materials_and_textures();
-                            scope.pending_transition_reload = false;
+                        if unmounted_from_head || !session_mounts.is_empty() {
+                            if state.is_in_game {
+                                scope.reload_models_materials_and_textures();
+                                scope.pending_transition_reload = false;
+                            } else {
+                                scope.pending_transition_reload = true;
+                            }
                         } else {
-                            scope.pending_transition_reload = true;
+                            scope.pending_transition_reload = false;
                         }
+                    } else {
+                        self.pending_transition_reload = false;
                     }
                 }
                 self.last_level_name_short = new_map.to_string();
@@ -872,12 +890,12 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.add_session_mounted(mount);
             }
 
+            let head_before = head_mounted_vpks(&obs_before.mounted_vpks);
             let effective_mounts: Vec<String> = if restricted {
                 norm_mounts
                     .iter()
                     .filter(|m| {
-                        obs_before
-                            .mounted_vpks
+                        head_before
                             .iter()
                             .any(|existing| vpk_paths_equivalent(existing, m))
                     })
@@ -985,12 +1003,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
 
         let obs_after = self.backend.observe();
+        let active_after = if obs_after.is_connected {
+            head_mounted_vpks(&obs_after.mounted_vpks)
+        } else {
+            obs_after.mounted_vpks.as_slice()
+        };
         for path in &norm_mounts {
-            if obs_after
-                .mounted_vpks
-                .iter()
-                .any(|m| vpk_paths_equivalent(m, path))
-            {
+            if active_after.iter().any(|m| vpk_paths_equivalent(m, path)) {
                 report.mounted_vpks.push(path.clone());
             }
         }

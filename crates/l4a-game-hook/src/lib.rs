@@ -700,6 +700,110 @@ mod tests {
         assert_eq!(machine.backend().models_and_materials_reloaded_count, 2);
     }
 
+    #[test]
+    fn singleplayer_tail_mounted_campaigns_never_hoist_ahead_of_pak01_or_trigger_spurious_reloads()
+    {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name = "maps/c1m1_hotel.bsp".to_string();
+        backend.level_name_short = "c1m1_hotel".to_string();
+
+        let update_pak =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\update\pak01_dir.vpk".to_string();
+        let base_pak =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+        let skin_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\ak_skin.vpk"
+                .to_string();
+        let dormant_campaign_a =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\yichang_campaign.vpk"
+                .to_string();
+        let dormant_campaign_b =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\bts_campaign.vpk"
+                .to_string();
+
+        backend.add_disk_file(&skin_vpk);
+        backend.add_disk_file(&dormant_campaign_a);
+        backend.add_disk_file(&dormant_campaign_b);
+        backend.mounted_vpks = vec![
+            update_pak.clone(),
+            base_pak.clone(),
+            dormant_campaign_a.clone(),
+            dormant_campaign_b.clone(),
+        ];
+
+        let mut machine = HookStateMachine::new(backend, true);
+
+        // 1. Hot-mount global `skin_vpk` while `dormant_campaign_a` & `b` are in `desired_enabled_addon_vpks`
+        //    AND tail-mounted behind `pak01_dir.vpk`: only `skin_vpk` may move to HEAD!
+        let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![skin_vpk.clone()],
+            desired_enabled_addon_vpks: vec![
+                dormant_campaign_a.clone(),
+                skin_vpk.clone(),
+                dormant_campaign_b.clone(),
+            ],
+            hints: HotplugReloadHints {
+                has_materials: true,
+                ..Default::default()
+            },
+        });
+        if let HookRpcResponse::HotplugApplied { report, snapshot } = resp {
+            assert_eq!(report.mounted_vpks, vec![skin_vpk.clone()]);
+            assert!(vpk_paths_equivalent(&snapshot.mounted_vpks[0], &skin_vpk));
+            assert_eq!(snapshot.mounted_vpks[1], update_pak);
+            assert_eq!(snapshot.mounted_vpks[2], base_pak);
+            assert!(vpk_paths_equivalent(
+                &snapshot.mounted_vpks[3],
+                &dormant_campaign_a
+            ));
+            assert!(vpk_paths_equivalent(
+                &snapshot.mounted_vpks[4],
+                &dormant_campaign_b
+            ));
+        } else {
+            panic!("expected HotplugApplied");
+        }
+
+        // 2. Now reset to a clean session and only unmount a tail-mounted dormant campaign (`dormant_campaign_b`),
+        //    then transition chapters `c1m1_hotel -> c1m2_streets` where `ShouldLoadAddons` re-appends `dormant_campaign_b`
+        //    at TAIL: `tick_reconcile` must re-unmount `dormant_campaign_b` WITHOUT running `r_flushlod`!
+        let mut backend2 = MockEngineBackend::new_main_menu();
+        backend2.is_connected = true;
+        backend2.is_in_game = true;
+        backend2.level_name = "maps/c1m1_hotel.bsp".to_string();
+        backend2.level_name_short = "c1m1_hotel".to_string();
+        backend2.add_disk_file(&dormant_campaign_b);
+        backend2.mounted_vpks = vec![base_pak.clone(), dormant_campaign_b.clone()];
+
+        let mut machine2 = HookStateMachine::new(backend2, true);
+        machine2.tick_reconcile();
+        let _ = machine2.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![dormant_campaign_b.clone()],
+            mount_vpks: vec![],
+            desired_enabled_addon_vpks: vec![],
+            hints: HotplugReloadHints::default(),
+        });
+        assert_eq!(machine2.backend().models_and_materials_reloaded_count, 0);
+
+        {
+            let b = machine2.backend_mut();
+            b.level_name = "maps/c1m2_streets.bsp".to_string();
+            b.level_name_short = "c1m2_streets".to_string();
+            // Simulate ShouldLoadAddons re-appending dormant_campaign_b at tail behind pak01_dir.vpk
+            b.mounted_vpks = vec![base_pak.clone(), dormant_campaign_b.clone()];
+        }
+        machine2.tick_reconcile();
+        assert_eq!(machine2.backend().mounted_vpks, vec![base_pak]);
+        assert_eq!(
+            machine2.backend().models_and_materials_reloaded_count,
+            0,
+            "unmounting a tail-only dormant campaign during chapter transition must not trigger r_flushlod"
+        );
+    }
+
     #[cfg(windows)]
     mod win_tests {
         use std::io::{BufRead, BufReader, Write};

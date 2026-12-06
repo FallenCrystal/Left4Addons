@@ -204,16 +204,6 @@ fn extract_vdf_tokens(line: &str) -> Vec<String> {
 }
 
 pub fn find_l4d2_addons_in_library(lib_dir: &Path) -> Option<PathBuf> {
-    let direct = lib_dir
-        .join("steamapps")
-        .join("common")
-        .join("Left 4 Dead 2")
-        .join("left4dead2")
-        .join("addons");
-    if direct.is_dir() {
-        return Some(direct);
-    }
-
     let segments = [
         "steamapps",
         "common",
@@ -227,27 +217,7 @@ pub fn find_l4d2_addons_in_library(lib_dir: &Path) -> Option<PathBuf> {
         if !current.is_dir() {
             return None;
         }
-        let exact_child = current.join(seg);
-        if exact_child.exists() {
-            current = exact_child;
-            continue;
-        }
-
-        let mut found = false;
-        if let Ok(entries) = fs::read_dir(&current) {
-            for entry in entries.flatten() {
-                if let Ok(name) = entry.file_name().into_string() {
-                    if name.eq_ignore_ascii_case(seg) {
-                        current = entry.path();
-                        found = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if !found {
-            return None;
-        }
+        current = find_child_case_insensitive(&current, seg)?;
     }
 
     current.is_dir().then_some(current)
@@ -264,19 +234,24 @@ pub struct L4d2GamePaths {
 }
 
 fn find_child_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
-    let direct = dir.join(name);
-    if direct.exists() {
-        return Some(direct);
-    }
-    let entries = fs::read_dir(dir).ok()?;
-    for entry in entries.flatten() {
-        if let Ok(entry_name) = entry.file_name().into_string() {
-            if entry_name.eq_ignore_ascii_case(name) {
-                return Some(entry.path());
+    if let Ok(entries) = fs::read_dir(dir) {
+        let mut ci_match = None;
+        for entry in entries.flatten() {
+            if let Ok(entry_name) = entry.file_name().into_string() {
+                if entry_name == name {
+                    return Some(entry.path());
+                }
+                if ci_match.is_none() && entry_name.eq_ignore_ascii_case(name) {
+                    ci_match = Some(entry.path());
+                }
             }
         }
+        if ci_match.is_some() {
+            return ci_match;
+        }
     }
-    None
+    let direct = dir.join(name);
+    direct.exists().then_some(direct)
 }
 
 fn paths_from_game_root(game_root: &Path, explicit_exe: Option<PathBuf>) -> Option<L4d2GamePaths> {

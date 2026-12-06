@@ -719,3 +719,352 @@ async fn in_game_hotplug_respects_server_versus_restrict_addons_and_sv_pure_poli
         .iter()
         .any(|p| p.ends_with("hit_sound.vpk")));
 }
+
+#[tokio::test]
+async fn singleplayer_tail_mounted_campaigns_stay_behind_pak01_and_unlock_cleanly_without_model_reload(
+) {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let yichang_vpk = addons_dir.join("2802325803_yichang.vpk");
+    write_custom_vpk(
+        &yichang_vpk,
+        "Yichang City",
+        Some("yichang01"),
+        true,
+        false,
+        true,
+    );
+    let skin_disabled = addons_dir.join("ak_skin.vpk.disabled");
+    write_custom_vpk(&skin_disabled, "AK Skin", None, true, false, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 8901,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[vanilla_pak.to_string_lossy().into_owned()]);
+    hook.mount_tail_and_lock_vpks(&[yichang_vpk.to_string_lossy().into_owned()]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    let snap = engine.scan().unwrap();
+
+    let status0 = engine.get_game_instance_status();
+    assert_eq!(status0.state, GameInstanceState::HookReady);
+    assert_eq!(
+        status0.mounted_vpk_count, 0,
+        "tail-mounted dormant campaign behind pak01_dir.vpk must not count as active in-map mount"
+    );
+
+    let skin_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "AK Skin")
+        .unwrap()
+        .id
+        .clone();
+    let yichang_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Yichang City")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. 单机/本地服在 c1m1_hotel 热启用皮肤：ak_skin 头插至 0，宜昌市战役保持在 pak01_dir.vpk 之后，绝不提权覆盖当前地图资产
+    engine
+        .toggle_addons(std::slice::from_ref(&skin_id), true, false)
+        .unwrap();
+    let mounted1 = hook.snapshot().mounted_vpks;
+    assert_eq!(mounted1.len(), 3);
+    assert!(mounted1[0].ends_with("ak_skin.vpk"));
+    assert!(mounted1[1].ends_with("pak01_dir.vpk"));
+    assert!(mounted1[2].ends_with("2802325803_yichang.vpk"));
+
+    // 2. 强制全量对账同步同样不会驱逐或提权队尾休眠战役包
+    let full_sync = engine.sync_game_hotplug(true).await.unwrap();
+    assert!(full_sync.applied);
+    let mounted2 = hook.snapshot().mounted_vpks;
+    assert_eq!(mounted2.len(), 3);
+    assert!(mounted2[0].ends_with("ak_skin.vpk"));
+    assert!(mounted2[1].ends_with("pak01_dir.vpk"));
+    assert!(mounted2[2].ends_with("2802325803_yichang.vpk"));
+
+    // 3. 在对局中禁用该队尾休眠战役包：释放 OS 句柄锁完成改名，但因为未在头部生效，不触发 has_models (r_flushlod) 重载
+    hook.clear_calls();
+    engine
+        .toggle_addons(std::slice::from_ref(&yichang_id), false, false)
+        .unwrap();
+    assert!(addons_dir.join("2802325803_yichang.vpk.disabled").is_file());
+    let apply_hints = hook
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            MockHookCall::ApplyHotplug { hints, .. } => Some(hints),
+            _ => None,
+        })
+        .expect("ApplyHotplug recorded");
+    assert!(
+        !apply_hints.has_models && !apply_hints.has_materials,
+        "disabling a dormant tail-mounted campaign must not trigger model/material cache flush"
+    );
+}
+
+#[test]
+fn hotplug_preserves_custom_addonlist_priority_instead_of_alphabetical_db_order() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    let z_high = addons_dir.join("z_high_prio.vpk");
+    let a_low = addons_dir.join("a_low_prio.vpk");
+    let m_new_disabled = addons_dir.join("m_new_skin.vpk.disabled");
+    write_custom_vpk(&z_high, "Z High Priority", None, true, false, false);
+    write_custom_vpk(&a_low, "A Low Priority", None, true, false, false);
+    write_custom_vpk(&m_new_disabled, "M New Skin", None, true, false, false);
+
+    // 用户在 addonlist.txt 中自定义将 z_high_prio 排在 a_low_prio 之前（高优先级覆盖）
+    let addonlist_path = mod_dir.join("addonlist.txt");
+    fs::write(
+        &addonlist_path,
+        "\"AddonList\"\n{\n\t\"z_high_prio.vpk\"\t\t\"1\"\n\t\"a_low_prio.vpk\"\t\t\"1\"\n}\n",
+    )
+    .unwrap();
+
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9012,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    // 按头插逆序使 m_VPKFiles 初始顺序为 [z_high_prio, a_low_prio, pak01_dir]
+    hook.mount_and_lock_vpks(&[
+        a_low.to_string_lossy().into_owned(),
+        z_high.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events);
+    let snap = engine.scan().unwrap();
+    let m_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "M New Skin")
+        .unwrap()
+        .id
+        .clone();
+
+    hook.clear_calls();
+    engine
+        .toggle_addons(std::slice::from_ref(&m_id), true, false)
+        .unwrap();
+
+    let desired = hook
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            MockHookCall::ApplyHotplug {
+                desired_enabled_addon_vpks,
+                ..
+            } => Some(desired_enabled_addon_vpks),
+            _ => None,
+        })
+        .expect("ApplyHotplug called");
+    assert_eq!(desired.len(), 3);
+    assert!(desired[0].ends_with("z_high_prio.vpk"));
+    assert!(desired[1].ends_with("a_low_prio.vpk"));
+    assert!(desired[2].ends_with("m_new_skin.vpk"));
+
+    let mounted = hook.snapshot().mounted_vpks;
+    assert!(mounted[0].ends_with("z_high_prio.vpk"));
+    assert!(mounted[1].ends_with("a_low_prio.vpk"));
+    assert!(mounted[2].ends_with("m_new_skin.vpk"));
+    assert!(mounted[3].ends_with("pak01_dir.vpk"));
+
+    let synced_list = AddonListFile::parse(&fs::read_to_string(&addonlist_path).unwrap());
+    let keys: Vec<_> = synced_list.entries.into_iter().map(|(k, _)| k).collect();
+    assert_eq!(
+        keys,
+        vec!["z_high_prio.vpk", "a_low_prio.vpk", "m_new_skin.vpk"]
+    );
+}
+
+#[tokio::test]
+async fn auto_attach_failure_backs_off_until_manual_attach_retries() {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    let skin_disabled = addons_dir.join("retry_skin.vpk.disabled");
+    write_custom_vpk(&skin_disabled, "Retry Skin", None, true, false, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9123,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_attach_error(Some("模拟远程注入被拦截".into()));
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events);
+    let snap = engine.scan().unwrap();
+    let skin_id = snap.addons[0].id.clone();
+
+    let s1 = engine.get_game_instance_status();
+    assert_eq!(s1.state, GameInstanceState::Error);
+    let s2 = engine.get_game_instance_status();
+    assert_eq!(s2.state, GameInstanceState::Error);
+    engine
+        .toggle_addons(std::slice::from_ref(&skin_id), true, false)
+        .unwrap();
+
+    let attach_attempts_during_backoff = hook
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, MockHookCall::EnsureAttached { pid: 9123 }))
+        .count();
+    assert_eq!(
+        attach_attempts_during_backoff, 1,
+        "auto-attach must back off after failure instead of spamming EnsureAttached on every poll/toggle"
+    );
+
+    // 用户点击“挂载 Hook”手动重试时立即清除退避并完成连接
+    hook.set_attach_error(None);
+    let manual_status = engine.attach_game_hook().await.unwrap();
+    assert_eq!(manual_status.state, GameInstanceState::HookReady);
+    let attach_attempts_after_manual = hook
+        .calls()
+        .iter()
+        .filter(|c| matches!(c, MockHookCall::EnsureAttached { pid: 9123 }))
+        .count();
+    assert_eq!(attach_attempts_after_manual, 2);
+}
+
+#[tokio::test]
+async fn disabling_live_hotplug_detaches_hook_while_manual_hook_still_unlocks_vpk_handles() {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    let skin_vpk = addons_dir.join("locked_skin.vpk");
+    write_custom_vpk(&skin_vpk, "Locked Skin", None, true, false, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9234,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[skin_vpk.to_string_lossy().into_owned()]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg.clone(), hook.clone(), events);
+    let snap = engine.scan().unwrap();
+    let skin_id = snap.addons[0].id.clone();
+
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::HookReady
+    );
+
+    // 1. 在设置中关闭 enable_live_hotplug 并保存：应主动卸载已挂载的 Hook
+    let mut cfg_off = cfg.clone();
+    cfg_off.enable_live_hotplug = false;
+    engine.save_config(cfg_off.clone()).unwrap();
+    assert!(hook
+        .calls()
+        .iter()
+        .any(|c| matches!(c, MockHookCall::DetachHook { pid: 9234 })));
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::RunningInsecureUnattached
+    );
+
+    // 2. 在 enable_live_hotplug = false 下用户手动点击“挂载 Hook”，此时禁用模组仍须通过已挂载会话预卸载释放句柄锁
+    assert_eq!(
+        engine.attach_game_hook().await.unwrap().state,
+        GameInstanceState::HookReady
+    );
+    hook.mount_and_lock_vpks(&[skin_vpk.to_string_lossy().into_owned()]);
+    engine
+        .toggle_addons(std::slice::from_ref(&skin_id), false, false)
+        .unwrap();
+    assert!(addons_dir.join("locked_skin.vpk.disabled").is_file());
+
+    // 3. 手动卸载后再把 enable_live_hotplug 重新打开保存：应立即恢复自动挂载
+    engine.detach_game_hook().await.unwrap();
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::RunningInsecureUnattached
+    );
+    let mut cfg_on = cfg_off;
+    cfg_on.enable_live_hotplug = true;
+    engine.save_config(cfg_on).unwrap();
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::HookReady
+    );
+}
+
+#[test]
+fn auto_reconcile_workshop_adoption_unlocks_and_hot_mounts_adopted_vpk() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, mut cfg) = setup_fake_game_layout(dir.path());
+    cfg.enable_dummy_bypass = true;
+    cfg.auto_adopt_new_workshop_downloads = true;
+
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let ws_vpk = Path::new(&cfg.workshop_dir).join("998877.vpk");
+    write_custom_vpk(&ws_vpk, "Auto Adopted Mod", None, true, false, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9345,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[
+        ws_vpk.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg.clone(), hook.clone(), events);
+    let snap = engine.scan().unwrap();
+    assert!(snap.open_issues.is_empty());
+
+    let adopted = snap
+        .addons
+        .iter()
+        .find(|a| a.workshop_id == Some(WorkshopId(998877)))
+        .expect("adopted addon present");
+    let adopted_path = adopted.current_path.as_deref().expect("loading path");
+    assert!(adopted_path.contains(&cfg.loading_dir));
+
+    let mounted = hook.snapshot().mounted_vpks;
+    assert!(
+        mounted.iter().any(|p| p == adopted_path),
+        "adopted loading/ VPK must be hot-mounted"
+    );
+    assert!(
+        !mounted
+            .iter()
+            .any(|p| p.ends_with(r"workshop\998877.vpk") || p.ends_with("workshop/998877.vpk")),
+        "Dummy V2 placeholder in workshop/ must not remain mounted"
+    );
+}

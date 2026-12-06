@@ -6,9 +6,9 @@ pub mod win32;
 use crate::engine::EventSink;
 use crate::error::CoreError;
 use l4a_protocol::{
-    split_command_line_tokens, AppConfig, CoreEvent, GameInstanceState, GameInstanceStatus,
-    GameSessionPhase, HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport,
-    LaunchGameRequest,
+    head_mounted_vpks, split_command_line_tokens, AppConfig, CoreEvent, GameInstanceState,
+    GameInstanceStatus, GameSessionPhase, HookRuntimeSnapshot, HotplugReloadHints,
+    HotplugSyncReport, LaunchGameRequest,
 };
 use l4a_steam::resolve_l4d2_game_paths;
 use std::path::Path;
@@ -122,10 +122,13 @@ impl GameHookBridge for NullGameHookBridge {
     }
 }
 
+const AUTO_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+
 struct ManagerState {
     cached_status: GameInstanceStatus,
     manually_detached_pid: Option<u32>,
     launching_state: Option<(u32, Instant, bool)>,
+    auto_attach_backoff: Option<(u32, Instant, String)>,
 }
 
 pub struct GameInstanceManager {
@@ -149,6 +152,7 @@ impl GameInstanceManager {
                 },
                 manually_detached_pid: None,
                 launching_state: None,
+                auto_attach_backoff: None,
             }),
         }
     }
@@ -201,11 +205,39 @@ impl GameInstanceManager {
                             .into(),
                     ));
                 }
-                self.state.lock().unwrap().manually_detached_pid = None;
-                let snapshot = self.bridge.ensure_attached(pid)?;
-                let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
-                self.publish_status(status.clone());
-                Ok(status)
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.manually_detached_pid = None;
+                    st.auto_attach_backoff = None;
+                }
+                match self.bridge.ensure_attached(pid) {
+                    Ok(snapshot) => {
+                        let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
+                        self.publish_status(status.clone());
+                        Ok(status)
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        self.record_auto_attach_failure(pid, msg.clone());
+                        let status = GameInstanceStatus {
+                            state: GameInstanceState::Error,
+                            pid: Some(pid),
+                            exe_path: exe_path.clone(),
+                            resolved_exe_path: resolve_l4d2_game_paths(
+                                Path::new(&cfg.loading_dir),
+                                cfg.game_exe_path.as_deref(),
+                            )
+                            .map(|p| p.exe_path.to_string_lossy().into_owned())
+                            .or(exe_path),
+                            hook_dll_staged: self.bridge.is_hook_dll_staged(),
+                            insecure_mode: true,
+                            last_error: Some(msg),
+                            ..Default::default()
+                        };
+                        self.publish_status(status);
+                        Err(err)
+                    }
+                }
             }
         }
     }
@@ -213,11 +245,28 @@ impl GameInstanceManager {
     pub fn detach_manual(&self, cfg: &AppConfig) -> Result<GameInstanceStatus, CoreError> {
         let _guard = self.op_lock.lock().unwrap();
         let discovered = self.bridge.probe_process();
+        let mut detach_res = Ok(());
         if let DiscoveredGameProcess::InsecureInstance { pid, .. } = discovered {
-            self.state.lock().unwrap().manually_detached_pid = Some(pid);
-            self.bridge.detach_hook(pid)?;
+            {
+                let mut st = self.state.lock().unwrap();
+                st.manually_detached_pid = Some(pid);
+                st.auto_attach_backoff = None;
+            }
+            detach_res = self.bridge.detach_hook(pid);
         }
-        Ok(self.refresh_status_locked(cfg))
+        let status = self.refresh_status_locked(cfg);
+        detach_res?;
+        Ok(status)
+    }
+
+    pub(crate) fn on_live_hotplug_enabled(&self, cfg: &AppConfig) -> GameInstanceStatus {
+        let _guard = self.op_lock.lock().unwrap();
+        {
+            let mut st = self.state.lock().unwrap();
+            st.manually_detached_pid = None;
+            st.auto_attach_backoff = None;
+        }
+        self.refresh_status_locked(cfg)
     }
 
     pub fn launch_insecure(
@@ -260,6 +309,7 @@ impl GameInstanceManager {
             let mut st = self.state.lock().unwrap();
             st.manually_detached_pid = (!auto_attach).then_some(pid);
             st.launching_state = Some((pid, Instant::now() + Duration::from_secs(20), auto_attach));
+            st.auto_attach_backoff = None;
         }
 
         let status = GameInstanceStatus {
@@ -303,26 +353,91 @@ impl GameInstanceManager {
         };
 
         if let Some(snapshot) = self.bridge.query_attached(pid) {
+            self.clear_auto_attach_backoff(pid);
             let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
             self.publish_status(status);
             return Ok(Some((pid, snapshot)));
         }
 
         let manually_detached = self.state.lock().unwrap().manually_detached_pid == Some(pid);
-        if cfg.enable_live_hotplug && !manually_detached && engine_ready {
-            let snapshot = self.bridge.ensure_attached(pid)?;
-            let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
-            self.publish_status(status);
-            return Ok(Some((pid, snapshot)));
+        if cfg.enable_live_hotplug
+            && !manually_detached
+            && engine_ready
+            && self.bridge.is_hook_dll_staged()
+        {
+            if let Some(cached_err) = self.active_backoff_error(pid) {
+                return Err(CoreError::Conflict(cached_err));
+            }
+            match self.bridge.ensure_attached(pid) {
+                Ok(snapshot) => {
+                    self.clear_auto_attach_backoff(pid);
+                    let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
+                    self.publish_status(status);
+                    return Ok(Some((pid, snapshot)));
+                }
+                Err(err) => {
+                    self.record_auto_attach_failure(pid, err.to_string());
+                    return Err(err);
+                }
+            }
         }
 
         Ok(None)
+    }
+
+    /// 仅在进程内 Hook 已经挂载时返回会话快照（绝不触发自动注入），
+    /// 供 `enable_live_hotplug = false` 但用户手动挂载过 Hook 时释放 VPK 句柄锁使用。
+    pub(crate) fn attached_hook_session_only(
+        &self,
+        cfg: &AppConfig,
+    ) -> Option<(u32, HookRuntimeSnapshot)> {
+        let _guard = self.op_lock.lock().unwrap();
+        let DiscoveredGameProcess::InsecureInstance { pid, exe_path, .. } =
+            self.bridge.probe_process()
+        else {
+            return None;
+        };
+        let snapshot = self.bridge.query_attached(pid)?;
+        self.clear_auto_attach_backoff(pid);
+        let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
+        self.publish_status(status);
+        Some((pid, snapshot))
     }
 
     pub(crate) fn update_from_snapshot(&self, cfg: &AppConfig, snapshot: &HookRuntimeSnapshot) {
         let exe_path = self.state.lock().unwrap().cached_status.exe_path.clone();
         let status = self.status_from_snapshot(cfg, exe_path, snapshot);
         self.publish_status(status);
+    }
+
+    fn active_backoff_error(&self, pid: u32) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        match &st.auto_attach_backoff {
+            Some((backoff_pid, until, msg)) if *backoff_pid == pid && Instant::now() < *until => {
+                Some(msg.clone())
+            }
+            Some(_) => {
+                st.auto_attach_backoff = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    fn record_auto_attach_failure(&self, pid: u32, message: String) {
+        let mut st = self.state.lock().unwrap();
+        st.auto_attach_backoff = Some((pid, Instant::now() + AUTO_ATTACH_RETRY_COOLDOWN, message));
+    }
+
+    fn clear_auto_attach_backoff(&self, pid: u32) {
+        let mut st = self.state.lock().unwrap();
+        if st
+            .auto_attach_backoff
+            .as_ref()
+            .is_some_and(|(p, _, _)| *p == pid)
+        {
+            st.auto_attach_backoff = None;
+        }
     }
 
     fn refresh_status_locked(&self, cfg: &AppConfig) -> GameInstanceStatus {
@@ -342,6 +457,7 @@ impl GameInstanceManager {
                     st.launching_state = None;
                 }
                 st.manually_detached_pid = None;
+                st.auto_attach_backoff = None;
                 GameInstanceStatus {
                     state: GameInstanceState::Stopped,
                     resolved_exe_path,
@@ -349,30 +465,47 @@ impl GameInstanceManager {
                     ..Default::default()
                 }
             }
-            DiscoveredGameProcess::ElevationRequired { pid, exe_path } => GameInstanceStatus {
-                state: GameInstanceState::ElevationRequired,
-                pid: Some(pid),
-                exe_path,
-                resolved_exe_path,
-                hook_dll_staged,
-                last_error: Some("游戏进程权限高于当前程序，无法读取参数或挂载 Hook".into()),
-                ..Default::default()
-            },
-            DiscoveredGameProcess::SecuredInstance { pid, exe_path } => GameInstanceStatus {
-                state: GameInstanceState::RunningSecured,
-                pid: Some(pid),
-                exe_path,
-                resolved_exe_path,
-                hook_dll_staged,
-                ..Default::default()
-            },
+            DiscoveredGameProcess::ElevationRequired { pid, exe_path } => {
+                self.state.lock().unwrap().auto_attach_backoff = None;
+                GameInstanceStatus {
+                    state: GameInstanceState::ElevationRequired,
+                    pid: Some(pid),
+                    exe_path,
+                    resolved_exe_path,
+                    hook_dll_staged,
+                    last_error: Some("游戏进程权限高于当前程序，无法读取参数或挂载 Hook".into()),
+                    ..Default::default()
+                }
+            }
+            DiscoveredGameProcess::SecuredInstance { pid, exe_path } => {
+                self.state.lock().unwrap().auto_attach_backoff = None;
+                GameInstanceStatus {
+                    state: GameInstanceState::RunningSecured,
+                    pid: Some(pid),
+                    exe_path,
+                    resolved_exe_path,
+                    hook_dll_staged,
+                    ..Default::default()
+                }
+            }
             DiscoveredGameProcess::InsecureInstance {
                 pid,
                 exe_path,
                 engine_ready,
             } => {
-                self.state.lock().unwrap().launching_state = None;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.launching_state = None;
+                    if st
+                        .auto_attach_backoff
+                        .as_ref()
+                        .is_some_and(|(p, _, _)| *p != pid)
+                    {
+                        st.auto_attach_backoff = None;
+                    }
+                }
                 if let Some(snapshot) = self.bridge.query_attached(pid) {
+                    self.clear_auto_attach_backoff(pid);
                     self.status_from_snapshot(cfg, exe_path, &snapshot)
                 } else if !engine_ready {
                     GameInstanceStatus {
@@ -393,18 +526,38 @@ impl GameInstanceManager {
                         st.manually_detached_pid == Some(pid)
                     };
                     if cfg.enable_live_hotplug && !manually_detached && hook_dll_staged {
-                        match self.bridge.ensure_attached(pid) {
-                            Ok(snapshot) => self.status_from_snapshot(cfg, exe_path, &snapshot),
-                            Err(err) => GameInstanceStatus {
+                        if let Some(cached_err) = self.active_backoff_error(pid) {
+                            GameInstanceStatus {
                                 state: GameInstanceState::Error,
                                 pid: Some(pid),
                                 exe_path,
                                 resolved_exe_path,
                                 hook_dll_staged,
                                 insecure_mode: true,
-                                last_error: Some(err.to_string()),
+                                last_error: Some(cached_err),
                                 ..Default::default()
-                            },
+                            }
+                        } else {
+                            match self.bridge.ensure_attached(pid) {
+                                Ok(snapshot) => {
+                                    self.clear_auto_attach_backoff(pid);
+                                    self.status_from_snapshot(cfg, exe_path, &snapshot)
+                                }
+                                Err(err) => {
+                                    let msg = err.to_string();
+                                    self.record_auto_attach_failure(pid, msg.clone());
+                                    GameInstanceStatus {
+                                        state: GameInstanceState::Error,
+                                        pid: Some(pid),
+                                        exe_path,
+                                        resolved_exe_path,
+                                        hook_dll_staged,
+                                        insecure_mode: true,
+                                        last_error: Some(msg),
+                                        ..Default::default()
+                                    }
+                                }
+                            }
                         }
                     } else {
                         GameInstanceStatus {
@@ -438,8 +591,12 @@ impl GameInstanceManager {
 
         let loading_prefix = cfg.loading_dir.replace('/', "\\").to_ascii_lowercase();
         let workshop_prefix = cfg.workshop_dir.replace('/', "\\").to_ascii_lowercase();
-        let mounted_addon_vpks: Vec<String> = snapshot
-            .mounted_vpks
+        let active_vpks = if snapshot.is_connected {
+            head_mounted_vpks(&snapshot.mounted_vpks)
+        } else {
+            snapshot.mounted_vpks.as_slice()
+        };
+        let mounted_addon_vpks: Vec<String> = active_vpks
             .iter()
             .filter(|p| {
                 let norm = p.replace('/', "\\").to_ascii_lowercase();
@@ -452,6 +609,7 @@ impl GameInstanceManager {
             })
             .cloned()
             .collect();
+        let mounted_vpk_count = mounted_addon_vpks.len();
 
         GameInstanceStatus {
             state: GameInstanceState::HookReady,
@@ -474,7 +632,7 @@ impl GameInstanceManager {
             },
             server_vanilla_mode: snapshot.is_connected && snapshot.server_vanilla_mode,
             addons_restricted_by_server: snapshot.addons_restricted_by_server(),
-            mounted_vpk_count: snapshot.mounted_vpks.len(),
+            mounted_vpk_count,
             mounted_addon_vpks,
             pending_main_menu_sync: snapshot.dirty_in_game,
             last_error: None,
@@ -521,8 +679,17 @@ pub fn build_insecure_launch_args(cfg: &AppConfig, req: &LaunchGameRequest) -> V
     }
 
     if let Some(map) = req.map.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
-        args.push("+map".to_string());
-        args.push(map.to_string());
+        let mut map_tokens = split_command_line_tokens(map);
+        if map_tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("+map"))
+        {
+            map_tokens.remove(0);
+        }
+        if !map_tokens.is_empty() {
+            args.push("+map".to_string());
+            args.extend(map_tokens);
+        }
     }
 
     args
@@ -557,6 +724,32 @@ mod tests {
                 "-console",
                 "+map",
                 "c1m1_hotel",
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_args_split_map_mode_and_strip_duplicate_plus_map_prefix() {
+        let cfg = AppConfig::default();
+        let args = build_insecure_launch_args(
+            &cfg,
+            &LaunchGameRequest {
+                extra_args: Some("-novid".into()),
+                map: Some("+map c1m1_hotel versus".into()),
+                auto_attach_hook: None,
+            },
+        );
+        assert_eq!(
+            args,
+            vec![
+                "-steam",
+                "-game",
+                "left4dead2",
+                "-insecure",
+                "-novid",
+                "+map",
+                "c1m1_hotel",
+                "versus",
             ]
         );
     }

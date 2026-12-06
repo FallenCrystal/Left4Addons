@@ -51,6 +51,7 @@ jobs:
       - name: Run Rust workspace tests
         run: |
           cargo test --locked
+          cargo test -p l4a-game-hook --locked
           cargo check -p l4a-steam-bridge --locked
           cargo check -p l4a-game-hook --locked
 
@@ -91,6 +92,18 @@ jobs:
           cargo fetch --locked
           if ($LASTEXITCODE -ne 0) {
             throw "cargo fetch failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Verify Windows game hook tests and 32-bit target
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo test -p l4a-game-hook --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "l4a-game-hook tests failed with exit code $LASTEXITCODE"
+          }
+          cargo check -p l4a-game-hook --target i686-pc-windows-msvc --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "32-bit l4a-game-hook check failed with exit code $LASTEXITCODE"
           }
 
       - name: Build Windows x64 application

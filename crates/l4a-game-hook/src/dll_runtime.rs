@@ -42,7 +42,7 @@ const ENGINE_READY_POLL_MS: u32 = 100;
 const ENGINE_READY_TIMEOUT_MS: u64 = 90_000;
 const MAIN_THREAD_RPC_TIMEOUT_MS: u64 = 5_000;
 const RECONCILE_INTERVAL_MS: u64 = 250;
-const DRAIN_IN_FLIGHT_TIMEOUT_MS: u64 = 1_000;
+const DRAIN_IN_FLIGHT_TIMEOUT_MS: u64 = 5_500;
 const DRAIN_SETTLE_MS: u32 = 50;
 
 type PollInputStateFn = unsafe extern "thiscall" fn(*mut c_void);
@@ -619,7 +619,17 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         let _ = ReleaseMutex(instance_mutex.raw());
     }
     drop(unhook_event);
-    drop(failed_event);
+    if unhook_ok {
+        drop(failed_event);
+    } else {
+        unsafe {
+            let _ = SetEvent(failed_event.raw());
+        }
+        // Retain the signaled manual-reset failed_event handle while this DLL remains mapped in
+        // fail-closed pass-through mode so host `ensure_attached` / `detach_hook` fail fast
+        // instead of blocking for 15s on a closed pipe.
+        core::mem::forget(failed_event);
+    }
     drop(ready_event);
     drop(instance_mutex);
 

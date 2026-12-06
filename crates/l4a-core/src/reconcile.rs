@@ -305,6 +305,31 @@ pub(crate) fn collect_issues(
     detected
 }
 
+pub fn select_auto_policy_action(
+    config: &AppConfig,
+    issue: &ReconcileIssue,
+) -> Option<ReconcileAction> {
+    match issue.kind {
+        ReconcileIssueKind::DummyOverwrittenByGameUpdate if config.enable_dummy_bypass => {
+            match config.game_update_dummy_policy {
+                GameUpdateDummyPolicy::AutoAdoptKeepCustomizations => {
+                    Some(ReconcileAction::AdoptWorkshopUpdate)
+                }
+                GameUpdateDummyPolicy::AutoKeepLocalRegenerateDummy => {
+                    Some(ReconcileAction::KeepLocalAndRegenerateDummy)
+                }
+                GameUpdateDummyPolicy::Ask => None,
+            }
+        }
+        ReconcileIssueKind::NewWorkshopAutoDownload
+            if config.enable_dummy_bypass && config.auto_adopt_new_workshop_downloads =>
+        {
+            Some(ReconcileAction::ImportToLoadingAndCreateDummy)
+        }
+        _ => None,
+    }
+}
+
 /// 根据配置自动处理可自动决策的对账问题（仅在用户显式配置了自动策略时触发）。
 pub fn auto_resolve_by_policy(
     db: &LocalDb,
@@ -314,26 +339,7 @@ pub fn auto_resolve_by_policy(
 ) -> Result<usize, CoreError> {
     let mut resolved = 0usize;
     for issue in issues {
-        let action = match issue.kind {
-            ReconcileIssueKind::DummyOverwrittenByGameUpdate if config.enable_dummy_bypass => {
-                match config.game_update_dummy_policy {
-                    GameUpdateDummyPolicy::AutoAdoptKeepCustomizations => {
-                        Some(ReconcileAction::AdoptWorkshopUpdate)
-                    }
-                    GameUpdateDummyPolicy::AutoKeepLocalRegenerateDummy => {
-                        Some(ReconcileAction::KeepLocalAndRegenerateDummy)
-                    }
-                    GameUpdateDummyPolicy::Ask => None,
-                }
-            }
-            ReconcileIssueKind::NewWorkshopAutoDownload
-                if config.enable_dummy_bypass && config.auto_adopt_new_workshop_downloads =>
-            {
-                Some(ReconcileAction::ImportToLoadingAndCreateDummy)
-            }
-            _ => None,
-        };
-        if let Some(act) = action {
+        if let Some(act) = select_auto_policy_action(config, issue) {
             resolve_reconcile_issue(db, config, image_cache_dir, &issue.id, act)?;
             resolved += 1;
         }

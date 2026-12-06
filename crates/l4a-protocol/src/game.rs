@@ -26,6 +26,33 @@ pub fn hook_unhook_event_name(pid: u32) -> String {
     format!(r"Local\L4AGameHookUnhook_{pid}")
 }
 
+/// 判断路径是否为游戏官方基础分卷包（如 `left4dead2\pak01_dir.vpk`、`update\pak01_dir.vpk`、`left4dead2_dlc1\pak01_dir.vpk`），
+/// 排除 `addons\` 目录下的第三方模组包。
+///
+/// 在单机/本地建主（`sv.IsActive() != 0`）模式下，`engine.dll!ShouldLoadAddons`（`+0x17B917`）会将非当前地图的
+/// 第三方战役/模式包以 `PATH_ADD_TO_TAIL (1)` 挂载在全部官方 `pak01_dir.vpk` **之后**；首个官方基础分卷之前的区间
+/// 才是当前会话真正覆盖生效的 `PATH_ADD_TO_HEAD (0)` 模组区间。
+pub fn is_official_base_pak01_vpk(path: &str) -> bool {
+    let norm = path.trim().replace('/', "\\").to_ascii_lowercase();
+    if norm.is_empty() || norm.contains("\\addons\\") || norm.starts_with("addons\\") {
+        return false;
+    }
+    let file_name = norm.rsplit('\\').next().unwrap_or(norm.as_str());
+    file_name == "pak01_dir.vpk" || file_name == "pak01.vpk"
+}
+
+/// 返回 `mounted_vpks` 中排在首个官方基础 `pak01_dir.vpk` 之前的头部生效挂载切片（`PATH_ADD_TO_HEAD = 0`）。
+/// 若列表中不存在官方基础 `pak01_dir.vpk`，则返回完整切片。
+pub fn head_mounted_vpks(mounted_vpks: &[String]) -> &[String] {
+    match mounted_vpks
+        .iter()
+        .position(|p| is_official_base_pak01_vpk(p))
+    {
+        Some(first_pak01_idx) => &mounted_vpks[..first_pak01_idx],
+        None => mounted_vpks,
+    }
+}
+
 /// 严格按命令行参数边界检测是否显式携带 `-insecure` 启动参数。
 ///
 /// 避免仅靠子串匹配把诸如 `"D:\games-insecure\left4dead2.exe"` 或 `"-insecure_test"` 误判为 `-insecure`，
@@ -357,5 +384,28 @@ mod tests {
         let encoded = serde_json::to_string(&req).unwrap();
         let decoded: HookRpcRequest = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn head_mounted_vpks_splits_active_head_from_local_server_tail_mounts() {
+        let head_skin = r"G:\L4D2\left4dead2\addons\ak_skin.vpk".to_string();
+        let custom_pak = r"G:\L4D2\left4dead2\addons\pak01_dir.vpk".to_string();
+        let official_update = r"G:\L4D2\update\pak01_dir.vpk".to_string();
+        let official_base = r"G:\L4D2\left4dead2\pak01_dir.vpk".to_string();
+        let tail_campaign = r"G:\L4D2\left4dead2\addons\yichang.vpk".to_string();
+
+        assert!(!is_official_base_pak01_vpk(&head_skin));
+        assert!(!is_official_base_pak01_vpk(&custom_pak));
+        assert!(is_official_base_pak01_vpk(&official_update));
+        assert!(is_official_base_pak01_vpk(&official_base));
+
+        let m_vpk_files = vec![
+            head_skin.clone(),
+            custom_pak.clone(),
+            official_update,
+            official_base,
+            tail_campaign,
+        ];
+        assert_eq!(head_mounted_vpks(&m_vpk_files), &[head_skin, custom_pak]);
     }
 }
