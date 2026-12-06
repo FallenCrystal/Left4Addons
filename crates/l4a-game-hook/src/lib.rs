@@ -2,6 +2,9 @@
 
 pub mod engine_ops;
 
+#[cfg(any(test, all(windows, target_pointer_width = "32")))]
+mod x86_introspect;
+
 #[cfg(windows)]
 pub mod win_util;
 

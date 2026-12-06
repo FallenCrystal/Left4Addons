@@ -18,6 +18,11 @@ use crate::engine_ops::{
 use crate::win_util::{
     acp_bytes_to_utf8, acp_ptr_to_utf8, path_exists_win32, utf8_to_acp_cstring, wide_null,
 };
+use crate::x86_introspect::{
+    decode_dynamic_prop_bone_followers, decode_server_invalidate_mdl_cache,
+    decode_set_model_bone_cache_destroy, verify_create_bone_followers_prologue,
+    DecodedFollowerSolidSync,
+};
 
 const PREREQUISITE_MODULES: &[&str] = &[
     "engine.dll",
@@ -92,6 +97,14 @@ const CLIENT_ENTLIST_NUM_ENTRIES: i32 = 4096; // `NUM_ENT_ENTRIES = 0x1000` (`+0
 const CLIENT_ENTITY_SLOT_GET_BASE_ANIMATING: usize = 42; // +0x0A8 (`CHLClient::InvalidateMdlCache` `+0x0B28E6`)
 const CLIENT_ANIMATING_SLOT_ON_NEW_MODEL: usize = 103; // +0x19C (`C_BaseAnimating::OnNewModel` `+0x03B210`)
 
+// ServerGameDLL005 (`CServerGameDLL` in `server.dll`), `CBaseAnimating` & `CDynamicProp` sync
+const SERVER_SLOT_INVALIDATE_MDL_CACHE: usize = 34; // +0x088 (`engine.dll+0x0EAB7D` -> `server.dll+0x0F29F0`)
+const SERVER_ANIMATING_SLOT_SET_MODEL: usize = 27; // +0x06C (`CBaseAnimating::SetModel` `server.dll+0x038980`)
+const SERVER_DYNAMIC_PROP_SLOT_UPDATE_ON_REMOVE: usize = 115; // +0x1CC (`CDynamicProp::UpdateOnRemove` `server.dll+0x196B00`)
+const SERVER_DYNAMIC_PROP_SLOT_CREATE_VPHYSICS: usize = 163; // +0x28C (`CDynamicProp::CreateVPhysics` `server.dll+0x19B8E0`)
+const SERVER_MAX_ENT_WALK_STEPS: usize = 16_384; // `NUM_ENT_ENTRIES = 4096`, generous cycle guard
+const FSOLID_NOT_SOLID: u16 = 0x0004;
+
 // InputSystemVersion001 (`CInputSystem` primary vtable in `inputsystem.dll`)
 pub const INPUTSYS_SLOT_POLL_INPUT_STATE: usize = 9; // +0x024 (`engine.dll` +0x1FFC88 -> `inputsystem.dll+0x2CD0`)
 
@@ -131,6 +144,13 @@ type ClientReloadSystemsFn = unsafe extern "thiscall" fn(*mut c_void);
 type ClientEntListGetClientEntityFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
 type ClientEntityGetBaseAnimatingFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
 type ClientAnimatingOnNewModelFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
+
+type ServerNextEntFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void) -> *mut c_void;
+type RtDynamicCastFn =
+    unsafe extern "C" fn(*mut c_void, i32, *const c_void, *const c_void, i32) -> *mut c_void;
+type StudioDestroyBoneCacheFn = unsafe extern "C" fn(u32);
+type ServerThiscallVoidFn = unsafe extern "thiscall" fn(*mut c_void);
+type CollisionSetSolidFlagsFn = unsafe extern "thiscall" fn(*mut c_void, i32);
 
 /// Binary-verified Source Engine `CUtlString` (`0x10` bytes in L4D2 `filesystem_stdio.dll`).
 #[repr(C)]
@@ -469,6 +489,390 @@ unsafe fn verify_fs_whitelist_ptr_layout(file_system: *mut c_void) -> bool {
     false
 }
 
+/// Enumerates committed, initialized, non-executable, non-discardable PE32 data sections
+/// (`.rdata` / `.data`) so RTTI & vtable scans never touch uncommitted BSS/gap pages.
+unsafe fn query_pe32_data_sections(module_name: &str) -> Option<Vec<(usize, usize)>> {
+    let mod_w = wide_null(module_name);
+    let hmod = unsafe { GetModuleHandleW(mod_w.as_ptr()) };
+    if hmod.is_null() {
+        return None;
+    }
+    let base = hmod as usize;
+    let dos_magic = unsafe { core::ptr::read_unaligned(base as *const u16) };
+    if dos_magic != 0x5A4D {
+        return None;
+    }
+    let lfanew = unsafe { core::ptr::read_unaligned((base + 0x3C) as *const i32) };
+    if !(0x40..=0x1000).contains(&lfanew) {
+        return None;
+    }
+    let nt = base.wrapping_add(lfanew as usize);
+    if unsafe { core::ptr::read_unaligned(nt as *const u32) } != 0x0000_4550 {
+        return None;
+    }
+    let num_sections = unsafe { core::ptr::read_unaligned((nt + 6) as *const u16) } as usize;
+    let opt_hdr_size = unsafe { core::ptr::read_unaligned((nt + 20) as *const u16) } as usize;
+    if !(1..=64).contains(&num_sections) || opt_hdr_size < 0xE0 {
+        return None;
+    }
+    let opt = nt + 24;
+    if unsafe { core::ptr::read_unaligned(opt as *const u16) } != 0x010B {
+        return None;
+    }
+    let size_of_image = unsafe { core::ptr::read_unaligned((opt + 56) as *const u32) } as usize;
+    let bounds = (base, size_of_image);
+    let sec_table = opt + opt_hdr_size;
+    if !addr_in_bounds(sec_table, num_sections * 40, bounds) {
+        return None;
+    }
+
+    let mut sections = Vec::new();
+    for idx in 0..num_sections {
+        let sh = sec_table + idx * 40;
+        let virtual_size = unsafe { core::ptr::read_unaligned((sh + 8) as *const u32) } as usize;
+        let virtual_addr = unsafe { core::ptr::read_unaligned((sh + 12) as *const u32) } as usize;
+        let raw_size = unsafe { core::ptr::read_unaligned((sh + 16) as *const u32) } as usize;
+        let ch = unsafe { core::ptr::read_unaligned((sh + 36) as *const u32) };
+
+        // Require readable initialized data, excluding executable (`.text`) and discardable (`.reloc`).
+        const SCN_MEM_READ: u32 = 0x4000_0000;
+        const SCN_MEM_EXECUTE: u32 = 0x2000_0000;
+        const SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
+        if raw_size == 0
+            || virtual_size == 0
+            || (ch & SCN_MEM_READ) == 0
+            || (ch & (SCN_MEM_EXECUTE | SCN_MEM_DISCARDABLE)) != 0
+        {
+            continue;
+        }
+        let span = virtual_size.min(raw_size);
+        let sec_start = base.wrapping_add(virtual_addr);
+        if addr_in_bounds(sec_start, span, bounds) {
+            sections.push((sec_start, span));
+        }
+    }
+
+    (!sections.is_empty()).then_some(sections)
+}
+
+unsafe fn verify_rtti_type_descriptor(
+    td_addr: usize,
+    expected_name_nul: &[u8],
+    bounds: (usize, usize),
+) -> Option<usize> {
+    if !td_addr.is_multiple_of(4) || !addr_in_bounds(td_addr, 8 + expected_name_nul.len(), bounds) {
+        return None;
+    }
+    let vft = unsafe { *(td_addr as *const usize) };
+    if !addr_in_bounds(vft, 4, bounds) {
+        return None;
+    }
+    let name_slice =
+        unsafe { core::slice::from_raw_parts((td_addr + 8) as *const u8, expected_name_nul.len()) };
+    (name_slice == expected_name_nul).then_some(vft)
+}
+
+unsafe fn find_rtti_type_descriptor(
+    data_sections: &[(usize, usize)],
+    type_info_vft: usize,
+    mangled_name_nul: &[u8],
+) -> Option<usize> {
+    let min_len = 8 + mangled_name_nul.len();
+    for &(sec_base, sec_len) in data_sections {
+        if sec_len < min_len {
+            continue;
+        }
+        let bytes = unsafe { core::slice::from_raw_parts(sec_base as *const u8, sec_len) };
+        let limit = sec_len - min_len;
+        let mut off = 0usize;
+        while off <= limit {
+            let td_addr = sec_base + off;
+            if td_addr.is_multiple_of(4)
+                && unsafe { *(td_addr as *const usize) } == type_info_vft
+                && &bytes[off + 8..off + 8 + mangled_name_nul.len()] == mangled_name_nul
+            {
+                return Some(td_addr);
+            }
+            off += 4;
+        }
+    }
+    None
+}
+
+unsafe fn find_primary_vtable_by_rtti(
+    data_sections: &[(usize, usize)],
+    td_addr: usize,
+    min_slots: usize,
+    image_bounds: (usize, usize),
+) -> Option<*const *const c_void> {
+    let mut col_addrs = Vec::new();
+    for &(sec_base, sec_len) in data_sections {
+        if sec_len < 16 {
+            continue;
+        }
+        let mut off = 0usize;
+        while off <= sec_len - 16 {
+            let addr = sec_base + off;
+            if addr.is_multiple_of(4) {
+                let words = unsafe { core::slice::from_raw_parts(addr as *const usize, 4) };
+                // Primary `RTTICompleteObjectLocator`: `signature == 0, offset == 0, cdOffset == 0, pTypeDescriptor == td_addr`
+                if words[0] == 0 && words[1] == 0 && words[2] == 0 && words[3] == td_addr {
+                    col_addrs.push(addr);
+                }
+            }
+            off += 4;
+        }
+    }
+
+    for col_addr in col_addrs {
+        for &(sec_base, sec_len) in data_sections {
+            let need = 4 + min_slots * 4;
+            if sec_len < need {
+                continue;
+            }
+            let mut off = 0usize;
+            while off <= sec_len - need {
+                let ref_addr = sec_base + off;
+                if ref_addr.is_multiple_of(4) && unsafe { *(ref_addr as *const usize) } == col_addr
+                {
+                    let vtable_addr = ref_addr + 4;
+                    let slot0 = unsafe { *(vtable_addr as *const usize) };
+                    if addr_in_bounds(slot0, 4, image_bounds) {
+                        return Some(vtable_addr as *const *const c_void);
+                    }
+                }
+                off += 4;
+            }
+        }
+    }
+
+    None
+}
+
+#[repr(C)]
+struct PhysFollowerEntry {
+    bone_index: i32,
+    follower_ehandle: u32,
+}
+
+#[derive(Clone, Copy)]
+struct ServerAnimIntrospection {
+    g_ent_list: *mut c_void,
+    next_ent_fn: ServerNextEntFn,
+    rt_dynamic_cast_fn: RtDynamicCastFn,
+    cbase_entity_rtti: *const c_void,
+    cbase_animating_rtti: *const c_void,
+    cdynamic_prop_rtti: *const c_void,
+    bone_cache_handle_offset: usize,
+    studio_destroy_bone_cache_fn: StudioDestroyBoneCacheFn,
+    bone_follower_mgr_offset: usize,
+    destroy_bone_followers_fn: ServerThiscallVoidFn,
+    create_bone_followers_fn: ServerThiscallVoidFn,
+    solid_sync: Option<DecodedFollowerSolidSync>,
+}
+
+impl ServerAnimIntrospection {
+    #[inline]
+    unsafe fn lookup_entity_by_ehandle(&self, ehandle: u32) -> *mut c_void {
+        if ehandle == u32::MAX || self.g_ent_list.is_null() {
+            return ptr::null_mut();
+        }
+        let idx = (ehandle & 0x0FFF) as usize;
+        let serial = ehandle >> 12;
+        // `CEntInfo` is 16 bytes (`{ m_pEntity, m_SerialNumber, m_pPrev, m_pNext }`) starting at `gEntList + 4`.
+        let info = unsafe { self.g_ent_list.cast::<u8>().add(4 + idx * 16) };
+        let ent = unsafe { *(info as *const *mut c_void) };
+        let ent_serial = unsafe { *(info.add(4) as *const u32) };
+        if !ent.is_null() && ent_serial == serial {
+            ent
+        } else {
+            ptr::null_mut()
+        }
+    }
+
+    unsafe fn any_follower_not_solid(&self, mgr: *const u8, num_bones: usize) -> bool {
+        let Some(sync) = self.solid_sync else {
+            return false;
+        };
+        let list_mem = unsafe { *(mgr.add(4) as *const *const PhysFollowerEntry) };
+        if list_mem.is_null() {
+            return false;
+        }
+        let cap = num_bones.min(256);
+        for i in 0..cap {
+            let ehandle = unsafe { (*list_mem.add(i)).follower_ehandle };
+            let bf = unsafe { self.lookup_entity_by_ehandle(ehandle) };
+            if !bf.is_null() {
+                let flags =
+                    unsafe { *(bf.cast::<u8>().add(sync.solid_flags_entity_offset) as *const u16) };
+                return (flags & FSOLID_NOT_SOLID) != 0;
+            }
+        }
+        false
+    }
+
+    unsafe fn apply_not_solid_to_followers(&self, mgr: *const u8) {
+        let Some(sync) = self.solid_sync else {
+            return;
+        };
+        let num_bones = unsafe { *(mgr as *const i32) };
+        if num_bones <= 0 {
+            return;
+        }
+        let list_mem = unsafe { *(mgr.add(4) as *const *const PhysFollowerEntry) };
+        if list_mem.is_null() {
+            return;
+        }
+        let set_solid_flags: CollisionSetSolidFlagsFn =
+            unsafe { core::mem::transmute(sync.set_solid_flags_va as usize) };
+        let cap = (num_bones as usize).min(256);
+        for i in 0..cap {
+            let ehandle = unsafe { (*list_mem.add(i)).follower_ehandle };
+            let bf = unsafe { self.lookup_entity_by_ehandle(ehandle) };
+            if !bf.is_null() {
+                let cur_flags =
+                    unsafe { *(bf.cast::<u8>().add(sync.solid_flags_entity_offset) as *const u16) };
+                let collision =
+                    unsafe { bf.cast::<u8>().add(sync.collision_offset).cast::<c_void>() };
+                unsafe {
+                    set_solid_flags(collision, i32::from(cur_flags | FSOLID_NOT_SOLID));
+                }
+            }
+        }
+    }
+}
+
+/// Structurally resolves `server.dll` `CBaseAnimating` bone-cache invalidation and
+/// `CDynamicProp` bone-follower rebuild routines via `ServerGameDLL005::InvalidateMdlCache`
+/// and MSVC RTTI `CompleteObjectLocator` vtable discovery (zero hardcoded RVAs).
+unsafe fn resolve_server_anim_introspection() -> Option<ServerAnimIntrospection> {
+    let server_bounds = unsafe { query_pe32_image_bounds("server.dll") }?;
+    let bounds32 = (server_bounds.0 as u32, server_bounds.1 as u32);
+    let server_game_dll = unsafe {
+        query_interface_raw(
+            "server.dll",
+            &[
+                c"ServerGameDLL005",
+                c"ServerGameDLL004",
+                c"ServerGameDLL006",
+            ],
+        )
+    }?;
+
+    let inv_fn = unsafe { vtable_fn(server_game_dll, SERVER_SLOT_INVALIDATE_MDL_CACHE) } as usize;
+    if !addr_in_bounds(inv_fn, 0x60, server_bounds) {
+        return None;
+    }
+    let inv_code = unsafe { core::slice::from_raw_parts(inv_fn as *const u8, 0x60) };
+    let inv = decode_server_invalidate_mdl_cache(inv_fn as u32, inv_code, bounds32)?;
+
+    let ent_vft = unsafe {
+        verify_rtti_type_descriptor(
+            inv.cbase_entity_rtti_va as usize,
+            b".?AVCBaseEntity@@\0",
+            server_bounds,
+        )
+    }?;
+    let anim_vft = unsafe {
+        verify_rtti_type_descriptor(
+            inv.cbase_animating_rtti_va as usize,
+            b".?AVCBaseAnimating@@\0",
+            server_bounds,
+        )
+    }?;
+    if ent_vft != anim_vft {
+        return None;
+    }
+
+    let data_sections = unsafe { query_pe32_data_sections("server.dll") }?;
+    let cdynamic_prop_rtti_va =
+        unsafe { find_rtti_type_descriptor(&data_sections, ent_vft, b".?AVCDynamicProp@@\0") }?;
+
+    let anim_vtable = unsafe {
+        find_primary_vtable_by_rtti(
+            &data_sections,
+            inv.cbase_animating_rtti_va as usize,
+            SERVER_ANIMATING_SLOT_SET_MODEL + 1,
+            server_bounds,
+        )
+    }?;
+    let prop_vtable = unsafe {
+        find_primary_vtable_by_rtti(
+            &data_sections,
+            cdynamic_prop_rtti_va,
+            SERVER_DYNAMIC_PROP_SLOT_CREATE_VPHYSICS + 1,
+            server_bounds,
+        )
+    }?;
+
+    let set_model_fn = unsafe { *anim_vtable.add(SERVER_ANIMATING_SLOT_SET_MODEL) } as usize;
+    if !addr_in_bounds(set_model_fn, 0x100, server_bounds) {
+        return None;
+    }
+    let set_model_code = unsafe { core::slice::from_raw_parts(set_model_fn as *const u8, 0x100) };
+    let bc = decode_set_model_bone_cache_destroy(set_model_fn as u32, set_model_code, bounds32)?;
+
+    let upd_remove_fn =
+        unsafe { *prop_vtable.add(SERVER_DYNAMIC_PROP_SLOT_UPDATE_ON_REMOVE) } as usize;
+    let create_vphys_fn =
+        unsafe { *prop_vtable.add(SERVER_DYNAMIC_PROP_SLOT_CREATE_VPHYSICS) } as usize;
+    if !addr_in_bounds(upd_remove_fn, 0x28, server_bounds)
+        || !addr_in_bounds(create_vphys_fn, 0xE0, server_bounds)
+    {
+        return None;
+    }
+    let upd_remove_code = unsafe { core::slice::from_raw_parts(upd_remove_fn as *const u8, 0x28) };
+    let create_vphys_code =
+        unsafe { core::slice::from_raw_parts(create_vphys_fn as *const u8, 0xE0) };
+    let bf = decode_dynamic_prop_bone_followers(
+        upd_remove_fn as u32,
+        upd_remove_code,
+        create_vphys_fn as u32,
+        create_vphys_code,
+        bounds32,
+    )?;
+
+    let create_bf_addr = bf.create_bone_followers_va as usize;
+    if !addr_in_bounds(create_bf_addr, 0x20, server_bounds) {
+        return None;
+    }
+    let create_bf_code = unsafe { core::slice::from_raw_parts(create_bf_addr as *const u8, 0x20) };
+    if !verify_create_bone_followers_prologue(create_bf_code, bf.bone_follower_mgr_offset) {
+        return None;
+    }
+
+    Some(ServerAnimIntrospection {
+        g_ent_list: inv.g_ent_list_va as usize as *mut c_void,
+        next_ent_fn: unsafe {
+            core::mem::transmute::<usize, ServerNextEntFn>(inv.next_ent_va as usize)
+        },
+        rt_dynamic_cast_fn: unsafe {
+            core::mem::transmute::<usize, RtDynamicCastFn>(inv.rt_dynamic_cast_va as usize)
+        },
+        cbase_entity_rtti: inv.cbase_entity_rtti_va as usize as *const c_void,
+        cbase_animating_rtti: inv.cbase_animating_rtti_va as usize as *const c_void,
+        cdynamic_prop_rtti: cdynamic_prop_rtti_va as *const c_void,
+        bone_cache_handle_offset: bc.bone_cache_handle_offset,
+        studio_destroy_bone_cache_fn: unsafe {
+            core::mem::transmute::<usize, StudioDestroyBoneCacheFn>(
+                bc.studio_destroy_bone_cache_va as usize,
+            )
+        },
+        bone_follower_mgr_offset: bf.bone_follower_mgr_offset,
+        destroy_bone_followers_fn: unsafe {
+            core::mem::transmute::<usize, ServerThiscallVoidFn>(
+                bf.destroy_bone_followers_va as usize,
+            )
+        },
+        create_bone_followers_fn: unsafe {
+            core::mem::transmute::<usize, ServerThiscallVoidFn>(
+                bf.create_bone_followers_va as usize,
+            )
+        },
+        solid_sync: bf.solid_sync,
+    })
+}
+
 /// Captured Source Engine interfaces and target window metadata.
 pub struct CapturedEngineContext {
     pub backend: SourceEngineBackend,
@@ -489,6 +893,7 @@ pub struct SourceEngineBackend {
     pure_whitelist: Option<PureWhitelistIntrospection>,
     fs_whitelist_ptr_verified: bool,
     net_messages_offset: Option<Option<usize>>,
+    server_anim: Option<Option<ServerAnimIntrospection>>,
     map_access_active: bool,
     mat_lock_active: bool,
     mat_lock_token: *mut c_void,
@@ -556,6 +961,7 @@ impl SourceEngineBackend {
                 pure_whitelist,
                 fs_whitelist_ptr_verified,
                 net_messages_offset: None,
+                server_anim: None,
                 map_access_active: false,
                 mat_lock_active: false,
                 mat_lock_token: ptr::null_mut(),
@@ -857,6 +1263,98 @@ impl SourceEngineBackend {
             let _ = unsafe { on_new_model(anim) };
         }
     }
+
+    unsafe fn ensure_server_anim_introspection(&mut self) -> Option<ServerAnimIntrospection> {
+        if let Some(cached) = self.server_anim {
+            return cached;
+        }
+        // Only cache `Some(None)` once `server.dll` is actually loaded in-process.
+        let mod_w = wide_null("server.dll");
+        if unsafe { GetModuleHandleW(mod_w.as_ptr()) }.is_null() {
+            return None;
+        }
+        let resolved = unsafe { resolve_server_anim_introspection() };
+        self.server_anim = Some(resolved);
+        resolved
+    }
+
+    /// Destroys stale server-side `CBoneCache` handles (`CBaseAnimating::m_boneCacheHandle`) and
+    /// rebuilds `CDynamicProp::m_BoneFollowerManager` (`CBoneFollower` bone indices) on local/listen
+    /// servers after `r_flushlod()` reloads `.mdl` headers (`39116.dmp` `vphysics.dll+0xF3B1C` fix).
+    ///
+    /// Why this is required:
+    /// 1. `CServerGameDLL::InvalidateMdlCache` (`server.dll+0x0F29F0`) only frees `m_pStudioHdr`
+    ///    (`+0x13D0`) without calling `Studio_DestroyBoneCache(m_boneCacheHandle)` (`+0x50C`).
+    ///    `CBaseAnimating::GetBoneCache` (`+0x033060`) checks only `m_boneMask & 0x300` — NOT
+    ///    `numbones` or `studiohdr_t` — so when swapping between two models with different bone
+    ///    layouts (e.g. 56-bone Warden Tank -> 92-bone Mashu Tank where `bone[14]` changed from
+    ///    `Head` `flags=0x1F00` to `R_Finger4` `flags=0x40400`), `SetupBones` skips `boneToWorld[14]`
+    ///    and `CBoneCache::UpdateBones` copies uninitialized stack memory into the reused cache,
+    ///    feeding `NaN` angles into `CBoneFollower::UpdateFollower` -> `vphysics.dll+0xF3B1C` crash.
+    /// 2. `CDynamicProp::m_BoneFollowerManager` (`+0x1598`) caches resolved `boneIndex`es from the
+    ///    previous `.mdl`; when swapping from a 92-bone model back to a 56-bone model, out-of-range
+    ///    `boneIndex >= 56` causes `GetBoneTransform` (`+0x035068`) to return early without writing
+    ///    its output `matrix3x4_t`, again feeding uninitialized stack `NaN`s into `vphysics`.
+    unsafe fn refresh_server_animating_models(&mut self) {
+        if !self.is_connected_call() {
+            return;
+        }
+        let Some(sa) = (unsafe { self.ensure_server_anim_introspection() }) else {
+            return;
+        };
+
+        // Pass 1: Invalidate every `CBaseAnimating::m_boneCacheHandle` in-place and collect
+        // `CDynamicProp`s that currently own bone followers, without mutating `gEntList` mid-walk.
+        let mut props_to_rebuild: Vec<(*mut c_void, bool)> = Vec::new();
+        let mut cur = unsafe { (sa.next_ent_fn)(sa.g_ent_list, ptr::null_mut()) };
+        for _ in 0..SERVER_MAX_ENT_WALK_STEPS {
+            if cur.is_null() {
+                break;
+            }
+            let anim = unsafe {
+                (sa.rt_dynamic_cast_fn)(cur, 0, sa.cbase_entity_rtti, sa.cbase_animating_rtti, 0)
+            };
+            if !anim.is_null() {
+                let cache_slot =
+                    unsafe { anim.cast::<u8>().add(sa.bone_cache_handle_offset) as *mut u32 };
+                let handle = unsafe { *cache_slot };
+                if handle != 0 {
+                    unsafe {
+                        (sa.studio_destroy_bone_cache_fn)(handle);
+                        *cache_slot = 0;
+                    }
+                }
+
+                let prop = unsafe {
+                    (sa.rt_dynamic_cast_fn)(cur, 0, sa.cbase_entity_rtti, sa.cdynamic_prop_rtti, 0)
+                };
+                if !prop.is_null() {
+                    let mgr = unsafe { prop.cast::<u8>().add(sa.bone_follower_mgr_offset) };
+                    let num_bones = unsafe { *(mgr as *const i32) };
+                    if num_bones > 0 {
+                        let not_solid =
+                            unsafe { sa.any_follower_not_solid(mgr, num_bones as usize) };
+                        props_to_rebuild.push((prop, not_solid));
+                    }
+                }
+            }
+            cur = unsafe { (sa.next_ent_fn)(sa.g_ent_list, cur) };
+        }
+
+        // Pass 2: Destroy old `CBoneFollower`s and re-resolve bone names against the reloaded
+        // `CStudioHdr` via `CDynamicProp::CreateBoneFollowers` (avoiding `CreateVPhysics`, which
+        // would misread the parent prop's own `FSOLID_NOT_SOLID` flag onto child followers).
+        for (prop, followers_not_solid) in props_to_rebuild {
+            let mgr = unsafe { prop.cast::<u8>().add(sa.bone_follower_mgr_offset) };
+            unsafe {
+                (sa.destroy_bone_followers_fn)(mgr.cast::<c_void>());
+                (sa.create_bone_followers_fn)(prop);
+                if followers_not_solid {
+                    sa.apply_not_solid_to_followers(mgr);
+                }
+            }
+        }
+    }
 }
 
 impl EngineBackend for SourceEngineBackend {
@@ -1017,6 +1515,11 @@ impl EngineBackend for SourceEngineBackend {
             //     on all active client `C_BaseAnimating` entities (`OnNewModel()` slot 103) so models
             //     whose bone count increased (`new_numbones > old_numbones`) never overflow the heap!
             self.refresh_client_animating_models();
+
+            // 2c. Destroy stale server `CBaseAnimating::m_boneCacheHandle`s and rebuild
+            //     `CDynamicProp::m_BoneFollowerManager` bone indices on local/listen servers so
+            //     reloaded models with shifted bone indices/counts never feed `NaN` into `vphysics`!
+            self.refresh_server_animating_models();
 
             // 3. CacheUsedMaterials (slot 67, +0x10C): re-precaches active .vmt materials now that
             //    CMDLCache headers & hardware meshes have matching checksums.
