@@ -378,7 +378,7 @@ impl L4aEngine {
 
     pub fn resolve_managed_path(&self, raw_path: &str) -> Result<PathBuf, CoreError> {
         if raw_path.trim().is_empty() || raw_path.contains('\0') {
-            return Err(CoreError::InvalidInput("文件路径无效".into()));
+            return Err(CoreError::InvalidInput("Invalid file path".into()));
         }
 
         let cfg = self.config();
@@ -394,7 +394,7 @@ impl L4aEngine {
             }
         }
         if roots.is_empty() {
-            return Err(CoreError::NotFound("未找到受管理的目录".into()));
+            return Err(CoreError::NotFound("No managed directories found".into()));
         }
 
         let target = fs::canonicalize(raw_path).map_err(|err| {
@@ -408,7 +408,9 @@ impl L4aEngine {
             }
         })?;
         if !roots.iter().any(|root| target.starts_with(root)) {
-            return Err(CoreError::InvalidInput("路径位于受管理的目录之外".into()));
+            return Err(CoreError::InvalidInput(
+                "Path is outside managed addon directories".into(),
+            ));
         }
         Ok(target)
     }
@@ -433,26 +435,32 @@ impl L4aEngine {
             dirs_changed,
             filter_params_changed,
             game_cfg_changed,
-            disabled_live_hotplug,
-            enabled_live_hotplug,
+            should_detach_hook,
+            should_enable_hotplug,
         ) = {
             let mut guard = self.config.write().unwrap();
             self.mirror.set_https_only(next.https_only);
             let changed =
                 guard.loading_dir != next.loading_dir || guard.workshop_dir != next.workshop_dir;
             let params_changed = guard.filter.local_params != next.filter.local_params;
-            let disabled_hotplug = guard.enable_live_hotplug && !next.enable_live_hotplug;
-            let enabled_hotplug = !guard.enable_live_hotplug && next.enable_live_hotplug;
+            let detach_hook = (guard.enable_hotplug && !next.enable_hotplug)
+                || (next.enable_hotplug && guard.enable_live_hotplug && !next.enable_live_hotplug);
+            let enable_hotplug = next.enable_hotplug
+                && (!guard.enable_hotplug
+                    || (!guard.enable_live_hotplug && next.enable_live_hotplug));
             let game_changed = changed
                 || guard.game_exe_path != next.game_exe_path
+                || guard.game_launch_args != next.game_launch_args
+                || guard.inherit_steam_launch_args != next.inherit_steam_launch_args
+                || guard.enable_hotplug != next.enable_hotplug
                 || guard.enable_live_hotplug != next.enable_live_hotplug;
             *guard = next.clone();
             (
                 changed,
                 params_changed,
                 game_changed,
-                disabled_hotplug,
-                enabled_hotplug,
+                detach_hook,
+                enable_hotplug,
             )
         };
         self.local_filter
@@ -480,18 +488,25 @@ impl L4aEngine {
             None
         };
         drop(workspace);
-        if disabled_live_hotplug {
-            if let Err(err) = self.game_manager.detach_manual(&next) {
-                tracing::warn!(error = %err, "Failed to detach game hook when disabling live hotplug");
+        if should_detach_hook {
+            if let Err(err) = self
+                .game_manager
+                .detach_manual_with_capture(&next, || self.capture_startup_locked_set(&next))
+            {
+                tracing::warn!(error = %err, "Failed to detach game hook when disabling hotplug");
             }
-        } else if enabled_live_hotplug {
-            let _ = self.game_manager.on_live_hotplug_enabled(&next);
+        } else if should_enable_hotplug {
+            let _ = self
+                .game_manager
+                .on_hotplug_settings_enabled(&next, || self.capture_startup_locked_set(&next));
         } else if game_cfg_changed {
-            let _ = self.game_manager.refresh_status(&next);
+            let _ = self
+                .game_manager
+                .refresh_status_with_capture(&next, || self.capture_startup_locked_set(&next));
         }
         if let Some(err) = watch_error {
             self.events.emit(CoreEvent::WatchError {
-                message: format!("重新绑定目录监听失败: {err}"),
+                message: format!("Failed to rebind addon directory watcher: {err}"),
             });
         }
         Ok((next, filter_params_changed))
@@ -639,23 +654,25 @@ impl L4aEngine {
             let engine = Arc::downgrade(self);
             let cancel = self.game_monitor_cancel.clone();
             handle.spawn(async move {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                }
                 loop {
                     let Some(strong) = engine.upgrade() else {
                         break;
                     };
-                    let cfg = strong.config();
-                    let manager = strong.game_manager.clone();
-                    drop(strong);
 
                     let _ = tokio::task::spawn_blocking(move || {
-                        let _ = manager.refresh_status(&cfg);
+                        let _ = strong.get_game_instance_status();
                     })
                     .await;
 
                     tokio::select! {
                         biased;
                         _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
                     }
                 }
             });

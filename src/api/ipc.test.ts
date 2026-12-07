@@ -29,6 +29,7 @@ import {
   getSubscribedWorkshopIds,
   IpcError,
   isTauriRuntime,
+  launchGame,
   launchGameInsecure,
   moveAddons,
   openExternalUrl,
@@ -260,7 +261,9 @@ describe('v2 IPC client wrapper', () => {
       loadingDir: '/addons',
       workshopDir: '/addons/workshop',
       gameExePath: null,
-      gameLaunchArgs: '-novid -console',
+      gameLaunchArgs: '',
+      inheritSteamLaunchArgs: true,
+      enableHotplug: false,
       enableLiveHotplug: true,
       downloadConcurrency: 2,
       maxDownloadRetries: 3,
@@ -278,25 +281,23 @@ describe('v2 IPC client wrapper', () => {
     expect(invokeMock).toHaveBeenCalledWith('save_config', { config });
   });
 
-  it('forwards all 5 -insecure game instance and hotplug IPC commands with exact payload shapes', async () => {
+  it('forwards all 5 game instance and hotplug IPC commands with exact payload shapes', async () => {
     invokeMock.mockResolvedValue({});
 
     await getGameInstanceStatus();
     expect(invokeMock).toHaveBeenCalledWith('get_game_instance_status');
 
-    await launchGameInsecure();
-    expect(invokeMock).toHaveBeenCalledWith('launch_game_insecure', { request: {} });
+    await launchGame();
+    expect(invokeMock).toHaveBeenCalledWith('launch_game', { request: {} });
 
     await launchGameInsecure({
       extraArgs: '-dev +sv_lan 1',
       map: 'c1m1_hotel',
-      autoAttachHook: true,
     });
-    expect(invokeMock).toHaveBeenCalledWith('launch_game_insecure', {
+    expect(invokeMock).toHaveBeenCalledWith('launch_game', {
       request: {
         extraArgs: '-dev +sv_lan 1',
         map: 'c1m1_hotel',
-        autoAttachHook: true,
       },
     });
 
@@ -599,7 +600,7 @@ describe('v2 IPC client wrapper', () => {
     unlisten();
   });
 
-  it('simulates -insecure launch, live hotplug on toggle/profile, and safe unhook in PreviewEngine', async () => {
+  it('simulates decoupled launch, unhooked startup VPK protection, and live hotplug in PreviewEngine', async () => {
     previewEngine.reset();
     const events: CoreEvent[] = [];
     const unsubscribe = previewEngine.subscribe((ev) => events.push(ev));
@@ -608,7 +609,27 @@ describe('v2 IPC client wrapper', () => {
     expect(initial.state).toBe('stopped');
     expect(initial.hookDllStaged).toBe(true);
 
-    const launched = await previewEngine.launchGameInsecure({ map: 'c1m1_hotel' });
+    // 1. Default master switch is OFF: launch runs unhooked and locks startup-enabled VPKs
+    const unhookedLaunch = await previewEngine.launchGame();
+    expect(unhookedLaunch.state).toBe('running_secured');
+    expect(unhookedLaunch.hookAttached).toBe(false);
+    expect(unhookedLaunch.canAttachHook).toBe(false);
+
+    await expect(previewEngine.toggleAddons(['ws:2814104912'], false)).rejects.toMatchObject({
+      code: 'conflict',
+      message: 'game.errors.unhookedStartupVpkLocked',
+    });
+    // Newly enabled VPKs after startup can still be toggled while unhooked
+    await previewEngine.toggleAddons(['ws:3120481120'], true);
+    await previewEngine.toggleAddons(['ws:3120481120'], false);
+
+    // 2. Enable Hotplug master switch + -insecure Steam launch options -> auto-attaches on launch
+    previewEngine.reset();
+    previewEngine.setSteamLaunchOptions('-insecure -novid -console');
+    const snap = await previewEngine.getDashboardSnapshot();
+    await previewEngine.saveConfig({ ...snap.config, enableHotplug: true });
+
+    const launched = await previewEngine.launchGame({ map: 'c1m1_hotel' });
     expect(launched.state).toBe('hook_ready');
     expect(launched.phase).toBe('in_game');
     expect(launched.currentMap).toBe('c1m1_hotel');
@@ -630,15 +651,20 @@ describe('v2 IPC client wrapper', () => {
     const detached = await previewEngine.detachGameHook();
     expect(detached.state).toBe('running_insecure_unattached');
     expect(detached.hookAttached).toBe(false);
+    expect(detached.canAttachHook).toBe(true);
 
     const reattached = await previewEngine.attachGameHook();
     expect(reattached.state).toBe('hook_ready');
     expect(reattached.hookAttached).toBe(true);
+    expect(reattached.canAttachHook).toBe(false);
     expect(reattached.mountedVpkCount).toBe(7);
 
     // Launching into a default Versus match enforces RestrictAddons and blocks mounting third-party addons
     previewEngine.reset();
-    const versusLaunched = await previewEngine.launchGameInsecure({
+    previewEngine.setSteamLaunchOptions('-insecure');
+    const snapVersus = await previewEngine.getDashboardSnapshot();
+    await previewEngine.saveConfig({ ...snapVersus.config, enableHotplug: true });
+    const versusLaunched = await previewEngine.launchGame({
       map: 'c1m1_hotel',
       extraArgs: '+mp_gamemode versus +sv_pure 1',
     });

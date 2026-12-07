@@ -907,18 +907,29 @@ pub async fn get_game_instance_status(
 }
 
 #[tauri::command]
+pub async fn launch_game(
+    request: LaunchGameRequest,
+    state: State<'_, TauriState>,
+) -> Result<GameInstanceStatus, DesktopError> {
+    audited(
+        "launch_game",
+        format!("map={:?} extra_args={:?}", request.map, request.extra_args),
+        game_status_summary,
+        state.engine.launch_game(request),
+    )
+    .await
+}
+
+#[tauri::command]
 pub async fn launch_game_insecure(
     request: LaunchGameRequest,
     state: State<'_, TauriState>,
 ) -> Result<GameInstanceStatus, DesktopError> {
     audited(
         "launch_game_insecure",
-        format!(
-            "map={:?} auto_attach_hook={:?}",
-            request.map, request.auto_attach_hook
-        ),
+        format!("map={:?} extra_args={:?}", request.map, request.extra_args),
         game_status_summary,
-        state.engine.launch_game_insecure(request),
+        state.engine.launch_game(request),
     )
     .await
 }

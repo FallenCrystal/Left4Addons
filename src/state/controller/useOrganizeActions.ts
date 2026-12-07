@@ -1,11 +1,14 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { useCallback } from 'react';
-import type { LoadoutProfile, UserGroup } from '../../api/ipc';
-import { summarizeBatchReport } from '../../utils/format';
+import type { GameInstanceStatus, LoadoutProfile, UserGroup } from '../../api/ipc';
+import { summarizeBatchReport, translateBackendMessage } from '../../utils/format';
 import type { BatchDialogPayload, DesktopClient, NotifyFn, TranslateFn } from './types';
 
 export interface UseOrganizeActionsParams {
   client: DesktopClient;
+  gameStatusRef: RefObject<GameInstanceStatus>;
+  getHotplugNotifySeq: () => number;
+  getLatestSnackMessage?: () => string | null;
   tRef: RefObject<TranslateFn>;
   notify: NotifyFn;
   refresh: () => Promise<boolean>;
@@ -15,12 +18,21 @@ export interface UseOrganizeActionsParams {
 
 export function useOrganizeActions({
   client,
+  gameStatusRef,
+  getHotplugNotifySeq,
+  getLatestSnackMessage,
   tRef,
   notify,
   refresh,
   setBusy,
   setBatchReport,
 }: UseOrganizeActionsParams) {
+  const formatErr = useCallback(
+    (err: unknown): string =>
+      translateBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+    [tRef],
+  );
+
   const rebuildBundles = useCallback(async () => {
     setBusy(true);
     try {
@@ -30,11 +42,11 @@ export function useOrganizeActions({
         notify(tRef.current('toast.bundleRebuilt', { count: bundles.length }));
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
     } finally {
       setBusy(false);
     }
-  }, [client, notify, refresh, setBusy, tRef]);
+  }, [client, formatErr, notify, refresh, setBusy, tRef]);
 
   const createManualBundle = useCallback(
     async (name: string, memberAddonIds: string[]) => {
@@ -45,13 +57,13 @@ export function useOrganizeActions({
         if (refreshed) notify(tRef.current('common.done'));
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const deleteBundle = useCallback(
@@ -62,12 +74,12 @@ export function useOrganizeActions({
         const refreshed = await refresh();
         if (refreshed) notify(tRef.current('common.done'));
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const setBundleLocked = useCallback(
@@ -77,12 +89,12 @@ export function useOrganizeActions({
         await client.setBundleLocked(bundleId, locked);
         await refresh();
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy],
+    [client, formatErr, notify, refresh, setBusy],
   );
 
   const trackCollection = useCallback(
@@ -96,13 +108,13 @@ export function useOrganizeActions({
         }
         return record;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const untrackCollection = useCallback(
@@ -113,12 +125,12 @@ export function useOrganizeActions({
         const refreshed = await refresh();
         if (refreshed) notify(tRef.current('common.done'));
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const saveUserGroup = useCallback(
@@ -130,13 +142,13 @@ export function useOrganizeActions({
         if (refreshed) notify(tRef.current('common.done'));
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const deleteUserGroup = useCallback(
@@ -147,12 +159,12 @@ export function useOrganizeActions({
         const refreshed = await refresh();
         if (refreshed) notify(tRef.current('common.done'));
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const saveProfile = useCallback(
@@ -164,13 +176,13 @@ export function useOrganizeActions({
         if (refreshed) notify(tRef.current('common.done'));
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return false;
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const deleteProfile = useCallback(
@@ -181,17 +193,18 @@ export function useOrganizeActions({
         const refreshed = await refresh();
         if (refreshed) notify(tRef.current('common.done'));
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBusy, tRef],
+    [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
   const applyProfile = useCallback(
     async (profileId: string) => {
       setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.applyProfile(profileId);
         const refreshed = await refresh();
@@ -207,35 +220,70 @@ export function useOrganizeActions({
             },
           });
         } else if (refreshed) {
-          const parts = [
-            tRef.current('organize.profileApplied', {
-              enabled: report.enabledCount,
-              disabled: report.disabledCount,
-            }),
-          ];
+          const hotplugNotified = getHotplugNotifySeq() !== seqBefore;
+          const extraNotes: string[] = [];
           if (report.skippedWorkshopOnly.length > 0) {
-            parts.push(
+            extraNotes.push(
               tRef.current('organize.profileSkipped', {
                 count: report.skippedWorkshopOnly.length,
               }),
             );
           }
           if (report.missingAddons.length > 0) {
-            parts.push(
+            extraNotes.push(
               tRef.current('organize.profileMissing', { count: report.missingAddons.length }),
             );
           }
+
+          if (hotplugNotified) {
+            if (extraNotes.length > 0) {
+              const hotplugMsg = getLatestSnackMessage?.();
+              notify([hotplugMsg, ...extraNotes].filter(Boolean).join(' · '));
+            }
+            return report;
+          }
+
+          const gs = gameStatusRef.current;
+          if (gs.state !== 'stopped' && !gs.hookAttached && report.enabledCount > 0) {
+            const unhookedMsg = tRef.current(
+              gs.canAttachHook
+                ? 'game.toastEnabledWhileUnhookedCanHook'
+                : 'game.toastEnabledWhileUnhooked',
+              { count: report.enabledCount },
+            );
+            notify([unhookedMsg, ...extraNotes].join(' · '));
+            return report;
+          }
+
+          const parts = [
+            tRef.current('organize.profileApplied', {
+              enabled: report.enabledCount,
+              disabled: report.disabledCount,
+            }),
+            ...extraNotes,
+          ];
           notify(parts.join(' · '));
         }
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, notify, refresh, setBatchReport, setBusy, tRef],
+    [
+      client,
+      formatErr,
+      gameStatusRef,
+      getHotplugNotifySeq,
+      getLatestSnackMessage,
+      notify,
+      refresh,
+      setBatchReport,
+      setBusy,
+      tRef,
+    ],
   );
 
   return {

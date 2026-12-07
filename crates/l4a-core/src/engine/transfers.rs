@@ -362,6 +362,7 @@ impl L4aEngine {
                 let mut transfer_target = super::game::VpkMutationTarget {
                     addon_ids: installed.iter().map(|a| a.id.clone()).collect(),
                     extra_paths: vec![dest.clone()],
+                    include_workshop_dummies: true,
                 };
                 if publish_dummy {
                     transfer_target

@@ -101,10 +101,12 @@ export interface SettingsViewProps {
   gameBusy?: boolean;
   lastHotplugReport?: HotplugSyncReport | null;
   onRefreshGameStatus?: (options?: { silent?: boolean }) => Promise<GameInstanceStatus | null>;
+  onLaunchGame?: (request?: LaunchGameRequest) => Promise<GameInstanceStatus | null>;
   onLaunchGameInsecure?: (request?: LaunchGameRequest) => Promise<GameInstanceStatus | null>;
   onAttachGameHook?: () => Promise<GameInstanceStatus | null>;
   onDetachGameHook?: () => Promise<GameInstanceStatus | null>;
   onSyncGameHotplug?: (forceFullReload?: boolean) => Promise<HotplugSyncReport | null>;
+  onRegisterFlushGameDraft?: (fn: (() => Promise<boolean>) | null) => void;
 }
 
 const DEFAULT_GAME_STATUS = createDefaultGameInstanceStatus();
@@ -152,10 +154,12 @@ export function SettingsView({
   gameBusy = false,
   lastHotplugReport = null,
   onRefreshGameStatus = NOOP_ASYNC_NULL,
+  onLaunchGame,
   onLaunchGameInsecure = NOOP_ASYNC_NULL,
   onAttachGameHook = NOOP_ASYNC_NULL,
   onDetachGameHook = NOOP_ASYNC_NULL,
   onSyncGameHotplug = NOOP_ASYNC_NULL,
+  onRegisterFlushGameDraft,
 }: SettingsViewProps) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<AppConfig | null>(null);
@@ -254,6 +258,51 @@ export function SettingsView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  const flushGameDraft = useCallback(async (): Promise<AppConfig | null> => {
+    if (busy || filterStatusBusy || gameBusy) return null;
+    if (!draft) return config;
+    const nextConfig: AppConfig = {
+      ...config,
+      enableHotplug: draft.enableHotplug,
+      enableLiveHotplug: draft.enableLiveHotplug,
+      inheritSteamLaunchArgs: draft.inheritSteamLaunchArgs,
+      gameExePath: draft.gameExePath ?? null,
+      gameLaunchArgs: draft.gameLaunchArgs,
+    };
+    if (JSON.stringify(nextConfig) === JSON.stringify(config)) {
+      return config;
+    }
+    const saved = await onSaveConfig(nextConfig, false);
+    if (saved) {
+      setDraft((curr) => {
+        if (!curr) return null;
+        const merged: AppConfig = {
+          ...curr,
+          enableHotplug: saved.enableHotplug,
+          enableLiveHotplug: saved.enableLiveHotplug,
+          inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
+          gameExePath: saved.gameExePath,
+          gameLaunchArgs: saved.gameLaunchArgs,
+        };
+        return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
+      });
+    }
+    return saved;
+  }, [busy, config, draft, filterStatusBusy, gameBusy, onSaveConfig]);
+
+  const flushGameDraftRef = useRef(flushGameDraft);
+  useEffect(() => {
+    flushGameDraftRef.current = flushGameDraft;
+  }, [flushGameDraft]);
+
+  useEffect(() => {
+    onRegisterFlushGameDraft?.(async () => {
+      const saved = await flushGameDraftRef.current();
+      return saved !== null;
+    });
+    return () => onRegisterFlushGameDraft?.(null);
+  }, [onRegisterFlushGameDraft]);
 
   const handleDetect = async () => {
     setDetecting(true);
@@ -371,44 +420,43 @@ export function SettingsView({
               effectiveConfig={effective}
               dirty={
                 draft !== null &&
-                (draft.enableLiveHotplug !== config.enableLiveHotplug ||
+                (draft.enableHotplug !== config.enableHotplug ||
+                  draft.enableLiveHotplug !== config.enableLiveHotplug ||
+                  draft.inheritSteamLaunchArgs !== config.inheritSteamLaunchArgs ||
                   (draft.gameExePath ?? null) !== (config.gameExePath ?? null) ||
                   draft.gameLaunchArgs !== config.gameLaunchArgs)
               }
-              busy={busy}
+              busy={busy || filterStatusBusy}
               gameStatus={gameStatus}
               gameBusy={gameBusy}
               lastHotplugReport={lastHotplugReport}
               onUpdateConfig={updateDraft}
-              onSaveDraftFirst={async () => {
-                if (busy || filterStatusBusy || gameBusy) return null;
-                if (!draft) return config;
-                const nextConfig: AppConfig = {
-                  ...config,
-                  enableLiveHotplug: draft.enableLiveHotplug,
-                  gameExePath: draft.gameExePath ?? null,
-                  gameLaunchArgs: draft.gameLaunchArgs,
-                };
-                if (JSON.stringify(nextConfig) === JSON.stringify(config)) {
-                  return config;
+              onSetHotplugEnabled={async (enabled) => {
+                if (busy || filterStatusBusy || gameBusy) return false;
+                const saved = await onSaveConfig(
+                  {
+                    ...config,
+                    enableHotplug: enabled,
+                  },
+                  false,
+                );
+                if (!saved) {
+                  return false;
                 }
-                const saved = await onSaveConfig(nextConfig, false);
-                if (saved) {
-                  setDraft((curr) => {
-                    if (!curr) return null;
-                    const merged: AppConfig = {
-                      ...curr,
-                      enableLiveHotplug: saved.enableLiveHotplug,
-                      gameExePath: saved.gameExePath,
-                      gameLaunchArgs: saved.gameLaunchArgs,
-                    };
-                    return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
-                  });
-                }
-                return saved;
+                setDraft((curr) => {
+                  if (!curr) return null;
+                  const merged: AppConfig = {
+                    ...curr,
+                    enableHotplug: saved.enableHotplug,
+                    ...(enabled ? {} : { enableLiveHotplug: saved.enableLiveHotplug }),
+                  };
+                  return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
+                });
+                return true;
               }}
+              onSaveDraftFirst={flushGameDraft}
               onRefreshGameStatus={onRefreshGameStatus}
-              onLaunchGameInsecure={onLaunchGameInsecure}
+              onLaunchGame={onLaunchGame ?? onLaunchGameInsecure}
               onAttachGameHook={onAttachGameHook}
               onDetachGameHook={onDetachGameHook}
               onSyncGameHotplug={onSyncGameHotplug}

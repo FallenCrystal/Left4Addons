@@ -318,6 +318,62 @@ pub fn resolve_l4d2_game_paths(
     None
 }
 
+/// Locate the local Steam client executable (`steam.exe` on Windows) when launching via Steam.
+/// Checks filesystem ancestors and standard install paths first before falling back to registry `InstallPath`.
+pub fn detect_steam_exe_path(hint_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = hint_dir {
+        for ancestor in dir.ancestors() {
+            #[cfg(target_os = "windows")]
+            if let Some(exe) = find_child_case_insensitive(ancestor, "steam.exe") {
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+            #[cfg(not(target_os = "windows"))]
+            for name in ["steam.sh", "steam"] {
+                if let Some(exe) = find_child_case_insensitive(ancestor, name) {
+                    if exe.is_file() {
+                        return Some(exe);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    for p in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
+        let root = Path::new(p);
+        if root.is_dir() {
+            if let Some(exe) = find_child_case_insensitive(root, "steam.exe") {
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+
+    for root in get_steam_install_paths() {
+        if !root.is_dir() {
+            continue;
+        }
+        #[cfg(target_os = "windows")]
+        if let Some(exe) = find_child_case_insensitive(&root, "steam.exe") {
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        for name in ["steam.sh", "steam"] {
+            if let Some(exe) = find_child_case_insensitive(&root, name) {
+                if exe.is_file() {
+                    return Some(exe);
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -398,5 +454,25 @@ mod tests {
 
         let via_exe = resolve_l4d2_game_paths(Path::new(""), exe.to_str()).unwrap();
         assert_eq!(via_exe, resolved);
+    }
+
+    #[test]
+    fn detects_steam_exe_from_library_ancestor_without_registry() {
+        let dir = tempdir().unwrap();
+        let steam_root = dir.path().join("Steam");
+        let addons = steam_root
+            .join("steamapps")
+            .join("common")
+            .join("Left 4 Dead 2")
+            .join("left4dead2")
+            .join("addons");
+        fs::create_dir_all(&addons).unwrap();
+        #[cfg(target_os = "windows")]
+        let steam_exe = steam_root.join("steam.exe");
+        #[cfg(not(target_os = "windows"))]
+        let steam_exe = steam_root.join("steam.sh");
+        fs::write(&steam_exe, b"MZ").unwrap();
+
+        assert_eq!(detect_steam_exe_path(Some(&addons)), Some(steam_exe));
     }
 }

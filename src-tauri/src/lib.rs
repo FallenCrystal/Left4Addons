@@ -151,7 +151,7 @@ pub fn run() {
             let engine = Arc::new(
                 L4aEngine::open_default(&runtime_dir, sink.clone()).map_err(|e| {
                     tracing::error!(runtime_dir = %runtime_dir.display(), error = %e, "Failed to initialize L4A v2 engine");
-                    format!("初始化 L4A v2 引擎失败: {e}")
+                    format!("Failed to initialize L4A v2 engine: {e}")
                 })?,
             );
             tracing::info!(runtime_dir = %runtime_dir.display(), "L4A v2 engine initialized");
@@ -166,7 +166,7 @@ pub fn run() {
                     spawn_workshop_hydration(&watcher_engine);
                 }
             })) {
-                let message = format!("启动模组目录监听失败: {err}");
+                let message = format!("Failed to start addon directory watcher: {err}");
                 tracing::error!("{message}");
                 sink.emit(CoreEvent::WatchError { message });
             }
@@ -225,6 +225,7 @@ pub fn run() {
             commands::upsert_filter_exclusion,
             commands::delete_filter_exclusion,
             commands::get_game_instance_status,
+            commands::launch_game,
             commands::launch_game_insecure,
             commands::attach_game_hook,
             commands::detach_game_hook,

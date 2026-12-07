@@ -164,6 +164,7 @@ export interface DesktopClient {
   upsertFilterExclusion: (request: UpsertFilterExclusionRequest) => Promise<DashboardSnapshot>;
   deleteFilterExclusion: (addonId: AddonId) => Promise<DashboardSnapshot>;
   getGameInstanceStatus: () => Promise<GameInstanceStatus>;
+  launchGame: (request?: LaunchGameRequest) => Promise<GameInstanceStatus>;
   launchGameInsecure: (request?: LaunchGameRequest) => Promise<GameInstanceStatus>;
   attachGameHook: () => Promise<GameInstanceStatus>;
   detachGameHook: () => Promise<GameInstanceStatus>;
@@ -223,6 +224,7 @@ export function getClient(tauri: boolean): DesktopClient {
       upsertFilterExclusion: ipc.upsertFilterExclusion,
       deleteFilterExclusion: ipc.deleteFilterExclusion,
       getGameInstanceStatus: ipc.getGameInstanceStatus,
+      launchGame: ipc.launchGame,
       launchGameInsecure: ipc.launchGameInsecure,
       attachGameHook: ipc.attachGameHook,
       detachGameHook: ipc.detachGameHook,
@@ -281,6 +283,7 @@ export function getClient(tauri: boolean): DesktopClient {
     upsertFilterExclusion: (req) => previewEngine.upsertFilterExclusion(req),
     deleteFilterExclusion: (id) => previewEngine.deleteFilterExclusion(id),
     getGameInstanceStatus: () => previewEngine.getGameInstanceStatus(),
+    launchGame: (req) => previewEngine.launchGame(req),
     launchGameInsecure: (req) => previewEngine.launchGameInsecure(req),
     attachGameHook: () => previewEngine.attachGameHook(),
     detachGameHook: () => previewEngine.detachGameHook(),

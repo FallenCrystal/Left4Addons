@@ -33,8 +33,7 @@ pub const IN_GAME_SOUNDS_RELOAD_CMD: &str =
     "cl_soundemitter_reload; sv_soundemitter_reload; snd_async_flush";
 pub const MODEL_AND_MAT_RELOAD_PSEUDO_CMD: &str = "r_flushlod; mat_reloadallmaterials";
 
-pub const WARNING_MAPS_DEFERRED: &str =
-    "检测到地图资源 (.bsp/.nav)：已登记热挂载，返回主菜单或切换地图后将自动刷新战役列表";
+pub const WARNING_MAPS_DEFERRED: &str = "game.warnings.mapsDeferred";
 
 pub fn format_server_restriction_warning(
     server_vanilla_mode: bool,
@@ -43,16 +42,17 @@ pub fn format_server_restriction_warning(
 ) -> String {
     let mode = game_mode.trim();
     match (server_vanilla_mode, sv_pure_level > 0) {
-        (true, true) => format!(
-            "当前服务器同时启用了模式禁用第三方组件（RestrictAddons）与 sv_pure {sv_pure_level}：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步"
-        ),
-        (true, false) if !mode.is_empty() => format!(
-            "当前服务器在 {mode} 模式下禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步"
-        ),
-        (true, false) => "当前服务器禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步".to_string(),
-        (false, true) => format!(
-            "当前服务器启用了纯净模式 (sv_pure {sv_pure_level})：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步"
-        ),
+        (true, true) => {
+            format!(r#"i18n:game.warnings.serverRestrictedBoth:{{"level":{sv_pure_level}}}"#)
+        }
+        (true, false) if !mode.is_empty() => {
+            let encoded_mode = serde_json::to_string(mode).unwrap_or_else(|_| "\"\"".to_string());
+            format!(r#"i18n:game.warnings.serverRestrictedModeNamed:{{"mode":{encoded_mode}}}"#)
+        }
+        (true, false) => "game.warnings.serverRestrictedMode".to_string(),
+        (false, true) => {
+            format!(r#"i18n:game.warnings.serverRestrictedPure:{{"level":{sv_pure_level}}}"#)
+        }
         (false, false) => String::new(),
     }
 }
@@ -344,6 +344,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
     pub fn desired_enabled_addon_vpks(&self) -> &[String] {
         &self.desired_enabled_addon_vpks
+    }
+
+    pub fn current_snapshot(&mut self) -> HookRuntimeSnapshot {
+        let obs = self.backend.observe();
+        self.build_snapshot(&obs)
     }
 
     fn enter_mutation_scope(&mut self, lock_render_thread: bool) -> FilesystemMutationScope<'_, B> {

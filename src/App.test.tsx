@@ -2815,45 +2815,155 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     });
   });
 
-  it('launches -insecure game from TitleBar, syncs hot-plug on profile switch, and detaches/reattaches cleanly', async () => {
+  it('defaults Hotplug master switch to off, launches unhooked with Gamepad icon, blocks disabling startup VPKs, and notifies on enable', async () => {
     render(<App />);
 
-    const launchBtn = await screen.findByRole('button', { name: 'Launch (-insecure)' });
+    // TitleBar Launch button does not emphasize -insecure and retains Gamepad settings icon
+    const launchBtn = await screen.findByRole('button', { name: 'Launch Game' });
+    expect(screen.getByRole('button', { name: 'Game & Hotplug Settings' })).toBeTruthy();
     fireEvent.click(launchBtn);
 
-    const readyPill = await screen.findByRole('button', { name: /Hot-Plug Ready/ });
-    expect(readyPill.textContent).toContain('Main Menu');
+    // Unhooked game displays unified "Game Running" pill + Gamepad icon
+    expect(await screen.findByRole('button', { name: 'Game Running' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'Game & Hotplug Settings' })).toBeTruthy();
 
-    // Switch to Organize -> Profiles and apply Vanilla+ preset; mounted VPK count should live-update to 3 (2 loading + 1 workshop)
-    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
-    fireEvent.click(await screen.findByRole('tab', { name: /Profiles/ }));
-    const applyButtons = await screen.findAllByRole('button', { name: 'Apply' });
-    fireEvent.click(applyButtons[1]);
-    await waitFor(async () => {
-      const status = await previewEngine.getGameInstanceStatus();
-      expect(status.mountedVpkCount).toBe(3);
-    });
+    // Disabling a startup-enabled VPK (Yama Campaign Remastered) is blocked with localized error
+    const yamaRow = await screen.findByText('Yama Campaign Remastered');
+    const yamaCard = yamaRow.closest('[data-addon-card]') ?? yamaRow.closest('article') ?? yamaRow.parentElement!;
+    const yamaSwitch = within(yamaCard as HTMLElement).getByRole('switch');
+    fireEvent.click(yamaSwitch);
 
-    // Click TitleBar Hot-Plug Ready badge to jump directly to Settings -> Game & Hot-Plug
-    fireEvent.click(screen.getByRole('button', { name: /Hot-Plug Ready/ }));
-    expect(await screen.findByText('Game Instance & Hot-Plug Runtime')).toBeTruthy();
-    expect(screen.getByText('3 mounted')).toBeTruthy();
+    expect(
+      await screen.findByText(/Cannot disable or modify VPK addons that were already enabled when the game started/),
+    ).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Force Reload / Sync In-Game' }));
-    expect(await screen.findByText(/In-game hot-reload synced/)).toBeTruthy();
+    // Enabling a previously disabled VPK (Tactical M4A1 SOPMOD) succeeds and displays unhooked notification
+    const m4Row = await screen.findByText('Tactical M4A1 SOPMOD');
+    const m4Card = m4Row.closest('[data-addon-card]') ?? m4Row.closest('article') ?? m4Row.parentElement!;
+    const m4Switch = within(m4Card as HTMLElement).getByRole('switch');
+    fireEvent.click(m4Switch);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Safe Unhook' }));
-    expect(await screen.findByText('-insecure Running (Unattached)')).toBeTruthy();
-
-    // TitleBar now offers one-click Attach Hook
-    const attachBtns = screen.getAllByRole('button', { name: 'Attach Hook' });
-    fireEvent.click(attachBtns[0]);
-    expect(await screen.findByRole('button', { name: /Hot-Plug Ready/ })).toBeTruthy();
+    expect(
+      await screen.findByText(/Hotplug is not attached; new addons will take effect after restarting the game/),
+    ).toBeTruthy();
   });
 
-  it('displays VAC-safety untouched warning when a secured non-insecure game instance is detected', async () => {
+  it('enforces 5-second before-use notice countdown with immediate Back when enabling Hotplug master switch', async () => {
+    render(<App />);
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Game & Hotplug Settings' }));
+    expect(await screen.findByText('Hotplug (Experimental)')).toBeTruthy();
+
+    const masterSwitch = screen.getByRole('switch', { name: 'Enable Hotplug Master Switch' });
+    expect(masterSwitch.getAttribute('aria-checked')).toBe('false');
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      fireEvent.click(masterSwitch);
+
+      const dialog = await screen.findByRole('dialog', { name: 'Before You Enable Hotplug' });
+      const countdownBtn = within(dialog).getByRole('button', { name: 'Enable (5s)' });
+      expect((countdownBtn as HTMLButtonElement).disabled).toBe(true);
+
+      // Back button can be clicked immediately without waiting 5 seconds
+      fireEvent.click(within(dialog).getByRole('button', { name: 'Back' }));
+      expect(screen.queryByRole('dialog', { name: 'Before You Enable Hotplug' })).toBeNull();
+      expect(masterSwitch.getAttribute('aria-checked')).toBe('false');
+
+      // Open again and wait full 5 seconds
+      fireEvent.click(masterSwitch);
+      const reopened = await screen.findByRole('dialog', { name: 'Before You Enable Hotplug' });
+      expect(within(reopened).getByText(/DXVK/)).toBeTruthy();
+      expect(within(reopened).getByText(/L4N, Skeeto/)).toBeTruthy();
+
+      await act(async () => {
+        vi.advanceTimersByTime(4000);
+      });
+      expect(
+        (within(reopened).getByRole('button', { name: 'Enable (1s)' }) as HTMLButtonElement)
+          .disabled,
+      ).toBe(true);
+
+      await act(async () => {
+        vi.advanceTimersByTime(1000);
+      });
+      const enableBtn = within(reopened).getByRole('button', { name: 'Enable' });
+      expect((enableBtn as HTMLButtonElement).disabled).toBe(false);
+      fireEvent.click(enableBtn);
+    } finally {
+      vi.useRealTimers();
+    }
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole('switch', { name: 'Enable Hotplug Master Switch' }).getAttribute('aria-checked'),
+      ).toBe('true');
+    });
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
+  });
+
+  it('switches Gamepad icon to Plug icon when eligible unhooked, attaches directly, displays Hotplug · Location, and preserves Hotplug toast over appliedCount', async () => {
+    previewEngine.setSteamLaunchOptions('-insecure -novid');
+    const initialSnap = await previewEngine.getDashboardSnapshot();
+    await previewEngine.saveConfig({
+      ...initialSnap.config,
+      enableHotplug: true,
+      enableLiveHotplug: false,
+    });
+
+    render(<App />);
+
+    const launchBtn = await screen.findByRole('button', { name: 'Launch Game' });
+    fireEvent.click(launchBtn);
+
+    // Game meets Hook conditions (-insecure + enableHotplug) without auto-Hook:
+    // TitleBar shows "Game Running" and replaces Gamepad icon with Plug icon ("Attach Hotplug")
+    expect(await screen.findByRole('button', { name: 'Game Running' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Game & Hotplug Settings' })).toBeNull();
+    const plugBtn = screen.getByRole('button', { name: 'Attach Hotplug' });
+    fireEvent.click(plugBtn);
+
+    // Now hooked: TitleBar displays "Hotplug · Main Menu" (and "Hotplug · 主菜单" in Chinese)
+    const hotplugPill = await screen.findByRole('button', { name: /Hotplug · Main Menu/ });
+    expect(hotplugPill.textContent).toContain('Hotplug');
+    expect(hotplugPill.textContent).toContain('Main Menu');
+    expect(screen.getByRole('button', { name: 'Game & Hotplug Settings' })).toBeTruthy();
+
+    act(() => {
+      setAppLanguage('zh');
+    });
+    const zhPill = await screen.findByRole('button', { name: /Hotplug · 主菜单/ });
+    expect(zhPill.textContent).toContain('Hotplug');
+    expect(zhPill.textContent).toContain('主菜单');
+    act(() => {
+      setAppLanguage('en');
+    });
+
+    // Enable live sync so toggling an addon triggers Hotplug sync; verify "1 applied" does NOT overwrite Hotplug toast!
+    const snap2 = await previewEngine.getDashboardSnapshot();
+    await previewEngine.saveConfig({ ...snap2.config, enableHotplug: true, enableLiveHotplug: true });
+
+    const m4Row = await screen.findByText('Tactical M4A1 SOPMOD');
+    const m4Card = m4Row.closest('[data-addon-card]') ?? m4Row.closest('article') ?? m4Row.parentElement!;
+    fireEvent.click(within(m4Card as HTMLElement).getByRole('switch'));
+
+    expect(await screen.findByText(/Hotplug synced · \+1 \/ -0/)).toBeTruthy();
+    expect(screen.queryByText('1 applied')).toBeNull();
+
+    // Detaching turns trailing icon back into Plug icon for one-click re-attach
+    fireEvent.click(screen.getByRole('button', { name: /Hotplug · Main Menu/ }));
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Detach Hotplug' }));
+    expect(await screen.findByRole('button', { name: 'Game Running' })).toBeTruthy();
+    const titlebarAttachBtns = screen.getAllByRole('button', { name: 'Attach Hotplug' });
+    fireEvent.click(titlebarAttachBtns[0]);
+    expect(await screen.findByRole('button', { name: /Hotplug · Main Menu/ })).toBeTruthy();
+  });
+
+  it('displays Game Running in TitleBar and -insecure requirement note in Settings when a non-insecure game instance is detected', async () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
     const securedStatus: GameInstanceStatus = {
       state: 'running_secured',
       phase: 'unknown',
@@ -2862,6 +2972,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
       insecureMode: false,
+      canAttachHook: false,
       hookAttached: false,
       hookProtocolVersion: null,
       currentMap: null,
@@ -2877,20 +2988,22 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     });
 
     render(<App />);
-    const securedPill = await screen.findByRole('button', {
-      name: /VAC-Secured Running · Untouched/,
+    const runningPill = await screen.findByRole('button', {
+      name: 'Game Running',
     });
-    fireEvent.click(securedPill);
+    expect(screen.getByRole('button', { name: 'Game & Hotplug Settings' })).toBeTruthy();
+    fireEvent.click(runningPill);
 
-    expect(await screen.findByText('Game Instance & Hot-Plug Runtime')).toBeTruthy();
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
     expect(
-      screen.getByText(/Left4Addons never injects into or modifies VAC-secured processes/),
+      screen.getByText(/Hotplug requires a game instance launched with -insecure/),
     ).toBeTruthy();
   });
 
-  it('surfaces server RestrictAddons / sv_pure status in TitleBar, Settings, and sync warnings', async () => {
+  it('surfaces server RestrictAddons / sv_pure status in TitleBar, Settings, and localized sync warnings', async () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
     const restrictedStatus: GameInstanceStatus = {
       state: 'hook_ready',
       phase: 'in_game',
@@ -2899,8 +3012,9 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
       insecureMode: true,
+      canAttachHook: false,
       hookAttached: true,
-      hookProtocolVersion: 3,
+      hookProtocolVersion: 4,
       currentMap: 'c1m1_hotel',
       currentGameMode: 'versus',
       svPureLevel: 2,
@@ -2922,9 +3036,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
           mountedVpks: [],
           executedCommands: [],
           deferredToMainMenu: true,
-          warnings: [
-            'Server restricts third-party addons (versus RestrictAddons + sv_pure 2): 3 addon(s) deferred until returning to Main Menu.',
-          ],
+          warnings: ['i18n:game.warnings.serverRestrictedBoth:{"level":2}'],
         };
       }
       return snapshot;
@@ -2934,10 +3046,12 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     const restrictedPill = await screen.findByRole('button', {
       name: /Addons Restricted/,
     });
+    expect(restrictedPill.textContent).toContain('Hotplug');
+    expect(restrictedPill.textContent).toContain('c1m1_hotel');
     expect(restrictedPill.getAttribute('data-tone')).toBe('warning');
     fireEvent.click(restrictedPill);
 
-    expect(await screen.findByText('Game Instance & Hot-Plug Runtime')).toBeTruthy();
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
     expect(screen.getByText('In-Game (c1m1_hotel · versus)')).toBeTruthy();
     expect(screen.getByText('sv_pure 2')).toBeTruthy();
     expect(screen.getByText('Mode Addons Restricted')).toBeTruthy();
@@ -2947,7 +3061,9 @@ describe('Left4Addons v2 Material 3 frontend', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Force Reload / Sync In-Game' }));
     expect(
-      await screen.findByText(/3 addon\(s\) deferred until returning to Main Menu/),
+      await screen.findByText(
+        /Server restricts third-party addons \(mode restriction \+ sv_pure 2\); disk changes will sync at the Main Menu\./,
+      ),
     ).toBeTruthy();
   });
 
@@ -2966,6 +3082,62 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     }
 
     expect(collectKeys(zh)).toEqual(collectKeys(en));
+  });
+
+  it('shows Loading Map in TitleBar during map transitions and translates backend i18n error keys in TaskCenterSheet', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.tasks = [
+      {
+        id: 'failed-update-1',
+        kind: 'download',
+        status: 'failed',
+        targetId: '2814104912',
+        targetTitle: 'Chernobyl: Chapter One',
+        progressPercent: 0,
+        error: 'game.errors.unhookedStartupVpkLocked',
+        createdAt: '2026-12-07T00:00:00Z',
+        updatedAt: '2026-12-07T00:00:05Z',
+      },
+    ];
+    const loadingMapStatus: GameInstanceStatus = {
+      state: 'hook_ready',
+      phase: 'loading_map',
+      pid: 14550,
+      exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: true,
+      canAttachHook: false,
+      hookAttached: true,
+      hookProtocolVersion: 4,
+      currentMap: 'c1m1_hotel',
+      mountedVpkCount: 2,
+      mountedAddonVpks: ['yama.vpk', 'chernobyl.vpk'],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') return loadingMapStatus;
+      return snapshot;
+    });
+
+    render(<App />);
+    const loadingPill = await screen.findByRole('button', {
+      name: 'Hotplug · Loading Map',
+    });
+    expect(loadingPill.textContent).toContain('Loading Map');
+    expect(loadingPill.textContent).not.toContain('c1m1_hotel');
+
+    fireEvent.click(screen.getByRole('button', { name: /Tasks/ }));
+    const tasksDialog = await screen.findByRole('dialog', { name: 'Tasks' });
+    expect(
+      within(tasksDialog).getByText(
+        /Cannot disable or modify VPK addons that were already enabled when the game started/,
+      ),
+    ).toBeTruthy();
+    expect(within(tasksDialog).queryByText('game.errors.unhookedStartupVpkLocked')).toBeNull();
   });
 
   it('prevents collapsed campaign bundle search from leaking a redacted member bundle.name while still matching map IDs', async () => {

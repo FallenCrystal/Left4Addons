@@ -7,7 +7,6 @@ import {
   Minus,
   Play,
   Plug,
-  Shield,
   ShieldAlert,
   X,
 } from 'lucide-react';
@@ -16,6 +15,7 @@ import {
   isTauriRuntime,
   type GameInstanceStatus,
 } from '../../api/ipc';
+import { translateBackendMessage } from '../../utils/format';
 import { LoadingIndicator } from '../m3/primitives';
 
 export interface TitleBarProps {
@@ -150,12 +150,44 @@ export function TitleBar({
     void getCurrentWindow().startDragging().catch(() => {});
   };
 
+  const renderTrailingGameAction = () => {
+    if (!gameStatus) return null;
+    if (gameStatus.canAttachHook && !gameStatus.hookAttached) {
+      return (
+        <button
+          type="button"
+          className="l4a-titlebar-game-gear"
+          data-tone="plug"
+          disabled={gameBusy}
+          aria-label={t('game.titlebarAttachHook')}
+          data-tooltip={t('game.titlebarAttachHook')}
+          onClick={() => (onAttachGameHook ? onAttachGameHook() : onOpenGameSettings?.())}
+        >
+          <Plug size={14} />
+        </button>
+      );
+    }
+    if (!onOpenGameSettings) return null;
+    return (
+      <button
+        type="button"
+        className="l4a-titlebar-game-gear"
+        aria-label={t('game.titlebarOpenSettings')}
+        data-tooltip={t('game.titlebarOpenSettings')}
+        onClick={onOpenGameSettings}
+      >
+        <Gamepad2 size={14} />
+      </button>
+    );
+  };
+
   const renderGameControl = () => {
     if (!gameStatus) return null;
     const state = gameStatus.state;
-    const phaseLabel = gameStatus.currentMap
-      ? gameStatus.currentMap
-      : t(`game.phase.${gameStatus.phase}`);
+    const phaseLabel =
+      gameStatus.phase !== 'loading_map' && gameStatus.currentMap
+        ? gameStatus.currentMap
+        : t(`game.phase.${gameStatus.phase}`);
 
     if (state === 'stopped') {
       return (
@@ -170,22 +202,12 @@ export function TitleBar({
             <Play size={12} />
             <span>{t('game.titlebarLaunch')}</span>
           </button>
-          {onOpenGameSettings && (
-            <button
-              type="button"
-              className="l4a-titlebar-game-gear"
-              aria-label={t('game.titlebarOpenSettings')}
-              data-tooltip={t('game.titlebarOpenSettings')}
-              onClick={onOpenGameSettings}
-            >
-              <Gamepad2 size={14} />
-            </button>
-          )}
+          {renderTrailingGameAction()}
         </div>
       );
     }
 
-    if (state === 'hook_ready') {
+    if (gameStatus.hookAttached || state === 'hook_ready') {
       const restricted = Boolean(gameStatus.addonsRestrictedByServer);
       const restrictionReason = formatServerRestrictionReason(gameStatus);
       const tooltip = restricted
@@ -198,12 +220,16 @@ export function TitleBar({
             count: gameStatus.mountedVpkCount,
             phase: phaseLabel,
           });
+      const pillLabel = `${t('game.titlebarHotplug')} · ${phaseLabel}${
+        restricted ? ` · ${t('game.titlebarRestrictedTag')}` : ''
+      }`;
       return (
         <div className="l4a-titlebar-game-group">
           <button
             type="button"
             className="l4a-titlebar-game-pill"
             data-tone={restricted ? 'warning' : 'ready'}
+            aria-label={pillLabel}
             data-tooltip={tooltip}
             onClick={onOpenGameSettings}
           >
@@ -212,89 +238,20 @@ export function TitleBar({
             ) : (
               <span className="l4a-titlebar-game-dot" aria-hidden="true" />
             )}
-            <span>{t('game.titlebarHookReady')}</span>
+            <span>{t('game.titlebarHotplug')}</span>
             <span className="l4a-titlebar-game-meta">
               · {phaseLabel}
               {restricted ? ` · ${t('game.titlebarRestrictedTag')}` : ''}
             </span>
           </button>
+          {renderTrailingGameAction()}
         </div>
       );
     }
 
-    if (state === 'running_insecure_unattached') {
-      return (
-        <div className="l4a-titlebar-game-group">
-          <button
-            type="button"
-            className="l4a-titlebar-game-pill"
-            data-tone="secondary"
-            disabled={gameBusy}
-            onClick={() => (onAttachGameHook ? onAttachGameHook() : onOpenGameSettings?.())}
-          >
-            <Plug size={12} />
-            <span>{t('game.titlebarAttachHook')}</span>
-          </button>
-          {onOpenGameSettings && (
-            <button
-              type="button"
-              className="l4a-titlebar-game-gear"
-              aria-label={t('game.titlebarOpenSettings')}
-              data-tooltip={t('game.titlebarOpenSettings')}
-              onClick={onOpenGameSettings}
-            >
-              <Gamepad2 size={14} />
-            </button>
-          )}
-        </div>
-      );
-    }
-
-    if (state === 'running_secured') {
-      return (
-        <div className="l4a-titlebar-game-group">
-          <button
-            type="button"
-            className="l4a-titlebar-game-pill"
-            data-tone="warning"
-            data-tooltip={t('game.settings.securedSafetyNote')}
-            onClick={onOpenGameSettings}
-          >
-            <Shield size={12} />
-            <span>{t('game.titlebarRunningSecured')}</span>
-          </button>
-        </div>
-      );
-    }
-
-    if (state === 'elevation_required') {
-      return (
-        <div className="l4a-titlebar-game-group">
-          <button
-            type="button"
-            className="l4a-titlebar-game-pill"
-            data-tone="warning"
-            data-tooltip={t('game.settings.elevationNote')}
-            onClick={onOpenGameSettings}
-          >
-            <ShieldAlert size={12} />
-            <span>{t('game.titlebarElevationRequired')}</span>
-          </button>
-        </div>
-      );
-    }
-
-    if (
-      state === 'launching' ||
-      state === 'waiting_for_engine' ||
-      state === 'connecting_hook'
-    ) {
+    if (state === 'launching' || state === 'connecting_hook') {
       const label =
-        state === 'launching'
-          ? t('game.titlebarLaunching')
-          : state === 'waiting_for_engine'
-            ? t('game.titlebarWaitingEngine')
-            : t('game.titlebarConnecting');
+        state === 'launching' ? t('game.titlebarLaunching') : t('game.titlebarConnecting');
       return (
         <div className="l4a-titlebar-game-group">
           <button
@@ -306,22 +263,33 @@ export function TitleBar({
             <LoadingIndicator size="sm" label={label} />
             <span>{label}</span>
           </button>
+          {renderTrailingGameAction()}
         </div>
       );
     }
+
+    const hasError = state === 'error' && Boolean(gameStatus.lastError);
+    const tooltip = gameStatus.lastError
+      ? translateBackendMessage(gameStatus.lastError, t)
+      : t('game.titlebarRunningTooltip');
 
     return (
       <div className="l4a-titlebar-game-group">
         <button
           type="button"
           className="l4a-titlebar-game-pill"
-          data-tone="error"
-          data-tooltip={gameStatus.lastError ?? undefined}
+          data-tone={hasError ? 'error' : 'secondary'}
+          data-tooltip={tooltip}
           onClick={onOpenGameSettings}
         >
-          <AlertCircle size={12} />
-          <span>{t('game.titlebarError')}</span>
+          {hasError ? (
+            <AlertCircle size={12} />
+          ) : (
+            <span className="l4a-titlebar-game-dot" aria-hidden="true" />
+          )}
+          <span>{t('game.titlebarRunning')}</span>
         </button>
+        {renderTrailingGameAction()}
       </div>
     );
   };

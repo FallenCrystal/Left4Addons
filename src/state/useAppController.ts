@@ -7,6 +7,7 @@ import {
   isLinkedWorkshopTitleRedacted,
   type FilterLookupSource,
 } from '../utils/contentFilter';
+import { translateBackendMessage } from '../utils/format';
 import type { BatchDialogPayload, NotifyOptions, SnackbarItem } from './controller/types';
 import { getClient } from './controller/types';
 import { useAddonActions } from './controller/useAddonActions';
@@ -55,6 +56,7 @@ export function useAppController(onOpenReconcile?: () => void) {
 
   const snackTimerRef = useRef<number | null>(null);
   const snackIdRef = useRef(0);
+  const latestSnackMsgRef = useRef<string | null>(null);
   const snapshotSeqRef = useRef(0);
   const lastCommittedSeqRef = useRef(0);
   const lastSavedConfigSeqRef = useRef(0);
@@ -144,6 +146,7 @@ export function useAppController(onOpenReconcile?: () => void) {
       window.clearTimeout(snackTimerRef.current);
     }
     snackIdRef.current += 1;
+    latestSnackMsgRef.current = message;
     setSnackbar({
       id: snackIdRef.current,
       message,
@@ -155,6 +158,8 @@ export function useAppController(onOpenReconcile?: () => void) {
       setSnackbar(null);
     }, 4500);
   }, []);
+
+  const getLatestSnackMessage = useCallback(() => latestSnackMsgRef.current, []);
 
   const dismissSnackbar = useCallback(() => {
     if (snackTimerRef.current !== null) {
@@ -180,7 +185,13 @@ export function useAppController(onOpenReconcile?: () => void) {
             commitSnapshot(seq, next);
           } catch (err) {
             ok = false;
-            notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+            notify(
+              translateBackendMessage(
+                err instanceof Error ? err.message : String(err),
+                tRef.current,
+              ),
+              { tone: 'error' },
+            );
           }
         } while (refreshQueuedRef.current);
       } finally {
@@ -235,7 +246,13 @@ export function useAppController(onOpenReconcile?: () => void) {
             if (active) commitSnapshot(scanSeq, scanned);
           } catch (err) {
             if (active) {
-              notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+              notify(
+                translateBackendMessage(
+                  err instanceof Error ? err.message : String(err),
+                  tRef.current,
+                ),
+                { tone: 'error' },
+              );
             }
           } finally {
             if (active) setScanning(false);
@@ -244,7 +261,10 @@ export function useAppController(onOpenReconcile?: () => void) {
       })
       .catch((err) => {
         if (!active) return;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = translateBackendMessage(
+          err instanceof Error ? err.message : String(err),
+          tRef.current,
+        );
         setInitError(msg);
         setLoading(false);
         notify(msg, { tone: 'error' });
@@ -312,6 +332,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     client,
     snapshot,
     snapshotRef,
+    gameStatusRef: gameInstance.gameStatusRef,
+    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
     tRef,
     onOpenReconcileRef,
     notify,
@@ -360,6 +382,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     client,
     isTauri,
     snapshotRef,
+    gameStatusRef: gameInstance.gameStatusRef,
+    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
     tRef,
     commitSnapshot,
     commitSavedConfig,
@@ -373,10 +397,16 @@ export function useAppController(onOpenReconcile?: () => void) {
     setSteamCaps,
     setBatchReport,
     onClearFailedFilterEvaluations: contentFilter.retryFailedEvaluations,
+    onAfterSaveConfig: () => {
+      void gameInstance.refreshGameStatus({ silent: true });
+    },
   });
 
   const organizeActions = useOrganizeActions({
     client,
+    gameStatusRef: gameInstance.gameStatusRef,
+    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
+    getLatestSnackMessage,
     tRef,
     notify,
     refresh,
@@ -471,6 +501,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     gameBusy: gameInstance.gameBusy,
     lastHotplugReport: gameInstance.lastHotplugReport,
     refreshGameStatus: gameInstance.refreshGameStatus,
+    launchGame: gameInstance.launchGame,
     launchGameInsecure: gameInstance.launchGameInsecure,
     attachGameHook: gameInstance.attachGameHook,
     detachGameHook: gameInstance.detachGameHook,

@@ -32,6 +32,11 @@ function resolvePreviewExePath(config: AppConfig): string {
 }
 
 const DEFAULT_RESTRICTED_MODES = new Set(['versus', 'scavenge', 'mutation12', 'mutation15']);
+const DEFAULT_PREVIEW_STEAM_LAUNCH_ARGS = '-novid -console';
+
+function hasInsecureLaunchFlag(argsText: string): boolean {
+  return /(?:^|\s)-insecure(?:\s|$)/i.test(argsText);
+}
 
 function parsePreviewServerFlags(argsText: string): { mode: string; svPure: number } {
   const modeMatch = argsText.match(/\+mp_gamemode\s+([A-Za-z0-9_-]+)/i);
@@ -40,6 +45,23 @@ function parsePreviewServerFlags(argsText: string): { mode: string; svPure: numb
     mode: modeMatch?.[1]?.toLowerCase() ?? 'coop',
     svPure: pureMatch?.[1] ? Number(pureMatch[1]) : 0,
   };
+}
+
+function buildRestrictedWarningKey(
+  serverVanillaMode: boolean,
+  svPureLevel: number,
+  currentGameMode: string | null | undefined,
+): string {
+  if (serverVanillaMode && svPureLevel > 0) {
+    return `i18n:game.warnings.serverRestrictedBoth:${JSON.stringify({ level: svPureLevel })}`;
+  }
+  if (serverVanillaMode) {
+    if (currentGameMode) {
+      return `i18n:game.warnings.serverRestrictedModeNamed:${JSON.stringify({ mode: currentGameMode })}`;
+    }
+    return 'game.warnings.serverRestrictedMode';
+  }
+  return `i18n:game.warnings.serverRestrictedPure:${JSON.stringify({ level: svPureLevel })}`;
 }
 
 export function computeEnabledAddonVpks(state: DashboardSnapshot): string[] {
@@ -58,38 +80,196 @@ export function computeEnabledAddonVpks(state: DashboardSnapshot): string[] {
   return out;
 }
 
+export interface PreviewSimulatedGameOptions {
+  insecureMode: boolean;
+  map?: string | null;
+  mode?: string | null;
+  svPureLevel?: number;
+  engineReady?: boolean;
+  elevationRequired?: boolean;
+}
+
 export class PreviewGameRuntime {
+  private simulatedSteamLaunchArgs: string | null = DEFAULT_PREVIEW_STEAM_LAUNCH_ARGS;
+  private startupLockedPrimaryIds = new Set<string>();
+  private startupLockedDummyIds = new Set<string>();
+  private manuallyDetached = false;
+  private engineReady = true;
   private status: GameInstanceStatus = {
     ...createDefaultGameInstanceStatus(),
     hookDllStaged: true,
   };
 
   reset(): void {
+    this.simulatedSteamLaunchArgs = DEFAULT_PREVIEW_STEAM_LAUNCH_ARGS;
+    this.startupLockedPrimaryIds.clear();
+    this.startupLockedDummyIds.clear();
+    this.manuallyDetached = false;
+    this.engineReady = true;
     this.status = {
       ...createDefaultGameInstanceStatus(),
       hookDllStaged: true,
     };
   }
 
+  setSteamLaunchOptions(args: string | null): void {
+    this.simulatedSteamLaunchArgs = args?.trim() || null;
+  }
+
+  private captureStartupLockedAddons(state: DashboardSnapshot): void {
+    this.startupLockedPrimaryIds = new Set(
+      state.addons
+        .filter((addon) => addon.installState === 'installed' && addon.enabled)
+        .map((addon) => addon.id),
+    );
+    this.startupLockedDummyIds = new Set(
+      state.addons
+        .filter((addon) => addon.installState === 'installed' && addon.hasDummyBypass)
+        .map((addon) => addon.id),
+    );
+  }
+
+  assertUnhookedMutationAllowed(
+    addonIds: readonly string[],
+    options?: { includeDummyBypass?: boolean },
+  ): void {
+    if (this.status.state === 'stopped' || this.status.hookAttached) {
+      return;
+    }
+    const checkDummy = options?.includeDummyBypass ?? true;
+    for (const id of addonIds) {
+      if (this.startupLockedPrimaryIds.has(id) || (checkDummy && this.startupLockedDummyIds.has(id))) {
+        throw new IpcError('conflict', 'game.errors.unhookedStartupVpkLocked');
+      }
+    }
+  }
+
   getStatus(state: DashboardSnapshot): GameInstanceStatus {
     const resolvedExePath = resolvePreviewExePath(state.config);
+    const canAttachHook = Boolean(
+      state.config.enableHotplug &&
+        this.status.state !== 'stopped' &&
+        this.status.state !== 'elevation_required' &&
+        this.status.insecureMode &&
+        this.engineReady &&
+        this.status.hookDllStaged &&
+        !this.status.hookAttached,
+    );
     return structuredClone({
       ...this.status,
       resolvedExePath,
+      canAttachHook,
       exePath: this.status.state === 'stopped' ? null : (this.status.exePath ?? resolvedExePath),
     });
   }
 
-  launchInsecure(
+  simulateProcess(
+    state: DashboardSnapshot,
+    options: PreviewSimulatedGameOptions | null,
+    emit: PreviewEmit,
+  ): GameInstanceStatus {
+    if (!options) {
+      this.startupLockedPrimaryIds.clear();
+      this.startupLockedDummyIds.clear();
+      this.manuallyDetached = false;
+      this.engineReady = true;
+      this.status = {
+        ...createDefaultGameInstanceStatus(),
+        hookDllStaged: true,
+      };
+      const next = this.getStatus(state);
+      emit({ type: 'game_instance_status_changed', status: structuredClone(next) });
+      return next;
+    }
+
+    const resolvedExe = resolvePreviewExePath(state.config);
+    this.captureStartupLockedAddons(state);
+    this.manuallyDetached = false;
+    this.engineReady = options.engineReady ?? true;
+    const map = options.map?.trim() || null;
+    const phase: GameSessionPhase = map ? 'in_game' : 'main_menu';
+    const mode = options.mode?.toLowerCase() ?? (map ? 'coop' : null);
+    const svPureLevel = phase === 'in_game' ? (options.svPureLevel ?? 0) : 0;
+    const serverVanillaMode = Boolean(
+      phase === 'in_game' && mode && DEFAULT_RESTRICTED_MODES.has(mode),
+    );
+    const addonsRestrictedByServer = phase === 'in_game' && (serverVanillaMode || svPureLevel > 0);
+    const autoAttach = Boolean(
+      state.config.enableHotplug &&
+        state.config.enableLiveHotplug &&
+        options.insecureMode &&
+        !options.elevationRequired &&
+        this.engineReady,
+    );
+    const mountedAddonVpks =
+      autoAttach && !addonsRestrictedByServer ? computeEnabledAddonVpks(state) : [];
+
+    let instanceState: GameInstanceStatus['state'] = 'running_secured';
+    if (options.elevationRequired && state.config.enableHotplug && options.insecureMode) {
+      instanceState = 'elevation_required';
+    } else if (autoAttach) {
+      instanceState = 'hook_ready';
+    } else if (options.insecureMode && state.config.enableHotplug && !this.engineReady) {
+      instanceState = 'waiting_for_engine';
+    } else if (options.insecureMode) {
+      instanceState = 'running_insecure_unattached';
+    }
+
+    this.status = {
+      state: instanceState,
+      phase: autoAttach ? phase : 'unknown',
+      pid: 14550,
+      exePath: resolvedExe,
+      resolvedExePath: resolvedExe,
+      hookDllStaged: true,
+      insecureMode: options.insecureMode,
+      canAttachHook: false,
+      hookAttached: autoAttach,
+      hookProtocolVersion: autoAttach ? 4 : null,
+      currentMap: autoAttach ? map : null,
+      currentGameMode: autoAttach ? mode : null,
+      svPureLevel: autoAttach ? svPureLevel : 0,
+      serverVanillaMode: autoAttach ? serverVanillaMode : false,
+      addonsRestrictedByServer: autoAttach ? addonsRestrictedByServer : false,
+      mountedVpkCount: mountedAddonVpks.length,
+      mountedAddonVpks,
+      pendingMainMenuSync: false,
+      lastError:
+        instanceState === 'elevation_required' ? 'game.errors.elevationRequired' : null,
+    };
+
+    const next = this.getStatus(state);
+    emit({ type: 'game_instance_status_changed', status: structuredClone(next) });
+    return next;
+  }
+
+  launch(
     state: DashboardSnapshot,
     request: LaunchGameRequest,
     emit: PreviewEmit,
   ): GameInstanceStatus {
+    if (this.status.state !== 'stopped') {
+      throw new IpcError(
+        'conflict',
+        `i18n:game.errors.alreadyRunning:${JSON.stringify({ pid: this.status.pid ?? 14550 })}`,
+      );
+    }
+
     const resolvedExe = resolvePreviewExePath(state.config);
-    const autoAttach = request.autoAttachHook ?? state.config.enableLiveHotplug;
+    const hasCustomExe = Boolean(state.config.gameExePath?.trim());
+    const inheritedArgs =
+      state.config.inheritSteamLaunchArgs && !hasCustomExe
+        ? (this.simulatedSteamLaunchArgs ?? '')
+        : '';
+    const combinedArgs = [inheritedArgs, state.config.gameLaunchArgs, request.extraArgs ?? '']
+      .filter(Boolean)
+      .join(' ');
+    const insecureMode = hasInsecureLaunchFlag(combinedArgs);
+    const autoAttach = Boolean(
+      state.config.enableHotplug && state.config.enableLiveHotplug && insecureMode,
+    );
     const map = request.map?.trim() || null;
     const phase: GameSessionPhase = map ? 'in_game' : 'main_menu';
-    const combinedArgs = `${state.config.gameLaunchArgs} ${request.extraArgs ?? ''}`;
     const { mode, svPure } = parsePreviewServerFlags(combinedArgs);
     const serverVanillaMode = phase === 'in_game' && DEFAULT_RESTRICTED_MODES.has(mode);
     const svPureLevel = phase === 'in_game' ? svPure : 0;
@@ -97,21 +277,30 @@ export class PreviewGameRuntime {
     const mountedAddonVpks =
       autoAttach && !addonsRestrictedByServer ? computeEnabledAddonVpks(state) : [];
 
+    this.captureStartupLockedAddons(state);
+    this.manuallyDetached = false;
+    this.engineReady = true;
+
     this.status = {
-      state: autoAttach ? 'hook_ready' : 'running_insecure_unattached',
-      phase,
+      state: autoAttach
+        ? 'hook_ready'
+        : insecureMode
+          ? 'running_insecure_unattached'
+          : 'running_secured',
+      phase: autoAttach ? phase : 'unknown',
       pid: 14550,
       exePath: resolvedExe,
       resolvedExePath: resolvedExe,
       hookDllStaged: true,
-      insecureMode: true,
+      insecureMode,
+      canAttachHook: false,
       hookAttached: autoAttach,
-      hookProtocolVersion: autoAttach ? 3 : null,
-      currentMap: map,
-      currentGameMode: map ? mode : null,
-      svPureLevel,
-      serverVanillaMode,
-      addonsRestrictedByServer,
+      hookProtocolVersion: autoAttach ? 4 : null,
+      currentMap: autoAttach ? map : null,
+      currentGameMode: autoAttach && map ? mode : null,
+      svPureLevel: autoAttach ? svPureLevel : 0,
+      serverVanillaMode: autoAttach ? serverVanillaMode : false,
+      addonsRestrictedByServer: autoAttach ? addonsRestrictedByServer : false,
       mountedVpkCount: mountedAddonVpks.length,
       mountedAddonVpks,
       pendingMainMenuSync: false,
@@ -123,16 +312,62 @@ export class PreviewGameRuntime {
     return next;
   }
 
-  attachHook(state: DashboardSnapshot, emit: PreviewEmit): GameInstanceStatus {
+  onConfigUpdated(state: DashboardSnapshot, emit: PreviewEmit): void {
     if (this.status.state === 'stopped') {
-      throw new IpcError('not_found', 'No running -insecure Left 4 Dead 2 instance detected');
+      return;
     }
-    if (this.status.state === 'running_secured') {
-      throw new IpcError(
-        'conflict',
-        'Refused to attach hook to VAC-secured Left 4 Dead 2 instance',
-      );
+    if (!state.config.enableHotplug && this.status.hookAttached) {
+      this.manuallyDetached = false;
+      this.captureStartupLockedAddons(state);
+      this.status = {
+        ...this.status,
+        state: this.status.insecureMode ? 'running_insecure_unattached' : 'running_secured',
+        hookAttached: false,
+        hookProtocolVersion: null,
+        mountedVpkCount: 0,
+        mountedAddonVpks: [],
+        pendingMainMenuSync: false,
+        lastError: null,
+      };
+      emit({ type: 'game_instance_status_changed', status: this.getStatus(state) });
+      return;
     }
+    if (!state.config.enableLiveHotplug && this.status.hookAttached) {
+      this.detachHook(state, emit);
+      return;
+    }
+    if (
+      state.config.enableHotplug &&
+      state.config.enableLiveHotplug &&
+      this.status.insecureMode &&
+      this.engineReady &&
+      !this.status.hookAttached &&
+      !this.manuallyDetached &&
+      this.status.state !== 'elevation_required'
+    ) {
+      this.attachHook(state, emit);
+      return;
+    }
+    emit({ type: 'game_instance_status_changed', status: this.getStatus(state) });
+  }
+
+  attachHook(state: DashboardSnapshot, emit: PreviewEmit): GameInstanceStatus {
+    if (!state.config.enableHotplug) {
+      throw new IpcError('unsupported', 'game.errors.hotplugDisabled');
+    }
+    if (this.status.state === 'stopped') {
+      throw new IpcError('not_found', 'game.errors.notRunning');
+    }
+    if (this.status.state === 'elevation_required') {
+      throw new IpcError('permission_denied', 'game.errors.elevationRequired');
+    }
+    if (!this.status.insecureMode || this.status.state === 'running_secured') {
+      throw new IpcError('unsupported', 'game.errors.insecureRequired');
+    }
+    if (!this.engineReady) {
+      throw new IpcError('conflict', 'game.errors.engineNotReady');
+    }
+    this.manuallyDetached = false;
     const mountedAddonVpks = computeEnabledAddonVpks(state);
     this.status = {
       ...this.status,
@@ -140,7 +375,7 @@ export class PreviewGameRuntime {
       phase: this.status.phase === 'unknown' ? 'main_menu' : this.status.phase,
       insecureMode: true,
       hookAttached: true,
-      hookProtocolVersion: 3,
+      hookProtocolVersion: 4,
       mountedVpkCount: mountedAddonVpks.length,
       mountedAddonVpks,
       pendingMainMenuSync: false,
@@ -155,9 +390,11 @@ export class PreviewGameRuntime {
     if (this.status.state === 'stopped') {
       return this.getStatus(state);
     }
+    this.manuallyDetached = true;
+    this.captureStartupLockedAddons(state);
     this.status = {
       ...this.status,
-      state: 'running_insecure_unattached',
+      state: this.status.insecureMode ? 'running_insecure_unattached' : 'running_secured',
       hookAttached: false,
       hookProtocolVersion: null,
       mountedVpkCount: 0,
@@ -175,8 +412,11 @@ export class PreviewGameRuntime {
     forceFullReload: boolean,
     emit: PreviewEmit,
   ): HotplugSyncReport {
+    if (!state.config.enableHotplug) {
+      throw new IpcError('unsupported', 'game.errors.hotplugDisabled');
+    }
     if (this.status.state !== 'hook_ready' || !this.status.hookAttached) {
-      throw new IpcError('conflict', 'Game hot-plug hook is not attached');
+      throw new IpcError('conflict', 'game.errors.hookNotReady');
     }
 
     const restricted = Boolean(this.status.addonsRestrictedByServer);
@@ -192,7 +432,11 @@ export class PreviewGameRuntime {
     const deferredToMainMenu = inActiveMap && (changed || restricted);
     const warnings = restricted
       ? [
-          'Server restricts third-party addons (RestrictAddons / sv_pure): disk changes saved for Main Menu sync.',
+          buildRestrictedWarningKey(
+            Boolean(this.status.serverVanillaMode),
+            this.status.svPureLevel ?? 0,
+            this.status.currentGameMode,
+          ),
         ]
       : [];
     const executedCommands =
@@ -233,9 +477,9 @@ export class PreviewGameRuntime {
 
   syncAfterAddonMutation(state: DashboardSnapshot, emit: PreviewEmit): void {
     if (
+      !state.config.enableHotplug ||
       this.status.state !== 'hook_ready' ||
-      !this.status.hookAttached ||
-      !state.config.enableLiveHotplug
+      !this.status.hookAttached
     ) {
       return;
     }

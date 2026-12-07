@@ -27,7 +27,14 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let target = self.target_for_issues(std::slice::from_ref(issue_id));
+        let target = if matches!(
+            action,
+            ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+        ) {
+            super::game::VpkMutationTarget::default()
+        } else {
+            self.target_for_issues(std::slice::from_ref(issue_id))
+        };
         let result = self.run_with_vpk_hotplug(&cfg, target, || {
             resolve_reconcile_issue(
                 &self.db,
@@ -56,8 +63,17 @@ impl L4aEngine {
         let cfg = self.config();
         self.suppress_watcher();
 
-        let issue_ids: Vec<IssueId> = items.iter().map(|i| i.issue_id.clone()).collect();
-        let target = self.target_for_issues(&issue_ids);
+        let mutating_issue_ids: Vec<IssueId> = items
+            .iter()
+            .filter(|i| {
+                !matches!(
+                    i.action,
+                    ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+                )
+            })
+            .map(|i| i.issue_id.clone())
+            .collect();
+        let target = self.target_for_issues(&mutating_issue_ids);
         let (results, any_ok) = self.run_with_vpk_hotplug(&cfg, target, || {
             let mut results = Vec::with_capacity(items.len());
             let mut any_ok = false;
@@ -138,7 +154,7 @@ impl L4aEngine {
         let target = if enabled {
             super::game::VpkMutationTarget::default()
         } else {
-            self.target_for_addons(addon_ids)
+            self.target_for_addons_primary_only(addon_ids)
         };
         let mut report = self.run_with_vpk_hotplug(&cfg, target, || {
             toggle_addons(
@@ -172,7 +188,7 @@ impl L4aEngine {
         let cfg = self.config();
         self.suppress_watcher();
         let rename_ids: Vec<AddonId> = renames.iter().map(|(id, _)| id.clone()).collect();
-        let target = self.target_for_addons(&rename_ids);
+        let target = self.target_for_addons_primary_only(&rename_ids);
         let mut report = self.run_with_vpk_hotplug(&cfg, target, || {
             apply_renames(&self.db, &cfg, &self.paths.image_cache_dir, renames)
         })?;

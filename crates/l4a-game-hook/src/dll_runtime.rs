@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use l4a_protocol::{
     has_insecure_launch_flag, hook_failed_event_name, hook_instance_mutex_name, hook_pipe_name,
-    hook_ready_event_name, hook_unhook_event_name, HookRpcResponse,
+    hook_ready_event_name, hook_unhook_event_name, HookRpcRequest, HookRpcResponse,
 };
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
@@ -38,10 +38,11 @@ use crate::win_util::{
     wide_ptr_to_string, HandleGuard,
 };
 
-const ENGINE_READY_POLL_MS: u32 = 100;
+const ENGINE_READY_POLL_MS: u32 = 50;
 const ENGINE_READY_TIMEOUT_MS: u64 = 90_000;
-const MAIN_THREAD_RPC_TIMEOUT_MS: u64 = 5_000;
-const RECONCILE_INTERVAL_MS: u64 = 250;
+const STATUS_RPC_TIMEOUT_MS: u64 = 1_200;
+const MUTATION_RPC_TIMEOUT_MS: u64 = 45_000;
+const RECONCILE_INTERVAL_MS: u64 = 150;
 const DRAIN_IN_FLIGHT_TIMEOUT_MS: u64 = 5_500;
 const DRAIN_SETTLE_MS: u32 = 50;
 
@@ -68,6 +69,7 @@ struct MainThreadContext {
 
 struct RpcTask {
     line: String,
+    cancelled: AtomicBool,
     result: Mutex<Option<(String, bool)>>,
     done: Condvar,
 }
@@ -76,6 +78,7 @@ impl RpcTask {
     fn new(line: String) -> Arc<Self> {
         Arc::new(Self {
             line,
+            cancelled: AtomicBool::new(false),
             result: Mutex::new(None),
             done: Condvar::new(),
         })
@@ -132,6 +135,9 @@ fn drain_and_reconcile_main_thread(force_lock: bool) {
     };
 
     while let Some(task) = ctx.queue.pop_front() {
+        if task.cancelled.load(Ordering::Acquire) {
+            continue;
+        }
         if UNLOADING.load(Ordering::Acquire) {
             let err_json = serde_json::to_string(&HookRpcResponse::Error {
                 code: "shutting_down".to_string(),
@@ -298,7 +304,33 @@ unsafe fn uninstall_poll_input_state_hook() -> bool {
     restored
 }
 
+fn prune_cancelled_tasks() {
+    let mut guard = match MAIN_THREAD_CTX.lock() {
+        Ok(g) => g,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(ctx) = guard.as_mut() {
+        ctx.queue.retain(|t| !t.cancelled.load(Ordering::Acquire));
+        if ctx.queue.is_empty() {
+            RPC_PENDING.store(false, Ordering::Release);
+        }
+    }
+}
+
 fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE) -> (String, bool) {
+    let parsed_req = serde_json::from_str::<HookRpcRequest>(line.trim()).ok();
+    if matches!(parsed_req, Some(HookRpcRequest::Shutdown)) {
+        let s = serde_json::to_string(&HookRpcResponse::ShuttingDown)
+            .unwrap_or_else(|_| r#"{"status":"shutting_down"}"#.into());
+        return (s, true);
+    }
+    let is_status_query = matches!(parsed_req, Some(HookRpcRequest::GetStatus));
+    let timeout_ms = if is_status_query {
+        STATUS_RPC_TIMEOUT_MS
+    } else {
+        MUTATION_RPC_TIMEOUT_MS
+    };
+
     let task = RpcTask::new(line.to_string());
     {
         let mut guard = match MAIN_THREAD_CTX.lock() {
@@ -315,6 +347,7 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
             });
             return (s, false);
         };
+        ctx.queue.retain(|t| !t.cancelled.load(Ordering::Acquire));
         ctx.queue.push_back(Arc::clone(&task));
         RPC_PENDING.store(true, Ordering::Release);
     }
@@ -323,7 +356,7 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
         let _ = PostMessageW(game_hwnd, WM_NULL, 0, 0);
     }
 
-    let deadline = Instant::now() + Duration::from_millis(MAIN_THREAD_RPC_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut guard = match task.result.lock() {
         Ok(g) => g,
         Err(poisoned) => poisoned.into_inner(),
@@ -336,6 +369,9 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire)
             || unsafe { WaitForSingleObject(unhook_event, 0) } == WAIT_OBJECT_0
         {
+            task.cancelled.store(true, Ordering::Release);
+            drop(guard);
+            prune_cancelled_tasks();
             let s = serde_json::to_string(&HookRpcResponse::Error {
                 code: "shutting_down".to_string(),
                 message: "hook unhook requested during RPC".to_string(),
@@ -347,11 +383,13 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
         }
         let now = Instant::now();
         if now >= deadline {
+            task.cancelled.store(true, Ordering::Release);
+            drop(guard);
+            prune_cancelled_tasks();
+
             let s = serde_json::to_string(&HookRpcResponse::Error {
                 code: "main_thread_timeout".to_string(),
-                message: format!(
-                    "timed out after {MAIN_THREAD_RPC_TIMEOUT_MS}ms waiting for L4D2 main thread"
-                ),
+                message: format!("timed out after {timeout_ms}ms waiting for L4D2 main thread"),
             })
             .unwrap_or_else(|_| {
                 r#"{"status":"error","code":"main_thread_timeout","message":"timeout"}"#.into()
@@ -453,7 +491,7 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         return true;
     }
 
-    // 4. Wait up to 90s (100ms slices) for all 7 engine modules, interfaces, and PID's Valve001 window.
+    // 4. Wait up to 90s (50ms slices) for all 7 engine modules, interfaces, and PID's Valve001 window.
     let wait_start = Instant::now();
     let captured = loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire)
@@ -501,12 +539,13 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     DIRTY_IN_GAME_HINT.store(false, Ordering::Relaxed);
 
     {
+        let machine = HookStateMachine::new(captured.backend, true);
         let mut guard = match MAIN_THREAD_CTX.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         *guard = Some(MainThreadContext {
-            machine: HookStateMachine::new(captured.backend, true),
+            machine,
             queue: VecDeque::new(),
             last_reconcile_exec_ms: now_ms,
         });
@@ -556,7 +595,7 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
                 SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
                 return true;
             }
-            // When dirty_in_game is true, ensure the main thread wakes every ~250ms even if idle.
+            // When dirty_in_game is true, ensure the main thread wakes every ~150ms even if idle.
             if DIRTY_IN_GAME_HINT.load(Ordering::Relaxed) {
                 let now = unsafe { GetTickCount64() };
                 let last = LAST_RECONCILE_MS.load(Ordering::Relaxed);

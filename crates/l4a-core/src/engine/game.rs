@@ -1,6 +1,6 @@
 use super::L4aEngine;
 use crate::error::CoreError;
-use crate::game::DiscoveredGameProcess;
+use crate::game::{normalize_lock_vpk_path, DiscoveredGameProcess, StartupLockedSet};
 use crate::ops::addon_path;
 use l4a_protocol::{
     head_mounted_vpks, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus,
@@ -12,11 +12,10 @@ use l4a_vpk::{
     inspect_vpk_reload_hints, normalize_addonlist_key, plan_in_game_vpk_mounts_with_policy,
     AddonListFile, ServerAddonPolicy,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-const WARNING_SELECTIVE_CAMPAIGN_DEFERRED: &str =
-    "检测到非当前对局的战役/模式包：已在磁盘更新启用状态，为防止战役内置替换资产（如专属物品/武器模型）串入当前地图，将在返回主菜单或进入对应战役时按需加载";
+const WARNING_SELECTIVE_CAMPAIGN_DEFERRED: &str = "game.warnings.selectiveCampaignDeferred";
 
 fn policy_from_snapshot(snap: &HookRuntimeSnapshot) -> ServerAddonPolicy {
     if !snap.is_connected {
@@ -31,18 +30,23 @@ fn policy_from_snapshot(snap: &HookRuntimeSnapshot) -> ServerAddonPolicy {
 fn format_server_restriction_warning(snap: &HookRuntimeSnapshot) -> String {
     let mode = snap.game_mode.trim();
     match (snap.server_vanilla_mode, snap.sv_pure_level > 0) {
-        (true, true) => format!(
-            "当前服务器同时启用了模式禁用第三方组件（RestrictAddons）与 sv_pure {}：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步",
-            snap.sv_pure_level
-        ),
-        (true, false) if !mode.is_empty() => format!(
-            "当前服务器在 {mode} 模式下禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步"
-        ),
-        (true, false) => "当前服务器禁用了第三方组件（addonconfig RestrictAddons）：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的模式后自动同步".to_string(),
-        (false, true) => format!(
-            "当前服务器启用了纯净模式 (sv_pure {})：已更新磁盘状态，对局内不加载第三方组件，返回主菜单或进入允许组件的服务器后自动同步",
-            snap.sv_pure_level
-        ),
+        (true, true) => {
+            format!(
+                r#"i18n:game.warnings.serverRestrictedBoth:{{"level":{}}}"#,
+                snap.sv_pure_level
+            )
+        }
+        (true, false) if !mode.is_empty() => {
+            let encoded_mode = serde_json::to_string(mode).unwrap_or_else(|_| "\"\"".to_string());
+            format!(r#"i18n:game.warnings.serverRestrictedModeNamed:{{"mode":{encoded_mode}}}"#)
+        }
+        (true, false) => "game.warnings.serverRestrictedMode".to_string(),
+        (false, true) => {
+            format!(
+                r#"i18n:game.warnings.serverRestrictedPure:{{"level":{}}}"#,
+                snap.sv_pure_level
+            )
+        }
         (false, false) => String::new(),
     }
 }
@@ -51,11 +55,12 @@ fn format_server_restriction_warning(snap: &HookRuntimeSnapshot) -> String {
 pub(super) struct VpkMutationTarget {
     pub addon_ids: Vec<AddonId>,
     pub extra_paths: Vec<PathBuf>,
+    pub include_workshop_dummies: bool,
 }
 
 struct PreparedHotplugTx {
     active_pid: Option<u32>,
-    secured_running: bool,
+    unhooked_running: bool,
     pre_enabled_vpks: Vec<String>,
     pre_unmounted_candidates: Vec<String>,
     pre_hints: HotplugReloadHints,
@@ -101,41 +106,86 @@ pub(super) fn enrich_secured_batch_report(
     game_manager: &crate::game::GameInstanceManager,
     report: &mut l4a_protocol::AddonBatchReport,
 ) {
-    if !matches!(
-        game_manager.bridge().probe_process(),
-        DiscoveredGameProcess::SecuredInstance { .. }
+    if matches!(
+        game_manager.bridge().probe_running_only(),
+        DiscoveredGameProcess::NotRunning
     ) {
         return;
     }
     for item in &mut report.items {
         if let l4a_protocol::AddonOperationOutcome::Failed { error } = &mut item.outcome {
-            if is_sharing_violation_str(&error.message) && !error.message.contains("-insecure") {
-                error.message = format!(
-                    "{}（检测到求生之路 2 正处于未带 -insecure 的受保护模式运行，VPK 文件已被游戏锁定；请先退出游戏或以 -insecure 模式启动）",
-                    error.message
-                );
+            if is_sharing_violation_str(&error.message) {
+                error.message = "game.errors.securedFileLocked".to_string();
             }
         }
     }
 }
 
+fn collect_startup_locked_set_from_db(
+    db: &crate::db::LocalDb,
+    cfg: &AppConfig,
+) -> StartupLockedSet {
+    let mut addon_ids = HashSet::new();
+    let mut vpk_paths = HashSet::new();
+
+    if let Ok(addons) = db.list_addons() {
+        for addon in addons {
+            if addon.install_state == InstallState::Installed && addon.enabled {
+                addon_ids.insert(addon.id.clone());
+                if let Ok(p) = addon_path(cfg, &addon) {
+                    vpk_paths.insert(normalize_lock_vpk_path(&p.to_string_lossy()));
+                }
+                if let Some(ref cp) = addon.current_path {
+                    vpk_paths.insert(normalize_lock_vpk_path(cp));
+                }
+            }
+        }
+    }
+
+    if let Ok(rows) = db.list_physical_files() {
+        for row in rows {
+            if row.record.enabled {
+                vpk_paths.insert(normalize_lock_vpk_path(&row.record.path));
+            }
+        }
+    }
+
+    StartupLockedSet {
+        addon_ids,
+        vpk_paths,
+    }
+}
+
 impl L4aEngine {
+    pub(crate) fn capture_startup_locked_set(&self, cfg: &AppConfig) -> StartupLockedSet {
+        collect_startup_locked_set_from_db(&self.db, cfg)
+    }
+
     pub fn get_game_instance_status(&self) -> GameInstanceStatus {
         let cfg = self.config();
-        self.game_manager.refresh_status(&cfg)
+        self.game_manager
+            .refresh_status_with_capture(&cfg, || self.capture_startup_locked_set(&cfg))
+    }
+
+    pub async fn launch_game(
+        &self,
+        request: LaunchGameRequest,
+    ) -> Result<GameInstanceStatus, CoreError> {
+        // Release AppID 550 Steamworks session first so Steam does not complain L4D2 is already running.
+        self.steam_bridge.shutdown().await;
+        let cfg = self.config();
+        let startup_set = self.capture_startup_locked_set(&cfg);
+        let manager = self.game_manager.clone();
+        tokio::task::spawn_blocking(move || manager.launch_game(&cfg, &request, startup_set))
+            .await
+            .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
     }
 
     pub async fn launch_game_insecure(
         &self,
         request: LaunchGameRequest,
     ) -> Result<GameInstanceStatus, CoreError> {
-        // 先释放 l4a-steam-bridge 占用的 AppID 550 会话，防止 Steam 提示“求生之路 2 已在运行中”
-        self.steam_bridge.shutdown().await;
-        let cfg = self.config();
-        let manager = self.game_manager.clone();
-        tokio::task::spawn_blocking(move || manager.launch_insecure(&cfg, &request))
-            .await
-            .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
+        self.launch_game(request).await
     }
 
     pub async fn attach_game_hook(&self) -> Result<GameInstanceStatus, CoreError> {
@@ -148,10 +198,16 @@ impl L4aEngine {
 
     pub async fn detach_game_hook(&self) -> Result<GameInstanceStatus, CoreError> {
         let cfg = self.config();
+        let db = self.db.clone();
         let manager = self.game_manager.clone();
-        tokio::task::spawn_blocking(move || manager.detach_manual(&cfg))
-            .await
-            .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
+        tokio::task::spawn_blocking(move || {
+            let cfg_cap = cfg.clone();
+            manager.detach_manual_with_capture(&cfg, move || {
+                collect_startup_locked_set_from_db(&db, &cfg_cap)
+            })
+        })
+        .await
+        .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
     }
 
     pub async fn sync_game_hotplug(
@@ -168,6 +224,18 @@ impl L4aEngine {
         VpkMutationTarget {
             addon_ids: addon_ids.to_vec(),
             extra_paths: Vec::new(),
+            include_workshop_dummies: true,
+        }
+    }
+
+    pub(super) fn target_for_addons_primary_only(
+        &self,
+        addon_ids: &[AddonId],
+    ) -> VpkMutationTarget {
+        VpkMutationTarget {
+            addon_ids: addon_ids.to_vec(),
+            extra_paths: Vec::new(),
+            include_workshop_dummies: false,
         }
     }
 
@@ -191,18 +259,23 @@ impl L4aEngine {
             .filter(|a| {
                 a.install_state == InstallState::Installed
                     && a.primary_dir == Some(l4a_protocol::AddonDirType::Loading)
-                    && a.enabled != enabled_set.contains(&a.id)
+                    && a.enabled
+                    && !enabled_set.contains(&a.id)
             })
             .map(|a| a.id)
             .collect();
         VpkMutationTarget {
             addon_ids,
             extra_paths: Vec::new(),
+            include_workshop_dummies: false,
         }
     }
 
     pub(super) fn target_for_issues(&self, issue_ids: &[IssueId]) -> VpkMutationTarget {
-        let mut target = VpkMutationTarget::default();
+        let mut target = VpkMutationTarget {
+            include_workshop_dummies: true,
+            ..VpkMutationTarget::default()
+        };
         let Ok(issues) = self.db.list_open_reconcile_issues() else {
             return target;
         };
@@ -222,10 +295,6 @@ impl L4aEngine {
         target
     }
 
-    /// 包装工作区内的物理 VPK 变更操作：
-    /// 1. 变更前：若检测到 `-insecure` Hook 会话，校验当前运行地图安全边界，并先调用 `UnmountVpks` 释放 `CPackedStore` 句柄锁；
-    /// 2. 变更中：执行原有的原子 `FileChanges` 与数据库扫描提交（若回滚则自动恢复已卸载的 VPK 挂载）；
-    /// 3. 变更后：同步 `addonlist.txt`（主菜单/离线时），并向进程内 Hook 下发增量挂载与精准子系统热重载。
     pub(super) fn run_with_vpk_hotplug<T>(
         &self,
         cfg: &AppConfig,
@@ -241,11 +310,8 @@ impl L4aEngine {
             }
             Err(err) => {
                 self.rollback_vpk_hotplug(cfg, &prepared);
-                if prepared.secured_running && is_sharing_violation(&err) {
-                    return Err(CoreError::Conflict(
-                        "检测到求生之路 2 正处于受保护模式运行（未带 -insecure 参数），VPK 文件已被游戏锁定。请先退出游戏，或通过 Left4Addons 以 -insecure 模式启动以启用动态热插拔。"
-                            .into(),
-                    ));
+                if prepared.unhooked_running && is_sharing_violation(&err) {
+                    return Err(CoreError::Conflict("game.errors.securedFileLocked".into()));
                 }
                 Err(err)
             }
@@ -266,28 +332,35 @@ impl L4aEngine {
             .collect();
 
         let mut candidate_vpks = Vec::new();
-        let mut touched_addons = Vec::new();
+        let mut touched_addons: Vec<(AddonSummary, Vec<String>)> = Vec::new();
 
         for id in &target.addon_ids {
             if let Some(addon) = addons.get(id) {
-                touched_addons.push(addon.clone());
+                let mut addon_paths = Vec::new();
                 if let Ok(path) = addon_path(cfg, addon) {
+                    let path_str = path.to_string_lossy().into_owned();
+                    addon_paths.push(path_str.clone());
                     if is_enabled_vpk_path(path) {
-                        push_unique_path(&mut candidate_vpks, path.to_string_lossy().into_owned());
+                        push_unique_path(&mut candidate_vpks, path_str);
                     }
                 }
-                if let Some(wid) = addon
-                    .workshop_id
-                    .filter(|_| !cfg.workshop_dir.trim().is_empty())
-                {
-                    let ws_path = Path::new(&cfg.workshop_dir).join(format!("{wid}.vpk"));
-                    if is_enabled_vpk_path(&ws_path) {
-                        push_unique_path(
-                            &mut candidate_vpks,
-                            ws_path.to_string_lossy().into_owned(),
-                        );
+                if let Some(ref cp) = addon.current_path {
+                    push_unique_path(&mut addon_paths, cp.clone());
+                }
+                if target.include_workshop_dummies {
+                    if let Some(wid) = addon
+                        .workshop_id
+                        .filter(|_| !cfg.workshop_dir.trim().is_empty())
+                    {
+                        let ws_path = Path::new(&cfg.workshop_dir).join(format!("{wid}.vpk"));
+                        let ws_str = ws_path.to_string_lossy().into_owned();
+                        push_unique_path(&mut addon_paths, ws_str.clone());
+                        if is_enabled_vpk_path(&ws_path) {
+                            push_unique_path(&mut candidate_vpks, ws_str);
+                        }
                     }
                 }
+                touched_addons.push((addon.clone(), addon_paths));
             }
         }
 
@@ -301,24 +374,31 @@ impl L4aEngine {
                         .as_deref()
                         .is_some_and(|cp| paths_eq(cp, &extra_str))
                     {
-                        touched_addons.push(addon.clone());
+                        touched_addons.push((addon.clone(), vec![extra_str.clone()]));
                     }
                 }
             }
         }
 
-        let secured_running = matches!(
-            self.game_manager.bridge().probe_process(),
-            DiscoveredGameProcess::SecuredInstance { .. }
-        );
+        let discovered = self.game_manager.bridge().probe_running_only();
+        if let Some(pid) = discovered.pid() {
+            self.game_manager
+                .ensure_startup_lock_for_process(Some(pid), || {
+                    self.capture_startup_locked_set(cfg)
+                });
+        }
+        let is_game_running = discovered.pid().is_some() || self.game_manager.is_launching();
 
-        // 若启用了自动热插拔则尝试自动连接或复用会话；即使关闭了自动热插拔，若用户此前手动点击了“挂载 Hook”
-        // 使进程内 Hook 处于已挂载状态，也必须复用该会话执行预卸载以防撞上 CPackedStore 句柄锁 (OS error 32)。
-        let active_session = if cfg.enable_live_hotplug {
+        let active_session = if !cfg.enable_hotplug {
+            None
+        } else if cfg.enable_live_hotplug {
             match self.game_manager.active_hook_session(cfg) {
                 Ok(session) => session,
                 Err(err) => {
-                    tracing::warn!(error = %err, "Failed to establish live game hook session before VPK mutation");
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to establish live game hook session before VPK mutation"
+                    );
                     None
                 }
             }
@@ -326,30 +406,70 @@ impl L4aEngine {
             self.game_manager.attached_hook_session_only(cfg)
         };
 
+        let unhooked_running = is_game_running && active_session.is_none();
+
+        // While the game is running without an active Hotplug hook, block disabling or mutating
+        // VPKs that were already enabled when the game started (including startup-enabled Dummy
+        // files in `workshop/` belonging to disabled `loading/` addons).
+        if unhooked_running {
+            for (addon, addon_paths) in &touched_addons {
+                if addon.enabled && self.game_manager.is_startup_locked(&addon.id, addon_paths) {
+                    return Err(CoreError::Conflict(
+                        "game.errors.unhookedStartupVpkLocked".into(),
+                    ));
+                }
+            }
+            let dummy_id = AddonId(String::new());
+            if !candidate_vpks.is_empty()
+                && self
+                    .game_manager
+                    .is_startup_locked(&dummy_id, &candidate_vpks)
+            {
+                return Err(CoreError::Conflict(
+                    "game.errors.unhookedStartupVpkLocked".into(),
+                ));
+            }
+            for extra in &target.extra_paths {
+                if is_enabled_vpk_path(extra) {
+                    let extra_str = extra.to_string_lossy().into_owned();
+                    if self
+                        .game_manager
+                        .is_startup_locked(&dummy_id, std::slice::from_ref(&extra_str))
+                    {
+                        return Err(CoreError::Conflict(
+                            "game.errors.unhookedStartupVpkLocked".into(),
+                        ));
+                    }
+                }
+            }
+        }
+
         let mut active_pid = None;
         let mut pre_unmounted_candidates = Vec::new();
         let mut pre_hints = HotplugReloadHints::default();
 
         if let Some((pid, snapshot)) = active_session {
-            // 对局中安全门禁：禁止卸载当前正在游玩的自定义地图 VPK
+            // In-game safety gate: forbid unloading the custom map BSP currently running.
             if snapshot.is_connected && !snapshot.level_name_short.trim().is_empty() {
                 let current_map = snapshot.level_name_short.trim();
-                for addon in &touched_addons {
+                for (addon, _) in &touched_addons {
                     if addon.enabled
                         && addon
                             .maps
                             .iter()
                             .any(|m| m.code.eq_ignore_ascii_case(current_map))
                     {
+                        let title_json = serde_json::to_string(&addon.title)
+                            .unwrap_or_else(|_| "\"\"".to_string());
+                        let map_json = serde_json::to_string(current_map)
+                            .unwrap_or_else(|_| "\"\"".to_string());
                         return Err(CoreError::Conflict(format!(
-                            "当前对局正在运行模组「{}」内的地图 {current_map}，直接卸载会导致地图资源丢失。请先返回主菜单或切换至其他地图后再操作。",
-                            addon.title
+                            r#"i18n:game.errors.activeMapUnload:{{"title":{title_json},"map":{map_json}}}"#
                         )));
                     }
                 }
             }
 
-            // 对局中仅对当前已在头部生效挂载的 VPK 采集卸载前重载提示；排在 pak01_dir 之后的队尾休眠战役包禁用时只需释放句柄，无需刷新模型缓存
             let head_mounted = head_mounted_vpks(&snapshot.mounted_vpks);
             for path_str in &candidate_vpks {
                 if !snapshot.is_connected || path_in_list(head_mounted, path_str) {
@@ -361,6 +481,7 @@ impl L4aEngine {
 
             active_pid = Some(pid);
             if !candidate_vpks.is_empty() {
+                let _mutation_guard = self.game_manager.enter_mutation_rpc();
                 match self
                     .game_manager
                     .bridge()
@@ -393,7 +514,7 @@ impl L4aEngine {
 
         Ok(PreparedHotplugTx {
             active_pid,
-            secured_running,
+            unhooked_running,
             pre_enabled_vpks,
             pre_unmounted_candidates,
             pre_hints,
@@ -403,7 +524,7 @@ impl L4aEngine {
     fn commit_vpk_hotplug(&self, cfg: &AppConfig, prepared: PreparedHotplugTx) {
         let maybe_snap = prepared
             .active_pid
-            .and_then(|pid| self.game_manager.bridge().query_attached(pid));
+            .and_then(|pid| self.game_manager.snapshot_for_active_pid(pid));
         let fallback_head = maybe_snap
             .as_ref()
             .map(|s| head_mounted_vpks(&s.mounted_vpks))
@@ -424,8 +545,6 @@ impl L4aEngine {
             .cloned()
             .collect();
 
-        // 任何新增启用的真实 VPK，或者在事务前被预卸载但事务后仍为启用态的真实 VPK（例如原位更新/覆写），都必须重新挂载；
-        // Dummy v1/v2 占位包绝不挂载进游戏 m_VPKFiles。
         let mounted_vpks: Vec<String> = post_enabled_vpks
             .iter()
             .filter(|post| {
@@ -479,6 +598,7 @@ impl L4aEngine {
                 }
             }
 
+            let _mutation_guard = self.game_manager.enter_mutation_rpc();
             match self.game_manager.bridge().apply_hotplug(
                 pid,
                 &unmounted_vpks,
@@ -512,10 +632,12 @@ impl L4aEngine {
                 }
                 Err(err) => {
                     tracing::warn!(pid, error = %err, "Failed to apply post-mutation VPK hotplug");
-                    let _ = self.game_manager.refresh_status(cfg);
+                    let _ = self
+                        .game_manager
+                        .refresh_status_with_capture(cfg, || self.capture_startup_locked_set(cfg));
                 }
             }
-        } else if !prepared.secured_running {
+        } else if !prepared.unhooked_running {
             self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
         }
     }
@@ -527,7 +649,7 @@ impl L4aEngine {
         if prepared.pre_unmounted_candidates.is_empty() {
             return;
         }
-        let maybe_snap = self.game_manager.bridge().query_attached(pid);
+        let maybe_snap = self.game_manager.snapshot_for_active_pid(pid);
         let fallback_head = maybe_snap
             .as_ref()
             .map(|s| {
@@ -563,6 +685,7 @@ impl L4aEngine {
         if still_on_disk.is_empty() {
             return;
         }
+        let _mutation_guard = self.game_manager.enter_mutation_rpc();
         if let Ok((_, snap)) = self.game_manager.bridge().apply_hotplug(
             pid,
             &[],
@@ -670,8 +793,6 @@ fn relative_addonlist_key(
     }
 }
 
-/// 按 `addonlist.txt` 的优先级顺序（第 0 项优先级最高，与 `engine.dll!ShouldLoadAddons` 一致）对磁盘 VPK 排序；
-/// 未出现在 `addonlist.txt` 中的条目退化参考当前头部挂载顺序 `fallback_head_order`，最后按相对路径字母序稳定兜底。
 fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_order: &[String]) {
     if paths.len() <= 1 {
         return;
@@ -783,16 +904,19 @@ impl GameSyncCtx {
         &self,
         force_full_reload: bool,
     ) -> Result<HotplugSyncReport, CoreError> {
+        if !self.config.enable_hotplug {
+            return Err(CoreError::Unsupported("game.errors.hotplugDisabled".into()));
+        }
         let _workspace = self.db.lock_workspace()?;
         let status = self.game_manager.attach_manual(&self.config)?;
         let pid = status
             .pid
-            .ok_or_else(|| CoreError::NotFound("未检测到可热插拔的 -insecure 游戏实例".into()))?;
+            .ok_or_else(|| CoreError::NotFound("game.errors.notRunning".into()))?;
         let snapshot = self
             .game_manager
             .bridge()
             .query_attached(pid)
-            .ok_or_else(|| CoreError::Conflict("组件管理 Hook 尚未就绪".into()))?;
+            .ok_or_else(|| CoreError::Conflict("game.errors.hookNotReady".into()))?;
 
         let active_mounted = if snapshot.is_connected {
             head_mounted_vpks(&snapshot.mounted_vpks)
@@ -904,13 +1028,16 @@ impl GameSyncCtx {
             }
         }
 
-        let (mut report, updated_snapshot) = self.game_manager.bridge().apply_hotplug(
-            pid,
-            &to_unmount,
-            &to_mount,
-            &post_enabled_vpks,
-            &hints,
-        )?;
+        let (mut report, updated_snapshot) = {
+            let _mutation_guard = self.game_manager.enter_mutation_rpc();
+            self.game_manager.bridge().apply_hotplug(
+                pid,
+                &to_unmount,
+                &to_mount,
+                &post_enabled_vpks,
+                &hints,
+            )?
+        };
         if snapshot.addons_restricted_by_server()
             && (!deferred_restricted_vpks.is_empty()
                 || !evicted_restricted_vpks.is_empty()

@@ -8,6 +8,7 @@ import {
   type HotplugSyncReport,
   type LaunchGameRequest,
 } from '../../api/ipc';
+import { translateBackendMessage } from '../../utils/format';
 import type { DesktopClient, NotifyFn, TranslateFn } from './types';
 
 const VALID_GAME_STATES = new Set<GameInstanceState>([
@@ -70,6 +71,7 @@ export function normalizeGameInstanceStatus(raw: unknown): GameInstanceStatus | 
     resolvedExePath: typeof obj.resolvedExePath === 'string' ? obj.resolvedExePath : null,
     hookDllStaged: Boolean(obj.hookDllStaged),
     insecureMode: Boolean(obj.insecureMode),
+    canAttachHook: Boolean(obj.canAttachHook),
     hookAttached: Boolean(obj.hookAttached),
     hookProtocolVersion:
       typeof obj.hookProtocolVersion === 'number' && Number.isFinite(obj.hookProtocolVersion)
@@ -126,15 +128,20 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const [gameBusy, setGameBusy] = useState(false);
   const [lastHotplugReport, setLastHotplugReport] = useState<HotplugSyncReport | null>(null);
 
+  const gameStatusRef = useRef<GameInstanceStatus>(gameStatus);
   const statusSeqRef = useRef(0);
   const lastCommittedSeqRef = useRef(0);
   const manualSyncInFlightRef = useRef(false);
+  const hotplugNotifySeqRef = useRef(0);
+
+  const getHotplugNotifySeq = useCallback(() => hotplugNotifySeqRef.current, []);
 
   const commitGameStatus = useCallback((seq: number, next: GameInstanceStatus) => {
     if (seq < lastCommittedSeqRef.current) {
       return;
     }
     lastCommittedSeqRef.current = seq;
+    gameStatusRef.current = next;
     setGameStatus(next);
   }, []);
 
@@ -142,6 +149,12 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     statusSeqRef.current += 1;
     return statusSeqRef.current;
   }, []);
+
+  const formatErr = useCallback(
+    (err: unknown): string =>
+      translateBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+    [tRef],
+  );
 
   const refreshGameStatus = useCallback(
     async (options?: { silent?: boolean }): Promise<GameInstanceStatus | null> => {
@@ -156,12 +169,12 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
         return null;
       } catch (err) {
         if (!options?.silent) {
-          notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+          notify(formatErr(err), { tone: 'error' });
         }
         return null;
       }
     },
-    [bumpStatusSeq, client, commitGameStatus, notify],
+    [bumpStatusSeq, client, commitGameStatus, formatErr, notify],
   );
 
   useEffect(() => {
@@ -203,25 +216,37 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
         return;
       }
       if (report.warnings.length > 0) {
-        notify(report.warnings[0]);
+        hotplugNotifySeqRef.current += 1;
+        notify(translateBackendMessage(report.warnings[0], tRef.current));
       } else if (report.deferredToMainMenu) {
+        hotplugNotifySeqRef.current += 1;
         notify(tRef.current('game.toastHotplugDeferred'));
+      } else if (report.applied) {
+        hotplugNotifySeqRef.current += 1;
+        notify(
+          tRef.current('game.toastHotplugSynced', {
+            mounted: report.mountedVpks.length,
+            unmounted: report.unmountedVpks.length,
+          }),
+        );
       }
     },
     [notify, tRef],
   );
 
-  const launchGameInsecure = useCallback(
+  const launchGame = useCallback(
     async (request: LaunchGameRequest = {}): Promise<GameInstanceStatus | null> => {
       setGameBusy(true);
       const seq = bumpStatusSeq();
       try {
-        const raw = await client.launchGameInsecure(request);
+        const raw = await client.launchGame(request);
         const normalized = normalizeGameInstanceStatus(raw);
         if (normalized) {
           commitGameStatus(seq, normalized);
           if (normalized.state === 'error' && normalized.lastError) {
-            notify(normalized.lastError, { tone: 'error' });
+            notify(translateBackendMessage(normalized.lastError, tRef.current), {
+              tone: 'error',
+            });
           } else {
             notify(
               normalized.hookAttached
@@ -233,13 +258,13 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
         }
         return null;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setGameBusy(false);
       }
     },
-    [bumpStatusSeq, client, commitGameStatus, notify, tRef],
+    [bumpStatusSeq, client, commitGameStatus, formatErr, notify, tRef],
   );
 
   const attachGameHook = useCallback(async (): Promise<GameInstanceStatus | null> => {
@@ -251,7 +276,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       if (normalized) {
         commitGameStatus(seq, normalized);
         if (normalized.state === 'error' && normalized.lastError) {
-          notify(normalized.lastError, { tone: 'error' });
+          notify(translateBackendMessage(normalized.lastError, tRef.current), { tone: 'error' });
         } else if (normalized.hookAttached) {
           notify(tRef.current('game.toastHookAttached', { count: normalized.mountedVpkCount }));
         }
@@ -259,12 +284,12 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       }
       return null;
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
       return null;
     } finally {
       setGameBusy(false);
     }
-  }, [bumpStatusSeq, client, commitGameStatus, notify, tRef]);
+  }, [bumpStatusSeq, client, commitGameStatus, formatErr, notify, tRef]);
 
   const detachGameHook = useCallback(async (): Promise<GameInstanceStatus | null> => {
     setGameBusy(true);
@@ -279,12 +304,12 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       }
       return null;
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
       return null;
     } finally {
       setGameBusy(false);
     }
-  }, [bumpStatusSeq, client, commitGameStatus, notify, tRef]);
+  }, [bumpStatusSeq, client, commitGameStatus, formatErr, notify, tRef]);
 
   const syncGameHotplug = useCallback(
     async (forceFullReload = false): Promise<HotplugSyncReport | null> => {
@@ -296,7 +321,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
         if (report) {
           setLastHotplugReport(report);
           if (report.warnings.length > 0) {
-            notify(report.warnings[0]);
+            notify(translateBackendMessage(report.warnings[0], tRef.current));
           } else if (report.deferredToMainMenu) {
             notify(tRef.current('game.toastHotplugDeferred'));
           } else {
@@ -311,22 +336,25 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
         }
         return null;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         manualSyncInFlightRef.current = false;
         setGameBusy(false);
       }
     },
-    [client, notify, tRef],
+    [client, formatErr, notify, tRef],
   );
 
   return {
     gameStatus,
+    gameStatusRef,
     gameBusy,
     lastHotplugReport,
+    getHotplugNotifySeq,
     refreshGameStatus,
-    launchGameInsecure,
+    launchGame,
+    launchGameInsecure: launchGame,
     attachGameHook,
     detachGameHook,
     syncGameHotplug,

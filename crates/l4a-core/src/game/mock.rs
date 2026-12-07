@@ -5,7 +5,7 @@ use l4a_protocol::{
     HotplugSyncReport, HOOK_PROTOCOL_VERSION,
 };
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,9 +27,13 @@ pub enum MockHookCall {
     DetachHook {
         pid: u32,
     },
-    SpawnInsecureGame {
+    SpawnGame {
         exe_path: String,
         args: Vec<String>,
+    },
+    LaunchViaSteam {
+        steam_exe: String,
+        extra_args: Vec<String>,
     },
 }
 
@@ -37,7 +41,10 @@ struct Inner {
     hook_dll_staged: bool,
     process: DiscoveredGameProcess,
     attached: bool,
+    simulate_map_load_stall: bool,
     attach_error: Option<String>,
+    steam_exe: Option<PathBuf>,
+    steam_launch_options: Option<String>,
     snapshot: HookRuntimeSnapshot,
     calls: Vec<MockHookCall>,
     held_vpk_handles: Vec<(String, File)>,
@@ -66,7 +73,10 @@ impl MockGameHookBridge {
                 hook_dll_staged: true,
                 process: DiscoveredGameProcess::NotRunning,
                 attached: false,
+                simulate_map_load_stall: false,
                 attach_error: None,
+                steam_exe: None,
+                steam_launch_options: None,
                 snapshot: HookRuntimeSnapshot {
                     pid: 4242,
                     protocol_version: HOOK_PROTOCOL_VERSION,
@@ -183,6 +193,18 @@ impl MockGameHookBridge {
         self.inner.lock().unwrap().attach_error = err;
     }
 
+    pub fn set_simulate_map_load_stall(&self, stall: bool) {
+        self.inner.lock().unwrap().simulate_map_load_stall = stall;
+    }
+
+    pub fn set_steam_exe(&self, path: Option<PathBuf>) {
+        self.inner.lock().unwrap().steam_exe = path;
+    }
+
+    pub fn set_steam_launch_options(&self, opts: Option<String>) {
+        self.inner.lock().unwrap().steam_launch_options = opts;
+    }
+
     pub fn calls(&self) -> Vec<MockHookCall> {
         self.inner.lock().unwrap().calls.clone()
     }
@@ -235,7 +257,7 @@ impl GameHookBridge for MockGameHookBridge {
                 ..
             } if *current_pid == pid => {
                 if !*engine_ready {
-                    return Err(CoreError::Conflict("游戏引擎尚未完成初始化".into()));
+                    return Err(CoreError::Conflict("game.errors.engineNotReady".into()));
                 }
                 guard.calls.push(MockHookCall::EnsureAttached { pid });
                 if let Some(ref err) = guard.attach_error {
@@ -246,14 +268,17 @@ impl GameHookBridge for MockGameHookBridge {
                 Ok(guard.snapshot.clone())
             }
             DiscoveredGameProcess::SecuredInstance { .. } => Err(CoreError::Unsupported(
-                "拒绝向未携带 -insecure 参数的受保护游戏实例注入 Hook".into(),
+                "game.errors.insecureRequired".into(),
             )),
-            _ => Err(CoreError::NotFound(format!("未找到运行中的游戏进程 {pid}"))),
+            _ => Err(CoreError::NotFound("game.errors.notRunning".into())),
         }
     }
 
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
         let guard = self.inner.lock().unwrap();
+        if guard.simulate_map_load_stall {
+            return None;
+        }
         (guard.attached && guard.snapshot.pid == pid).then(|| guard.snapshot.clone())
     }
 
@@ -264,7 +289,7 @@ impl GameHookBridge for MockGameHookBridge {
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
         let mut guard = self.inner.lock().unwrap();
         if !guard.attached || guard.snapshot.pid != pid {
-            return Err(CoreError::Conflict("组件管理 Hook 未连接".into()));
+            return Err(CoreError::Conflict("Game hook is not attached".into()));
         }
         guard.calls.push(MockHookCall::UnmountVpks {
             pid,
@@ -298,7 +323,7 @@ impl GameHookBridge for MockGameHookBridge {
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
         let mut guard = self.inner.lock().unwrap();
         if !guard.attached || guard.snapshot.pid != pid {
-            return Err(CoreError::Conflict("组件管理 Hook 未连接".into()));
+            return Err(CoreError::Conflict("Game hook is not attached".into()));
         }
         guard.calls.push(MockHookCall::ApplyHotplug {
             pid,
@@ -466,7 +491,7 @@ impl GameHookBridge for MockGameHookBridge {
         Ok(())
     }
 
-    fn spawn_insecure_game(
+    fn spawn_game(
         &self,
         exe_path: &Path,
         _game_root: &Path,
@@ -474,17 +499,58 @@ impl GameHookBridge for MockGameHookBridge {
     ) -> Result<u32, CoreError> {
         let mut guard = self.inner.lock().unwrap();
         let pid = 7788;
-        guard.calls.push(MockHookCall::SpawnInsecureGame {
+        let has_insecure = args.iter().any(|a| a.eq_ignore_ascii_case("-insecure"));
+        guard.calls.push(MockHookCall::SpawnGame {
             exe_path: exe_path.to_string_lossy().into_owned(),
             args: args.to_vec(),
         });
-        guard.process = DiscoveredGameProcess::InsecureInstance {
-            pid,
-            exe_path: Some(exe_path.to_string_lossy().into_owned()),
-            engine_ready: true,
+        guard.process = if has_insecure {
+            DiscoveredGameProcess::InsecureInstance {
+                pid,
+                exe_path: Some(exe_path.to_string_lossy().into_owned()),
+                engine_ready: true,
+            }
+        } else {
+            DiscoveredGameProcess::SecuredInstance {
+                pid,
+                exe_path: Some(exe_path.to_string_lossy().into_owned()),
+            }
         };
         guard.snapshot.pid = pid;
-        guard.snapshot.insecure_verified = true;
+        guard.snapshot.insecure_verified = has_insecure;
+        guard.attached = false;
         Ok(pid)
+    }
+
+    fn launch_via_steam(&self, steam_exe: &Path, extra_args: &[String]) -> Result<(), CoreError> {
+        let mut guard = self.inner.lock().unwrap();
+        let pid = 7789;
+        let steam_opts = guard.steam_launch_options.clone().unwrap_or_default();
+        let combined = format!("l4d2 {steam_opts} {}", extra_args.join(" "));
+        let has_insecure = l4a_protocol::has_insecure_launch_flag(&combined);
+        guard.calls.push(MockHookCall::LaunchViaSteam {
+            steam_exe: steam_exe.to_string_lossy().into_owned(),
+            extra_args: extra_args.to_vec(),
+        });
+        guard.process = if has_insecure {
+            DiscoveredGameProcess::InsecureInstance {
+                pid,
+                exe_path: None,
+                engine_ready: true,
+            }
+        } else {
+            DiscoveredGameProcess::SecuredInstance {
+                pid,
+                exe_path: None,
+            }
+        };
+        guard.snapshot.pid = pid;
+        guard.snapshot.insecure_verified = has_insecure;
+        guard.attached = false;
+        Ok(())
+    }
+
+    fn detect_steam_exe(&self, _hint_dir: Option<&Path>) -> Option<PathBuf> {
+        self.inner.lock().unwrap().steam_exe.clone()
     }
 }

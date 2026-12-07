@@ -6,12 +6,14 @@ pub mod win32;
 use crate::engine::EventSink;
 use crate::error::CoreError;
 use l4a_protocol::{
-    head_mounted_vpks, split_command_line_tokens, AppConfig, CoreEvent, GameInstanceState,
+    head_mounted_vpks, split_command_line_tokens, AddonId, AppConfig, CoreEvent, GameInstanceState,
     GameInstanceStatus, GameSessionPhase, HookRuntimeSnapshot, HotplugReloadHints,
     HotplugSyncReport, LaunchGameRequest,
 };
-use l4a_steam::resolve_l4d2_game_paths;
-use std::path::Path;
+use l4a_steam::{detect_steam_exe_path, resolve_l4d2_game_paths};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -34,9 +36,37 @@ pub enum DiscoveredGameProcess {
     },
 }
 
+impl DiscoveredGameProcess {
+    pub fn pid(&self) -> Option<u32> {
+        match self {
+            Self::NotRunning => None,
+            Self::ElevationRequired { pid, .. }
+            | Self::SecuredInstance { pid, .. }
+            | Self::InsecureInstance { pid, .. } => Some(*pid),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StartupLockedSet {
+    pub addon_ids: HashSet<AddonId>,
+    pub vpk_paths: HashSet<String>,
+}
+
+pub fn normalize_lock_vpk_path(path: &str) -> String {
+    path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
 pub trait GameHookBridge: Send + Sync {
     fn is_hook_dll_staged(&self) -> bool;
     fn probe_process(&self) -> DiscoveredGameProcess;
+    fn probe_running_only(&self) -> DiscoveredGameProcess {
+        self.probe_process()
+    }
+    fn probe_process_for_monitor(&self, inspect_hotplug: bool) -> DiscoveredGameProcess {
+        let _ = inspect_hotplug;
+        self.probe_process()
+    }
     fn ensure_attached(&self, pid: u32) -> Result<HookRuntimeSnapshot, CoreError>;
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot>;
     fn unmount_vpks(
@@ -53,12 +83,17 @@ pub trait GameHookBridge: Send + Sync {
         hints: &HotplugReloadHints,
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError>;
     fn detach_hook(&self, pid: u32) -> Result<(), CoreError>;
-    fn spawn_insecure_game(
+    fn spawn_game(
         &self,
         exe_path: &Path,
         game_root: &Path,
         args: &[String],
     ) -> Result<u32, CoreError>;
+    fn launch_via_steam(&self, steam_exe: &Path, extra_args: &[String]) -> Result<(), CoreError>;
+
+    fn detect_steam_exe(&self, hint_dir: Option<&Path>) -> Option<PathBuf> {
+        detect_steam_exe_path(hint_dir)
+    }
 }
 
 #[derive(Default)]
@@ -74,9 +109,7 @@ impl GameHookBridge for NullGameHookBridge {
     }
 
     fn ensure_attached(&self, _pid: u32) -> Result<HookRuntimeSnapshot, CoreError> {
-        Err(CoreError::Unsupported(
-            "当前操作系统不支持求生之路 2 Windows 进程内组件 Hook".into(),
-        ))
+        Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
     }
 
     fn query_attached(&self, _pid: u32) -> Option<HookRuntimeSnapshot> {
@@ -88,9 +121,7 @@ impl GameHookBridge for NullGameHookBridge {
         _pid: u32,
         _paths: &[String],
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
-        Err(CoreError::Unsupported(
-            "当前操作系统不支持求生之路 2 Windows 进程内组件 Hook".into(),
-        ))
+        Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
     }
 
     fn apply_hotplug(
@@ -101,40 +132,61 @@ impl GameHookBridge for NullGameHookBridge {
         _desired_enabled_addon_vpks: &[String],
         _hints: &HotplugReloadHints,
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
-        Err(CoreError::Unsupported(
-            "当前操作系统不支持求生之路 2 Windows 进程内组件 Hook".into(),
-        ))
+        Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
     }
 
     fn detach_hook(&self, _pid: u32) -> Result<(), CoreError> {
         Ok(())
     }
 
-    fn spawn_insecure_game(
+    fn spawn_game(
         &self,
         _exe_path: &Path,
         _game_root: &Path,
         _args: &[String],
     ) -> Result<u32, CoreError> {
-        Err(CoreError::Unsupported(
-            "当前操作系统不支持启动 Windows 版求生之路 2".into(),
-        ))
+        Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
+    }
+
+    fn launch_via_steam(&self, _steam_exe: &Path, _extra_args: &[String]) -> Result<(), CoreError> {
+        Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
+    }
+
+    fn detect_steam_exe(&self, _hint_dir: Option<&Path>) -> Option<PathBuf> {
+        None
     }
 }
 
-const AUTO_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(30);
+const AUTO_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+const LAUNCHING_GRACE_WINDOW: Duration = Duration::from_secs(30);
+const HOOK_MAP_LOADING_GRACE_TIMEOUT: Duration = Duration::from_secs(60);
+const HOOK_TRANSITION_GRACE_TIMEOUT: Duration = Duration::from_secs(45);
 
 struct ManagerState {
     cached_status: GameInstanceStatus,
     manually_detached_pid: Option<u32>,
-    launching_state: Option<(u32, Instant, bool)>,
+    launching_until: Option<Instant>,
     auto_attach_backoff: Option<(u32, Instant, String)>,
+    last_hooked_snapshot: Option<(u32, Instant, HookRuntimeSnapshot)>,
+    startup_lock: Option<(Option<u32>, StartupLockedSet)>,
+    resolved_exe_cache: Option<(String, Option<String>, Option<String>)>,
+}
+
+pub struct MutationRpcGuard<'a> {
+    counter: &'a AtomicUsize,
+}
+
+impl Drop for MutationRpcGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 pub struct GameInstanceManager {
     bridge: Arc<dyn GameHookBridge>,
     events: Arc<dyn EventSink>,
     op_lock: Mutex<()>,
+    mutation_in_flight: AtomicUsize,
     state: Mutex<ManagerState>,
 }
 
@@ -145,16 +197,55 @@ impl GameInstanceManager {
             bridge,
             events,
             op_lock: Mutex::new(()),
+            mutation_in_flight: AtomicUsize::new(0),
             state: Mutex::new(ManagerState {
                 cached_status: GameInstanceStatus {
                     hook_dll_staged,
                     ..Default::default()
                 },
                 manually_detached_pid: None,
-                launching_state: None,
+                launching_until: None,
                 auto_attach_backoff: None,
+                last_hooked_snapshot: None,
+                startup_lock: None,
+                resolved_exe_cache: None,
             }),
         }
+    }
+
+    pub fn enter_mutation_rpc(&self) -> MutationRpcGuard<'_> {
+        self.mutation_in_flight.fetch_add(1, Ordering::AcqRel);
+        MutationRpcGuard {
+            counter: &self.mutation_in_flight,
+        }
+    }
+
+    pub fn snapshot_for_active_pid(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
+        if let Some(snap) = self.bridge.query_attached(pid) {
+            self.record_hooked_snapshot(pid, &snap);
+            return Some(snap);
+        }
+        self.map_loading_grace_snapshot(pid, true)
+    }
+
+    fn resolve_exe_path_cached(&self, cfg: &AppConfig) -> Option<String> {
+        {
+            let st = self.state.lock().unwrap();
+            if let Some((ref l_dir, ref g_exe, ref resolved)) = st.resolved_exe_cache {
+                if l_dir == &cfg.loading_dir && g_exe == &cfg.game_exe_path {
+                    return resolved.clone();
+                }
+            }
+        }
+        let resolved =
+            resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
+                .map(|p| p.exe_path.to_string_lossy().into_owned());
+        self.state.lock().unwrap().resolved_exe_cache = Some((
+            cfg.loading_dir.clone(),
+            cfg.game_exe_path.clone(),
+            resolved.clone(),
+        ));
+        resolved
     }
 
     pub fn bridge(&self) -> &Arc<dyn GameHookBridge> {
@@ -165,32 +256,94 @@ impl GameInstanceManager {
         self.state.lock().unwrap().cached_status.clone()
     }
 
+    pub fn is_launching(&self) -> bool {
+        let mut st = self.state.lock().unwrap();
+        match st.launching_until {
+            Some(until) if Instant::now() < until => true,
+            Some(_) => {
+                st.launching_until = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    pub fn ensure_startup_lock_for_process<F>(&self, pid: Option<u32>, capture_fn: F)
+    where
+        F: FnOnce() -> StartupLockedSet,
+    {
+        let mut st = self.state.lock().unwrap();
+        match (pid, &mut st.startup_lock) {
+            (Some(running_pid), Some((slot_pid @ None, _))) => {
+                *slot_pid = Some(running_pid);
+            }
+            (Some(running_pid), Some((Some(existing_pid), _))) if *existing_pid == running_pid => {}
+            (Some(running_pid), slot) => {
+                *slot = Some((Some(running_pid), capture_fn()));
+            }
+            (None, None) => {
+                st.startup_lock = Some((None, capture_fn()));
+            }
+            (None, Some(_)) => {}
+        }
+    }
+
+    pub fn is_startup_locked(&self, addon_id: &AddonId, candidate_paths: &[String]) -> bool {
+        let st = self.state.lock().unwrap();
+        let Some((_, ref locked)) = st.startup_lock else {
+            return false;
+        };
+        if locked.addon_ids.contains(addon_id) {
+            return true;
+        }
+        candidate_paths
+            .iter()
+            .any(|p| locked.vpk_paths.contains(&normalize_lock_vpk_path(p)))
+    }
+
     pub fn refresh_status(&self, cfg: &AppConfig) -> GameInstanceStatus {
+        self.refresh_status_with_capture(cfg, StartupLockedSet::default)
+    }
+
+    pub fn refresh_status_with_capture<F>(
+        &self,
+        cfg: &AppConfig,
+        capture_fn: F,
+    ) -> GameInstanceStatus
+    where
+        F: FnOnce() -> StartupLockedSet,
+    {
         let _guard = self.op_lock.lock().unwrap();
-        self.refresh_status_locked(cfg)
+        self.refresh_status_locked(cfg, Some(capture_fn))
     }
 
     pub fn attach_manual(&self, cfg: &AppConfig) -> Result<GameInstanceStatus, CoreError> {
         let _guard = self.op_lock.lock().unwrap();
+        if !cfg.enable_hotplug {
+            let _ = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
+            return Err(CoreError::Unsupported("game.errors.hotplugDisabled".into()));
+        }
+
         let discovered = self.bridge.probe_process();
         match discovered {
             DiscoveredGameProcess::NotRunning => {
-                let status = self.refresh_status_locked(cfg);
-                Err(CoreError::NotFound(status.last_error.unwrap_or_else(
-                    || "未检测到正在运行的求生之路 2 进程".into(),
-                )))
+                let status = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
+                Err(CoreError::NotFound(
+                    status
+                        .last_error
+                        .unwrap_or_else(|| "game.errors.notRunning".into()),
+                ))
             }
             DiscoveredGameProcess::ElevationRequired { .. } => {
-                let _ = self.refresh_status_locked(cfg);
+                let _ = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
                 Err(CoreError::Unsupported(
-                    "求生之路 2 正在以更高权限运行，请使用相同权限级别启动管理器".into(),
+                    "game.errors.elevationRequired".into(),
                 ))
             }
             DiscoveredGameProcess::SecuredInstance { .. } => {
-                let _ = self.refresh_status_locked(cfg);
+                let _ = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
                 Err(CoreError::Unsupported(
-                    "当前求生之路 2 未携带 -insecure 启动参数，出于 VAC 安全保护禁止注入 Hook"
-                        .into(),
+                    "game.errors.insecureRequired".into(),
                 ))
             }
             DiscoveredGameProcess::InsecureInstance {
@@ -199,19 +352,18 @@ impl GameInstanceManager {
                 engine_ready,
             } => {
                 if !engine_ready {
-                    let _ = self.refresh_status_locked(cfg);
-                    return Err(CoreError::Conflict(
-                        "检测到 -insecure 实例，但游戏引擎模块尚未加载完成（请跳过开场动画进入主菜单）"
-                            .into(),
-                    ));
+                    let _ = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
+                    return Err(CoreError::Conflict("game.errors.engineNotReady".into()));
                 }
                 {
                     let mut st = self.state.lock().unwrap();
                     st.manually_detached_pid = None;
                     st.auto_attach_backoff = None;
                 }
+                let hook_dll_staged = self.bridge.is_hook_dll_staged();
                 match self.bridge.ensure_attached(pid) {
                     Ok(snapshot) => {
+                        self.record_hooked_snapshot(pid, &snapshot);
                         let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
                         self.publish_status(status.clone());
                         Ok(status)
@@ -229,8 +381,9 @@ impl GameInstanceManager {
                             )
                             .map(|p| p.exe_path.to_string_lossy().into_owned())
                             .or(exe_path),
-                            hook_dll_staged: self.bridge.is_hook_dll_staged(),
+                            hook_dll_staged,
                             insecure_mode: true,
+                            can_attach_hook: cfg.enable_hotplug && hook_dll_staged,
                             last_error: Some(msg),
                             ..Default::default()
                         };
@@ -242,84 +395,123 @@ impl GameInstanceManager {
         }
     }
 
-    pub fn detach_manual(&self, cfg: &AppConfig) -> Result<GameInstanceStatus, CoreError> {
+    pub fn detach_manual_with_capture<F>(
+        &self,
+        cfg: &AppConfig,
+        capture_fn: F,
+    ) -> Result<GameInstanceStatus, CoreError>
+    where
+        F: FnOnce() -> StartupLockedSet,
+    {
         let _guard = self.op_lock.lock().unwrap();
         let discovered = self.bridge.probe_process();
         let mut detach_res = Ok(());
         if let DiscoveredGameProcess::InsecureInstance { pid, .. } = discovered {
+            let locked_set = capture_fn();
             {
                 let mut st = self.state.lock().unwrap();
                 st.manually_detached_pid = Some(pid);
                 st.auto_attach_backoff = None;
+                st.last_hooked_snapshot = None;
+                st.startup_lock = Some((Some(pid), locked_set));
             }
             detach_res = self.bridge.detach_hook(pid);
         }
-        let status = self.refresh_status_locked(cfg);
+        let status = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
         detach_res?;
         Ok(status)
     }
 
-    pub(crate) fn on_live_hotplug_enabled(&self, cfg: &AppConfig) -> GameInstanceStatus {
+    pub fn detach_manual(&self, cfg: &AppConfig) -> Result<GameInstanceStatus, CoreError> {
+        self.detach_manual_with_capture(cfg, StartupLockedSet::default)
+    }
+
+    pub(crate) fn on_hotplug_settings_enabled<F>(
+        &self,
+        cfg: &AppConfig,
+        capture_fn: F,
+    ) -> GameInstanceStatus
+    where
+        F: FnOnce() -> StartupLockedSet,
+    {
         let _guard = self.op_lock.lock().unwrap();
         {
             let mut st = self.state.lock().unwrap();
             st.manually_detached_pid = None;
             st.auto_attach_backoff = None;
         }
-        self.refresh_status_locked(cfg)
+        self.refresh_status_locked(cfg, Some(capture_fn))
     }
 
-    pub fn launch_insecure(
+    pub fn launch_game(
         &self,
         cfg: &AppConfig,
         req: &LaunchGameRequest,
+        startup_set: StartupLockedSet,
     ) -> Result<GameInstanceStatus, CoreError> {
         let _guard = self.op_lock.lock().unwrap();
-        match self.bridge.probe_process() {
-            DiscoveredGameProcess::NotRunning => {}
-            DiscoveredGameProcess::SecuredInstance { pid, .. } => {
-                return Err(CoreError::Conflict(format!(
-                    "求生之路 2 (PID {pid}) 已在受保护模式运行中，请先退出当前游戏后再以 -insecure 启动"
-                )));
-            }
-            DiscoveredGameProcess::InsecureInstance { pid, .. }
-            | DiscoveredGameProcess::ElevationRequired { pid, .. } => {
-                return Err(CoreError::Conflict(format!(
-                    "求生之路 2 (PID {pid}) 已在运行中"
-                )));
+        if let Some(pid) = self.bridge.probe_running_only().pid() {
+            return Err(CoreError::Conflict(format!(
+                r#"i18n:game.errors.alreadyRunning:{{"pid":{pid}}}"#
+            )));
+        }
+
+        let resolved_paths =
+            resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref());
+        let user_extra_tokens = build_user_extra_tokens(cfg, req);
+        let direct_args = build_direct_launch_args(cfg, req);
+        let combined_has_insecure = direct_args
+            .iter()
+            .any(|tok| tok.eq_ignore_ascii_case("-insecure"));
+        let has_exe_override = cfg
+            .game_exe_path
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+
+        let mut spawned_pid = None;
+        let mut launched_via_steam = false;
+
+        if cfg.inherit_steam_launch_args && !has_exe_override {
+            let hint_dir =
+                (!cfg.loading_dir.trim().is_empty()).then(|| Path::new(&cfg.loading_dir));
+            if let Some(steam_exe) = self.bridge.detect_steam_exe(hint_dir) {
+                self.bridge
+                    .launch_via_steam(&steam_exe, &user_extra_tokens)?;
+                launched_via_steam = true;
             }
         }
 
-        let paths =
-            resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
-                .ok_or_else(|| {
-                    CoreError::NotFound(
-                "未能定位 left4dead2.exe，请在「设置 -> 游戏与热插拔」中配置游戏可执行文件路径"
-                    .into(),
-            )
-                })?;
-
-        let args = build_insecure_launch_args(cfg, req);
-        let pid = self
-            .bridge
-            .spawn_insecure_game(&paths.exe_path, &paths.game_root, &args)?;
-        let auto_attach = req.auto_attach_hook.unwrap_or(cfg.enable_live_hotplug);
+        if !launched_via_steam {
+            let paths = resolved_paths
+                .as_ref()
+                .ok_or_else(|| CoreError::NotFound("game.errors.exeNotFound".into()))?;
+            let pid = self
+                .bridge
+                .spawn_game(&paths.exe_path, &paths.game_root, &direct_args)?;
+            spawned_pid = Some(pid);
+        }
 
         {
             let mut st = self.state.lock().unwrap();
-            st.manually_detached_pid = (!auto_attach).then_some(pid);
-            st.launching_state = Some((pid, Instant::now() + Duration::from_secs(20), auto_attach));
+            st.manually_detached_pid = None;
+            st.launching_until = Some(Instant::now() + LAUNCHING_GRACE_WINDOW);
             st.auto_attach_backoff = None;
+            st.last_hooked_snapshot = None;
+            st.startup_lock = Some((spawned_pid, startup_set));
         }
 
+        let resolved_exe_str = resolved_paths
+            .as_ref()
+            .map(|p| p.exe_path.to_string_lossy().into_owned());
         let status = GameInstanceStatus {
             state: GameInstanceState::Launching,
             phase: GameSessionPhase::Unknown,
-            pid: Some(pid),
-            exe_path: Some(paths.exe_path.to_string_lossy().into_owned()),
-            resolved_exe_path: Some(paths.exe_path.to_string_lossy().into_owned()),
+            pid: spawned_pid,
+            exe_path: spawned_pid.and_then(|_| resolved_exe_str.clone()),
+            resolved_exe_path: resolved_exe_str,
             hook_dll_staged: self.bridge.is_hook_dll_staged(),
-            insecure_mode: true,
+            insecure_mode: combined_has_insecure,
+            can_attach_hook: false,
             hook_attached: false,
             hook_protocol_version: None,
             current_map: None,
@@ -336,11 +528,13 @@ impl GameInstanceManager {
         Ok(status)
     }
 
-    /// 供事务前/后热插拔协调器直接拿到当前活跃 `-insecure` Hook 会话。
     pub(crate) fn active_hook_session(
         &self,
         cfg: &AppConfig,
     ) -> Result<Option<(u32, HookRuntimeSnapshot)>, CoreError> {
+        if !cfg.enable_hotplug {
+            return Ok(None);
+        }
         let _guard = self.op_lock.lock().unwrap();
         let discovered = self.bridge.probe_process();
         let DiscoveredGameProcess::InsecureInstance {
@@ -353,6 +547,7 @@ impl GameInstanceManager {
         };
 
         if let Some(snapshot) = self.bridge.query_attached(pid) {
+            self.record_hooked_snapshot(pid, &snapshot);
             self.clear_auto_attach_backoff(pid);
             let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
             self.publish_status(status);
@@ -360,6 +555,14 @@ impl GameInstanceManager {
         }
 
         let manually_detached = self.state.lock().unwrap().manually_detached_pid == Some(pid);
+        if !manually_detached {
+            if let Some(grace_snap) = self.map_loading_grace_snapshot(pid, engine_ready) {
+                let status = self.status_from_snapshot(cfg, exe_path, &grace_snap);
+                self.publish_status(status);
+                return Ok(Some((pid, grace_snap)));
+            }
+        }
+
         if cfg.enable_live_hotplug
             && !manually_detached
             && engine_ready
@@ -370,6 +573,7 @@ impl GameInstanceManager {
             }
             match self.bridge.ensure_attached(pid) {
                 Ok(snapshot) => {
+                    self.record_hooked_snapshot(pid, &snapshot);
                     self.clear_auto_attach_backoff(pid);
                     let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
                     self.publish_status(status);
@@ -385,29 +589,82 @@ impl GameInstanceManager {
         Ok(None)
     }
 
-    /// 仅在进程内 Hook 已经挂载时返回会话快照（绝不触发自动注入），
-    /// 供 `enable_live_hotplug = false` 但用户手动挂载过 Hook 时释放 VPK 句柄锁使用。
     pub(crate) fn attached_hook_session_only(
         &self,
         cfg: &AppConfig,
     ) -> Option<(u32, HookRuntimeSnapshot)> {
+        if !cfg.enable_hotplug {
+            return None;
+        }
         let _guard = self.op_lock.lock().unwrap();
-        let DiscoveredGameProcess::InsecureInstance { pid, exe_path, .. } =
-            self.bridge.probe_process()
+        let DiscoveredGameProcess::InsecureInstance {
+            pid,
+            exe_path,
+            engine_ready,
+        } = self.bridge.probe_process()
         else {
             return None;
         };
-        let snapshot = self.bridge.query_attached(pid)?;
-        self.clear_auto_attach_backoff(pid);
-        let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
-        self.publish_status(status);
-        Some((pid, snapshot))
+        if let Some(snapshot) = self.bridge.query_attached(pid) {
+            self.record_hooked_snapshot(pid, &snapshot);
+            self.clear_auto_attach_backoff(pid);
+            let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
+            self.publish_status(status);
+            return Some((pid, snapshot));
+        }
+        let manually_detached = self.state.lock().unwrap().manually_detached_pid == Some(pid);
+        if !manually_detached {
+            if let Some(grace_snap) = self.map_loading_grace_snapshot(pid, engine_ready) {
+                let status = self.status_from_snapshot(cfg, exe_path, &grace_snap);
+                self.publish_status(status);
+                return Some((pid, grace_snap));
+            }
+        }
+        None
     }
 
     pub(crate) fn update_from_snapshot(&self, cfg: &AppConfig, snapshot: &HookRuntimeSnapshot) {
+        self.record_hooked_snapshot(snapshot.pid, snapshot);
         let exe_path = self.state.lock().unwrap().cached_status.exe_path.clone();
         let status = self.status_from_snapshot(cfg, exe_path, snapshot);
         self.publish_status(status);
+    }
+
+    fn record_hooked_snapshot(&self, pid: u32, snapshot: &HookRuntimeSnapshot) {
+        let mut st = self.state.lock().unwrap();
+        st.last_hooked_snapshot = Some((pid, Instant::now(), snapshot.clone()));
+    }
+
+    fn map_loading_grace_snapshot(
+        &self,
+        pid: u32,
+        engine_ready: bool,
+    ) -> Option<HookRuntimeSnapshot> {
+        let mut st = self.state.lock().unwrap();
+        let (cached_pid, last_seen, mut loading_snap) = st.last_hooked_snapshot.clone()?;
+        if cached_pid != pid {
+            st.last_hooked_snapshot = None;
+            return None;
+        }
+        let grace = if loading_snap.session_phase() == GameSessionPhase::LoadingMap || !engine_ready
+        {
+            HOOK_MAP_LOADING_GRACE_TIMEOUT
+        } else {
+            HOOK_TRANSITION_GRACE_TIMEOUT
+        };
+        if last_seen.elapsed() <= grace {
+            let was_connected = loading_snap.is_connected;
+            loading_snap.is_connected = true;
+            loading_snap.is_in_game = false;
+            if !was_connected {
+                loading_snap.level_name.clear();
+                loading_snap.level_name_short.clear();
+            }
+            Some(loading_snap)
+        } else {
+            st.last_hooked_snapshot = None;
+            None
+        }
     }
 
     fn active_backoff_error(&self, pid: u32) -> Option<String> {
@@ -440,24 +697,39 @@ impl GameInstanceManager {
         }
     }
 
-    fn refresh_status_locked(&self, cfg: &AppConfig) -> GameInstanceStatus {
-        let resolved_exe_path =
-            resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
-                .map(|p| p.exe_path.to_string_lossy().into_owned());
+    fn refresh_status_locked<F>(&self, cfg: &AppConfig, capture_fn: Option<F>) -> GameInstanceStatus
+    where
+        F: FnOnce() -> StartupLockedSet,
+    {
+        let resolved_exe_path = self.resolve_exe_path_cached(cfg);
         let hook_dll_staged = self.bridge.is_hook_dll_staged();
+        let has_active_hook_cache = self.state.lock().unwrap().last_hooked_snapshot.is_some();
+        let discovered = self
+            .bridge
+            .probe_process_for_monitor(cfg.enable_hotplug || has_active_hook_cache);
 
-        let status = match self.bridge.probe_process() {
+        if let Some(pid) = discovered.pid() {
+            if let Some(cap) = capture_fn {
+                self.ensure_startup_lock_for_process(Some(pid), cap);
+            }
+        }
+
+        let status = match discovered {
             DiscoveredGameProcess::NotRunning => {
                 let mut st = self.state.lock().unwrap();
-                if let Some((launch_pid, until, _)) = st.launching_state {
+                if let Some(until) = st.launching_until {
                     if Instant::now() < until {
-                        return st.cached_status.clone();
+                        let mut launching = st.cached_status.clone();
+                        launching.resolved_exe_path =
+                            resolved_exe_path.or(launching.resolved_exe_path);
+                        return launching;
                     }
-                    let _ = launch_pid;
-                    st.launching_state = None;
+                    st.launching_until = None;
                 }
                 st.manually_detached_pid = None;
                 st.auto_attach_backoff = None;
+                st.last_hooked_snapshot = None;
+                st.startup_lock = None;
                 GameInstanceStatus {
                     state: GameInstanceState::Stopped,
                     resolved_exe_path,
@@ -466,19 +738,33 @@ impl GameInstanceManager {
                 }
             }
             DiscoveredGameProcess::ElevationRequired { pid, exe_path } => {
-                self.state.lock().unwrap().auto_attach_backoff = None;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.launching_until = None;
+                    st.auto_attach_backoff = None;
+                    st.last_hooked_snapshot = None;
+                }
+                let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
                 GameInstanceStatus {
                     state: GameInstanceState::ElevationRequired,
                     pid: Some(pid),
                     exe_path,
                     resolved_exe_path,
                     hook_dll_staged,
-                    last_error: Some("游戏进程权限高于当前程序，无法读取参数或挂载 Hook".into()),
+                    last_error: cfg
+                        .enable_hotplug
+                        .then(|| "game.errors.elevationRequired".into()),
                     ..Default::default()
                 }
             }
             DiscoveredGameProcess::SecuredInstance { pid, exe_path } => {
-                self.state.lock().unwrap().auto_attach_backoff = None;
+                {
+                    let mut st = self.state.lock().unwrap();
+                    st.launching_until = None;
+                    st.auto_attach_backoff = None;
+                    st.last_hooked_snapshot = None;
+                }
+                let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
                 GameInstanceStatus {
                     state: GameInstanceState::RunningSecured,
                     pid: Some(pid),
@@ -493,9 +779,9 @@ impl GameInstanceManager {
                 exe_path,
                 engine_ready,
             } => {
-                {
+                let manually_detached = {
                     let mut st = self.state.lock().unwrap();
-                    st.launching_state = None;
+                    st.launching_until = None;
                     if st
                         .auto_attach_backoff
                         .as_ref()
@@ -503,11 +789,50 @@ impl GameInstanceManager {
                     {
                         st.auto_attach_backoff = None;
                     }
-                }
-                if let Some(snapshot) = self.bridge.query_attached(pid) {
+                    if st
+                        .last_hooked_snapshot
+                        .as_ref()
+                        .is_some_and(|(p, _, _)| *p != pid)
+                    {
+                        st.last_hooked_snapshot = None;
+                    }
+                    if st.manually_detached_pid.is_some_and(|old| old != pid) {
+                        st.manually_detached_pid = None;
+                    }
+                    st.manually_detached_pid == Some(pid)
+                };
+
+                if !cfg.enable_hotplug {
+                    if self.bridge.query_attached(pid).is_some() {
+                        let _ = self.bridge.detach_hook(pid);
+                    }
+                    self.state.lock().unwrap().last_hooked_snapshot = None;
+                    let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
+                    GameInstanceStatus {
+                        state: GameInstanceState::RunningInsecureUnattached,
+                        pid: Some(pid),
+                        exe_path,
+                        resolved_exe_path,
+                        hook_dll_staged,
+                        insecure_mode: true,
+                        can_attach_hook: false,
+                        ..Default::default()
+                    }
+                } else if let Some(snapshot) = (self.mutation_in_flight.load(Ordering::Acquire)
+                    == 0)
+                    .then(|| self.bridge.query_attached(pid))
+                    .flatten()
+                {
+                    self.record_hooked_snapshot(pid, &snapshot);
                     self.clear_auto_attach_backoff(pid);
                     self.status_from_snapshot(cfg, exe_path, &snapshot)
+                } else if let Some(grace_snap) = (!manually_detached)
+                    .then(|| self.map_loading_grace_snapshot(pid, engine_ready))
+                    .flatten()
+                {
+                    self.status_from_snapshot(cfg, exe_path, &grace_snap)
                 } else if !engine_ready {
+                    let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
                     GameInstanceStatus {
                         state: GameInstanceState::WaitingForEngine,
                         pid: Some(pid),
@@ -515,60 +840,58 @@ impl GameInstanceManager {
                         resolved_exe_path,
                         hook_dll_staged,
                         insecure_mode: true,
+                        can_attach_hook: false,
                         ..Default::default()
                     }
-                } else {
-                    let manually_detached = {
-                        let mut st = self.state.lock().unwrap();
-                        if st.manually_detached_pid.is_some_and(|old| old != pid) {
-                            st.manually_detached_pid = None;
-                        }
-                        st.manually_detached_pid == Some(pid)
-                    };
-                    if cfg.enable_live_hotplug && !manually_detached && hook_dll_staged {
-                        if let Some(cached_err) = self.active_backoff_error(pid) {
-                            GameInstanceStatus {
-                                state: GameInstanceState::Error,
-                                pid: Some(pid),
-                                exe_path,
-                                resolved_exe_path,
-                                hook_dll_staged,
-                                insecure_mode: true,
-                                last_error: Some(cached_err),
-                                ..Default::default()
-                            }
-                        } else {
-                            match self.bridge.ensure_attached(pid) {
-                                Ok(snapshot) => {
-                                    self.clear_auto_attach_backoff(pid);
-                                    self.status_from_snapshot(cfg, exe_path, &snapshot)
-                                }
-                                Err(err) => {
-                                    let msg = err.to_string();
-                                    self.record_auto_attach_failure(pid, msg.clone());
-                                    GameInstanceStatus {
-                                        state: GameInstanceState::Error,
-                                        pid: Some(pid),
-                                        exe_path,
-                                        resolved_exe_path,
-                                        hook_dll_staged,
-                                        insecure_mode: true,
-                                        last_error: Some(msg),
-                                        ..Default::default()
-                                    }
-                                }
-                            }
-                        }
-                    } else {
+                } else if cfg.enable_live_hotplug && !manually_detached && hook_dll_staged {
+                    let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
+                    if let Some(cached_err) = self.active_backoff_error(pid) {
                         GameInstanceStatus {
-                            state: GameInstanceState::RunningInsecureUnattached,
+                            state: GameInstanceState::Error,
                             pid: Some(pid),
                             exe_path,
                             resolved_exe_path,
                             hook_dll_staged,
                             insecure_mode: true,
+                            can_attach_hook: hook_dll_staged,
+                            last_error: Some(cached_err),
                             ..Default::default()
                         }
+                    } else {
+                        match self.bridge.ensure_attached(pid) {
+                            Ok(snapshot) => {
+                                self.record_hooked_snapshot(pid, &snapshot);
+                                self.clear_auto_attach_backoff(pid);
+                                self.status_from_snapshot(cfg, exe_path, &snapshot)
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                self.record_auto_attach_failure(pid, msg.clone());
+                                GameInstanceStatus {
+                                    state: GameInstanceState::Error,
+                                    pid: Some(pid),
+                                    exe_path,
+                                    resolved_exe_path,
+                                    hook_dll_staged,
+                                    insecure_mode: true,
+                                    can_attach_hook: hook_dll_staged,
+                                    last_error: Some(msg),
+                                    ..Default::default()
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
+                    GameInstanceStatus {
+                        state: GameInstanceState::RunningInsecureUnattached,
+                        pid: Some(pid),
+                        exe_path,
+                        resolved_exe_path,
+                        hook_dll_staged,
+                        insecure_mode: true,
+                        can_attach_hook: hook_dll_staged,
+                        ..Default::default()
                     }
                 }
             }
@@ -584,10 +907,9 @@ impl GameInstanceManager {
         exe_path: Option<String>,
         snapshot: &HookRuntimeSnapshot,
     ) -> GameInstanceStatus {
-        let resolved_exe_path =
-            resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
-                .map(|p| p.exe_path.to_string_lossy().into_owned())
-                .or_else(|| exe_path.clone());
+        let resolved_exe_path = self
+            .resolve_exe_path_cached(cfg)
+            .or_else(|| exe_path.clone());
 
         let loading_prefix = cfg.loading_dir.replace('/', "\\").to_ascii_lowercase();
         let workshop_prefix = cfg.workshop_dir.replace('/', "\\").to_ascii_lowercase();
@@ -619,9 +941,10 @@ impl GameInstanceManager {
             resolved_exe_path,
             hook_dll_staged: self.bridge.is_hook_dll_staged(),
             insecure_mode: snapshot.insecure_verified,
+            can_attach_hook: false,
             hook_attached: true,
             hook_protocol_version: Some(snapshot.protocol_version),
-            current_map: (!snapshot.level_name_short.trim().is_empty())
+            current_map: (snapshot.is_connected && !snapshot.level_name_short.trim().is_empty())
                 .then(|| snapshot.level_name_short.clone()),
             current_game_mode: (snapshot.is_connected && !snapshot.game_mode.trim().is_empty())
                 .then(|| snapshot.game_mode.trim().to_string()),
@@ -656,27 +979,70 @@ impl GameInstanceManager {
     }
 }
 
-pub fn build_insecure_launch_args(cfg: &AppConfig, req: &LaunchGameRequest) -> Vec<String> {
+fn push_launch_tokens_dedup_flags(args: &mut Vec<String>, raw: &str) {
+    let mut iter = split_command_line_tokens(raw).into_iter().peekable();
+    while let Some(tok) = iter.next() {
+        if tok.is_empty() || tok.eq_ignore_ascii_case("-steam") {
+            continue;
+        }
+        if tok.eq_ignore_ascii_case("-game")
+            && iter
+                .peek()
+                .is_some_and(|next| next.eq_ignore_ascii_case("left4dead2"))
+        {
+            iter.next();
+            continue;
+        }
+        if (tok.eq_ignore_ascii_case("-insecure")
+            || tok.eq_ignore_ascii_case("-novid")
+            || tok.eq_ignore_ascii_case("-console"))
+            && args
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(&tok))
+        {
+            continue;
+        }
+        args.push(tok);
+    }
+}
+
+pub fn build_user_extra_tokens(cfg: &AppConfig, req: &LaunchGameRequest) -> Vec<String> {
+    let mut args = Vec::new();
+    let raw_extra = req
+        .extra_args
+        .as_deref()
+        .unwrap_or(cfg.game_launch_args.as_str());
+    push_launch_tokens_dedup_flags(&mut args, raw_extra);
+
+    if let Some(map) = req.map.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
+        let mut map_tokens = split_command_line_tokens(map);
+        if map_tokens
+            .first()
+            .is_some_and(|t| t.eq_ignore_ascii_case("+map"))
+        {
+            map_tokens.remove(0);
+        }
+        if !map_tokens.is_empty() {
+            args.push("+map".to_string());
+            args.extend(map_tokens);
+        }
+    }
+
+    args
+}
+
+pub fn build_direct_launch_args(cfg: &AppConfig, req: &LaunchGameRequest) -> Vec<String> {
     let mut args = vec![
         "-steam".to_string(),
         "-game".to_string(),
         "left4dead2".to_string(),
-        "-insecure".to_string(),
     ];
 
     let raw_extra = req
         .extra_args
         .as_deref()
         .unwrap_or(cfg.game_launch_args.as_str());
-    for tok in split_command_line_tokens(raw_extra) {
-        if tok.eq_ignore_ascii_case("-insecure")
-            || tok.eq_ignore_ascii_case("-steam")
-            || tok.is_empty()
-        {
-            continue;
-        }
-        args.push(tok);
-    }
+    push_launch_tokens_dedup_flags(&mut args, raw_extra);
 
     if let Some(map) = req.map.as_deref().map(str::trim).filter(|m| !m.is_empty()) {
         let mut map_tokens = split_command_line_tokens(map);
@@ -700,28 +1066,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_args_always_enforce_insecure_and_deduplicate() {
+    fn direct_launch_args_do_not_force_insecure_and_preserve_user_flags() {
         let cfg = AppConfig {
-            game_launch_args: "-novid -console -insecure".into(),
+            game_launch_args: "-dev -novid".into(),
+            inherit_steam_launch_args: false,
             ..Default::default()
         };
-        let args = build_insecure_launch_args(
+        let args_without_insecure = build_direct_launch_args(
             &cfg,
             &LaunchGameRequest {
                 extra_args: None,
                 map: Some("c1m1_hotel".into()),
-                auto_attach_hook: None,
             },
         );
         assert_eq!(
-            args,
+            args_without_insecure,
             vec![
                 "-steam",
                 "-game",
                 "left4dead2",
-                "-insecure",
+                "-dev",
                 "-novid",
-                "-console",
                 "+map",
                 "c1m1_hotel",
             ]
@@ -729,28 +1094,18 @@ mod tests {
     }
 
     #[test]
-    fn launch_args_split_map_mode_and_strip_duplicate_plus_map_prefix() {
-        let cfg = AppConfig::default();
-        let args = build_insecure_launch_args(
+    fn user_extra_tokens_deduplicate_flags_and_format_map_command() {
+        let cfg = AppConfig {
+            game_launch_args: "-novid -novid".into(),
+            ..Default::default()
+        };
+        let args = build_user_extra_tokens(
             &cfg,
             &LaunchGameRequest {
-                extra_args: Some("-novid".into()),
+                extra_args: None,
                 map: Some("+map c1m1_hotel versus".into()),
-                auto_attach_hook: None,
             },
         );
-        assert_eq!(
-            args,
-            vec![
-                "-steam",
-                "-game",
-                "left4dead2",
-                "-insecure",
-                "-novid",
-                "+map",
-                "c1m1_hotel",
-                "versus",
-            ]
-        );
+        assert_eq!(args, vec!["-novid", "+map", "c1m1_hotel", "versus"]);
     }
 }

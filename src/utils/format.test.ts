@@ -14,6 +14,7 @@ import {
   stripLeadingBracketPrefixes,
   stripVpkExtension,
   summarizeBatchReport,
+  translateBackendMessage,
 } from './format';
 
 function makeSampleAddon(overrides: Partial<AddonSummary>): AddonSummary {
@@ -280,5 +281,28 @@ describe('format utilities', () => {
     // Under title redaction, map code remains searchable while map display name does not leak
     expect(matchesAddonSearch(addon, 'c99m2_reactor', { redactTitle: true })).toBe(true);
     expect(matchesAddonSearch(addon, 'Reactor Core', { redactTitle: true })).toBe(false);
+  });
+
+  it('translates plain and parameterized backend i18n keys with safe fallback', () => {
+    const mockT = (key: string, options?: Record<string, unknown>): string => {
+      if (key === 'game.errors.unhookedStartupVpkLocked') {
+        return 'Locked startup VPK';
+      }
+      if (key === 'game.errors.activeMapUnload') {
+        return `Cannot unload ${String(options?.title)} on ${String(options?.map)}`;
+      }
+      return key;
+    };
+
+    expect(translateBackendMessage('game.errors.unhookedStartupVpkLocked', mockT)).toBe(
+      'Locked startup VPK',
+    );
+    expect(
+      translateBackendMessage(
+        'i18n:game.errors.activeMapUnload:{"title":"Chernobyl","map":"c1m1_hotel"}',
+        mockT,
+      ),
+    ).toBe('Cannot unload Chernobyl on c1m1_hotel');
+    expect(translateBackendMessage('Internal I/O failure', mockT)).toBe('Internal I/O failure');
   });
 });

@@ -13,12 +13,13 @@ use std::io;
 use std::mem::{size_of, zeroed};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES,
-    ERROR_PARTIAL_COPY, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
+    ERROR_PARTIAL_COPY, ERROR_PIPE_BUSY, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
     INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -35,13 +36,13 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, IsWow64Process, OpenEventW, OpenProcess,
-    QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
+    CreateRemoteThread, GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenEventW,
+    OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
     PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetClassNameW, GetWindowThreadProcessId,
+    EnumWindows, FindWindowExW, GetClassNameW, GetWindowThreadProcessId,
 };
 
 const SYNCHRONIZE: u32 = 0x0010_0000;
@@ -86,19 +87,205 @@ enum ModulePresence {
     Unknown,
 }
 
+const STARTUP_TOOLHELP_QUIET_WINDOW: Duration = Duration::from_secs(3);
+const TOOLHELP_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
+const STAGED_DLL_CACHE_TTL: Duration = Duration::from_secs(5);
+
+struct ProbeCacheState {
+    started_at: Instant,
+    last_toolhelp_probe_at: Option<Instant>,
+    last_seen_pid: Option<(u32, Option<String>, u64)>,
+    cached_insecure: Option<(u32, u64, InsecureProbe)>,
+    cached_modules_ready: Option<(u32, u64)>,
+    staged_dll_cache: Option<(Instant, Option<PathBuf>)>,
+}
+
 pub struct WindowsGameHookBridge {
     exe_dir: PathBuf,
     hook_cache_dir: PathBuf,
+    probe_cache: Mutex<ProbeCacheState>,
 }
 
 impl WindowsGameHookBridge {
     pub fn new(exe_dir: PathBuf, hook_cache_dir: PathBuf) -> Self {
-        let bridge = Self {
+        Self {
             exe_dir,
             hook_cache_dir,
-        };
-        bridge.prune_stale_cached_hook_dlls(None);
-        bridge
+            probe_cache: Mutex::new(ProbeCacheState {
+                started_at: Instant::now(),
+                last_toolhelp_probe_at: None,
+                last_seen_pid: None,
+                cached_insecure: None,
+                cached_modules_ready: None,
+                staged_dll_cache: None,
+            }),
+        }
+    }
+
+    fn is_in_startup_quiet_window(&self) -> bool {
+        self.probe_cache.lock().unwrap().started_at.elapsed() < STARTUP_TOOLHELP_QUIET_WINDOW
+    }
+
+    fn probe_wow64_insecure_cached(&self, pid: u32, creation_time: u64) -> InsecureProbe {
+        if creation_time != 0 {
+            let guard = self.probe_cache.lock().unwrap();
+            if let Some((c_pid, c_time, res)) = guard.cached_insecure {
+                if c_pid == pid && c_time == creation_time {
+                    return res;
+                }
+            }
+        }
+        let probed = probe_wow64_insecure_flag(pid);
+        if creation_time != 0 && !matches!(probed, InsecureProbe::Unreadable) {
+            self.probe_cache.lock().unwrap().cached_insecure = Some((pid, creation_time, probed));
+        }
+        probed
+    }
+
+    fn are_modules_ready_cached(
+        &self,
+        pid: u32,
+        creation_time: u64,
+        has_known_valve_window: bool,
+    ) -> bool {
+        let already_cached = creation_time != 0
+            && self
+                .probe_cache
+                .lock()
+                .unwrap()
+                .cached_modules_ready
+                .is_some_and(|(c_pid, c_time)| c_pid == pid && c_time == creation_time);
+        if already_cached {
+            return has_known_valve_window || has_valve001_window(pid);
+        }
+        let modules_ok = are_prerequisite_modules_loaded(pid);
+        if modules_ok && creation_time != 0 {
+            self.probe_cache.lock().unwrap().cached_modules_ready = Some((pid, creation_time));
+        }
+        modules_ok && (has_known_valve_window || has_valve001_window(pid))
+    }
+
+    fn record_last_seen_pid(&self, pid: u32, exe_path: Option<String>, creation_time: u64) {
+        if creation_time != 0 {
+            self.probe_cache.lock().unwrap().last_seen_pid = Some((pid, exe_path, creation_time));
+        }
+    }
+
+    fn check_last_seen_pid_alive(&self) -> Option<(u32, Option<String>, u64)> {
+        let cached = self.probe_cache.lock().unwrap().last_seen_pid.clone()?;
+        let (pid, cached_exe, expected_creation_time) = cached;
+        if let Some((is_wow64, exe_path, creation_time)) = query_process_exe_and_wow64(pid) {
+            if is_wow64 && creation_time == expected_creation_time {
+                return Some((pid, exe_path.or(cached_exe), creation_time));
+            }
+        }
+        let mut guard = self.probe_cache.lock().unwrap();
+        if guard
+            .last_seen_pid
+            .as_ref()
+            .is_some_and(|(p, _, t)| *p == pid && *t == expected_creation_time)
+        {
+            guard.last_seen_pid = None;
+        }
+        None
+    }
+
+    fn should_run_toolhelp_fallback(&self, allow_immediate: bool) -> bool {
+        let mut guard = self.probe_cache.lock().unwrap();
+        if allow_immediate {
+            guard.last_toolhelp_probe_at = Some(Instant::now());
+            return true;
+        }
+        if guard.started_at.elapsed() < STARTUP_TOOLHELP_QUIET_WINDOW {
+            return false;
+        }
+        if guard
+            .last_toolhelp_probe_at
+            .is_some_and(|t| t.elapsed() < TOOLHELP_FALLBACK_INTERVAL)
+        {
+            return false;
+        }
+        guard.last_toolhelp_probe_at = Some(Instant::now());
+        true
+    }
+
+    fn classify_candidate(
+        &self,
+        pid: u32,
+        exe_path: Option<String>,
+        creation_time: u64,
+        has_known_valve_window: bool,
+        inspect_hotplug: bool,
+    ) -> Option<DiscoveredGameProcess> {
+        self.record_last_seen_pid(pid, exe_path.clone(), creation_time);
+        if !inspect_hotplug {
+            return Some(DiscoveredGameProcess::SecuredInstance { pid, exe_path });
+        }
+        match self.probe_wow64_insecure_cached(pid, creation_time) {
+            InsecureProbe::ConfirmedInsecure => {
+                let engine_ready =
+                    self.are_modules_ready_cached(pid, creation_time, has_known_valve_window);
+                Some(DiscoveredGameProcess::InsecureInstance {
+                    pid,
+                    exe_path,
+                    engine_ready,
+                })
+            }
+            InsecureProbe::MissingFlag => {
+                Some(DiscoveredGameProcess::SecuredInstance { pid, exe_path })
+            }
+            InsecureProbe::AccessDenied => {
+                Some(DiscoveredGameProcess::ElevationRequired { pid, exe_path })
+            }
+            InsecureProbe::Unreadable => None,
+        }
+    }
+
+    fn probe_process_internal(
+        &self,
+        inspect_hotplug: bool,
+        allow_immediate_toolhelp: bool,
+    ) -> DiscoveredGameProcess {
+        if let Some((pid, exe_path, creation_time)) = find_l4d2_via_valve_window() {
+            if let Some(found) =
+                self.classify_candidate(pid, exe_path, creation_time, true, inspect_hotplug)
+            {
+                return found;
+            }
+        }
+
+        if let Some((pid, exe_path, creation_time)) = self.check_last_seen_pid_alive() {
+            if let Some(found) =
+                self.classify_candidate(pid, exe_path, creation_time, false, inspect_hotplug)
+            {
+                return found;
+            }
+        }
+
+        if !self.should_run_toolhelp_fallback(allow_immediate_toolhelp) {
+            return DiscoveredGameProcess::NotRunning;
+        }
+
+        let mut fallback = DiscoveredGameProcess::NotRunning;
+        for pid in enumerate_l4d2_pids() {
+            let Some((is_wow64, exe_path, creation_time)) = query_process_exe_and_wow64(pid) else {
+                continue;
+            };
+            if !is_wow64 {
+                continue;
+            }
+            match self.classify_candidate(pid, exe_path, creation_time, false, inspect_hotplug) {
+                Some(inst @ DiscoveredGameProcess::InsecureInstance { .. }) => return inst,
+                Some(inst @ DiscoveredGameProcess::SecuredInstance { .. }) => fallback = inst,
+                Some(inst @ DiscoveredGameProcess::ElevationRequired { .. }) => {
+                    if matches!(fallback, DiscoveredGameProcess::NotRunning) {
+                        fallback = inst;
+                    }
+                }
+                _ => {}
+            }
+        }
+        fallback
     }
 
     fn prune_stale_cached_hook_dlls(&self, keep_pid: Option<u32>) {
@@ -169,6 +356,21 @@ impl WindowsGameHookBridge {
         None
     }
 
+    fn resolve_hook_dll_source_cached(&self, force_refresh: bool) -> Option<PathBuf> {
+        if !force_refresh {
+            let guard = self.probe_cache.lock().unwrap();
+            if let Some((checked_at, ref cached)) = guard.staged_dll_cache {
+                if checked_at.elapsed() < STAGED_DLL_CACHE_TTL {
+                    return cached.clone();
+                }
+            }
+        }
+        let resolved = self.resolve_hook_dll_source();
+        self.probe_cache.lock().unwrap().staged_dll_cache =
+            Some((Instant::now(), resolved.clone()));
+        resolved
+    }
+
     fn runtime_dll_path(&self, pid: u32) -> PathBuf {
         self.hook_cache_dir.join(format!("l4a_game_hook_{pid}.dll"))
     }
@@ -183,7 +385,7 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
     String::from_utf16_lossy(&buf[..end])
 }
 
-fn query_process_exe_and_wow64(pid: u32) -> Option<(bool, Option<String>)> {
+fn query_process_exe_and_wow64(pid: u32) -> Option<(bool, Option<String>, u64)> {
     unsafe {
         let h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h_proc.is_null() {
@@ -207,10 +409,65 @@ fn query_process_exe_and_wow64(pid: u32) -> Option<(bool, Option<String>)> {
             None
         };
 
-        Some((wow64 != 0, exe_path))
+        let mut create_ft: FILETIME = zeroed();
+        let mut exit_ft: FILETIME = zeroed();
+        let mut kernel_ft: FILETIME = zeroed();
+        let mut user_ft: FILETIME = zeroed();
+        let creation_time = if GetProcessTimes(
+            h_proc,
+            &mut create_ft,
+            &mut exit_ft,
+            &mut kernel_ft,
+            &mut user_ft,
+        ) != 0
+        {
+            if exit_ft.dwLowDateTime != 0 || exit_ft.dwHighDateTime != 0 {
+                return None;
+            }
+            ((create_ft.dwHighDateTime as u64) << 32) | (create_ft.dwLowDateTime as u64)
+        } else {
+            0
+        };
+
+        Some((wow64 != 0, exe_path, creation_time))
     }
 }
 
+fn find_l4d2_via_valve_window() -> Option<(u32, Option<String>, u64)> {
+    let class_wide = to_wide_nul("Valve001");
+    let mut hwnd: HWND = null_mut();
+    for _ in 0..16 {
+        hwnd = unsafe { FindWindowExW(null_mut(), hwnd, class_wide.as_ptr(), null()) };
+        if hwnd.is_null() {
+            break;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, &mut pid);
+        }
+        if pid == 0 {
+            continue;
+        }
+        let Some((is_wow64, exe_path, creation_time)) = query_process_exe_and_wow64(pid) else {
+            continue;
+        };
+        if !is_wow64 {
+            continue;
+        }
+        let is_l4d2 = exe_path.as_deref().is_some_and(|p| {
+            Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("left4dead2.exe"))
+        });
+        if is_l4d2 {
+            return Some((pid, exe_path, creation_time));
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsecureProbe {
     ConfirmedInsecure,
     MissingFlag,
@@ -426,16 +683,19 @@ fn has_valve001_window(pid: u32) -> bool {
     search.found
 }
 
-fn is_engine_ready(pid: u32) -> bool {
+fn are_prerequisite_modules_loaded(pid: u32) -> bool {
     let Some(modules) = snapshot_modules_32(pid) else {
         return false;
     };
-    let all_present = PREREQUISITE_MODULES.iter().all(|req| {
+    PREREQUISITE_MODULES.iter().all(|req| {
         modules
             .iter()
             .any(|(name, _, _)| name.eq_ignore_ascii_case(req))
-    });
-    all_present && has_valve001_window(pid)
+    })
+}
+
+fn is_engine_ready(pid: u32) -> bool {
+    are_prerequisite_modules_loaded(pid) && has_valve001_window(pid)
 }
 
 fn enumerate_l4d2_pids() -> Vec<u32> {
@@ -575,16 +835,18 @@ fn send_pipe_rpc(
         }
         response_bytes.extend_from_slice(slice);
         if response_bytes.len() > MAX_PIPE_RESPONSE_BYTES {
-            return Err(CoreError::InvalidInput("Hook 管道响应超出上限".into()));
+            return Err(CoreError::InvalidInput(
+                "Hook pipe response exceeded maximum size limit".into(),
+            ));
         }
     }
 
     let decoded: HookRpcResponse = serde_json::from_slice(&response_bytes)
-        .map_err(|e| CoreError::InvalidInput(format!("解析 Hook 响应失败: {e}")))?;
+        .map_err(|e| CoreError::InvalidInput(format!("Failed to parse hook RPC response: {e}")))?;
 
     if let HookRpcResponse::Error { code, message } = decoded {
         return Err(CoreError::Conflict(format!(
-            "进程内 Hook 执行失败 ({code}): {message}"
+            "In-process hook RPC failed ({code}): {message}"
         )));
     }
 
@@ -617,46 +879,25 @@ fn signal_named_event(name: &str) -> bool {
 
 impl GameHookBridge for WindowsGameHookBridge {
     fn is_hook_dll_staged(&self) -> bool {
-        self.resolve_hook_dll_source().is_some()
+        self.resolve_hook_dll_source_cached(false).is_some()
     }
 
     fn probe_process(&self) -> DiscoveredGameProcess {
-        let mut fallback = DiscoveredGameProcess::NotRunning;
+        self.probe_process_internal(true, true)
+    }
 
-        for pid in enumerate_l4d2_pids() {
-            let Some((is_wow64, exe_path)) = query_process_exe_and_wow64(pid) else {
-                continue;
-            };
-            if !is_wow64 {
-                continue;
-            }
-            match probe_wow64_insecure_flag(pid) {
-                InsecureProbe::ConfirmedInsecure => {
-                    let engine_ready = is_engine_ready(pid);
-                    return DiscoveredGameProcess::InsecureInstance {
-                        pid,
-                        exe_path,
-                        engine_ready,
-                    };
-                }
-                InsecureProbe::MissingFlag => {
-                    fallback = DiscoveredGameProcess::SecuredInstance { pid, exe_path };
-                }
-                InsecureProbe::AccessDenied => {
-                    if matches!(fallback, DiscoveredGameProcess::NotRunning) {
-                        fallback = DiscoveredGameProcess::ElevationRequired { pid, exe_path };
-                    }
-                }
-                InsecureProbe::Unreadable => {}
-            }
-        }
+    fn probe_running_only(&self) -> DiscoveredGameProcess {
+        self.probe_process_internal(false, true)
+    }
 
-        fallback
+    fn probe_process_for_monitor(&self, inspect_hotplug: bool) -> DiscoveredGameProcess {
+        let effective_inspect = inspect_hotplug && !self.is_in_startup_quiet_window();
+        self.probe_process_internal(effective_inspect, false)
     }
 
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
         let Ok(HookRpcResponse::Status { snapshot }) =
-            send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 80)
+            send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 500)
         else {
             return None;
         };
@@ -665,29 +906,26 @@ impl GameHookBridge for WindowsGameHookBridge {
     }
 
     fn ensure_attached(&self, pid: u32) -> Result<HookRuntimeSnapshot, CoreError> {
-        // 第一道硬防线：注入前再次独立验证目标 PID 的 PEB32 命令行必须包含 `-insecure`
+        // Hard safety gate: verify PEB32 command line explicitly contains `-insecure` before injection.
         match probe_wow64_insecure_flag(pid) {
             InsecureProbe::ConfirmedInsecure => {}
             InsecureProbe::MissingFlag => {
                 return Err(CoreError::Unsupported(
-                    "目标求生之路 2 实例未携带 -insecure 参数，出于 VAC 安全保护已拒绝注入 Hook"
-                        .into(),
+                    "game.errors.insecureRequired".into(),
                 ));
             }
             InsecureProbe::AccessDenied => {
                 return Err(CoreError::Unsupported(
-                    "无法读取目标求生之路 2 进程信息（权限不足），请使用相同权限级别运行".into(),
+                    "game.errors.elevationRequired".into(),
                 ));
             }
             InsecureProbe::Unreadable => {
-                return Err(CoreError::Conflict(
-                    "目标求生之路 2 进程尚未就绪或已退出".into(),
-                ));
+                return Err(CoreError::Conflict("game.errors.processNotReady".into()));
             }
         }
 
         if let Ok(HookRpcResponse::Status { snapshot }) =
-            send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 200)
+            send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 400)
         {
             if snapshot.protocol_version == HOOK_PROTOCOL_VERSION && snapshot.insecure_verified {
                 return Ok(snapshot);
@@ -702,18 +940,18 @@ impl GameHookBridge for WindowsGameHookBridge {
         }
 
         if !is_engine_ready(pid) {
-            return Err(CoreError::Conflict(
-                "求生之路 2 引擎核心模块尚未加载完毕，请等待进入主菜单".into(),
-            ));
+            return Err(CoreError::Conflict("game.errors.engineNotReady".into()));
         }
 
-        let source_dll = self.resolve_hook_dll_source().ok_or_else(|| {
-            CoreError::NotFound(
-                "未找到 32 位组件管理模块 hook/l4a-game-hook.dll，请重新构建完整安装包".into(),
-            )
+        let source_dll = self.resolve_hook_dll_source_cached(true).ok_or_else(|| {
+            tracing::error!("Missing 32-bit hook module hook/l4a-game-hook.dll");
+            CoreError::NotFound("game.errors.hookDllMissing".into())
         })?;
 
-        fs::create_dir_all(&self.hook_cache_dir)?;
+        fs::create_dir_all(&self.hook_cache_dir).map_err(|err| {
+            tracing::error!(error = %err, "Failed to create hook cache directory");
+            CoreError::Conflict("game.errors.hookAttachFailed".into())
+        })?;
         self.prune_stale_cached_hook_dlls(Some(pid));
         let runtime_dll = self.runtime_dll_path(pid);
         let runtime_dll_name = runtime_dll
@@ -725,30 +963,43 @@ impl GameHookBridge for WindowsGameHookBridge {
 
         match query_module_presence(pid, &runtime_dll_name) {
             ModulePresence::Unknown => {
-                return Err(CoreError::Conflict(
-                    "无法枚举求生之路 2 的 32 位模块快照，已放弃注入以防重复加载".into(),
-                ));
+                tracing::warn!(
+                    pid,
+                    "Failed to enumerate 32-bit modules in Left 4 Dead 2; aborting injection"
+                );
+                return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
             }
             ModulePresence::Present { .. } => {
-                // 模块已在进程中：若此前进入安全熔断驻留态则立即快速失败，否则等待命名管道就绪，绝不二次 LoadLibrary 累加引用计数
                 if is_named_event_signaled(&failed_name) {
-                    return Err(CoreError::Conflict(
-                        "进程内组件管理 Hook 已处于安全旁路驻留状态（可能与其他覆盖了输入虚表的插件冲突），请重启游戏后再试"
-                            .into(),
-                    ));
+                    tracing::warn!(
+                        pid,
+                        "In-process hook is in fail-closed pass-through mode due to a vtable conflict"
+                    );
+                    return Err(CoreError::Conflict("game.errors.hookVtableConflict".into()));
                 }
             }
             ModulePresence::Absent => {
-                fs::copy(&source_dll, &runtime_dll)?;
+                fs::copy(&source_dll, &runtime_dll).map_err(|err| {
+                    tracing::error!(
+                        pid,
+                        src = %source_dll.display(),
+                        dst = %runtime_dll.display(),
+                        error = %err,
+                        "Failed to stage per-PID hook DLL"
+                    );
+                    CoreError::Conflict("game.errors.hookAttachFailed".into())
+                })?;
 
                 let ModulePresence::Present {
                     base: kernel32_base,
                     size: kernel32_size,
                 } = query_module_presence(pid, "kernel32.dll")
                 else {
-                    return Err(CoreError::Conflict(
-                        "无法在目标 32 位进程中定位 kernel32.dll".into(),
-                    ));
+                    tracing::error!(
+                        pid,
+                        "Failed to locate 32-bit kernel32.dll in target process"
+                    );
+                    return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                 };
 
                 unsafe {
@@ -763,7 +1014,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                     );
                     if h_proc.is_null() {
                         let err = GetLastError();
-                        return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+                        tracing::error!(
+                            pid,
+                            os_error = err,
+                            "OpenProcess failed while attaching game hook"
+                        );
+                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                     }
                     let _proc_guard = HandleGuard(h_proc);
 
@@ -774,7 +1030,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                         "LoadLibraryW",
                     )
                     .ok_or_else(|| {
-                        CoreError::Conflict("解析 32 位 kernel32!LoadLibraryW 导出地址失败".into())
+                        tracing::error!(
+                            pid,
+                            "Failed to resolve 32-bit kernel32!LoadLibraryW export"
+                        );
+                        CoreError::Conflict("game.errors.hookAttachFailed".into())
                     })?;
 
                     let dll_wide = to_wide_nul(&runtime_dll.to_string_lossy());
@@ -788,7 +1048,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                     );
                     if remote_buf.is_null() {
                         let err = GetLastError();
-                        return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+                        tracing::error!(
+                            pid,
+                            os_error = err,
+                            "VirtualAllocEx failed in target process"
+                        );
+                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                     }
 
                     let mut written = 0usize;
@@ -803,7 +1068,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                     {
                         let err = GetLastError();
                         let _ = VirtualFreeEx(h_proc, remote_buf, 0, MEM_RELEASE);
-                        return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+                        tracing::error!(
+                            pid,
+                            os_error = err,
+                            "WriteProcessMemory failed in target process"
+                        );
+                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                     }
 
                     let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -820,7 +1090,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                     if h_thread.is_null() {
                         let err = GetLastError();
                         let _ = VirtualFreeEx(h_proc, remote_buf, 0, MEM_RELEASE);
-                        return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+                        tracing::error!(
+                            pid,
+                            os_error = err,
+                            "CreateRemoteThread failed in target process"
+                        );
+                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                     }
                     let _thread_guard = HandleGuard(h_thread);
 
@@ -829,12 +1104,13 @@ impl GameHookBridge for WindowsGameHookBridge {
                         let _ = VirtualFreeEx(h_proc, remote_buf, 0, MEM_RELEASE);
                         let mut exit_code = 0u32;
                         if GetExitCodeThread(h_thread, &mut exit_code) != 0 && exit_code == 0 {
-                            return Err(CoreError::Conflict(
-                                "远程 LoadLibraryW 返回 NULL，32 位 Hook DLL 加载失败".into(),
-                            ));
+                            tracing::error!(
+                                pid,
+                                "Remote LoadLibraryW returned NULL while loading 32-bit hook DLL"
+                            );
+                            return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                         }
                     } else {
-                        // 遵循 L4Tweak 安全准则：等待超时时故意泄漏 520 字节远程路径缓冲，防止唤醒后 UAF
                         tracing::warn!(
                             pid,
                             "LoadLibraryW remote thread timed out; leaking path buffer for safety"
@@ -845,17 +1121,18 @@ impl GameHookBridge for WindowsGameHookBridge {
         }
 
         let ready_name = hook_ready_event_name(pid);
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(20);
 
         while Instant::now() < deadline {
             if is_named_event_signaled(&failed_name) {
+                tracing::warn!(pid, "In-process hook initialization self-check failed");
                 return Err(CoreError::Conflict(
-                    "进程内组件管理 Hook 初始化自检失败（可能缺少 -insecure 或接口不兼容）".into(),
+                    "game.errors.hookSelfCheckFailed".into(),
                 ));
             }
             if is_named_event_signaled(&ready_name) {
                 if let Ok(HookRpcResponse::Status { snapshot }) =
-                    send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 800)
+                    send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 1_000)
                 {
                     return Ok(snapshot);
                 }
@@ -864,12 +1141,11 @@ impl GameHookBridge for WindowsGameHookBridge {
             {
                 return Ok(snapshot);
             }
-            thread::sleep(Duration::from_millis(120));
+            thread::sleep(Duration::from_millis(50));
         }
 
-        Err(CoreError::Conflict(
-            "等待求生之路 2 组件管理 Hook 就绪超时".into(),
-        ))
+        tracing::warn!(pid, "Timed out waiting for Left 4 Dead 2 hook ready signal");
+        Err(CoreError::Conflict("game.errors.hookTimeout".into()))
     }
 
     fn unmount_vpks(
@@ -889,7 +1165,7 @@ impl GameHookBridge for WindowsGameHookBridge {
                 snapshot,
             } => Ok((unmounted_vpks, snapshot)),
             other => Err(CoreError::InvalidInput(format!(
-                "UnmountVpks 返回了非预期响应: {other:?}"
+                "Unexpected response for UnmountVpks: {other:?}"
             ))),
         }
     }
@@ -914,14 +1190,18 @@ impl GameHookBridge for WindowsGameHookBridge {
         )? {
             HookRpcResponse::HotplugApplied { report, snapshot } => Ok((report, snapshot)),
             other => Err(CoreError::InvalidInput(format!(
-                "ApplyHotplug 返回了非预期响应: {other:?}"
+                "Unexpected response for ApplyHotplug: {other:?}"
             ))),
         }
     }
 
     fn detach_hook(&self, pid: u32) -> Result<(), CoreError> {
-        let _ = send_pipe_rpc(pid, &HookRpcRequest::Shutdown, 600);
-        let signaled = signal_named_event(&hook_unhook_event_name(pid));
+        // Signal the manual-reset unhook event FIRST so any blocked RPC on the pipe thread wakes
+        // immediately (<50ms) even if L4D2's main thread is synchronously loading a map.
+        let mut signaled = signal_named_event(&hook_unhook_event_name(pid));
+        if !signaled && send_pipe_rpc(pid, &HookRpcRequest::Shutdown, 300).is_ok() {
+            signaled = true;
+        }
 
         if !signaled {
             if let ModulePresence::Present { base, size } = query_any_hook_module(pid) {
@@ -968,31 +1248,28 @@ impl GameHookBridge for WindowsGameHookBridge {
                 return Ok(());
             }
             if is_named_event_signaled(&failed_name) {
-                return Err(CoreError::Conflict(
-                    "检测到第三方模块覆盖了 Hook 虚表链，已切换为安全旁路驻留模式（重启游戏后彻底释放）"
-                        .into(),
-                ));
+                tracing::warn!(
+                    pid,
+                    "Third-party module overwrote hook vtable chain; keeping DLL in safe pass-through mode"
+                );
+                return Err(CoreError::Conflict("game.errors.hookDetachConflict".into()));
             }
             thread::sleep(Duration::from_millis(80));
         }
 
-        Err(CoreError::Conflict(
-            "等待进程内组件管理 Hook 安全卸载超时".into(),
-        ))
+        tracing::warn!(pid, "Timed out waiting for in-process hook to unload");
+        Err(CoreError::Conflict("game.errors.hookDetachTimeout".into()))
     }
 
-    fn spawn_insecure_game(
+    fn spawn_game(
         &self,
         exe_path: &Path,
         game_root: &Path,
         args: &[String],
     ) -> Result<u32, CoreError> {
-        if !args.iter().any(|a| a.eq_ignore_ascii_case("-insecure")) {
-            return Err(CoreError::InvalidInput("启动参数必须包含 -insecure".into()));
-        }
         let mut cmd = std::process::Command::new(exe_path);
         cmd.current_dir(game_root).args(args);
-        let audit = CommandAudit::start("game.launch.insecure", &cmd);
+        let audit = CommandAudit::start("game.launch.direct", &cmd);
         match cmd.spawn() {
             Ok(child) => {
                 let pid = child.id();
@@ -1001,7 +1278,28 @@ impl GameHookBridge for WindowsGameHookBridge {
             }
             Err(err) => {
                 audit.finish_error(&err);
-                Err(CoreError::Io(err))
+                tracing::error!(exe = %exe_path.display(), error = %err, "Failed to spawn Left 4 Dead 2 executable");
+                Err(CoreError::Conflict("game.errors.launchFailed".into()))
+            }
+        }
+    }
+
+    fn launch_via_steam(&self, steam_exe: &Path, extra_args: &[String]) -> Result<(), CoreError> {
+        let mut cmd = std::process::Command::new(steam_exe);
+        cmd.arg("-applaunch").arg("550").args(extra_args);
+        if let Some(parent) = steam_exe.parent() {
+            cmd.current_dir(parent);
+        }
+        let audit = CommandAudit::start("game.launch.steam", &cmd);
+        match cmd.spawn() {
+            Ok(child) => {
+                audit.finish_spawned(Some(child.id()));
+                Ok(())
+            }
+            Err(err) => {
+                audit.finish_error(&err);
+                tracing::error!(steam_exe = %steam_exe.display(), error = %err, "Failed to launch Left 4 Dead 2 via Steam");
+                Err(CoreError::Conflict("game.errors.launchFailed".into()))
             }
         }
     }

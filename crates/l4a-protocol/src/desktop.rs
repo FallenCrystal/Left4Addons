@@ -498,11 +498,15 @@ pub struct AppConfig {
     #[serde(default = "default_game_launch_args")]
     pub game_launch_args: String,
     #[serde(default = "default_true_flag")]
+    pub inherit_steam_launch_args: bool,
+    #[serde(default)]
+    pub enable_hotplug: bool,
+    #[serde(default = "default_true_flag")]
     pub enable_live_hotplug: bool,
 }
 
 fn default_game_launch_args() -> String {
-    "-novid -console".to_string()
+    String::new()
 }
 
 fn default_concurrency() -> usize {
@@ -542,6 +546,8 @@ impl Default for AppConfig {
             filter: ClientFilterConfig::default(),
             game_exe_path: None,
             game_launch_args: default_game_launch_args(),
+            inherit_steam_launch_args: true,
+            enable_hotplug: false,
             enable_live_hotplug: true,
         }
     }

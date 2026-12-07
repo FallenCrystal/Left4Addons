@@ -4,27 +4,27 @@ use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("数据库错误: {0}")]
+    #[error("Database error: {0}")]
     Db(#[from] rusqlite::Error),
-    #[error("IO 错误: {0}")]
+    #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("配置解析/序列化错误: {0}")]
+    #[error("Config error: {0}")]
     Config(String),
-    #[error("VPK 错误: {0}")]
+    #[error("VPK error: {0}")]
     Vpk(String),
-    #[error("创意工坊服务错误: {0}")]
+    #[error("Workshop error: {0}")]
     Workshop(#[from] WorkshopError),
-    #[error("网络请求错误: {0}")]
+    #[error("Network error: {0}")]
     Network(String),
-    #[error("当前环境不支持: {0}")]
+    #[error("{0}")]
     Unsupported(String),
-    #[error("实体未找到: {0}")]
+    #[error("{0}")]
     NotFound(String),
-    #[error("操作冲突: {0}")]
+    #[error("{0}")]
     Conflict(String),
-    #[error("参数无效: {0}")]
+    #[error("{0}")]
     InvalidInput(String),
-    #[error("操作回滚未完成: {0}")]
+    #[error("{0}")]
     RecoveryRequired(String),
 }
 

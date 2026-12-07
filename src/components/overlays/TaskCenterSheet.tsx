@@ -29,6 +29,7 @@ import {
   formatBytes,
   formatSpeed,
   formatTimestamp,
+  translateBackendMessage,
 } from '../../utils/format';
 import {
   Button,
@@ -623,8 +624,11 @@ export function TaskCenterSheet({
                         task.kind === 'download'
                           ? resolveSafeWidTitle(task.targetId, task.targetTitle)
                           : undefined;
+                      const translatedError = task.error
+                        ? translateBackendMessage(task.error, t)
+                        : undefined;
                       const detailText =
-                        task.error || task.message || formatTimestamp(task.updatedAt);
+                        translatedError || task.message || formatTimestamp(task.updatedAt);
                       return (
                         <div
                           key={task.id}

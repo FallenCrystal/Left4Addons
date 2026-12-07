@@ -662,7 +662,7 @@ mod tests {
                 assert!(report
                     .warnings
                     .iter()
-                    .any(|w| w.contains("versus") && w.contains("RestrictAddons")));
+                    .any(|w| w.contains("serverRestrictedModeNamed") && w.contains("versus")));
             }
             other => panic!("unexpected response: {other:?}"),
         }

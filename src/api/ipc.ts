@@ -433,7 +433,7 @@ export interface FilterEvaluationBatchResponse {
   items: FilterEvaluationItemResult[];
 }
 
-export const DEFAULT_GAME_LAUNCH_ARGS = '-novid -console';
+export const DEFAULT_GAME_LAUNCH_ARGS = '';
 
 export type GameInstanceState =
   | 'stopped'
@@ -456,6 +456,7 @@ export interface GameInstanceStatus {
   resolvedExePath?: string | null;
   hookDllStaged: boolean;
   insecureMode: boolean;
+  canAttachHook: boolean;
   hookAttached: boolean;
   hookProtocolVersion?: number | null;
   currentMap?: string | null;
@@ -472,7 +473,6 @@ export interface GameInstanceStatus {
 export interface LaunchGameRequest {
   extraArgs?: string | null;
   map?: string | null;
-  autoAttachHook?: boolean | null;
 }
 
 export interface HotplugSyncReport {
@@ -494,6 +494,7 @@ export function createDefaultGameInstanceStatus(): GameInstanceStatus {
     resolvedExePath: null,
     hookDllStaged: false,
     insecureMode: false,
+    canAttachHook: false,
     hookAttached: false,
     hookProtocolVersion: null,
     currentMap: null,
@@ -529,6 +530,8 @@ export interface AppConfig {
   workshopDir: string;
   gameExePath?: string | null;
   gameLaunchArgs: string;
+  inheritSteamLaunchArgs: boolean;
+  enableHotplug: boolean;
   enableLiveHotplug: boolean;
   downloadConcurrency: number;
   maxDownloadRetries: number;
@@ -1010,10 +1013,16 @@ export async function getGameInstanceStatus(): Promise<GameInstanceStatus> {
   return invokeCommand<GameInstanceStatus>('get_game_instance_status');
 }
 
+export async function launchGame(
+  request: LaunchGameRequest = {},
+): Promise<GameInstanceStatus> {
+  return invokeCommand<GameInstanceStatus>('launch_game', { request });
+}
+
 export async function launchGameInsecure(
   request: LaunchGameRequest = {},
 ): Promise<GameInstanceStatus> {
-  return invokeCommand<GameInstanceStatus>('launch_game_insecure', { request });
+  return launchGame(request);
 }
 
 export async function attachGameHook(): Promise<GameInstanceStatus> {

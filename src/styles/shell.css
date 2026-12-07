@@ -192,9 +192,24 @@
     color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
-.l4a-titlebar-game-gear:hover {
+.l4a-titlebar-game-gear:hover:not(:disabled) {
   background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 9%, transparent);
   color: var(--md-sys-color-on-surface);
+}
+
+.l4a-titlebar-game-gear:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.l4a-titlebar-game-gear[data-tone='plug'] {
+  color: var(--md-sys-color-primary);
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 12%, transparent);
+}
+
+.l4a-titlebar-game-gear[data-tone='plug']:hover:not(:disabled) {
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 20%, transparent);
+  color: var(--md-sys-color-primary);
 }
 
 .l4a-window-controls {

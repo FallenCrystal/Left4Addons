@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { AddonDirType, AddonSummary, LoadoutProfile, UserGroup } from './api/ipc';
@@ -82,6 +82,17 @@ export function App() {
 
   const openReconcile = useCallback(() => setDestination('reconcile'), []);
   const ctrl = useAppController(openReconcile);
+  const flushGameDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const registerFlushGameDraft = useCallback((fn: (() => Promise<boolean>) | null) => {
+    flushGameDraftRef.current = fn;
+  }, []);
+  const handleTitleBarLaunch = useCallback(async () => {
+    if (flushGameDraftRef.current) {
+      const ok = await flushGameDraftRef.current();
+      if (!ok) return;
+    }
+    await ctrl.launchGame();
+  }, [ctrl]);
 
   const handleChangeTheme = useCallback((next: ThemePreference) => {
     setThemePref(next);
@@ -312,7 +323,7 @@ export function App() {
         isPreview={!ctrl.isTauri}
         gameStatus={ctrl.gameStatus}
         gameBusy={ctrl.gameBusy}
-        onLaunchGame={() => void ctrl.launchGameInsecure()}
+        onLaunchGame={() => void handleTitleBarLaunch()}
         onAttachGameHook={() => void ctrl.attachGameHook()}
         onOpenGameSettings={openGameSettings}
       />
@@ -516,10 +527,12 @@ export function App() {
             gameBusy={ctrl.gameBusy}
             lastHotplugReport={ctrl.lastHotplugReport}
             onRefreshGameStatus={ctrl.refreshGameStatus}
+            onLaunchGame={ctrl.launchGame}
             onLaunchGameInsecure={ctrl.launchGameInsecure}
             onAttachGameHook={ctrl.attachGameHook}
             onDetachGameHook={ctrl.detachGameHook}
             onSyncGameHotplug={ctrl.syncGameHotplug}
+            onRegisterFlushGameDraft={registerFlushGameDraft}
           />
         )}
       </main>

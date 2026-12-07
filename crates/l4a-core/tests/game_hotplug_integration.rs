@@ -5,7 +5,7 @@ use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine};
 use l4a_mirror::MirrorRouter;
 use l4a_protocol::{
     AppConfig, CoreEvent, GameInstanceState, GameSessionPhase, LaunchGameRequest, LoadoutProfile,
-    ProfileId, WorkshopId,
+    ProfileId, ReconcileAction, WorkshopId,
 };
 use l4a_steam::MockSteamBridge;
 use l4a_vpk::{generate_dummy_vpk, write_vpk, AddonListFile, DummySpec, VpkFileToWrite};
@@ -107,6 +107,7 @@ fn setup_fake_game_layout(root: &Path) -> (std::path::PathBuf, std::path::PathBu
     let cfg = AppConfig {
         loading_dir: loading_dir.to_string_lossy().into_owned(),
         workshop_dir: workshop_dir.to_string_lossy().into_owned(),
+        enable_hotplug: true,
         enable_live_hotplug: true,
         ..Default::default()
     };
@@ -397,7 +398,12 @@ async fn secured_game_is_never_injected_and_launch_detach_reattach_lifecycle_wor
     let events = Arc::new(RecordedEvents::default());
     let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events);
 
-    // 1. 检测到未带 -insecure 的正常正版实例：严格拒绝注入
+    // 1. 检测到未带 -insecure 的正常正版实例：严格拒绝注入，且阻止禁用在游戏启动时就已启用的 VPK
+    let locked_vpk = Path::new(&engine.config().loading_dir).join("locked_by_vac.vpk");
+    write_custom_vpk(&locked_vpk, "Locked Mod", None, true, false, false);
+    let snap = engine.scan().unwrap();
+    let locked_id = snap.addons[0].id.clone();
+
     hook.set_process(DiscoveredGameProcess::SecuredInstance {
         pid: 9001,
         exe_path: Some(exe_path.to_string_lossy().into_owned()),
@@ -406,60 +412,57 @@ async fn secured_game_is_never_injected_and_launch_detach_reattach_lifecycle_wor
     assert_eq!(secured_status.state, GameInstanceState::RunningSecured);
     assert!(!secured_status.insecure_mode);
     assert!(!secured_status.hook_attached);
+    assert!(!secured_status.can_attach_hook);
 
     let attach_err = engine.attach_game_hook().await.unwrap_err();
-    assert!(matches!(attach_err, CoreError::Unsupported(_)));
+    assert!(
+        matches!(attach_err, CoreError::Unsupported(msg) if msg == "game.errors.insecureRequired")
+    );
     assert!(hook.calls().is_empty());
 
-    #[cfg(windows)]
-    {
-        let locked_vpk = Path::new(&engine.config().loading_dir).join("locked_by_vac.vpk");
-        write_custom_vpk(&locked_vpk, "Locked Mod", None, true, false, false);
-        let snap = engine.scan().unwrap();
-        let locked_id = snap.addons[0].id.clone();
-        hook.set_hold_real_os_locks(true);
-        hook.mount_and_lock_vpks(&[locked_vpk.to_string_lossy().into_owned()]);
-        let report = engine
-            .toggle_addons(std::slice::from_ref(&locked_id), false, false)
-            .unwrap();
-        // 单项文件占用应记录在 batch report 的 Failed 中（不注入受保护实例）
-        assert_eq!(report.items.len(), 1);
-        assert!(matches!(
-            &report.items[0].outcome,
-            l4a_protocol::AddonOperationOutcome::Failed { error } if error.message.contains("-insecure")
-        ));
-        hook.set_hold_real_os_locks(false);
-    }
+    let disable_err = engine
+        .toggle_addons(std::slice::from_ref(&locked_id), false, false)
+        .unwrap_err();
+    assert!(
+        matches!(disable_err, CoreError::Conflict(msg) if msg == "game.errors.unhookedStartupVpkLocked")
+    );
 
-    // 2. 游戏退出后，通过管理器一键以 -insecure 启动并挂载 Hook
+    // 2. 游戏退出后，通过 Steam 继承启动参数 (-insecure) 启动并自动挂载 Hook
+    let fake_steam_exe = dir.path().join("steam.exe");
+    fs::write(&fake_steam_exe, b"MZ_FAKE_STEAM").unwrap();
     hook.set_process(DiscoveredGameProcess::NotRunning);
+    hook.set_steam_exe(Some(fake_steam_exe));
+    hook.set_steam_launch_options(Some("-insecure -console".into()));
     let launch_status = engine
-        .launch_game_insecure(LaunchGameRequest {
+        .launch_game(LaunchGameRequest {
             extra_args: Some("-novid".into()),
             map: Some("c2m1_highway".into()),
-            auto_attach_hook: Some(true),
         })
         .await
         .unwrap();
     assert_eq!(launch_status.state, GameInstanceState::Launching);
     assert!(hook.calls().iter().any(|c| matches!(
         c,
-        MockHookCall::SpawnInsecureGame { args, .. }
-            if args.iter().any(|a| a == "-insecure") && args.iter().any(|a| a == "c2m1_highway")
+        MockHookCall::LaunchViaSteam { extra_args, .. }
+            if extra_args.iter().any(|a| a == "-novid")
+                && extra_args.iter().any(|a| a == "+map")
+                && extra_args.iter().any(|a| a == "c2m1_highway")
     )));
 
     let attached_status = engine.get_game_instance_status();
     assert_eq!(attached_status.state, GameInstanceState::HookReady);
     assert!(attached_status.hook_attached);
+    assert!(!attached_status.can_attach_hook);
 
     // 3. 手动强制同步热重载
     let manual_sync = engine.sync_game_hotplug(true).await.unwrap();
     assert!(manual_sync.applied);
 
-    // 4. 手动安全脱钩后，同一 PID 不应被后台轮询自动重注，直到用户显式点击重新挂载
+    // 4. 手动安全脱钩后，同一 PID 不应被后台轮询自动重注，且暴露 can_attach_hook 供标题栏插头按钮直接挂载
     let detached = engine.detach_game_hook().await.unwrap();
     assert_eq!(detached.state, GameInstanceState::RunningInsecureUnattached);
     assert!(!detached.hook_attached);
+    assert!(detached.can_attach_hook);
     assert_eq!(
         engine.get_game_instance_status().state,
         GameInstanceState::RunningInsecureUnattached
@@ -468,6 +471,7 @@ async fn secured_game_is_never_injected_and_launch_detach_reattach_lifecycle_wor
     let reattached = engine.attach_game_hook().await.unwrap();
     assert_eq!(reattached.state, GameInstanceState::HookReady);
     assert!(reattached.hook_attached);
+    assert!(!reattached.can_attach_hook);
 }
 
 #[tokio::test]
@@ -578,7 +582,7 @@ async fn in_game_hotplug_excludes_other_campaigns_bundled_assets_from_leaking_in
     assert!(bts_reports[0]
         .warnings
         .iter()
-        .any(|w| w.contains("战役/模式包")));
+        .any(|w| w == "game.warnings.selectiveCampaignDeferred"));
 
     // 3. 手动热重载同步（含全量重载自动剔除误挂的非当前战役包）：
     let normal_sync = engine.sync_game_hotplug(false).await.unwrap();
@@ -679,7 +683,7 @@ async fn in_game_hotplug_respects_server_versus_restrict_addons_and_sv_pure_poli
     assert!(toggle_reports[0]
         .warnings
         .iter()
-        .any(|w| w.contains("versus") && w.contains("RestrictAddons")));
+        .any(|w| w.contains("serverRestrictedModeNamed") && w.contains("versus")));
 
     // 2. 点击“游戏内强制重载同步”同样遵循服务器限制：不挂载任何第三方 VPK，且若此前误挂了音效包则立即卸载恢复纯净
     hook.mount_and_lock_vpks(&[sound_enabled.to_string_lossy().into_owned()]);
@@ -696,13 +700,16 @@ async fn in_game_hotplug_respects_server_versus_restrict_addons_and_sv_pure_poli
     assert!(sync_report
         .warnings
         .iter()
-        .any(|w| w.contains("RestrictAddons")));
+        .any(|w| w.contains("serverRestrictedModeNamed")));
 
     // 3. 若服务器将 addonconfig 配置为允许对抗模组（`server_vanilla_mode = false`）但开启了 `sv_pure 2`，仍严格拦截第三方组件
     hook.set_server_policy(2, false, "versus");
     let pure_sync = engine.sync_game_hotplug(true).await.unwrap();
     assert!(pure_sync.mounted_vpks.is_empty());
-    assert!(pure_sync.warnings.iter().any(|w| w.contains("sv_pure 2")));
+    assert!(pure_sync
+        .warnings
+        .iter()
+        .any(|w| w.contains("serverRestrictedPure") && w.contains("2")));
 
     // 4. 若服务器既未启用 RestrictAddons 且 `sv_pure 0`（如自定义社区娱乐对抗服），热重载正常挂载已启用模组
     hook.set_server_policy(0, false, "versus");
@@ -1067,4 +1074,239 @@ fn auto_reconcile_workshop_adoption_unlocks_and_hot_mounts_adopted_vpk() {
             .any(|p| p.ends_with(r"workshop\998877.vpk") || p.ends_with("workshop/998877.vpk")),
         "Dummy V2 placeholder in workshop/ must not remain mounted"
     );
+}
+
+#[tokio::test]
+async fn master_switch_defaults_off_launches_via_steam_blocks_startup_vpk_disable_and_relaxes_map_load_timeout(
+) {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, mut cfg) = setup_fake_game_layout(dir.path());
+    // Default AppConfig must have Hotplug master switch disabled (`enable_hotplug == false`)
+    assert!(!AppConfig::default().enable_hotplug);
+    assert!(AppConfig::default().inherit_steam_launch_args);
+    assert!(AppConfig::default().game_launch_args.is_empty());
+    cfg.enable_hotplug = false;
+
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    let startup_vpk = addons_dir.join("startup_enabled.vpk");
+    let later_disabled = addons_dir.join("later_enabled.vpk.disabled");
+    write_custom_vpk(&startup_vpk, "Startup Enabled", None, true, false, false);
+    write_custom_vpk(&later_disabled, "Later Enabled", None, false, true, false);
+
+    let fake_steam_exe = dir.path().join("steam.exe");
+    fs::write(&fake_steam_exe, b"MZ_FAKE_STEAM").unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_steam_exe(Some(fake_steam_exe.clone()));
+    hook.set_steam_launch_options(Some("-novid -insecure".into()));
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg.clone(), hook.clone(), events);
+    let snap = engine.scan().unwrap();
+
+    let startup_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Startup Enabled")
+        .unwrap()
+        .id
+        .clone();
+    let later_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Later Enabled")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Master switch OFF: Launch Game still works via Steam (-applaunch 550) and inherits Steam launch args,
+    //    without attaching Hotplug or exposing can_attach_hook.
+    let launch_res = engine
+        .launch_game(LaunchGameRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(launch_res.state, GameInstanceState::Launching);
+    assert!(hook.calls().iter().any(|c| matches!(
+        c,
+        MockHookCall::LaunchViaSteam { extra_args, .. } if extra_args.is_empty()
+    )));
+
+    let unhooked_status = engine.get_game_instance_status();
+    assert_eq!(
+        unhooked_status.state,
+        GameInstanceState::RunningInsecureUnattached
+    );
+    assert!(!unhooked_status.hook_attached);
+    assert!(!unhooked_status.can_attach_hook);
+    assert!(matches!(
+        engine.attach_game_hook().await,
+        Err(CoreError::Unsupported(msg)) if msg == "game.errors.hotplugDisabled"
+    ));
+
+    // 2. Unhooked game blocks disabling startup-enabled VPK, allows enabling a disabled VPK,
+    //    and allows disabling that newly enabled VPK again before restarting.
+    let err_disable_startup = engine
+        .toggle_addons(std::slice::from_ref(&startup_id), false, false)
+        .unwrap_err();
+    assert!(
+        matches!(err_disable_startup, CoreError::Conflict(msg) if msg == "game.errors.unhookedStartupVpkLocked")
+    );
+    assert!(startup_vpk.is_file());
+
+    engine
+        .toggle_addons(std::slice::from_ref(&later_id), true, false)
+        .unwrap();
+    assert!(addons_dir.join("later_enabled.vpk").is_file());
+
+    engine
+        .toggle_addons(std::slice::from_ref(&later_id), false, false)
+        .unwrap();
+    assert!(addons_dir.join("later_enabled.vpk.disabled").is_file());
+
+    // 3. Turning master switch ON attaches Hook; simulating a map-loading stall preserves HookReady (LoadingMap).
+    let mut cfg_hotplug_on = cfg;
+    cfg_hotplug_on.enable_hotplug = true;
+    engine.save_config(cfg_hotplug_on).unwrap();
+    let hooked_status = engine.get_game_instance_status();
+    assert_eq!(hooked_status.state, GameInstanceState::HookReady);
+    assert!(hooked_status.hook_attached);
+
+    hook.set_simulate_map_load_stall(true);
+    let stalled_status = engine.get_game_instance_status();
+    assert_eq!(
+        stalled_status.state,
+        GameInstanceState::HookReady,
+        "hooked instance must tolerate map-loading main-thread stalls without dropping into Error"
+    );
+    assert_eq!(stalled_status.phase, GameSessionPhase::LoadingMap);
+
+    hook.set_simulate_map_load_stall(false);
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    let recovered_status = engine.get_game_instance_status();
+    assert_eq!(recovered_status.state, GameInstanceState::HookReady);
+    assert_eq!(recovered_status.phase, GameSessionPhase::InGame);
+    assert_eq!(recovered_status.current_map.as_deref(), Some("c1m1_hotel"));
+    let _ = exe_path;
+}
+
+#[tokio::test]
+async fn unhooked_game_allows_reconcile_ignore_and_toggle_with_dummy_while_blocking_startup_dummy_deletion(
+) {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, mut cfg) = setup_fake_game_layout(dir.path());
+    cfg.enable_hotplug = false;
+    cfg.enable_dummy_bypass = true;
+    cfg.game_update_dummy_policy = l4a_protocol::GameUpdateDummyPolicy::Ask;
+
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    let workshop_dir = std::path::PathBuf::from(&cfg.workshop_dir);
+
+    // 1. Enabled loading/ addon with a startup-enabled Dummy V2 in workshop/
+    let enabled_vpk = addons_dir.join("555111_enabled.vpk");
+    write_custom_vpk(&enabled_vpk, "Enabled With Dummy", None, true, false, false);
+    let enabled_hash = l4a_vpk::extract_addon_metadata(&enabled_vpk, dir.path()).content_hash;
+    let enabled_size = fs::metadata(&enabled_vpk).unwrap().len();
+    generate_dummy_vpk(
+        &enabled_vpk,
+        workshop_dir.join("555111.vpk"),
+        &DummySpec {
+            workshop_id: WorkshopId(555111),
+            original_hash: enabled_hash,
+            original_size: enabled_size,
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+
+    // 2. Disabled loading/ addon that ALSO has a startup-enabled Dummy V2 in workshop/
+    let disabled_vpk = addons_dir.join("555222_disabled.vpk.disabled");
+    write_custom_vpk(
+        &disabled_vpk,
+        "Disabled With Dummy",
+        None,
+        false,
+        true,
+        false,
+    );
+    let disabled_hash = l4a_vpk::extract_addon_metadata(&disabled_vpk, dir.path()).content_hash;
+    let disabled_size = fs::metadata(&disabled_vpk).unwrap().len();
+    generate_dummy_vpk(
+        &disabled_vpk,
+        workshop_dir.join("555222.vpk"),
+        &DummySpec {
+            workshop_id: WorkshopId(555222),
+            original_hash: disabled_hash,
+            original_size: disabled_size,
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events);
+    let snap = engine.scan().unwrap();
+
+    let disabled_id = snap
+        .addons
+        .iter()
+        .find(|a| a.workshop_id == Some(WorkshopId(555222)))
+        .unwrap()
+        .id
+        .clone();
+
+    // Start unhooked game so both `555111_enabled.vpk`, `workshop/555111.vpk`, and `workshop/555222.vpk` are locked
+    hook.set_process(DiscoveredGameProcess::SecuredInstance {
+        pid: 9333,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+    });
+    let status = engine.get_game_instance_status();
+    assert_eq!(status.state, GameInstanceState::RunningSecured);
+
+    // Enabling and re-disabling `555222` in loading/ must succeed because it only renames `loading/555222_disabled.vpk*`,
+    // never mutating `workshop/555222.vpk`!
+    engine
+        .toggle_addons(std::slice::from_ref(&disabled_id), true, false)
+        .unwrap();
+    assert!(addons_dir.join("555222_disabled.vpk").is_file());
+    engine
+        .toggle_addons(std::slice::from_ref(&disabled_id), false, false)
+        .unwrap();
+    assert!(addons_dir.join("555222_disabled.vpk.disabled").is_file());
+
+    // Deleting `555222` from disk must be blocked while unhooked because `workshop/555222.vpk` was enabled at startup!
+    let del_err = engine
+        .delete_addons(std::slice::from_ref(&disabled_id), true, false)
+        .unwrap_err();
+    assert!(
+        matches!(del_err, CoreError::Conflict(msg) if msg == "game.errors.unhookedStartupVpkLocked")
+    );
+    assert!(workshop_dir.join("555222.vpk").is_file());
+
+    // Overwrite `workshop/555111.vpk` with a real VPK to trigger a DummyOverwritten reconcile issue
+    write_custom_vpk(
+        &workshop_dir.join("555111.vpk"),
+        "Enabled With Dummy v2",
+        None,
+        true,
+        true,
+        false,
+    );
+    let snap_with_issue = engine.scan().unwrap();
+    assert_eq!(snap_with_issue.open_issues.len(), 1);
+    let issue_id = snap_with_issue.open_issues[0].id.clone();
+
+    // Mutating reconcile action (`AdoptWorkshopUpdate`) must be blocked while unhooked
+    let adopt_err = engine
+        .resolve_issue(&issue_id, ReconcileAction::AdoptWorkshopUpdate)
+        .unwrap_err();
+    assert!(
+        matches!(adopt_err, CoreError::Conflict(msg) if msg == "game.errors.unhookedStartupVpkLocked")
+    );
+
+    // DB-only `Ignore` action must succeed while unhooked!
+    let after_ignore = engine
+        .resolve_issue(&issue_id, ReconcileAction::Ignore)
+        .unwrap();
+    assert!(after_ignore.open_issues.is_empty());
 }

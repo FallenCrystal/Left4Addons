@@ -10,6 +10,7 @@ import type {
 } from '../../api/ipc';
 import { IpcError } from '../../api/ipc';
 import { formatRedactedAddonLabel } from '../../utils/contentFilter';
+import { translateBackendMessage } from '../../utils/format';
 import type {
   DesktopClient,
   DownloadSpeedTracker,
@@ -23,6 +24,8 @@ export interface UseLiveDownloadsParams {
   client: DesktopClient;
   snapshot: DashboardSnapshot | null;
   snapshotRef: RefObject<DashboardSnapshot | null>;
+  gameStatusRef: RefObject<GameInstanceStatus>;
+  getHotplugNotifySeq: () => number;
   tRef: RefObject<TranslateFn>;
   onOpenReconcileRef: RefObject<(() => void) | undefined>;
   notify: NotifyFn;
@@ -47,6 +50,8 @@ export function useLiveDownloads({
   client,
   snapshot,
   snapshotRef,
+  gameStatusRef,
+  getHotplugNotifySeq,
   tRef,
   onOpenReconcileRef,
   notify,
@@ -267,7 +272,7 @@ export function useLiveDownloads({
             onAction: () => onOpenReconcileRef.current?.(),
           });
         } else if (ev.type === 'watch_error') {
-          notify(ev.message, { tone: 'error' });
+          notify(translateBackendMessage(ev.message, tRef.current), { tone: 'error' });
         } else if (ev.type === 'filter_verdicts_updated') {
           onFilterVerdictsUpdated?.(ev.verdicts, ev.policySignature ?? undefined, ev.cacheGeneration);
         } else if (ev.type === 'local_filter_status_changed') {
@@ -287,7 +292,13 @@ export function useLiveDownloads({
       })
       .catch((err) => {
         if (!active) return;
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(
+          translateBackendMessage(
+            err instanceof Error ? err.message : String(err),
+            tRef.current,
+          ),
+          { tone: 'error' },
+        );
       });
 
     return () => {
@@ -405,6 +416,8 @@ export function useLiveDownloads({
         [workshopId]: pendingEntry,
       }));
 
+      const seqBefore = getHotplugNotifySeq();
+
       try {
         const summary =
           kind === 'update'
@@ -423,14 +436,28 @@ export function useLiveDownloads({
           return copy;
         });
         await refresh();
+        if (getHotplugNotifySeq() !== seqBefore) {
+          return summary;
+        }
         const toastTitle = shouldRedactTitle(summary.title, summary.id, { transferKind: kind })
           ? formatRedactedAddonLabel(workshopId, tRef.current)
           : summary.title;
-        notify(
-          tRef.current(kind === 'update' ? 'toast.updateDone' : 'toast.downloadDone', {
-            title: toastTitle,
-          }),
+        const doneMsg = tRef.current(
+          kind === 'update' ? 'toast.updateDone' : 'toast.downloadDone',
+          { title: toastTitle },
         );
+        const gs = gameStatusRef.current;
+        if (kind === 'download' && summary.enabled && gs.state !== 'stopped' && !gs.hookAttached) {
+          const unhookedMsg = tRef.current(
+            gs.canAttachHook
+              ? 'game.toastEnabledWhileUnhookedCanHook'
+              : 'game.toastEnabledWhileUnhooked',
+            { count: 1 },
+          );
+          notify(`${doneMsg} · ${unhookedMsg}`);
+        } else {
+          notify(doneMsg);
+        }
         return summary;
       } catch (err) {
         speedTrackersRef.current.delete(workshopId);
@@ -461,12 +488,15 @@ export function useLiveDownloads({
         if (err instanceof IpcError && err.code === 'cancelled') {
           notify(tRef.current('toast.downloadCancelled', { id: workshopId }));
         } else {
-          notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+          notify(
+            translateBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+            { tone: 'error' },
+          );
         }
         return null;
       }
     },
-    [client, notify, refresh, snapshotRef, tRef],
+    [client, gameStatusRef, getHotplugNotifySeq, notify, refresh, snapshotRef, tRef],
   );
 
   const downloadWorkshopItem = useCallback(
@@ -581,7 +611,13 @@ export function useLiveDownloads({
           if (!current) return prev;
           return { ...prev, [workshopId]: { ...current, cancelling: false } };
         });
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(
+          translateBackendMessage(
+            err instanceof Error ? err.message : String(err),
+            tRef.current,
+          ),
+          { tone: 'error' },
+        );
       }
     },
     [client, notify, refresh, snapshotRef, tRef],
@@ -601,13 +637,19 @@ export function useLiveDownloads({
         await refresh();
         return removed;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(
+          translateBackendMessage(
+            err instanceof Error ? err.message : String(err),
+            tRef.current,
+          ),
+          { tone: 'error' },
+        );
         return false;
       } finally {
         clearingIdsRef.current.delete(taskId);
       }
     },
-    [client, notify, refresh],
+    [client, notify, refresh, tRef],
   );
 
   const clearFinishedTasks = useCallback(async (): Promise<number> => {
@@ -623,7 +665,13 @@ export function useLiveDownloads({
       }
       return count;
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(
+        translateBackendMessage(
+          err instanceof Error ? err.message : String(err),
+          tRef.current,
+        ),
+        { tone: 'error' },
+      );
       return 0;
     } finally {
       clearingAllRef.current = false;

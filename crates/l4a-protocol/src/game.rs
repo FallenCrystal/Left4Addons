@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 跨进程组件管理 Hook 协议版本。宿主与进程内 DLL 版本不一致时，宿主应触发安全卸载并重注新版 DLL。
-pub const HOOK_PROTOCOL_VERSION: u32 = 3;
+pub const HOOK_PROTOCOL_VERSION: u32 = 4;
 
 /// 进程内 32 位 DLL 暴露给远程安全脱钩兜底的导出符号名（`extern "system" fn(*mut c_void) -> u32`）。
 pub const HOOK_UNHOOK_EXPORT_NAME: &str = "L4AGameHookUnhook";
@@ -157,6 +157,8 @@ pub struct GameInstanceStatus {
     #[serde(default)]
     pub insecure_mode: bool,
     #[serde(default)]
+    pub can_attach_hook: bool,
+    #[serde(default)]
     pub hook_attached: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hook_protocol_version: Option<u32>,
@@ -187,8 +189,6 @@ pub struct LaunchGameRequest {
     pub extra_args: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub map: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auto_attach_hook: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
