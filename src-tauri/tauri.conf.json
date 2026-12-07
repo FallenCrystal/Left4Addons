@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Left 4 Dead 2 Addons Manager",
+        "title": "Left4Addons",
         "decorations": false,
         "shadow": true,
         "width": 1120,
