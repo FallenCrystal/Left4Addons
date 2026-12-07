@@ -100,8 +100,7 @@ pub fn build_bootstrap_router(
             guard_bootstrap_admin_api,
         ));
 
-    let ready_for_layer = Arc::clone(&ready);
-    let app = Router::new()
+    let bootstrap = Router::new()
         .merge(public_bootstrap)
         .merge(admin_bootstrap)
         .fallback(bootstrap_api_unavailable)
@@ -112,18 +111,14 @@ pub fn build_bootstrap_router(
                 .on_request(())
                 .on_response(DefaultOnResponse::new().level(Level::INFO))
                 .on_failure(DefaultOnFailure::new().level(Level::WARN)),
-        )
-        .layer(middleware::from_fn(move |request: Request, next: Next| {
-            let ready = Arc::clone(&ready_for_layer);
-            async move {
-                if let Some(ready_router) = ready.get() {
-                    return tower::ServiceExt::oneshot(ready_router.clone(), request)
-                        .await
-                        .unwrap_or_else(|infallible| match infallible {});
-                }
-                next.run(request).await
-            }
-        }));
+        );
+
+    // Select the active router before matching a path so its parameters are captured only once.
+    let ready_for_dispatch = Arc::clone(&ready);
+    let app = Router::new().fallback_service(tower::service_fn(move |request: Request| {
+        let active = ready_for_dispatch.get().unwrap_or(&bootstrap);
+        tower::ServiceExt::oneshot(active.clone(), request)
+    }));
 
     (app, BootstrapRouterHandle { ready, progress })
 }
