@@ -457,10 +457,12 @@ impl GameHookBridge for MockGameHookBridge {
                 if hints.has_missions_or_modes || (!restricted && hints.force_full_reload) {
                     executed_commands.push("mission_reload".to_string());
                 }
-                if hints.has_sounds || (!restricted && hints.force_full_reload) {
+                if hints.has_soundscripts || (!restricted && hints.force_full_reload) {
                     executed_commands.push(
-                        "cl_soundemitter_reload; sv_soundemitter_reload; snd_async_flush".into(),
+                        "cl_soundemitter_reload; sv_soundemitter_flush; snd_async_flush".into(),
                     );
+                } else if hints.has_sounds {
+                    executed_commands.push("snd_async_flush".into());
                 }
             }
             true

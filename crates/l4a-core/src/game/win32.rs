@@ -18,12 +18,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_NO_MORE_FILES,
+    CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_BROKEN_PIPE,
+    ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
     ERROR_PARTIAL_COPY, ERROR_PIPE_BUSY, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -36,11 +37,12 @@ use windows_sys::Win32::System::Memory::{
 };
 use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
 use windows_sys::Win32::System::Threading::{
-    CreateRemoteThread, GetExitCodeThread, GetProcessTimes, IsWow64Process, OpenEventW,
-    OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
-    PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
+    CreateEventW, CreateRemoteThread, GetExitCodeThread, GetProcessTimes, IsWow64Process,
+    OpenEventW, OpenProcess, QueryFullProcessImageNameW, ResetEvent, SetEvent, WaitForSingleObject,
+    EVENT_MODIFY_STATE, PROCESS_CREATE_THREAD, PROCESS_QUERY_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_OPERATION, PROCESS_VM_READ, PROCESS_VM_WRITE,
 };
+use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, GetClassNameW, GetWindowThreadProcessId,
 };
@@ -120,10 +122,6 @@ impl WindowsGameHookBridge {
                 staged_dll_cache: None,
             }),
         }
-    }
-
-    fn is_in_startup_quiet_window(&self) -> bool {
-        self.probe_cache.lock().unwrap().started_at.elapsed() < STARTUP_TOOLHELP_QUIET_WINDOW
     }
 
     fn probe_wow64_insecure_cached(&self, pid: u32, creation_time: u64) -> InsecureProbe {
@@ -745,14 +743,82 @@ fn resolve_remote_module_export(
     Some(module_base + rva as usize)
 }
 
+const PIPE_STATUS_IO_TIMEOUT_MS: u32 = 2_500;
+const PIPE_SHUTDOWN_IO_TIMEOUT_MS: u32 = 1_500;
+const PIPE_MUTATION_IO_TIMEOUT_MS: u32 = 50_000;
+
+unsafe fn cancel_and_drain_client_overlapped(pipe: HANDLE, ov: &mut OVERLAPPED) {
+    unsafe {
+        let _ = CancelIoEx(pipe, ov);
+        let mut dummy = 0u32;
+        let _ = GetOverlappedResult(pipe, ov, &mut dummy, 1);
+    }
+}
+
+unsafe fn wait_client_overlapped(
+    pipe: HANDLE,
+    ov: &mut OVERLAPPED,
+    io_event: HANDLE,
+    deadline: Instant,
+    is_read: bool,
+) -> Result<u32, CoreError> {
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            unsafe { cancel_and_drain_client_overlapped(pipe, ov) };
+            return Err(CoreError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Hook pipe RPC I/O timed out",
+            )));
+        }
+
+        let wait_ms = (deadline - now).as_millis().min(u32::MAX as u128).max(1) as u32;
+        let rc = unsafe { WaitForSingleObject(io_event, wait_ms) };
+        if rc == WAIT_OBJECT_0 {
+            let mut transferred = 0u32;
+            if unsafe { GetOverlappedResult(pipe, ov, &mut transferred, 0) } != 0 {
+                return Ok(transferred);
+            }
+            let err = unsafe { GetLastError() };
+            return match err {
+                ERROR_IO_INCOMPLETE => continue,
+                ERROR_MORE_DATA => Ok(transferred),
+                ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF if is_read => Ok(0),
+                other => Err(CoreError::Io(io::Error::from_raw_os_error(other as i32))),
+            };
+        } else if rc == WAIT_TIMEOUT {
+            unsafe { cancel_and_drain_client_overlapped(pipe, ov) };
+            return Err(CoreError::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Hook pipe RPC I/O timed out",
+            )));
+        } else {
+            let err = unsafe { GetLastError() };
+            unsafe { cancel_and_drain_client_overlapped(pipe, ov) };
+            return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+        }
+    }
+}
+
 fn send_pipe_rpc(
     pid: u32,
     request: &HookRpcRequest,
     connect_timeout_ms: u32,
+    io_timeout_ms: u32,
 ) -> Result<HookRpcResponse, CoreError> {
     let pipe_name = hook_pipe_name(pid);
-    let pipe_wide = to_wide_nul(&pipe_name);
-    let deadline = Instant::now() + Duration::from_millis(connect_timeout_ms.max(20) as u64);
+    send_pipe_rpc_to_name(&pipe_name, request, connect_timeout_ms, io_timeout_ms)
+}
+
+fn send_pipe_rpc_to_name(
+    pipe_name: &str,
+    request: &HookRpcRequest,
+    connect_timeout_ms: u32,
+    io_timeout_ms: u32,
+) -> Result<HookRpcResponse, CoreError> {
+    let pipe_wide = to_wide_nul(pipe_name);
+    let connect_deadline =
+        Instant::now() + Duration::from_millis(connect_timeout_ms.max(20) as u64);
 
     let pipe_handle = loop {
         let handle = unsafe {
@@ -762,7 +828,7 @@ fn send_pipe_rpc(
                 0,
                 null(),
                 OPEN_EXISTING,
-                0,
+                FILE_FLAG_OVERLAPPED,
                 null_mut(),
             )
         };
@@ -770,7 +836,7 @@ fn send_pipe_rpc(
             break HandleGuard(handle);
         }
         let err = unsafe { GetLastError() };
-        if Instant::now() >= deadline {
+        if Instant::now() >= connect_deadline {
             return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
         }
         if err == ERROR_PIPE_BUSY {
@@ -782,12 +848,25 @@ fn send_pipe_rpc(
         }
     };
 
+    let raw_event = unsafe { CreateEventW(null(), 1, 0, null()) };
+    if raw_event.is_null() {
+        let err = unsafe { GetLastError() };
+        return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+    }
+    let io_event = HandleGuard(raw_event);
+    let io_deadline = Instant::now() + Duration::from_millis(io_timeout_ms.max(50) as u64);
+
     let mut payload =
         serde_json::to_vec(request).map_err(|e| CoreError::InvalidInput(e.to_string()))?;
     payload.push(b'\n');
 
     let mut total_written = 0usize;
     while total_written < payload.len() {
+        unsafe {
+            let _ = ResetEvent(io_event.0);
+        }
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = io_event.0;
         let mut written = 0u32;
         let ok = unsafe {
             WriteFile(
@@ -795,22 +874,37 @@ fn send_pipe_rpc(
                 payload[total_written..].as_ptr(),
                 (payload.len() - total_written) as u32,
                 &mut written,
-                null_mut(),
+                &mut ov,
             )
         };
-        if ok == 0 {
+        let actual = if ok != 0 {
+            written
+        } else {
             let err = unsafe { GetLastError() };
-            return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+            if err != ERROR_IO_PENDING {
+                return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
+            }
+            unsafe {
+                wait_client_overlapped(pipe_handle.0, &mut ov, io_event.0, io_deadline, false)?
+            }
+        };
+        if actual == 0 {
+            return Err(CoreError::Io(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "Hook pipe write transferred 0 bytes",
+            )));
         }
-        total_written += written as usize;
-    }
-    unsafe {
-        let _ = FlushFileBuffers(pipe_handle.0);
+        total_written += actual as usize;
     }
 
     let mut response_bytes = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     loop {
+        unsafe {
+            let _ = ResetEvent(io_event.0);
+        }
+        let mut ov: OVERLAPPED = unsafe { zeroed() };
+        ov.hEvent = io_event.0;
         let mut read = 0u32;
         let ok = unsafe {
             ReadFile(
@@ -818,17 +912,26 @@ fn send_pipe_rpc(
                 chunk.as_mut_ptr(),
                 chunk.len() as u32,
                 &mut read,
-                null_mut(),
+                &mut ov,
             )
         };
-        if ok == 0 {
+        let actual = if ok != 0 {
+            read
+        } else {
             let err = unsafe { GetLastError() };
-            return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
-        }
-        if read == 0 {
+            match err {
+                ERROR_IO_PENDING => unsafe {
+                    wait_client_overlapped(pipe_handle.0, &mut ov, io_event.0, io_deadline, true)?
+                },
+                ERROR_MORE_DATA => read,
+                ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF => 0,
+                other => return Err(CoreError::Io(io::Error::from_raw_os_error(other as i32))),
+            }
+        };
+        if actual == 0 {
             break;
         }
-        let slice = &chunk[..read as usize];
+        let slice = &chunk[..actual as usize];
         if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
             response_bytes.extend_from_slice(&slice[..nl_pos]);
             break;
@@ -891,14 +994,16 @@ impl GameHookBridge for WindowsGameHookBridge {
     }
 
     fn probe_process_for_monitor(&self, inspect_hotplug: bool) -> DiscoveredGameProcess {
-        let effective_inspect = inspect_hotplug && !self.is_in_startup_quiet_window();
-        self.probe_process_internal(effective_inspect, false)
+        self.probe_process_internal(inspect_hotplug, false)
     }
 
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
-        let Ok(HookRpcResponse::Status { snapshot }) =
-            send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 500)
-        else {
+        let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
+            pid,
+            &HookRpcRequest::GetStatus,
+            500,
+            PIPE_STATUS_IO_TIMEOUT_MS,
+        ) else {
             return None;
         };
         (snapshot.protocol_version == HOOK_PROTOCOL_VERSION && snapshot.insecure_verified)
@@ -924,9 +1029,12 @@ impl GameHookBridge for WindowsGameHookBridge {
             }
         }
 
-        if let Ok(HookRpcResponse::Status { snapshot }) =
-            send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 400)
-        {
+        if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
+            pid,
+            &HookRpcRequest::GetStatus,
+            400,
+            PIPE_STATUS_IO_TIMEOUT_MS,
+        ) {
             if snapshot.protocol_version == HOOK_PROTOCOL_VERSION && snapshot.insecure_verified {
                 return Ok(snapshot);
             }
@@ -954,14 +1062,9 @@ impl GameHookBridge for WindowsGameHookBridge {
         })?;
         self.prune_stale_cached_hook_dlls(Some(pid));
         let runtime_dll = self.runtime_dll_path(pid);
-        let runtime_dll_name = runtime_dll
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("l4a_game_hook.dll")
-            .to_string();
         let failed_name = hook_failed_event_name(pid);
 
-        match query_module_presence(pid, &runtime_dll_name) {
+        match query_any_hook_module(pid) {
             ModulePresence::Unknown => {
                 tracing::warn!(
                     pid,
@@ -1131,14 +1234,20 @@ impl GameHookBridge for WindowsGameHookBridge {
                 ));
             }
             if is_named_event_signaled(&ready_name) {
-                if let Ok(HookRpcResponse::Status { snapshot }) =
-                    send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 1_000)
-                {
+                if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
+                    pid,
+                    &HookRpcRequest::GetStatus,
+                    1_000,
+                    PIPE_STATUS_IO_TIMEOUT_MS,
+                ) {
                     return Ok(snapshot);
                 }
-            } else if let Ok(HookRpcResponse::Status { snapshot }) =
-                send_pipe_rpc(pid, &HookRpcRequest::GetStatus, 100)
-            {
+            } else if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
+                pid,
+                &HookRpcRequest::GetStatus,
+                100,
+                PIPE_STATUS_IO_TIMEOUT_MS,
+            ) {
                 return Ok(snapshot);
             }
             thread::sleep(Duration::from_millis(50));
@@ -1159,6 +1268,7 @@ impl GameHookBridge for WindowsGameHookBridge {
                 paths: paths.to_vec(),
             },
             2_500,
+            PIPE_MUTATION_IO_TIMEOUT_MS,
         )? {
             HookRpcResponse::Unmounted {
                 unmounted_vpks,
@@ -1187,6 +1297,7 @@ impl GameHookBridge for WindowsGameHookBridge {
                 hints: hints.clone(),
             },
             5_000,
+            PIPE_MUTATION_IO_TIMEOUT_MS,
         )? {
             HookRpcResponse::HotplugApplied { report, snapshot } => Ok((report, snapshot)),
             other => Err(CoreError::InvalidInput(format!(
@@ -1199,7 +1310,15 @@ impl GameHookBridge for WindowsGameHookBridge {
         // Signal the manual-reset unhook event FIRST so any blocked RPC on the pipe thread wakes
         // immediately (<50ms) even if L4D2's main thread is synchronously loading a map.
         let mut signaled = signal_named_event(&hook_unhook_event_name(pid));
-        if !signaled && send_pipe_rpc(pid, &HookRpcRequest::Shutdown, 300).is_ok() {
+        if !signaled
+            && send_pipe_rpc(
+                pid,
+                &HookRpcRequest::Shutdown,
+                300,
+                PIPE_SHUTDOWN_IO_TIMEOUT_MS,
+            )
+            .is_ok()
+        {
             signaled = true;
         }
 
@@ -1302,5 +1421,61 @@ impl GameHookBridge for WindowsGameHookBridge {
                 Err(CoreError::Conflict("game.errors.launchFailed".into()))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
+
+    static TEST_PIPE_NONCE: AtomicU32 = AtomicU32::new(1);
+
+    #[test]
+    fn overlapped_pipe_client_times_out_when_server_accepts_but_never_responds() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let nonce = TEST_PIPE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\Left4AddonsHook_ClientTimeoutTest_{pid}_{nonce}");
+        let pipe_wide = to_wide_nul(&pipe_name);
+
+        // Pre-create a listening pipe instance that accepts CreateFileW in npfs.sys
+        // without ever reading or writing (simulating a stalled/paused game process).
+        let server_handle = unsafe {
+            CreateNamedPipeW(
+                pipe_wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                2,
+                65_536,
+                65_536,
+                0,
+                null(),
+            )
+        };
+        assert!(
+            server_handle != INVALID_HANDLE_VALUE && !server_handle.is_null(),
+            "CreateNamedPipeW failed"
+        );
+        let _server_guard = HandleGuard(server_handle);
+
+        let started = Instant::now();
+        let result = send_pipe_rpc_to_name(&pipe_name, &HookRpcRequest::GetStatus, 200, 120);
+        let elapsed = started.elapsed();
+
+        match result {
+            Err(CoreError::Io(err)) => {
+                assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+            }
+            other => panic!("expected TimedOut Io error, got {other:?}"),
+        }
+        assert!(
+            elapsed < Duration::from_millis(1_500),
+            "expected prompt overlapped cancel/timeout, took {elapsed:?}"
+        );
     }
 }

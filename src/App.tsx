@@ -528,7 +528,6 @@ export function App() {
             lastHotplugReport={ctrl.lastHotplugReport}
             onRefreshGameStatus={ctrl.refreshGameStatus}
             onLaunchGame={ctrl.launchGame}
-            onLaunchGameInsecure={ctrl.launchGameInsecure}
             onAttachGameHook={ctrl.attachGameHook}
             onDetachGameHook={ctrl.detachGameHook}
             onSyncGameHotplug={ctrl.syncGameHotplug}

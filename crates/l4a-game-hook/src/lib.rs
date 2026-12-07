@@ -38,8 +38,9 @@ mod tests {
     use super::*;
     use crate::engine_ops::{
         IN_GAME_MISSION_RELOAD_CMD, IN_GAME_POST_RELOAD_BASE_CMD, IN_GAME_SCRIPTS_HUD_RELOAD_CMD,
-        IN_GAME_SOUNDS_RELOAD_CMD, MAIN_MENU_DEFERRED_HUD_SYNC_CMD, MAIN_MENU_EXTRA_RELOAD_CMD,
-        MAIN_MENU_SYNC_CMD, MODEL_AND_MAT_RELOAD_PSEUDO_CMD, WARNING_MAPS_DEFERRED,
+        IN_GAME_SOUNDSCRIPT_RELOAD_CMD, IN_GAME_SOUNDS_RELOAD_CMD, MAIN_MENU_DEFERRED_HUD_SYNC_CMD,
+        MAIN_MENU_EXTRA_RELOAD_CMD, MAIN_MENU_SYNC_CMD, MODEL_AND_MAT_RELOAD_PSEUDO_CMD,
+        WARNING_MAPS_DEFERRED,
     };
 
     #[derive(Default)]
@@ -196,6 +197,21 @@ mod tests {
                     "must NEVER execute hud_reloadscheme while is_connected == true: {cmd}"
                 );
             }
+            // Verify we NEVER execute `cl_soundemitter_reload` at the Main Menu (`!is_connected`),
+            // where `ShouldLoadAddons(0, ...)` mounts dormant campaigns whose stale L4D1
+            // `scripts/game_sounds_manifest.txt` (e.g. Vienna Calling 2) wipes L4D2 survivor voices!
+            if !self.is_connected {
+                assert!(
+                    !cmd.contains("cl_soundemitter_reload"),
+                    "must NEVER execute cl_soundemitter_reload at Main Menu (!is_connected): {cmd}"
+                );
+            }
+            // Verify we NEVER execute `sv_soundemitter_reload` (which only reloads `closecaption_english.dat`);
+            // in-game soundscript reloads must use `sv_soundemitter_flush`!
+            assert!(
+                !cmd.contains("sv_soundemitter_reload"),
+                "must use sv_soundemitter_flush instead of sv_soundemitter_reload: {cmd}"
+            );
             // Verify we NEVER execute `snd_restart` (`mss32.dll` `MSSAsync` `0x406D1388` debugger termination)!
             assert!(
                 !cmd.contains("snd_restart"),
@@ -377,6 +393,7 @@ mod tests {
             hints: HotplugReloadHints {
                 has_materials: true,
                 has_sounds: true,
+                has_soundscripts: false,
                 has_scripts_or_hud: true,
                 has_missions_or_modes: true,
                 has_models: true,
@@ -804,6 +821,197 @@ mod tests {
             machine2.backend().models_and_materials_reloaded_count,
             0,
             "unmounting a tail-only dormant campaign during chapter transition must not trigger r_flushlod"
+        );
+    }
+
+    #[test]
+    fn in_game_priority_only_reorder_survives_chapter_transition() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name = "maps/c1m1_hotel.bsp".to_string();
+        backend.level_name_short = "c1m1_hotel".to_string();
+
+        let first_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\first_skin.vpk"
+                .to_string();
+        let second_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\second_skin.vpk"
+                .to_string();
+        let pak01 =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+
+        backend.add_disk_file(&first_vpk);
+        backend.add_disk_file(&second_vpk);
+        backend.mounted_vpks = vec![first_vpk.clone(), second_vpk.clone(), pak01.clone()];
+
+        let mut machine = HookStateMachine::new(backend, true);
+
+        // Pure priority reorder in-game (`mount_vpks` and `unmount_vpks` are both empty)
+        let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![],
+            desired_enabled_addon_vpks: vec![second_vpk.clone(), first_vpk.clone()],
+            hints: HotplugReloadHints {
+                force_full_reload: true,
+                ..Default::default()
+            },
+        });
+
+        match resp {
+            HookRpcResponse::HotplugApplied { report, snapshot } => {
+                assert!(report.applied);
+                assert!(snapshot.dirty_in_game);
+                assert_eq!(snapshot.mounted_vpks.len(), 3);
+                assert!(vpk_paths_equivalent(&snapshot.mounted_vpks[0], &second_vpk));
+                assert!(vpk_paths_equivalent(&snapshot.mounted_vpks[1], &first_vpk));
+                assert_eq!(snapshot.mounted_vpks[2], pak01);
+            }
+            other => panic!("unexpected response: {other:?}"),
+        }
+
+        // Chapter transition c1m1_hotel -> c1m2_streets where ShouldLoadAddons resets order
+        // back to stale g_AddonInfo [first_vpk, second_vpk, pak01]: tick_reconcile must restore [second_vpk, first_vpk]!
+        {
+            let b = machine.backend_mut();
+            b.level_name = "maps/c1m2_streets.bsp".to_string();
+            b.level_name_short = "c1m2_streets".to_string();
+            b.mounted_vpks = vec![first_vpk.clone(), second_vpk.clone(), pak01.clone()];
+        }
+
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks.len(), 3);
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &second_vpk
+        ));
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[1],
+            &first_vpk
+        ));
+        assert_eq!(machine.backend().mounted_vpks[2], pak01);
+    }
+
+    #[test]
+    fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu_and_heals_next_map(
+    ) {
+        let backend = MockEngineBackend::new_main_menu();
+        let mut machine = HookStateMachine::new(backend, true);
+
+        let wave_pack =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\hometown_sound_part2.vpk"
+                .to_string();
+        let script_pack =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\custom_weapon_soundscripts.vpk"
+                .to_string();
+        machine.backend_mut().add_disk_file(&wave_pack);
+        machine.backend_mut().add_disk_file(&script_pack);
+
+        // 1. Main Menu download/enable of a pure `.wav`/`.mp3` pack (`has_sounds = true`, `has_soundscripts = false`):
+        //    must NEVER execute `cl_soundemitter_reload` at Main Menu OR on subsequent map entry!
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![wave_pack.clone()],
+            desired_enabled_addon_vpks: vec![wave_pack.clone()],
+            hints: HotplugReloadHints {
+                has_sounds: true,
+                ..Default::default()
+            },
+        });
+        {
+            let b = machine.backend_mut();
+            b.executed_cmds.clear();
+            b.is_connected = true;
+            b.is_in_game = true;
+            b.level_name = "maps/ch01_jupiter.bsp".to_string();
+            b.level_name_short = "ch01_jupiter".to_string();
+        }
+        machine.tick_reconcile();
+        assert!(
+            machine.backend().executed_cmds.is_empty(),
+            "pure wave pack hotplugged at Main Menu must not trigger soundemitter reload on map entry"
+        );
+
+        // 2. Return to Main Menu and hotplug a real `scripts/game_sounds_*.txt` pack (`has_soundscripts = true`):
+        //    Main Menu still must NOT run `cl_soundemitter_reload` (where dormant campaigns like Vienna Calling 2
+        //    are mounted), deferring `IN_GAME_SOUNDSCRIPT_RELOAD_CMD` until the player enters `ch01_jupiter`!
+        {
+            let b = machine.backend_mut();
+            b.is_connected = false;
+            b.is_in_game = false;
+            b.level_name.clear();
+            b.level_name_short.clear();
+            b.executed_cmds.clear();
+        }
+        machine.tick_reconcile();
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![script_pack.clone()],
+            desired_enabled_addon_vpks: vec![script_pack.clone(), wave_pack.clone()],
+            hints: HotplugReloadHints {
+                has_soundscripts: true,
+                has_scripts_or_hud: true,
+                ..Default::default()
+            },
+        });
+        {
+            let b = machine.backend_mut();
+            b.executed_cmds.clear();
+            b.is_connected = true;
+            b.is_in_game = false; // Still loading (`m_nSignonState < 6`)
+            b.level_name = "maps/ch01_jupiter.bsp".to_string();
+            b.level_name_short = "ch01_jupiter".to_string();
+        }
+        machine.tick_reconcile();
+        assert!(
+            machine.backend().executed_cmds.is_empty(),
+            "must wait until is_in_game == true before running deferred soundscript reload"
+        );
+        machine.backend_mut().is_in_game = true;
+        machine.tick_reconcile();
+        assert_eq!(
+            machine.backend().executed_cmds,
+            vec![IN_GAME_SOUNDSCRIPT_RELOAD_CMD]
+        );
+
+        // 3. If `force_full_reload` runs in-game inside a campaign (e.g. Vienna Calling 2),
+        //    returning to Main Menu and entering Chernobyl (`ch01_jupiter`) automatically self-heals
+        //    `soundemittersystem.dll` via `IN_GAME_SOUNDSCRIPT_RELOAD_CMD`!
+        machine.backend_mut().executed_cmds.clear();
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![],
+            desired_enabled_addon_vpks: vec![script_pack, wave_pack],
+            hints: HotplugReloadHints::full(),
+        });
+        assert!(machine
+            .backend()
+            .executed_cmds
+            .contains(&IN_GAME_SOUNDSCRIPT_RELOAD_CMD.to_string()));
+
+        {
+            let b = machine.backend_mut();
+            b.is_connected = false;
+            b.is_in_game = false;
+            b.level_name.clear();
+            b.level_name_short.clear();
+            b.executed_cmds.clear();
+        }
+        machine.tick_reconcile(); // Main Menu return: must NOT run cl_soundemitter_reload here!
+
+        {
+            let b = machine.backend_mut();
+            b.executed_cmds.clear();
+            b.is_connected = true;
+            b.is_in_game = true;
+            b.level_name = "maps/ch01_jupiter.bsp".to_string();
+            b.level_name_short = "ch01_jupiter".to_string();
+        }
+        machine.tick_reconcile();
+        assert_eq!(
+            machine.backend().executed_cmds,
+            vec![IN_GAME_SOUNDSCRIPT_RELOAD_CMD],
+            "entering next campaign after an in-map soundscript reload must self-heal soundemittersystem"
         );
     }
 

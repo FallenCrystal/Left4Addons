@@ -249,9 +249,13 @@ export function TitleBar({
       );
     }
 
-    if (state === 'launching' || state === 'connecting_hook') {
+    if (state === 'launching' || state === 'waiting_for_engine' || state === 'connecting_hook') {
       const label =
-        state === 'launching' ? t('game.titlebarLaunching') : t('game.titlebarConnecting');
+        state === 'launching'
+          ? t('game.titlebarLaunching')
+          : state === 'waiting_for_engine'
+            ? t('game.state.waiting_for_engine')
+            : t('game.titlebarConnecting');
       return (
         <div className="l4a-titlebar-game-group">
           <button

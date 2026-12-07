@@ -520,10 +520,6 @@ class PreviewEngine {
     return this.gameRuntime.launch(this.state, request, this.emit);
   }
 
-  async launchGameInsecure(request: LaunchGameRequest = {}): Promise<GameInstanceStatus> {
-    return this.gameRuntime.launch(this.state, request, this.emit);
-  }
-
   async attachGameHook(): Promise<GameInstanceStatus> {
     return this.gameRuntime.attachHook(this.state, this.emit);
   }

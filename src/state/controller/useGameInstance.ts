@@ -129,10 +129,16 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const [lastHotplugReport, setLastHotplugReport] = useState<HotplugSyncReport | null>(null);
 
   const gameStatusRef = useRef<GameInstanceStatus>(gameStatus);
+  const gameBusyRef = useRef(gameBusy);
   const statusSeqRef = useRef(0);
   const lastCommittedSeqRef = useRef(0);
+  const lastProbeAtRef = useRef(0);
   const manualSyncInFlightRef = useRef(false);
   const hotplugNotifySeqRef = useRef(0);
+
+  useEffect(() => {
+    gameBusyRef.current = gameBusy;
+  }, [gameBusy]);
 
   const getHotplugNotifySeq = useCallback(() => hotplugNotifySeqRef.current, []);
 
@@ -141,6 +147,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       return;
     }
     lastCommittedSeqRef.current = seq;
+    lastProbeAtRef.current = Date.now();
     gameStatusRef.current = next;
     setGameStatus(next);
   }, []);
@@ -158,6 +165,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
 
   const refreshGameStatus = useCallback(
     async (options?: { silent?: boolean }): Promise<GameInstanceStatus | null> => {
+      lastProbeAtRef.current = Date.now();
       const seq = bumpStatusSeq();
       try {
         const raw = await client.getGameInstanceStatus();
@@ -179,6 +187,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
 
   useEffect(() => {
     let active = true;
+    lastProbeAtRef.current = Date.now();
     const seq = bumpStatusSeq();
     void client
       .getGameInstanceStatus()
@@ -196,6 +205,24 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       active = false;
     };
   }, [bumpStatusSeq, client, commitGameStatus]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') {
+      return;
+    }
+    const handleWindowActive = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (gameBusyRef.current || manualSyncInFlightRef.current) return;
+      if (Date.now() - lastProbeAtRef.current < 500) return;
+      void refreshGameStatus({ silent: true });
+    };
+    window.addEventListener('focus', handleWindowActive);
+    document.addEventListener('visibilitychange', handleWindowActive);
+    return () => {
+      window.removeEventListener('focus', handleWindowActive);
+      document.removeEventListener('visibilitychange', handleWindowActive);
+    };
+  }, [refreshGameStatus]);
 
   const handleGameInstanceStatusChanged = useCallback(
     (rawStatus: GameInstanceStatus) => {
@@ -354,7 +381,6 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     getHotplugNotifySeq,
     refreshGameStatus,
     launchGame,
-    launchGameInsecure: launchGame,
     attachGameHook,
     detachGameHook,
     syncGameHotplug,

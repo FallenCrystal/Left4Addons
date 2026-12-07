@@ -181,13 +181,6 @@ impl L4aEngine {
             .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
     }
 
-    pub async fn launch_game_insecure(
-        &self,
-        request: LaunchGameRequest,
-    ) -> Result<GameInstanceStatus, CoreError> {
-        self.launch_game(request).await
-    }
-
     pub async fn attach_game_hook(&self) -> Result<GameInstanceStatus, CoreError> {
         let cfg = self.config();
         let manager = self.game_manager.clone();
@@ -565,9 +558,12 @@ impl L4aEngine {
             let mut evicted_restricted_vpks = Vec::new();
 
             if let Some(ref snap) = maybe_snap {
-                if !snap.is_connected {
-                    self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
-                } else {
+                // `engine.dll!LoadAddonListFile` (+0x17E2E0) never holds `addonlist.txt` open across
+                // frames and `update_addon_paths` never touches it while `is_connected == true`.
+                // Always keeping `addonlist.txt` reconciled on disk prevents stale `"0"` flags from
+                // disabling in-game-enabled addons upon Main Menu return or direct game exit.
+                self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
+                if snap.is_connected {
                     let plan = plan_in_game_vpk_mounts_with_policy(
                         &mounted_vpks,
                         &post_enabled_vpks,
@@ -939,9 +935,7 @@ impl GameSyncCtx {
             .collect();
         order_vpks_by_addonlist(&self.config, &mut post_enabled_vpks, active_mounted);
 
-        if !snapshot.is_connected {
-            sync_addonlist_file_if_present(&self.config, &all_enabled_disk_vpks);
-        }
+        sync_addonlist_file_if_present(&self.config, &all_enabled_disk_vpks);
 
         let loading_prefix = self
             .config

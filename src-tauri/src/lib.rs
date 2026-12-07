@@ -157,7 +157,8 @@ pub fn run() {
             tracing::info!(runtime_dir = %runtime_dir.display(), "L4A v2 engine initialized");
 
             spawn_workshop_hydration(&engine);
-            engine.start_game_monitor();
+            let async_handle = tauri::async_runtime::handle();
+            engine.start_game_monitor_with_handle(async_handle.inner());
 
             let watcher_engine = engine.clone();
             if let Err(err) = engine.start_watcher(Arc::new(move || {
@@ -226,7 +227,6 @@ pub fn run() {
             commands::delete_filter_exclusion,
             commands::get_game_instance_status,
             commands::launch_game,
-            commands::launch_game_insecure,
             commands::attach_game_hook,
             commands::detach_game_hook,
             commands::sync_game_hotplug,

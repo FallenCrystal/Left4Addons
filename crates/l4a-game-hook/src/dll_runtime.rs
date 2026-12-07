@@ -655,22 +655,27 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
 
     unsafe {
         let _ = ResetEvent(ready_event.raw());
-        let _ = ReleaseMutex(instance_mutex.raw());
+        if unhook_ok {
+            let _ = ReleaseMutex(instance_mutex.raw());
+        }
     }
     drop(unhook_event);
     if unhook_ok {
         drop(failed_event);
+        drop(ready_event);
+        drop(instance_mutex);
     } else {
         unsafe {
             let _ = SetEvent(failed_event.raw());
         }
-        // Retain the signaled manual-reset failed_event handle while this DLL remains mapped in
-        // fail-closed pass-through mode so host `ensure_attached` / `detach_hook` fail fast
-        // instead of blocking for 15s on a closed pipe.
+        // Retain both the signaled manual-reset failed_event handle and the single-instance mutex
+        // while this DLL remains mapped in fail-closed pass-through mode (`L4Tweak` AbortedInert
+        // discipline): host `ensure_attached` / `detach_hook` fail fast, and no differently-named
+        // DLL copy can acquire the mutex or re-hook on top of our vtable chain.
+        drop(ready_event);
         core::mem::forget(failed_event);
+        core::mem::forget(instance_mutex);
     }
-    drop(ready_event);
-    drop(instance_mutex);
 
     unhook_ok
 }

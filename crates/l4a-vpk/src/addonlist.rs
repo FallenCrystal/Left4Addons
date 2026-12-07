@@ -509,6 +509,12 @@ pub fn classify_vpk_entry_paths<'a>(
         if norm.starts_with("sound/") || norm.ends_with(".wav") || norm.ends_with(".mp3") {
             hints.has_sounds = true;
         }
+        if norm.starts_with("scripts/game_sounds")
+            || norm.starts_with("scripts/level_sounds")
+            || (norm.starts_with("maps/") && norm.ends_with("_level_sounds.txt"))
+        {
+            hints.has_soundscripts = true;
+        }
         if norm == "addoninfo.txt" || norm.starts_with("missions/") || norm.starts_with("modes/") {
             hints.has_missions_or_modes = true;
         }
@@ -606,17 +612,20 @@ impl AddonListFile {
     pub fn serialize(&self) -> String {
         let mut out = String::from("\"AddonList\"\n{\n");
         for (key, enabled) in &self.entries {
-            let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+            // `engine.dll!LoadAddonListFile` (+0x17E2E0) constructs `KeyValues("", 0, 0)` with
+            // `m_bHasEscapeSequences = 0`, so L4D2 reads and writes single raw backslashes
+            // (e.g. `"workshop\12345.vpk"`). Double-escaping `\` to `\\` breaks L4D2 key lookup.
+            let sanitized = key.replace('"', "");
             let flag = if *enabled { "1" } else { "0" };
-            out.push_str(&format!("\t\"{escaped}\"\t\t\"{flag}\"\n"));
+            out.push_str(&format!("\t\"{sanitized}\"\t\t\"{flag}\"\n"));
         }
         out.push_str("}\n");
         out
     }
 
     /// 按当前磁盘上实际启用的相对 VPK 列表（如 `my_mod.vpk`、`workshop\12345.vpk`）对账更新 `AddonList`：
-    /// - 保留既有顺序与原始大小写；
-    /// - 新出现的启用 `.vpk` 追加在末尾并置为 `"1"`；
+    /// - 保留既有顺序、原始大小写，以及非 `.vpk` 解包目录型模组原有的 `"0"` / `"1"` 启停状态；
+    /// - 已启用 `.vpk` 统一置为 `"1"`，新出现的启用 `.vpk` 追加在末尾；
     /// - 已不存在或已被重命名为 `.vpk.disabled` 的旧 `.vpk` 条目予以剔除（与 `engine.dll!UpdateAddonListFile` 行为一致）。
     pub fn reconcile_enabled_vpks(&mut self, enabled_relative_vpks: &[String]) {
         let normalized_active: Vec<String> = enabled_relative_vpks
@@ -632,8 +641,13 @@ impl AddonListFile {
                     .any(|active| active.eq_ignore_ascii_case(existing_key))
         });
 
-        for (_, enabled) in &mut self.entries {
-            *enabled = true;
+        for (existing_key, enabled) in &mut self.entries {
+            if normalized_active
+                .iter()
+                .any(|active| active.eq_ignore_ascii_case(existing_key))
+            {
+                *enabled = true;
+            }
         }
 
         for active in normalized_active {
@@ -676,9 +690,24 @@ impl AddonListFile {
 }
 
 pub fn normalize_addonlist_key(raw: &str) -> String {
-    raw.trim()
+    let replaced = raw
+        .trim()
         .trim_start_matches(['/', '\\'])
-        .replace('/', "\\")
+        .replace('/', "\\");
+    let mut out = String::with_capacity(replaced.len());
+    let mut prev_backslash = false;
+    for ch in replaced.chars() {
+        if ch == '\\' {
+            if !prev_backslash {
+                out.push('\\');
+                prev_backslash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_backslash = false;
+        }
+    }
+    out
 }
 
 fn parse_quoted_tokens(line: &str) -> Vec<String> {
@@ -730,18 +759,30 @@ mod tests {
         assert!(hints.has_missions_or_modes);
         assert!(hints.has_materials);
         assert!(hints.has_sounds);
+        assert!(!hints.has_soundscripts);
         assert!(hints.has_scripts_or_hud);
         assert!(!hints.has_models);
         assert!(!hints.has_maps);
+
+        let script_hints = classify_vpk_entry_paths(["scripts/game_sounds_weapons.txt"]);
+        assert!(script_hints.has_soundscripts);
+        assert!(!script_hints.has_sounds);
+
+        let level_sound_hints = classify_vpk_entry_paths(["maps/ch01_jupiter_level_sounds.txt"]);
+        assert!(level_sound_hints.has_soundscripts);
+        assert!(level_sound_hints.has_maps);
     }
 
     #[test]
-    fn addonlist_preserves_order_and_casing_while_pruning_disabled() {
-        let raw = "\"AddonList\"\n{\n\t\"MyCustomSkin.vpk\"\t\t\"1\"\n\t\"OldDisabled.vpk\"\t\t\"1\"\n\t\"workshop\\\\123456.vpk\"\t\t\"0\"\n\t\"unpacked_folder\"\t\t\"1\"\n}\n";
+    fn addonlist_preserves_order_casing_and_unpacked_state_with_single_backslash_format() {
+        // Mix real L4D2 single-backslash (`workshop\999.vpk`), legacy escaped (`workshop\\123456.vpk`),
+        // and both enabled + disabled unpacked addon folders.
+        let raw = "\"AddonList\"\n{\n\t\"MyCustomSkin.vpk\"\t\t\"1\"\n\t\"OldDisabled.vpk\"\t\t\"1\"\n\t\"workshop\\\\123456.vpk\"\t\t\"0\"\n\t\"workshop\\999.vpk\"\t\t\"0\"\n\t\"unpacked_enabled\"\t\t\"1\"\n\t\"unpacked_disabled\"\t\t\"0\"\n}\n";
         let mut parsed = AddonListFile::parse(raw);
         parsed.reconcile_enabled_vpks(&[
             "mycustomskin.vpk".to_string(),
             "workshop/123456.vpk".to_string(),
+            r"workshop\999.vpk".to_string(),
             "NewlyAdded.vpk".to_string(),
         ]);
 
@@ -750,12 +791,28 @@ mod tests {
             vec![
                 ("MyCustomSkin.vpk".to_string(), true),
                 (r"workshop\123456.vpk".to_string(), true),
-                ("unpacked_folder".to_string(), true),
+                (r"workshop\999.vpk".to_string(), true),
+                ("unpacked_enabled".to_string(), true),
+                ("unpacked_disabled".to_string(), false),
                 ("NewlyAdded.vpk".to_string(), true),
             ]
         );
 
-        let round_trip = AddonListFile::parse(&parsed.serialize());
+        let serialized = parsed.serialize();
+        assert!(
+            serialized.contains("\t\"workshop\\123456.vpk\"\t\t\"1\"\n"),
+            "must write single raw backslash matching engine.dll KeyValues (m_bHasEscapeSequences = 0): {serialized}"
+        );
+        assert!(
+            !serialized.contains(r"workshop\\"),
+            "must never write double backslashes to addonlist.txt: {serialized}"
+        );
+        assert!(
+            serialized.contains("\t\"unpacked_disabled\"\t\t\"0\"\n"),
+            "must preserve disabled state of non-.vpk unpacked folders: {serialized}"
+        );
+
+        let round_trip = AddonListFile::parse(&serialized);
         assert_eq!(round_trip, parsed);
     }
 

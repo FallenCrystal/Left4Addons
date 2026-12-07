@@ -44,6 +44,7 @@ export interface UseLiveDownloadsParams {
   onLocalFilterStatusChanged?: (status: LocalFilterDeploymentStatus) => void;
   onGameInstanceStatusChanged?: (status: GameInstanceStatus) => void;
   onAddonHotplugApplied?: (report: HotplugSyncReport) => void;
+  onCoreEventsSubscribed?: () => void;
 }
 
 export function useLiveDownloads({
@@ -61,6 +62,7 @@ export function useLiveDownloads({
   onLocalFilterStatusChanged,
   onGameInstanceStatusChanged,
   onAddonHotplugApplied,
+  onCoreEventsSubscribed,
 }: UseLiveDownloadsParams) {
   const [liveDownloads, setLiveDownloads] = useState<Record<string, LiveDownloadState>>({});
   const [rawMissingDepPrompts, setRawMissingDepPrompts] = useState<MissingDependencyPrompt[]>([]);
@@ -289,6 +291,7 @@ export function useLiveDownloads({
           return;
         }
         unlisten = fn;
+        onCoreEventsSubscribed?.();
       })
       .catch((err) => {
         if (!active) return;
@@ -309,6 +312,7 @@ export function useLiveDownloads({
     client,
     notify,
     onAddonHotplugApplied,
+    onCoreEventsSubscribed,
     onFilterVerdictsUpdated,
     onGameInstanceStatusChanged,
     onLocalFilterStatusChanged,

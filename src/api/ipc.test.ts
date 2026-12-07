@@ -30,7 +30,6 @@ import {
   IpcError,
   isTauriRuntime,
   launchGame,
-  launchGameInsecure,
   moveAddons,
   openExternalUrl,
   openInFileManager,
@@ -290,7 +289,7 @@ describe('v2 IPC client wrapper', () => {
     await launchGame();
     expect(invokeMock).toHaveBeenCalledWith('launch_game', { request: {} });
 
-    await launchGameInsecure({
+    await launchGame({
       extraArgs: '-dev +sv_lan 1',
       map: 'c1m1_hotel',
     });

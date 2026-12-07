@@ -1019,12 +1019,6 @@ export async function launchGame(
   return invokeCommand<GameInstanceStatus>('launch_game', { request });
 }
 
-export async function launchGameInsecure(
-  request: LaunchGameRequest = {},
-): Promise<GameInstanceStatus> {
-  return launchGame(request);
-}
-
 export async function attachGameHook(): Promise<GameInstanceStatus> {
   return invokeCommand<GameInstanceStatus>('attach_game_hook');
 }

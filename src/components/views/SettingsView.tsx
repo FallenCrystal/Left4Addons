@@ -102,7 +102,6 @@ export interface SettingsViewProps {
   lastHotplugReport?: HotplugSyncReport | null;
   onRefreshGameStatus?: (options?: { silent?: boolean }) => Promise<GameInstanceStatus | null>;
   onLaunchGame?: (request?: LaunchGameRequest) => Promise<GameInstanceStatus | null>;
-  onLaunchGameInsecure?: (request?: LaunchGameRequest) => Promise<GameInstanceStatus | null>;
   onAttachGameHook?: () => Promise<GameInstanceStatus | null>;
   onDetachGameHook?: () => Promise<GameInstanceStatus | null>;
   onSyncGameHotplug?: (forceFullReload?: boolean) => Promise<HotplugSyncReport | null>;
@@ -154,8 +153,7 @@ export function SettingsView({
   gameBusy = false,
   lastHotplugReport = null,
   onRefreshGameStatus = NOOP_ASYNC_NULL,
-  onLaunchGame,
-  onLaunchGameInsecure = NOOP_ASYNC_NULL,
+  onLaunchGame = NOOP_ASYNC_NULL,
   onAttachGameHook = NOOP_ASYNC_NULL,
   onDetachGameHook = NOOP_ASYNC_NULL,
   onSyncGameHotplug = NOOP_ASYNC_NULL,
@@ -437,6 +435,10 @@ export function SettingsView({
                   {
                     ...config,
                     enableHotplug: enabled,
+                    enableLiveHotplug: effective.enableLiveHotplug,
+                    inheritSteamLaunchArgs: effective.inheritSteamLaunchArgs,
+                    gameExePath: effective.gameExePath ?? null,
+                    gameLaunchArgs: effective.gameLaunchArgs,
                   },
                   false,
                 );
@@ -448,7 +450,10 @@ export function SettingsView({
                   const merged: AppConfig = {
                     ...curr,
                     enableHotplug: saved.enableHotplug,
-                    ...(enabled ? {} : { enableLiveHotplug: saved.enableLiveHotplug }),
+                    enableLiveHotplug: saved.enableLiveHotplug,
+                    inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
+                    gameExePath: saved.gameExePath,
+                    gameLaunchArgs: saved.gameLaunchArgs,
                   };
                   return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
                 });
@@ -456,7 +461,7 @@ export function SettingsView({
               }}
               onSaveDraftFirst={flushGameDraft}
               onRefreshGameStatus={onRefreshGameStatus}
-              onLaunchGame={onLaunchGame ?? onLaunchGameInsecure}
+              onLaunchGame={onLaunchGame}
               onAttachGameHook={onAttachGameHook}
               onDetachGameHook={onDetachGameHook}
               onSyncGameHotplug={onSyncGameHotplug}

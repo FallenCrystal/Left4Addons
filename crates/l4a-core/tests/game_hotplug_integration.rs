@@ -1310,3 +1310,155 @@ async fn unhooked_game_allows_reconcile_ignore_and_toggle_with_dummy_while_block
         .unwrap();
     assert!(after_ignore.open_issues.is_empty());
 }
+
+#[test]
+fn in_game_hotplug_syncs_addonlist_with_single_backslash_and_preserves_unpacked_dirs() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, mut cfg) = setup_fake_game_layout(dir.path());
+    cfg.enable_dummy_bypass = false;
+
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    let workshop_dir = std::path::PathBuf::from(&cfg.workshop_dir);
+
+    let ws_vpk = workshop_dir.join("3732190680.vpk");
+    let hot_skin_disabled = addons_dir.join("hot_skin.vpk.disabled");
+    write_custom_vpk(&ws_vpk, "Workshop Rifle", None, true, false, false);
+    write_custom_vpk(&hot_skin_disabled, "Hot Skin", None, true, false, false);
+
+    // Pre-seed addonlist.txt with a stale "0" workshop entry and a disabled unpacked addon folder
+    let addonlist_path = mod_dir.join("addonlist.txt");
+    fs::write(
+        &addonlist_path,
+        "\"AddonList\"\n{\n\t\"workshop\\3732190680.vpk\"\t\t\"0\"\n\t\"my_unpacked_addon\"\t\t\"0\"\n\t\"hot_skin.vpk\"\t\t\"0\"\n}\n",
+    )
+    .unwrap();
+
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9444,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[
+        ws_vpk.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook, events);
+    let snap = engine.scan().unwrap();
+
+    let hot_skin_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Hot Skin")
+        .unwrap()
+        .id
+        .clone();
+
+    // Toggle addon ON while actively in-game (`is_connected = true`)
+    engine
+        .toggle_addons(std::slice::from_ref(&hot_skin_id), true, false)
+        .unwrap();
+
+    // `addonlist.txt` must already be updated on disk during the active match using single-backslash format
+    let raw = fs::read_to_string(&addonlist_path).unwrap();
+    assert!(
+        raw.contains("\"workshop\\3732190680.vpk\""),
+        "addonlist.txt must write single backslash for workshop entries: {raw}"
+    );
+    assert!(
+        !raw.contains("workshop\\\\3732190680.vpk"),
+        "addonlist.txt must not double-escape backslashes: {raw}"
+    );
+
+    let parsed = AddonListFile::parse(&raw);
+    let map: std::collections::HashMap<_, _> = parsed.entries.into_iter().collect();
+    assert_eq!(map.get("workshop\\3732190680.vpk"), Some(&true));
+    assert_eq!(map.get("hot_skin.vpk"), Some(&true));
+    assert_eq!(
+        map.get("my_unpacked_addon"),
+        Some(&false),
+        "disabled unpacked addon directory must retain its \"0\" state"
+    );
+}
+
+#[test]
+fn game_monitor_with_explicit_handle_emits_live_status_changes_from_non_tokio_setup_thread() {
+    let dir = tempdir().unwrap();
+    let (exe_path, _mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let exe_str = exe_path.to_string_lossy().into_owned();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    let events = Arc::new(RecordedEvents::default());
+    let engine = Arc::new(make_engine_with_hook(
+        dir.path(),
+        cfg,
+        hook.clone(),
+        events.clone(),
+    ));
+
+    // Replicate Tauri `.setup(|app| ...)` running on a plain OS thread without `rt.enter()`.
+    assert!(
+        tokio::runtime::Handle::try_current().is_err(),
+        "test must run outside an entered Tokio runtime context"
+    );
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    engine.start_game_monitor_with_handle(rt.handle());
+
+    let wait_for_status = |predicate: &dyn Fn(&l4a_protocol::GameInstanceStatus) -> bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            for ev in events.drain() {
+                if let CoreEvent::GameInstanceStatusChanged { status } = ev {
+                    if predicate(&status) {
+                        return status;
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("timed out waiting for expected GameInstanceStatusChanged event from monitor");
+    };
+
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 7777,
+        exe_path: Some(exe_str.clone()),
+        engine_ready: false,
+    });
+    let waiting = wait_for_status(&|s| s.state == GameInstanceState::WaitingForEngine);
+    assert_eq!(waiting.pid, Some(7777));
+
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 7777,
+        exe_path: Some(exe_str),
+        engine_ready: true,
+    });
+    let hooked = wait_for_status(&|s| {
+        s.state == GameInstanceState::HookReady && s.phase == GameSessionPhase::MainMenu
+    });
+    assert!(hooked.hook_attached);
+
+    hook.set_in_game_map(true, true, "c2m1_highway");
+    let in_game = wait_for_status(&|s| {
+        s.state == GameInstanceState::HookReady
+            && s.phase == GameSessionPhase::InGame
+            && s.current_map.as_deref() == Some("c2m1_highway")
+    });
+    assert_eq!(in_game.current_map.as_deref(), Some("c2m1_highway"));
+
+    hook.set_process(DiscoveredGameProcess::NotRunning);
+    let stopped = wait_for_status(&|s| s.state == GameInstanceState::Stopped);
+    assert!(!stopped.hook_attached);
+
+    rt.block_on(engine.shutdown());
+}

@@ -13,8 +13,15 @@ use serde::{Deserialize, Serialize};
 pub const MAIN_MENU_SYNC_CMD: &str = "update_addon_paths; mission_reload";
 pub const MAIN_MENU_DEFERRED_HUD_SYNC_CMD: &str =
     "update_addon_paths; mission_reload; hud_reloadscheme";
-pub const MAIN_MENU_EXTRA_RELOAD_CMD: &str =
-    "hud_reloadscheme; cc_reload; cl_soundemitter_reload; snd_async_flush";
+// CRITICAL (`engine.dll!Host_Init` +0x1915E6..+0x191894 & `ShouldLoadAddons` +0x17B770):
+// `cl_soundemitter_reload` MUST NEVER execute at the Main Menu (`!is_connected`)! On cold boot,
+// `Host_Init` initializes `soundemittersystem.dll` (`SV_InitGameDLL` / `ClientDLL_Init`) BEFORE
+// `update_addon_paths`, loading official `update/pak01_dir.vpk`'s 54-file `game_sounds_manifest.txt`.
+// At the Main Menu, `ShouldLoadAddons(0, NULL, NULL, 0)` mounts ALL enabled dormant campaign VPKs
+// ahead of `update/pak01_dir.vpk` (and only flushes audio via `snd_async_flush`). Calling
+// `cl_soundemitter_reload` at the Main Menu lets any dormant campaign shipping an outdated L4D1
+// `scripts/game_sounds_manifest.txt` (e.g. Vienna Calling 2) wipe all L4D2 survivor voice scripts!
+pub const MAIN_MENU_EXTRA_RELOAD_CMD: &str = "hud_reloadscheme; cc_reload; snd_async_flush";
 // CRITICAL (`client.dll+0x2C1B20` `CStatsCrawl::ApplySchemeSettings` `idiv [esi+0x210]`):
 // `hud_reloadscheme` MUST NEVER be executed while `is_connected == true`! In-game, `CStatsCrawl`
 // is instantiated on the viewport with `m_iTotalHeight == 0` and unconditionally crashes L4D2
@@ -26,11 +33,15 @@ pub const IN_GAME_SCRIPTS_HUD_RELOAD_CMD: &str =
 pub const IN_GAME_MISSION_RELOAD_CMD: &str = "mission_reload";
 // CRITICAL (`mss32.dll+0x500D6` `RaiseException(0x406D1388)` `SetThreadName("MSSAsync")`):
 // Valve's `ShouldLoadAddons` (+0x17B976) flushes VPK audio via `CAsyncWavDataCache::Flush(0)`
-// (`snd_async_flush`, `engine.dll+0x37D60`), NEVER `snd_restart`! `snd_restart` tears down the
-// Miles audio device and spawns a new `"MSSAsync"` thread whose buggy `SetUnhandledExceptionFilter`
-// `0x406D1388` kills the process whenever a Win32 debugger (such as `L4TweakLoader`) is attached.
-pub const IN_GAME_SOUNDS_RELOAD_CMD: &str =
-    "cl_soundemitter_reload; sv_soundemitter_reload; snd_async_flush";
+// (`snd_async_flush`, `engine.dll+0x37D60`), NEVER `snd_restart`! Pure `.wav`/`.mp3` replacements
+// ONLY require `snd_async_flush`. When `scripts/game_sounds*.txt` or `level_sounds*.txt` actually
+// changes in-game, `cl_soundemitter_reload` (`client.dll+0x1985D0`) reloads the shared
+// `soundemittersystem.dll` singleton (`m_nInitCount` 2->0->2) and `sv_soundemitter_flush`
+// (`server.dll+0x1D5F60` -> `LevelInitPreEntity` +0x1D5DB0) restores `maps/<map>_level_sounds.txt`
+// (unlike `sv_soundemitter_reload` +0x1D7710, which only reloads `closecaption_english.dat`).
+pub const IN_GAME_SOUNDS_RELOAD_CMD: &str = "snd_async_flush";
+pub const IN_GAME_SOUNDSCRIPT_RELOAD_CMD: &str =
+    "cl_soundemitter_reload; sv_soundemitter_flush; snd_async_flush";
 pub const MODEL_AND_MAT_RELOAD_PSEUDO_CMD: &str = "r_flushlod; mat_reloadallmaterials";
 
 pub const WARNING_MAPS_DEFERRED: &str = "game.warnings.mapsDeferred";
@@ -289,7 +300,10 @@ pub struct HookStateMachine<B: EngineBackend> {
     insecure_verified: bool,
     dirty_in_game: bool,
     dirty_hud_in_game: bool,
+    session_reordered: bool,
     pending_transition_reload: bool,
+    pending_in_game_soundemitter_reload: bool,
+    reloaded_soundscripts_in_map: bool,
     was_connected: bool,
     last_restricted_in_game: bool,
     last_level_name_short: String,
@@ -312,7 +326,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
             insecure_verified,
             dirty_in_game: false,
             dirty_hud_in_game: false,
+            session_reordered: false,
             pending_transition_reload: false,
+            pending_in_game_soundemitter_reload: false,
+            reloaded_soundscripts_in_map: false,
             was_connected: initial.is_connected,
             last_restricted_in_game,
             last_level_name_short,
@@ -594,8 +611,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     MAIN_MENU_SYNC_CMD
                 };
                 self.backend.execute_client_cmd(sync_cmd);
+                if self.reloaded_soundscripts_in_map {
+                    self.pending_in_game_soundemitter_reload = true;
+                    self.reloaded_soundscripts_in_map = false;
+                }
                 self.dirty_in_game = false;
                 self.dirty_hud_in_game = false;
+                self.session_reordered = false;
                 self.pending_transition_reload = false;
                 self.session_unmounted_vpks.clear();
                 self.session_mounted_vpks.clear();
@@ -641,7 +663,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 } else {
                     let to_unmount = self.session_unmounted_vpks.clone();
                     let session_mounts = self.session_mounted_vpks.clone();
-                    if !to_unmount.is_empty() || !session_mounts.is_empty() {
+                    let has_reordering =
+                        self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
+                    if !to_unmount.is_empty() || !session_mounts.is_empty() || has_reordering {
                         let head_before = head_mounted_vpks(&obs.mounted_vpks);
                         let head_order = self.build_in_game_head_order(
                             &session_mounts,
@@ -654,10 +678,12 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         let unmounted_from_head = unmounted
                             .iter()
                             .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
-                        if !session_mounts.is_empty() {
+                        let should_reorder_head = (!session_mounts.is_empty() || has_reordering)
+                            && !head_order.is_empty();
+                        if should_reorder_head {
                             scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
                         }
-                        if unmounted_from_head || !session_mounts.is_empty() {
+                        if unmounted_from_head || should_reorder_head {
                             if state.is_in_game {
                                 scope.reload_models_materials_and_textures();
                                 scope.pending_transition_reload = false;
@@ -688,6 +714,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 } else {
                     let to_unmount = self.session_unmounted_vpks.clone();
                     let session_mounts = self.session_mounted_vpks.clone();
+                    let has_reordering =
+                        self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
                     let head_order = self.build_in_game_head_order(
                         &session_mounts,
                         &obs.mounted_vpks,
@@ -696,7 +724,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     {
                         let mut scope = self.enter_mutation_scope(true);
                         let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                        if !session_mounts.is_empty() {
+                        if (!session_mounts.is_empty() || has_reordering) && !head_order.is_empty()
+                        {
                             scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
                         }
                         scope.reload_models_materials_and_textures();
@@ -712,8 +741,22 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
             self.last_restricted_in_game = restricted;
         } else {
+            if self.reloaded_soundscripts_in_map {
+                self.pending_in_game_soundemitter_reload = true;
+                self.reloaded_soundscripts_in_map = false;
+            }
             self.last_level_name_short.clear();
             self.last_restricted_in_game = false;
+        }
+
+        if state.is_connected
+            && state.is_in_game
+            && !state.level_name_short.trim().is_empty()
+            && self.pending_in_game_soundemitter_reload
+        {
+            self.backend
+                .execute_client_cmd(IN_GAME_SOUNDSCRIPT_RELOAD_CMD);
+            self.pending_in_game_soundemitter_reload = false;
         }
 
         self.was_connected = state.is_connected;
@@ -838,11 +881,22 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 .executed_commands
                 .push(MAIN_MENU_SYNC_CMD.to_string());
 
-            if hints.has_scripts_or_hud || hints.has_sounds || hints.force_full_reload {
+            if hints.has_scripts_or_hud
+                || hints.has_sounds
+                || hints.has_soundscripts
+                || hints.force_full_reload
+            {
                 self.backend.execute_client_cmd(MAIN_MENU_EXTRA_RELOAD_CMD);
                 report
                     .executed_commands
                     .push(MAIN_MENU_EXTRA_RELOAD_CMD.to_string());
+            }
+            if hints.has_soundscripts
+                || hints.force_full_reload
+                || self.reloaded_soundscripts_in_map
+            {
+                self.pending_in_game_soundemitter_reload = true;
+                self.reloaded_soundscripts_in_map = false;
             }
 
             // 3. Ensure lingering unmounts stay unmounted, enforce exact reverse-order HEAD priority
@@ -878,6 +932,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
             self.dirty_in_game = false;
             self.dirty_hud_in_game = false;
+            self.session_reordered = false;
             self.pending_transition_reload = false;
             self.was_connected = false;
             self.last_restricted_in_game = false;
@@ -929,6 +984,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         &norm_unmounts,
                     );
                     scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
+                    if !head_order.is_empty() {
+                        scope.session_reordered = true;
+                    }
                 }
 
                 let did_effective_change = !restricted
@@ -981,7 +1039,15 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         .executed_commands
                         .push(IN_GAME_MISSION_RELOAD_CMD.to_string());
                 }
-                if hints.has_sounds || (!restricted && hints.force_full_reload) {
+                if hints.has_soundscripts || (!restricted && hints.force_full_reload) {
+                    self.backend
+                        .execute_client_cmd(IN_GAME_SOUNDSCRIPT_RELOAD_CMD);
+                    report
+                        .executed_commands
+                        .push(IN_GAME_SOUNDSCRIPT_RELOAD_CMD.to_string());
+                    self.reloaded_soundscripts_in_map = true;
+                    self.pending_in_game_soundemitter_reload = false;
+                } else if hints.has_sounds {
                     self.backend.execute_client_cmd(IN_GAME_SOUNDS_RELOAD_CMD);
                     report
                         .executed_commands

@@ -328,6 +328,11 @@ export function useAppController(onOpenReconcile?: () => void) {
     notify,
   });
 
+  const refreshGameStatusOnSubscribe = gameInstance.refreshGameStatus;
+  const handleCoreEventsSubscribed = useCallback(() => {
+    void refreshGameStatusOnSubscribe({ silent: true });
+  }, [refreshGameStatusOnSubscribe]);
+
   const liveDownloadController = useLiveDownloads({
     client,
     snapshot,
@@ -343,6 +348,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     onLocalFilterStatusChanged: contentFilter.handleLocalFilterStatusChanged,
     onGameInstanceStatusChanged: gameInstance.handleGameInstanceStatusChanged,
     onAddonHotplugApplied: gameInstance.handleAddonHotplugApplied,
+    onCoreEventsSubscribed: handleCoreEventsSubscribed,
   });
 
   const { registerWorkshopItems } = contentFilter;
@@ -502,7 +508,6 @@ export function useAppController(onOpenReconcile?: () => void) {
     lastHotplugReport: gameInstance.lastHotplugReport,
     refreshGameStatus: gameInstance.refreshGameStatus,
     launchGame: gameInstance.launchGame,
-    launchGameInsecure: gameInstance.launchGameInsecure,
     attachGameHook: gameInstance.attachGameHook,
     detachGameHook: gameInstance.detachGameHook,
     syncGameHotplug: gameInstance.syncGameHotplug,

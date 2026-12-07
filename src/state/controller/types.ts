@@ -165,7 +165,6 @@ export interface DesktopClient {
   deleteFilterExclusion: (addonId: AddonId) => Promise<DashboardSnapshot>;
   getGameInstanceStatus: () => Promise<GameInstanceStatus>;
   launchGame: (request?: LaunchGameRequest) => Promise<GameInstanceStatus>;
-  launchGameInsecure: (request?: LaunchGameRequest) => Promise<GameInstanceStatus>;
   attachGameHook: () => Promise<GameInstanceStatus>;
   detachGameHook: () => Promise<GameInstanceStatus>;
   syncGameHotplug: (forceFullReload?: boolean) => Promise<HotplugSyncReport>;
@@ -225,7 +224,6 @@ export function getClient(tauri: boolean): DesktopClient {
       deleteFilterExclusion: ipc.deleteFilterExclusion,
       getGameInstanceStatus: ipc.getGameInstanceStatus,
       launchGame: ipc.launchGame,
-      launchGameInsecure: ipc.launchGameInsecure,
       attachGameHook: ipc.attachGameHook,
       detachGameHook: ipc.detachGameHook,
       syncGameHotplug: ipc.syncGameHotplug,
@@ -284,7 +282,6 @@ export function getClient(tauri: boolean): DesktopClient {
     deleteFilterExclusion: (id) => previewEngine.deleteFilterExclusion(id),
     getGameInstanceStatus: () => previewEngine.getGameInstanceStatus(),
     launchGame: (req) => previewEngine.launchGame(req),
-    launchGameInsecure: (req) => previewEngine.launchGameInsecure(req),
     attachGameHook: () => previewEngine.attachGameHook(),
     detachGameHook: () => previewEngine.detachGameHook(),
     syncGameHotplug: (force) => previewEngine.syncGameHotplug(force),

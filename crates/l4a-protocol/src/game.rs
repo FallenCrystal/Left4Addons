@@ -199,6 +199,8 @@ pub struct HotplugReloadHints {
     #[serde(default)]
     pub has_sounds: bool,
     #[serde(default)]
+    pub has_soundscripts: bool,
+    #[serde(default)]
     pub has_missions_or_modes: bool,
     #[serde(default)]
     pub has_scripts_or_hud: bool,
@@ -214,6 +216,7 @@ impl HotplugReloadHints {
     pub fn merge(&mut self, other: &Self) {
         self.has_materials |= other.has_materials;
         self.has_sounds |= other.has_sounds;
+        self.has_soundscripts |= other.has_soundscripts;
         self.has_missions_or_modes |= other.has_missions_or_modes;
         self.has_scripts_or_hud |= other.has_scripts_or_hud;
         self.has_models |= other.has_models;
@@ -225,6 +228,7 @@ impl HotplugReloadHints {
         Self {
             has_materials: true,
             has_sounds: true,
+            has_soundscripts: true,
             has_missions_or_modes: true,
             has_scripts_or_hud: true,
             has_models: false,
@@ -236,6 +240,7 @@ impl HotplugReloadHints {
     pub fn is_empty(&self) -> bool {
         !self.has_materials
             && !self.has_sounds
+            && !self.has_soundscripts
             && !self.has_missions_or_modes
             && !self.has_scripts_or_hud
             && !self.has_models

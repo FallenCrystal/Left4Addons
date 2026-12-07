@@ -84,6 +84,7 @@ pub struct L4aEngine {
     hydration_backoff: Mutex<HashMap<WorkshopId, (u32, Instant)>>,
     local_filter: Arc<LocalFilterManager>,
     pub(crate) game_manager: Arc<GameInstanceManager>,
+    game_monitor_started: AtomicBool,
     game_monitor_cancel: CancellationToken,
     token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
@@ -175,6 +176,7 @@ impl L4aEngine {
             hydration_backoff: Mutex::new(HashMap::new()),
             local_filter,
             game_manager,
+            game_monitor_started: AtomicBool::new(false),
             game_monitor_cancel: CancellationToken::new(),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
@@ -250,6 +252,7 @@ impl L4aEngine {
             hydration_backoff: Mutex::new(HashMap::new()),
             local_filter,
             game_manager,
+            game_monitor_started: AtomicBool::new(false),
             game_monitor_cancel: CancellationToken::new(),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
@@ -650,33 +653,45 @@ impl L4aEngine {
     }
 
     pub fn start_game_monitor(self: &Arc<Self>) {
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let engine = Arc::downgrade(self);
-            let cancel = self.game_monitor_cancel.clone();
-            handle.spawn(async move {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => self.start_game_monitor_with_handle(&handle),
+            Err(_) => {
+                tracing::warn!(
+                    "start_game_monitor called without an active Tokio runtime on the current thread; use start_game_monitor_with_handle"
+                );
+            }
+        }
+    }
+
+    pub fn start_game_monitor_with_handle(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        if self.game_monitor_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let engine = Arc::downgrade(self);
+        let cancel = self.game_monitor_cancel.clone();
+        handle.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            loop {
+                let Some(strong) = engine.upgrade() else {
+                    break;
+                };
+
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = strong.get_game_instance_status();
+                })
+                .await;
+
                 tokio::select! {
                     biased;
-                    _ = cancel.cancelled() => return,
-                    _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(750)) => {}
                 }
-                loop {
-                    let Some(strong) = engine.upgrade() else {
-                        break;
-                    };
-
-                    let _ = tokio::task::spawn_blocking(move || {
-                        let _ = strong.get_game_instance_status();
-                    })
-                    .await;
-
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => break,
-                        _ = tokio::time::sleep(Duration::from_millis(750)) => {}
-                    }
-                }
-            });
-        }
+            }
+        });
     }
 
     pub async fn shutdown(&self) {

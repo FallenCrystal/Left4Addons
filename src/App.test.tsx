@@ -3174,4 +3174,169 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.change(searchInput, { target: { value: 'l4d2_chernobyl_01' } });
     expect(screen.getByText('Sensitive title hidden · #2814104912')).toBeTruthy();
   });
+
+  it('flushes unsaved game settings draft before attaching Hotplug from SettingsView', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+    snapshot.config.enableLiveHotplug = false;
+
+    const unattachedStatus: GameInstanceStatus = {
+      state: 'running_insecure_unattached',
+      phase: 'unknown',
+      pid: 15550,
+      exePath: 'C:/Custom/Left 4 Dead 2/left4dead2.exe',
+      resolvedExePath: 'C:/Custom/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: true,
+      canAttachHook: true,
+      hookAttached: false,
+      hookProtocolVersion: null,
+      currentMap: null,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+
+    const callOrder: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_game_instance_status') return unattachedStatus;
+      if (cmd === 'save_config') {
+        callOrder.push('save_config');
+        const nextConfig = args?.config as typeof snapshot.config;
+        snapshot.config = nextConfig;
+        return nextConfig;
+      }
+      if (cmd === 'attach_game_hook') {
+        callOrder.push('attach_game_hook');
+        return {
+          ...unattachedStatus,
+          state: 'hook_ready',
+          phase: 'main_menu',
+          canAttachHook: false,
+          hookAttached: true,
+          hookProtocolVersion: 4,
+        };
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Game Running' }));
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
+
+    const exeInput = screen.getByLabelText(
+      'Game Executable Path (left4dead2.exe, Optional Override)',
+    );
+    fireEvent.change(exeInput, {
+      target: { value: 'D:/Games/Left 4 Dead 2/left4dead2.exe' },
+    });
+
+    // Click the in-card Attach Hotplug button without manually clicking Save first
+    const attachButtons = screen.getAllByRole('button', { name: 'Attach Hotplug' });
+    fireEvent.click(attachButtons[attachButtons.length - 1]);
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(['save_config', 'attach_game_hook']);
+    });
+    expect(snapshot.config.gameExePath).toBe('D:/Games/Left 4 Dead 2/left4dead2.exe');
+  });
+
+  it('automatically updates TitleBar Hotplug status across startup race and live backend events without button clicks', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+    snapshot.config.enableLiveHotplug = true;
+
+    const stoppedStatus: GameInstanceStatus = {
+      state: 'stopped',
+      phase: 'unknown',
+      pid: null,
+      exePath: null,
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: false,
+      canAttachHook: false,
+      hookAttached: false,
+      hookProtocolVersion: null,
+      currentMap: null,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+    const waitingEngineStatus: GameInstanceStatus = {
+      ...stoppedStatus,
+      state: 'waiting_for_engine',
+      pid: 16550,
+      exePath: stoppedStatus.resolvedExePath,
+      insecureMode: true,
+    };
+
+    let statusCallCount = 0;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') {
+        statusCallCount += 1;
+        // Simulate status changing between initial mount probe (#1) and event-listener-ready probe (#2)
+        return statusCallCount === 1 ? stoppedStatus : waitingEngineStatus;
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+
+    // Without clicking any button, post-subscription sync picks up Waiting for Engine
+    expect(await screen.findByRole('button', { name: /Waiting for Engine/ })).toBeTruthy();
+
+    // Live monitor event transitions to HookReady at Main Menu
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'game_instance_status_changed',
+          status: {
+            ...waitingEngineStatus,
+            state: 'hook_ready',
+            phase: 'main_menu',
+            hookAttached: true,
+            hookProtocolVersion: 4,
+            mountedVpkCount: 3,
+            mountedAddonVpks: ['a.vpk', 'b.vpk', 'c.vpk'],
+          },
+        },
+      });
+    });
+    expect(await screen.findByRole('button', { name: /Hotplug · Main Menu/ })).toBeTruthy();
+
+    // Live monitor event transitions to In-Game map
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'game_instance_status_changed',
+          status: {
+            ...waitingEngineStatus,
+            state: 'hook_ready',
+            phase: 'in_game',
+            hookAttached: true,
+            hookProtocolVersion: 4,
+            currentMap: 'c5m1_waterfront',
+            mountedVpkCount: 3,
+            mountedAddonVpks: ['a.vpk', 'b.vpk', 'c.vpk'],
+          },
+        },
+      });
+    });
+    expect(await screen.findByRole('button', { name: /Hotplug · c5m1_waterfront/ })).toBeTruthy();
+
+    // Live monitor event transitions back to Launch Game on exit
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'game_instance_status_changed',
+          status: stoppedStatus,
+        },
+      });
+    });
+    expect(await screen.findByRole('button', { name: 'Launch Game' })).toBeTruthy();
+  });
 });

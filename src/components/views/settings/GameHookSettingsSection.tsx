@@ -171,6 +171,15 @@ export function GameHookSettingsSection({
     });
   };
 
+  const handleAttach = async () => {
+    if (busy || gameBusy) return;
+    if (dirty) {
+      const saved = await onSaveDraftFirst();
+      if (!saved) return;
+    }
+    await onAttachGameHook();
+  };
+
   const handleMasterSwitchChange = (next: boolean) => {
     if (busy || gameBusy) return;
     if (next) {
@@ -496,7 +505,7 @@ export function GameHookSettingsSection({
                   variant="filled"
                   disabled={busy || gameBusy}
                   icon={<Plug size={15} />}
-                  onClick={() => void onAttachGameHook()}
+                  onClick={() => void handleAttach()}
                 >
                   {t('game.settings.attachBtn')}
                 </Button>

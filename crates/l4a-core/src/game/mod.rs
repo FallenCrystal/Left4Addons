@@ -635,6 +635,13 @@ impl GameInstanceManager {
         st.last_hooked_snapshot = Some((pid, Instant::now(), snapshot.clone()));
     }
 
+    fn unmodified_cached_snapshot(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
+        let st = self.state.lock().unwrap();
+        let (cached_pid, last_seen, ref snap) = *st.last_hooked_snapshot.as_ref()?;
+        (cached_pid == pid && last_seen.elapsed() <= HOOK_MAP_LOADING_GRACE_TIMEOUT)
+            .then(|| snap.clone())
+    }
+
     fn map_loading_grace_snapshot(
         &self,
         pid: u32,
@@ -818,11 +825,16 @@ impl GameInstanceManager {
                         can_attach_hook: false,
                         ..Default::default()
                     }
-                } else if let Some(snapshot) = (self.mutation_in_flight.load(Ordering::Acquire)
-                    == 0)
-                    .then(|| self.bridge.query_attached(pid))
-                    .flatten()
-                {
+                } else if self.mutation_in_flight.load(Ordering::Acquire) > 0 {
+                    if let Some(cached_snap) = (!manually_detached)
+                        .then(|| self.unmodified_cached_snapshot(pid))
+                        .flatten()
+                    {
+                        self.status_from_snapshot(cfg, exe_path, &cached_snap)
+                    } else {
+                        self.state.lock().unwrap().cached_status.clone()
+                    }
+                } else if let Some(snapshot) = self.bridge.query_attached(pid) {
                     self.record_hooked_snapshot(pid, &snapshot);
                     self.clear_auto_attach_backoff(pid);
                     self.status_from_snapshot(cfg, exe_path, &snapshot)
@@ -1107,5 +1119,34 @@ mod tests {
             },
         );
         assert_eq!(args, vec!["-novid", "+map", "c1m1_hotel", "versus"]);
+    }
+
+    #[test]
+    fn refresh_during_inflight_mutation_preserves_main_menu_phase() {
+        let hook = Arc::new(mock::MockGameHookBridge::new());
+        hook.set_process(DiscoveredGameProcess::InsecureInstance {
+            pid: 5501,
+            exe_path: Some("C:\\Left 4 Dead 2\\left4dead2.exe".into()),
+            engine_ready: true,
+        });
+        let manager = GameInstanceManager::new(hook, Arc::new(crate::engine::NullEventSink));
+        let cfg = AppConfig {
+            enable_hotplug: true,
+            enable_live_hotplug: true,
+            ..Default::default()
+        };
+
+        let initial = manager.refresh_status(&cfg);
+        assert_eq!(initial.state, GameInstanceState::HookReady);
+        assert_eq!(initial.phase, GameSessionPhase::MainMenu);
+
+        let _guard = manager.enter_mutation_rpc();
+        let during_mutation = manager.refresh_status(&cfg);
+        assert_eq!(during_mutation.state, GameInstanceState::HookReady);
+        assert_eq!(
+            during_mutation.phase,
+            GameSessionPhase::MainMenu,
+            "background monitor refresh during an in-flight mutation RPC must not flicker to LoadingMap"
+        );
     }
 }
