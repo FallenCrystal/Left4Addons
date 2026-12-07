@@ -8446,6 +8446,14 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     );
     handle.mark_ready(state);
 
+    // The explicit index path exercises the asset wildcard even without a frontend build.
+    let (status, _, body) = raw_request(&app, "GET", "/admin/index.html", vec![], None).await;
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(body, html_bytes);
+
+    let (status, _, _) = raw_request(&app, "GET", "/admin/assets/missing.js", vec![], None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
     let (status, overview_ready_bytes) = json_request(
         &app,
         "GET",
