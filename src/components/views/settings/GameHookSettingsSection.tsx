@@ -199,6 +199,7 @@ export function GameHookSettingsSection({
   const translatedLastError = gameStatus.lastError
     ? translateBackendMessage(gameStatus.lastError, t)
     : null;
+  const hookReady = gameStatus.hookAttached && gameStatus.state === 'hook_ready';
 
   const hookedLocationLabel =
     gameStatus.phase !== 'loading_map' && gameStatus.currentMap
@@ -215,7 +216,7 @@ export function GameHookSettingsSection({
             <span
               className="md-pill"
               data-tone={
-                gameStatus.hookAttached
+                hookReady
                   ? 'primary'
                   : gameStatus.state === 'stopped'
                     ? 'surface'
@@ -226,7 +227,7 @@ export function GameHookSettingsSection({
             >
               {gameStatus.state === 'stopped'
                 ? t('game.state.stopped')
-                : gameStatus.hookAttached
+                : hookReady
                   ? `${t('game.titlebarHotplug')} · ${hookedLocationLabel}`
                   : gameStatus.state === 'launching'
                     ? t('game.state.launching')
@@ -499,8 +500,7 @@ export function GameHookSettingsSection({
               {(gameStatus.canAttachHook ||
                 (!gameStatus.hookAttached &&
                   gameStatus.insecureMode &&
-                  (gameStatus.state === 'running_insecure_unattached' ||
-                    gameStatus.state === 'error'))) && (
+                  gameStatus.state === 'running_insecure_unattached')) && (
                 <Button
                   variant="filled"
                   disabled={busy || gameBusy}
@@ -511,25 +511,25 @@ export function GameHookSettingsSection({
                 </Button>
               )}
 
+              {hookReady && (
+                <Button
+                  variant="filled"
+                  disabled={busy || gameBusy || transitioning}
+                  icon={<RefreshCw size={15} className={gameBusy ? 'md-spin' : undefined} />}
+                  onClick={() => void onSyncGameHotplug(true)}
+                >
+                  {t('game.settings.forceReloadBtn')}
+                </Button>
+              )}
               {gameStatus.hookAttached && (
-                <>
-                  <Button
-                    variant="filled"
-                    disabled={busy || gameBusy || transitioning}
-                    icon={<RefreshCw size={15} className={gameBusy ? 'md-spin' : undefined} />}
-                    onClick={() => void onSyncGameHotplug(true)}
-                  >
-                    {t('game.settings.forceReloadBtn')}
-                  </Button>
-                  <Button
-                    variant="outlined"
-                    disabled={busy || gameBusy || transitioning}
-                    icon={<Unplug size={15} />}
-                    onClick={() => void onDetachGameHook()}
-                  >
-                    {t('game.settings.detachBtn')}
-                  </Button>
-                </>
+                <Button
+                  variant="outlined"
+                  disabled={busy || gameBusy || (hookReady && transitioning)}
+                  icon={<Unplug size={15} />}
+                  onClick={() => void onDetachGameHook()}
+                >
+                  {t('game.settings.detachBtn')}
+                </Button>
               )}
             </div>
 

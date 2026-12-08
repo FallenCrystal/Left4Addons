@@ -363,13 +363,14 @@ impl L4aEngine {
                     addon_ids: installed.iter().map(|a| a.id.clone()).collect(),
                     extra_paths: vec![dest.clone()],
                     include_workshop_dummies: true,
+                    report_addon_conflicts: false,
                 };
                 if publish_dummy {
                     transfer_target
                         .extra_paths
                         .push(Path::new(&cfg.workshop_dir).join(format!("{workshop_id}.vpk")));
                 }
-                self.run_with_vpk_hotplug(&cfg, transfer_target, || {
+                self.run_with_vpk_hotplug(&current, transfer_target, || {
                     FileChanges::run(|changes| {
                         if cancel.is_cancelled() {
                             return Err(WorkshopError::Cancelled.into());

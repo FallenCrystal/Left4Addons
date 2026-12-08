@@ -207,7 +207,7 @@ export function TitleBar({
       );
     }
 
-    if (gameStatus.hookAttached || state === 'hook_ready') {
+    if (state === 'hook_ready' || (gameStatus.hookAttached && state !== 'error')) {
       const restricted = Boolean(gameStatus.addonsRestrictedByServer);
       const restrictionReason = formatServerRestrictionReason(gameStatus);
       const tooltip = restricted

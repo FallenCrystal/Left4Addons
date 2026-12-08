@@ -282,6 +282,16 @@ pub fn apply_renames(
     image_cache_dir: &Path,
     renames: &[(AddonId, String)],
 ) -> Result<AddonBatchReport, CoreError> {
+    apply_renames_checked(db, config, image_cache_dir, renames, |_| Ok(()))
+}
+
+pub(crate) fn apply_renames_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    renames: &[(AddonId, String)],
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<AddonBatchReport, CoreError> {
     let mut ids = HashSet::new();
     if renames.iter().any(|(id, _)| !ids.insert(id)) {
         return Err(CoreError::InvalidInput("批量重命名包含重复模组 ID".into()));
@@ -319,8 +329,9 @@ pub fn apply_renames(
     }
 
     let mut renamed = Vec::new();
-    let items = run_batch(plans, |_, plan| {
+    let items = run_batch(plans, |id, plan| {
         let Some(plan) = plan else { return Ok(false) };
+        check(id)?;
         let mut updated = plan.addon.clone();
         updated.current_file_name = Some(plan.vpk_name);
         updated.current_path = Some(plan.target.to_string_lossy().into_owned());
@@ -339,6 +350,24 @@ pub fn move_addons(
     image_cache_dir: &Path,
     addon_ids: &[AddonId],
     target_dir_type: AddonDirType,
+) -> Result<AddonBatchReport, CoreError> {
+    move_addons_checked(
+        db,
+        config,
+        image_cache_dir,
+        addon_ids,
+        target_dir_type,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn move_addons_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    addon_ids: &[AddonId],
+    target_dir_type: AddonDirType,
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
 ) -> Result<AddonBatchReport, CoreError> {
     if addon_ids.is_empty() {
         return Ok(AddonBatchReport {
@@ -402,6 +431,7 @@ pub fn move_addons(
             return Err(CoreError::Conflict("源目录与目标目录冲突或已变化".into()));
         }
 
+        check(id)?;
         let updated = FileChanges::run(|changes| {
             if occupied(&dst)? {
                 let wid = addon
@@ -477,6 +507,24 @@ pub fn toggle_addons<'a>(
     toggles: impl IntoIterator<Item = (&'a AddonId, bool)>,
     allow_workshop_dir: bool,
 ) -> Result<AddonBatchReport, CoreError> {
+    toggle_addons_checked(
+        db,
+        config,
+        image_cache_dir,
+        toggles,
+        allow_workshop_dir,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn toggle_addons_checked<'a>(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    toggles: impl IntoIterator<Item = (&'a AddonId, bool)>,
+    allow_workshop_dir: bool,
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<AddonBatchReport, CoreError> {
     let addons = addons_by_id(db)?;
     let mut changed = Vec::new();
     let items = run_batch(toggles, |id, enabled| {
@@ -502,6 +550,7 @@ pub fn toggle_addons<'a>(
             append_os_suffix(src, ".disabled")
         };
         require_free(&dst)?;
+        check(id)?;
         let mut updated = addon.clone();
         updated.enabled = enabled;
         updated.current_path = Some(dst.to_string_lossy().into_owned());
@@ -523,6 +572,26 @@ pub fn delete_addons(
     delete_disk_file: bool,
     purge_known_record: bool,
 ) -> Result<AddonBatchReport, CoreError> {
+    delete_addons_checked(
+        db,
+        config,
+        image_cache_dir,
+        addon_ids,
+        delete_disk_file,
+        purge_known_record,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn delete_addons_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    addon_ids: &[AddonId],
+    delete_disk_file: bool,
+    purge_known_record: bool,
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<AddonBatchReport, CoreError> {
     let addons = addons_by_id(db)?;
     let items = run_batch(addon_ids.iter().map(|id| (id, ())), |id, ()| {
         let Some(addon) = addons.get(id) else {
@@ -531,6 +600,9 @@ pub fn delete_addons(
         if purge_known_record && !delete_disk_file && addon.install_state == InstallState::Installed
         {
             return Err(CoreError::Conflict(format!("模组 {id} 仍处于安装状态")));
+        }
+        if delete_disk_file {
+            check(id)?;
         }
         FileChanges::run(|changes| {
             let mut removed_file = false;

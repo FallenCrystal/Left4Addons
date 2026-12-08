@@ -456,7 +456,9 @@ export function useLiveDownloads({
           { title: toastTitle },
         );
         const gs = gameStatusRef.current;
-        if (kind === 'download' && summary.enabled && gs.state !== 'stopped' && !gs.hookAttached) {
+        if (
+          kind === 'download' && summary.enabled && gs.state !== 'stopped' && gs.state !== 'hook_ready'
+        ) {
           const unhookedMsg = tRef.current(
             gs.canAttachHook
               ? 'game.toastEnabledWhileUnhookedCanHook'

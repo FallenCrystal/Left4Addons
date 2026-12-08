@@ -658,6 +658,11 @@ describe('v2 IPC client wrapper', () => {
     expect(reattached.hookAttached).toBe(true);
     expect(reattached.canAttachHook).toBe(false);
     expect(reattached.mountedVpkCount).toBe(7);
+    const simulated = previewEngine.simulateGameProcess({ insecureMode: true });
+    expect(simulated.state).toBe('hook_ready');
+    expect(launched.hookProtocolVersion).toBe(9);
+    expect(reattached.hookProtocolVersion).toBe(launched.hookProtocolVersion);
+    expect(simulated.hookProtocolVersion).toBe(launched.hookProtocolVersion);
 
     // Launching into a default Versus match enforces RestrictAddons and blocks mounting third-party addons
     previewEngine.reset();

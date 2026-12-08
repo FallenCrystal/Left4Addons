@@ -826,6 +826,7 @@ export const zh = {
         '开启后自动连接满足条件的 -insecure 游戏实例，并在启停组件、切换预设、安装、更新、重命名或删除时实时同步游戏内 VPK。关闭自动连接时，也可点击顶部插头图标手动连接。',
     },
     warnings: {
+      hotplugSyncQueued: '地图加载完成后，Hotplug 将自动重新同步。',
       selectiveCampaignDeferred: '已跳过其他第三方地图组件的对局内挂载，返回主菜单后将完整同步。',
       mapsDeferred: '对局进行中，包含地图的组件将在返回主菜单时完成完整路径同步。',
       nonAcpPathSkipped: '部分组件文件名包含当前系统区域代码页不支持且无 8.3 短路径的字符，已跳过热挂载。',
@@ -843,6 +844,9 @@ export const zh = {
       hookNotReady: 'Hotplug 尚未连接就绪。',
       engineNotReady: '游戏引擎尚未完成初始化，请稍候再试。',
       insecureRequired: 'Hotplug 需要带 -insecure 参数启动的游戏实例。',
+      gameInstallMismatch: '无法确认运行中的游戏属于所配置的安装目录。',
+      addonlistSyncFailed: 'Hotplug 无法同步 addonlist.txt，详情请查看日志。',
+      mapChangedDuringHotplug: '游戏在热插拔期间切换了地图，请等地图加载完成后重试。',
       unsupportedOs: '当前操作系统不支持求生之路 2 内存 Hotplug（仅支持 Windows）。',
       elevationRequired: '游戏进程以管理员权限运行，请以管理员身份重启 Left4Addons 后再连接 Hotplug。',
       alreadyRunning: '求生之路 2 已在运行中 (PID {{pid}})。',
@@ -869,7 +873,7 @@ export const zh = {
     toastHotplugSynced: 'Hotplug 已同步 · +{{mounted}} / -{{unmounted}}',
     toastHotplugDeferred: 'Hotplug：对局进行中，完整搜索路径同步将在返回主菜单时自动完成',
     toastEnabledWhileUnhooked:
-      '已启用 {{count}} 项组件（当前未连接 Hotplug，新组件将在重启游戏后加载生效）',
+      '已启用 {{count}} 项组件，重启游戏后生效。',
     toastEnabledWhileUnhookedCanHook:
       '已启用 {{count}} 项组件（当前未连接 Hotplug，可点击顶部插头图标连接以立即生效，或重启游戏）',
   },

@@ -2844,7 +2844,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.click(m4Switch);
 
     expect(
-      await screen.findByText(/Hotplug is not attached; new addons will take effect after restarting the game/),
+      await screen.findByText(/changes will take effect after restarting the game/i),
     ).toBeTruthy();
   });
 
@@ -3173,6 +3173,86 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     // Searching by map code ("l4d2_chernobyl_01") still finds the collapsed bundle card
     fireEvent.change(searchInput, { target: { value: 'l4d2_chernobyl_01' } });
     expect(screen.getByText('Sensitive title hidden · #2814104912')).toBeTruthy();
+  });
+
+  it.each([false, true])('shows safe Hotplug controls for an installation mismatch with hookAttached=%s', async (hookAttached) => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') {
+        return {
+          state: 'error',
+          pid: 15550,
+          exePath: 'D:/Games/Left 4 Dead 2/left4dead2.exe',
+          resolvedExePath: 'C:/Steam/Left 4 Dead 2/left4dead2.exe',
+          hookDllStaged: true,
+          insecureMode: true,
+          canAttachHook: false,
+          hookAttached,
+          lastError: 'game.errors.gameInstallMismatch',
+        };
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Game & Hotplug Settings' }));
+    expect(
+      await screen.findByText(
+        'Could not verify that the running game matches the configured installation.',
+      ),
+    ).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Attach Hotplug' })).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Force Reload / Sync In-Game' })).toBeNull();
+    if (hookAttached) {
+      fireEvent.click(screen.getByRole('button', { name: 'Detach Hotplug' }));
+      expect(invokeMock).toHaveBeenCalledWith('detach_game_hook');
+    } else {
+      expect(screen.queryByRole('button', { name: 'Detach Hotplug' })).toBeNull();
+    }
+  });
+
+  it('shows deferred activation when a mismatched hook is still loaded', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+    const addon = {
+      ...snapshot.addons.find((entry) => entry.primaryDir === 'loading')!,
+      id: 'hash:deferred-skin',
+      title: 'Deferred test skin',
+      addonTitle: 'Deferred test skin',
+      enabled: false,
+      workshopId: undefined,
+      workshopTitle: undefined,
+    };
+    snapshot.addons = [addon];
+    snapshot.bundles = [];
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') {
+        return {
+          state: 'error',
+          pid: 15550,
+          hookDllStaged: true,
+          insecureMode: true,
+          canAttachHook: false,
+          hookAttached: true,
+          lastError: 'game.errors.gameInstallMismatch',
+        };
+      }
+      if (cmd === 'toggle_addons') {
+        return { items: [{ addonId: addon.id, status: 'applied' }] };
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    const toggle = await screen.findByRole('switch', { name: addon.title });
+    await waitFor(() => expect(invokeMock).toHaveBeenCalledWith('get_game_instance_status'));
+    fireEvent.click(toggle);
+    expect(await screen.findByText(/changes will take effect after restarting the game/i)).toBeTruthy();
   });
 
   it('flushes unsaved game settings draft before attaching Hotplug from SettingsView', async () => {

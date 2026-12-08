@@ -1,13 +1,13 @@
 use super::L4aEngine;
 use crate::error::CoreError;
 use crate::grouping::{
-    apply_profile, create_manual_bundle, delete_bundle, delete_profile, delete_user_group,
+    apply_profile_checked, create_manual_bundle, delete_bundle, delete_profile, delete_user_group,
     rebuild_auto_bundles, save_profile, save_user_group, set_bundle_locked,
     track_workshop_collection, untrack_workshop_collection,
 };
 use crate::ops::{
-    apply_renames, delete_addons, move_addons, preview_batch_rename, search_by_map_code,
-    toggle_addons,
+    apply_renames_checked, delete_addons_checked, move_addons_checked, preview_batch_rename,
+    search_by_map_code, toggle_addons_checked,
 };
 use crate::reconcile::resolve_reconcile_issue;
 use l4a_protocol::{
@@ -86,7 +86,7 @@ impl L4aEngine {
         let (results, any_ok) = self.run_with_vpk_hotplug_if(
             &cfg,
             target,
-            || {
+            |_| {
                 let mut results = Vec::with_capacity(items.len());
                 let mut any_ok = false;
                 for item in items {
@@ -141,13 +141,14 @@ impl L4aEngine {
         let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
             target,
-            || {
-                move_addons(
+            |check| {
+                move_addons_checked(
                     &self.db,
                     &cfg,
                     &self.paths.image_cache_dir,
                     addon_ids,
                     target_dir_type,
+                    check,
                 )
             },
             batch_did_mutate,
@@ -178,13 +179,14 @@ impl L4aEngine {
         let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
             target,
-            || {
-                toggle_addons(
+            |check| {
+                toggle_addons_checked(
                     &self.db,
                     &cfg,
                     &self.paths.image_cache_dir,
                     addon_ids.iter().map(|id| (id, enabled)),
                     allow_workshop_dir,
+                    check,
                 )
             },
             batch_did_mutate,
@@ -216,7 +218,9 @@ impl L4aEngine {
         let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
             target,
-            || apply_renames(&self.db, &cfg, &self.paths.image_cache_dir, renames),
+            |check| {
+                apply_renames_checked(&self.db, &cfg, &self.paths.image_cache_dir, renames, check)
+            },
             batch_did_mutate,
         )?;
         super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
@@ -299,14 +303,15 @@ impl L4aEngine {
         let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
             target,
-            || {
-                delete_addons(
+            |check| {
+                delete_addons_checked(
                     &self.db,
                     &cfg,
                     &self.paths.image_cache_dir,
                     addon_ids,
                     delete_disk_file,
                     purge_known_record,
+                    check,
                 )
             },
             batch_did_mutate,
@@ -383,7 +388,7 @@ impl L4aEngine {
         let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
             target,
-            || apply_profile(&self.db, id, &self.paths.image_cache_dir, &cfg),
+            |check| apply_profile_checked(&self.db, id, &self.paths.image_cache_dir, &cfg, check),
             |r| batch_did_mutate(&r.batch),
         )?;
         super::game::enrich_secured_batch_report(&self.game_manager, &mut report.batch);

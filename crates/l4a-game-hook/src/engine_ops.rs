@@ -2,11 +2,12 @@
 //! session state reconciler, and JSON RPC state machine.
 
 use core::ops::{Deref, DerefMut};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use l4a_protocol::{
-    head_mounted_vpks, strip_win_dir_prefix, HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot,
-    HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION,
+    head_mounted_vpks, strip_win_dir_prefix, GameSessionPhase, HookRpcRequest, HookRpcResponse,
+    HookRuntimeSnapshot, HotplugApplyOptions, HotplugReloadHints, HotplugSyncReport,
+    HotplugVpkScope, HOOK_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -314,9 +315,12 @@ pub struct HookStateMachine<B: EngineBackend> {
     reloaded_soundscripts_in_map: bool,
     was_connected: bool,
     last_restricted_in_game: bool,
+    last_strict_purity: bool,
     last_level_name_short: String,
     session_unmounted_vpks: Vec<String>,
-    session_mounted_vpks: Vec<String>,
+    // A live override can outlast its entry in the desired list.
+    hotplug_override_vpks: Vec<String>,
+    vpk_scopes: HashMap<String, HotplugVpkScope>,
     desired_enabled_addon_vpks: Vec<String>,
 }
 
@@ -324,6 +328,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
     pub fn new(mut backend: B, insecure_verified: bool) -> Self {
         let initial = backend.observe_lightweight();
         let last_restricted_in_game = initial.restricts_addons();
+        let last_strict_purity = initial.is_connected && initial.sv_pure_level >= 2;
         let last_level_name_short = if initial.is_connected {
             initial.level_name_short
         } else {
@@ -343,9 +348,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
             reloaded_soundscripts_in_map: false,
             was_connected: initial.is_connected,
             last_restricted_in_game,
+            last_strict_purity,
             last_level_name_short,
             session_unmounted_vpks: Vec::new(),
-            session_mounted_vpks: Vec::new(),
+            hotplug_override_vpks: Vec::new(),
+            vpk_scopes: HashMap::new(),
             desired_enabled_addon_vpks: Vec::new(),
         }
     }
@@ -368,10 +375,6 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
     pub fn session_unmounted_vpks(&self) -> &[String] {
         &self.session_unmounted_vpks
-    }
-
-    pub fn session_mounted_vpks(&self) -> &[String] {
-        &self.session_mounted_vpks
     }
 
     pub fn desired_enabled_addon_vpks(&self) -> &[String] {
@@ -430,7 +433,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
         self.desired_enabled_addon_vpks
             .retain(|existing| vpk_match_key(existing) != key);
-        self.session_mounted_vpks
+        self.hotplug_override_vpks
             .retain(|existing| vpk_match_key(existing) != key);
         if !self
             .session_unmounted_vpks
@@ -441,25 +444,79 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
     }
 
-    fn remove_from_session_unmounted(&mut self, norm_path: &str) {
-        let key = vpk_match_key(norm_path);
-        self.session_unmounted_vpks
-            .retain(|existing| vpk_match_key(existing) != key);
+    fn record_hotplug_override(&mut self, path: &str) {
+        if !self
+            .hotplug_override_vpks
+            .iter()
+            .any(|saved| vpk_paths_equivalent(saved, path))
+        {
+            self.hotplug_override_vpks.push(path.to_string());
+        }
     }
 
-    fn add_session_mounted(&mut self, norm_path: &str) {
-        let key = vpk_match_key(norm_path);
-        if key.is_empty() {
+    fn record_custom_directory_mounts(&mut self, mod_dir: &str, paths: &[String]) {
+        let mod_dir = normalize_win_path(mod_dir);
+        if mod_dir.is_empty() {
             return;
         }
-        self.remove_from_session_unmounted(norm_path);
-        if !self
-            .session_mounted_vpks
-            .iter()
-            .any(|existing| vpk_match_key(existing) == key)
-        {
-            self.session_mounted_vpks.push(norm_path.to_string());
+        let addons_dir = format!(r"{mod_dir}\addons");
+        for path in paths {
+            if strip_win_dir_prefix(path, &addons_dir).is_none() {
+                self.record_hotplug_override(path);
+            }
         }
+    }
+
+    fn override_mounts_for_reconcile(&self) -> Vec<String> {
+        self.desired_enabled_addon_vpks
+            .iter()
+            .filter(|path| {
+                self.vpk_scopes.get(&vpk_match_key(path)) == Some(&HotplugVpkScope::Global)
+                    && self
+                        .hotplug_override_vpks
+                        .iter()
+                        .any(|saved| vpk_paths_equivalent(saved, path))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn unmounts_for_reconcile(&self, obs: &EngineObservation, restricted: bool) -> Vec<String> {
+        let affected_paths: Vec<_> = obs
+            .mounted_vpks
+            .iter()
+            .filter(|path| {
+                let scope = self.vpk_scopes.get(&vpk_match_key(path));
+                let disabled = self
+                    .session_unmounted_vpks
+                    .iter()
+                    .any(|saved| vpk_paths_equivalent(saved, path));
+                let restricted_mount = restricted
+                    && (scope == Some(&HotplugVpkScope::Global)
+                        || (obs.sv_pure_level >= 2 && scope == Some(&HotplugVpkScope::Mode))
+                        || self
+                            .hotplug_override_vpks
+                            .iter()
+                            .any(|saved| vpk_paths_equivalent(saved, path)));
+                if !disabled && !restricted_mount {
+                    return false;
+                }
+                match scope {
+                    Some(HotplugVpkScope::Global) => true,
+                    Some(HotplugVpkScope::Mode) => disabled || obs.sv_pure_level >= 2,
+                    Some(HotplugVpkScope::Selective { maps }) => {
+                        obs.is_in_game
+                            && !obs.level_name_short.trim().is_empty()
+                            && maps
+                                .iter()
+                                .all(|map| !map.eq_ignore_ascii_case(obs.level_name_short.trim()))
+                    }
+                    _ => false,
+                }
+            })
+            .cloned()
+            .collect();
+        dedup_normalized_paths(&affected_paths)
     }
 
     /// Mounts/reorders an ordered slice `[v0, v1, ..., vN]` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`)
@@ -620,13 +677,14 @@ impl<B: EngineBackend> HookStateMachine<B> {
     /// 2. When transitioning maps or switching server purity / `RestrictAddons` modes (`level_name_short`
     ///    or `restricts_addons` changed while `is_connected` and `dirty_in_game`), either:
     ///    - Under server restriction (`server_vanilla_mode || sv_pure_level > 0`): evicts both
-    ///      `session_unmounted_vpks` and `session_mounted_vpks` without recording permanent unmounts,
+    ///      disabled add-ons and Hotplug overrides without recording permanent unmounts,
     ///      strictly honoring `ShouldLoadAddons(1, ...)` / `sv_pure`; or
     ///    - Under unrestricted sessions: re-applies `RemoveVPKFile` on `session_unmounted_vpks` and
     ///      reverse-order `ReorderOrAddVPKFile(..., 0)` on `desired_enabled_addon_vpks`.
     pub fn tick_reconcile(&mut self) {
         let state = self.backend.observe_lightweight();
         let restricted = state.restricts_addons();
+        let strict_purity = state.is_connected && state.sv_pure_level >= 2;
 
         if self.dirty_in_game {
             if !state.is_connected {
@@ -649,25 +707,26 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     || !self.session_unmounted_vpks.is_empty();
                 self.pending_main_menu_post_sync_model_reload = false;
                 self.pending_main_menu_unmounts = std::mem::take(&mut self.session_unmounted_vpks);
-                self.session_mounted_vpks.clear();
                 self.was_connected = false;
                 self.last_restricted_in_game = false;
+                self.last_strict_purity = false;
                 self.last_level_name_short.clear();
                 return;
             }
 
             let new_map = state.level_name_short.trim();
-            let map_changed = !new_map.is_empty()
-                && !new_map.eq_ignore_ascii_case(self.last_level_name_short.trim());
-            let restriction_changed =
-                !new_map.is_empty() && restricted != self.last_restricted_in_game;
+            let map_ready = !new_map.is_empty()
+                && (state.is_in_game || (!restricted && !self.last_restricted_in_game));
+            let map_changed =
+                map_ready && !new_map.eq_ignore_ascii_case(self.last_level_name_short.trim());
+            let restriction_changed = map_ready
+                && (restricted != self.last_restricted_in_game
+                    || strict_purity != self.last_strict_purity);
 
             if map_changed || restriction_changed {
                 let obs = self.backend.observe();
                 if restricted {
-                    let mut to_evict = self.session_unmounted_vpks.clone();
-                    to_evict.extend(self.session_mounted_vpks.iter().cloned());
-                    let to_evict = dedup_normalized_paths(&to_evict);
+                    let to_evict = self.unmounts_for_reconcile(&obs, true);
                     if !to_evict.is_empty() {
                         let head_before = head_mounted_vpks(&obs.mounted_vpks);
                         let mut scope = self.enter_mutation_scope(state.is_in_game);
@@ -690,8 +749,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         self.pending_transition_reload = false;
                     }
                 } else {
-                    let to_unmount = self.session_unmounted_vpks.clone();
-                    let session_mounts = self.session_mounted_vpks.clone();
+                    let to_unmount = self.unmounts_for_reconcile(&obs, false);
+                    let session_mounts = self.override_mounts_for_reconcile();
                     let has_reordering =
                         self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
                     if !to_unmount.is_empty() || !session_mounts.is_empty() || has_reordering {
@@ -728,12 +787,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 }
                 self.last_level_name_short = new_map.to_string();
                 self.last_restricted_in_game = restricted;
+                self.last_strict_purity = strict_purity;
             } else if self.pending_transition_reload && state.is_in_game {
                 let obs = self.backend.observe();
                 if restricted {
-                    let mut to_evict = self.session_unmounted_vpks.clone();
-                    to_evict.extend(self.session_mounted_vpks.iter().cloned());
-                    let to_evict = dedup_normalized_paths(&to_evict);
+                    let to_evict = self.unmounts_for_reconcile(&obs, true);
                     {
                         let mut scope = self.enter_mutation_scope(true);
                         let _ = scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
@@ -741,8 +799,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         scope.pending_transition_reload = false;
                     }
                 } else {
-                    let to_unmount = self.session_unmounted_vpks.clone();
-                    let session_mounts = self.session_mounted_vpks.clone();
+                    let to_unmount = self.unmounts_for_reconcile(&obs, false);
+                    let session_mounts = self.override_mounts_for_reconcile();
                     let has_reordering =
                         self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
                     let head_order = self.build_in_game_head_order(
@@ -762,6 +820,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     }
                 }
                 self.last_restricted_in_game = restricted;
+                self.last_strict_purity = strict_purity;
             }
         } else if state.is_connected {
             self.pending_main_menu_post_sync = false;
@@ -772,6 +831,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.last_level_name_short = new_map.to_string();
             }
             self.last_restricted_in_game = restricted;
+            self.last_strict_purity = strict_purity;
         } else {
             if self.pending_main_menu_post_sync {
                 self.reconcile_post_main_menu_cmd();
@@ -782,6 +842,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
             self.last_level_name_short.clear();
             self.last_restricted_in_game = false;
+            self.last_strict_purity = false;
         }
 
         if state.is_connected
@@ -867,6 +928,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
         if head_order_drifted {
             let _ = scope.mount_ordered_at_head(&expected_head, &obs.mounted_vpks);
+            scope.record_custom_directory_mounts(&obs.mod_dir, &expected_head);
         }
         if reload_models {
             scope.reload_models_materials_and_textures();
@@ -883,8 +945,18 @@ impl<B: EngineBackend> HookStateMachine<B> {
             HookRpcRequest::UnmountVpks {
                 paths,
                 record_session_unmount,
+                expected_map,
             } => {
                 let obs_before = self.backend.observe();
+                let phase = GameSessionPhase::from_connection(
+                    obs_before.is_connected,
+                    obs_before.is_in_game,
+                );
+                if expected_map.is_some_and(|map| {
+                    !map.matches(phase, &obs_before.level_name_short, &obs_before.game_mode)
+                }) {
+                    return HookRpcResponse::MapChanged;
+                }
                 let unmounted_vpks = {
                     let mut scope = self.enter_mutation_scope(false);
                     scope.unmount_paths_internal(
@@ -905,11 +977,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 mount_vpks,
                 desired_enabled_addon_vpks,
                 hints,
+                options,
             } => self.apply_hotplug(
                 &unmount_vpks,
                 &mount_vpks,
                 &desired_enabled_addon_vpks,
                 &hints,
+                &options,
             ),
             HookRpcRequest::Shutdown => HookRpcResponse::ShuttingDown,
         }
@@ -921,44 +995,18 @@ impl<B: EngineBackend> HookStateMachine<B> {
         norm_desired: &[String],
         norm_unmounts: &[String],
     ) {
-        let unmount_keys: HashSet<String> =
-            norm_unmounts.iter().map(|p| vpk_match_key(p)).collect();
-        let mount_keys: HashSet<String> = norm_mounts.iter().map(|p| vpk_match_key(p)).collect();
-
-        for mount in norm_mounts {
-            self.remove_from_session_unmounted(mount);
-        }
-        for desired in norm_desired {
-            let k = vpk_match_key(desired);
-            if !unmount_keys.contains(&k) || mount_keys.contains(&k) {
-                self.remove_from_session_unmounted(desired);
-            }
-        }
-
-        if !norm_desired.is_empty() {
-            self.desired_enabled_addon_vpks = norm_desired
-                .iter()
-                .filter(|p| {
-                    let k = vpk_match_key(p);
-                    !unmount_keys.contains(&k) || mount_keys.contains(&k)
-                })
-                .cloned()
-                .collect();
-        } else {
-            for unmount in norm_unmounts {
-                let uk = vpk_match_key(unmount);
-                self.desired_enabled_addon_vpks
-                    .retain(|existing| vpk_match_key(existing) != uk);
-            }
-            for mount in norm_mounts {
-                let mk = vpk_match_key(mount);
-                if !self
-                    .desired_enabled_addon_vpks
-                    .iter()
-                    .any(|existing| vpk_match_key(existing) == mk)
-                {
-                    self.desired_enabled_addon_vpks.push(mount.clone());
-                }
+        let mut desired_keys = HashSet::new();
+        self.desired_enabled_addon_vpks = norm_desired
+            .iter()
+            .chain(norm_mounts)
+            .filter(|path| desired_keys.insert(vpk_match_key(path)))
+            .cloned()
+            .collect();
+        self.session_unmounted_vpks
+            .retain(|path| !desired_keys.contains(&vpk_match_key(path)));
+        for path in norm_unmounts {
+            if !desired_keys.contains(&vpk_match_key(path)) {
+                self.add_session_unmounted(path);
             }
         }
     }
@@ -969,8 +1017,23 @@ impl<B: EngineBackend> HookStateMachine<B> {
         mount_vpks: &[String],
         desired_enabled_addon_vpks: &[String],
         hints: &HotplugReloadHints,
+        options: &HotplugApplyOptions,
     ) -> HookRpcResponse {
         let obs_before = self.backend.observe();
+        let phase =
+            GameSessionPhase::from_connection(obs_before.is_connected, obs_before.is_in_game);
+        if options.expected_map.as_ref().is_some_and(|map| {
+            !map.matches(phase, &obs_before.level_name_short, &obs_before.game_mode)
+        }) || (!unmount_vpks.is_empty()
+            && obs_before.is_connected
+            && (!obs_before.is_in_game || obs_before.level_name_short.trim().is_empty()))
+        {
+            return HookRpcResponse::MapChanged;
+        }
+        for entry in &options.vpk_scopes {
+            self.vpk_scopes
+                .insert(vpk_match_key(&entry.path), entry.scope.clone());
+        }
         let norm_unmounts = dedup_normalized_paths(unmount_vpks);
         let norm_mounts = dedup_normalized_paths(mount_vpks);
         let norm_desired = dedup_normalized_paths(desired_enabled_addon_vpks);
@@ -989,7 +1052,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             {
                 let mut scope = self.enter_mutation_scope(false);
                 report.unmounted_vpks =
-                    scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, true);
+                    scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, false);
                 scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
             }
 
@@ -1041,6 +1104,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     );
                 }
                 skipped_non_acp = scope.mount_ordered_at_head(&head_order, &obs_mid.mounted_vpks);
+                scope.record_custom_directory_mounts(&obs_mid.mod_dir, &head_order);
                 if needs_model_or_mat_reload {
                     scope.reload_models_materials_and_textures();
                     report
@@ -1068,9 +1132,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
             self.pending_transition_reload = false;
             self.was_connected = false;
             self.last_restricted_in_game = false;
+            self.last_strict_purity = false;
             self.last_level_name_short.clear();
             self.session_unmounted_vpks.clear();
-            self.session_mounted_vpks.clear();
             report.deferred_to_main_menu = false;
         } else {
             // In Local Map / Server (m_nSignonState >= 2): update_addon_paths is a silent no-op!
@@ -1078,11 +1142,29 @@ impl<B: EngineBackend> HookStateMachine<B> {
             // while `restricted == true`, record session mounts for future Main Menu / Coop convergence
             // and allow unmounting, but NEVER newly mount unmounted VPKs into `m_VPKFiles`!
             let restricted = obs_before.restricts_addons();
-            for mount in &norm_mounts {
-                self.add_session_mounted(mount);
+            let head_before = head_mounted_vpks(&obs_before.mounted_vpks);
+            if !options.temporary_restore {
+                let known_head_overrides: Vec<_> = head_before
+                    .iter()
+                    .filter(|path| {
+                        self.vpk_scopes.get(&vpk_match_key(path)) == Some(&HotplugVpkScope::Global)
+                            && norm_desired
+                                .iter()
+                                .any(|desired| vpk_paths_equivalent(desired, path))
+                    })
+                    .cloned()
+                    .collect();
+                self.record_custom_directory_mounts(&obs_before.mod_dir, &known_head_overrides);
+                for mount in &norm_mounts {
+                    if !head_before
+                        .iter()
+                        .any(|path| vpk_paths_equivalent(path, mount))
+                    {
+                        self.record_hotplug_override(mount);
+                    }
+                }
             }
 
-            let head_before = head_mounted_vpks(&obs_before.mounted_vpks);
             let effective_mounts: Vec<String> = if restricted {
                 norm_mounts
                     .iter()
@@ -1099,7 +1181,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
             let suppressed_mounts = restricted && effective_mounts.len() < norm_mounts.len();
 
             let has_vpk_mutations = !norm_unmounts.is_empty() || !effective_mounts.is_empty();
-            let should_reload_subsystems = if restricted { has_vpk_mutations } else { true };
+            let should_reload_subsystems =
+                !restricted || has_vpk_mutations || options.pre_unmount_applied;
             let lock_for_models = needs_model_or_mat_reload && should_reload_subsystems;
 
             let mut skipped_non_acp = false;
@@ -1107,7 +1190,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             if has_vpk_mutations || lock_for_models {
                 let mut scope = self.enter_mutation_scope(lock_for_models);
                 report.unmounted_vpks =
-                    scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, true);
+                    scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, false);
                 scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
 
                 if !effective_mounts.is_empty() || (!restricted && hints.force_full_reload) {
@@ -1124,6 +1207,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 }
 
                 let did_effective_change = !restricted
+                    || options.pre_unmount_applied
                     || !report.unmounted_vpks.is_empty()
                     || !effective_mounts.is_empty();
                 if lock_for_models && did_effective_change {
@@ -1143,14 +1227,17 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
             self.pending_transition_reload = false;
             self.was_connected = true;
-            self.last_restricted_in_game = restricted;
+            self.last_restricted_in_game = restricted && obs_before.is_in_game;
+            self.last_strict_purity = obs_before.is_in_game && obs_before.sv_pure_level >= 2;
             if !obs_before.level_name_short.trim().is_empty() {
                 self.last_level_name_short = obs_before.level_name_short.trim().to_string();
             }
             report.deferred_to_main_menu = true;
 
-            let did_effective_change =
-                !restricted || !report.unmounted_vpks.is_empty() || !effective_mounts.is_empty();
+            let did_effective_change = !restricted
+                || options.pre_unmount_applied
+                || !report.unmounted_vpks.is_empty()
+                || !effective_mounts.is_empty();
             if did_effective_change {
                 // Post-unlock console commands (`cl_engine_reload_rosetta` + hinted subsystems; NEVER `hud_reloadscheme` in-game!).
                 if hints.has_scripts_or_hud || (!restricted && hints.force_full_reload) {
@@ -1213,6 +1300,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
 
         let obs_after = self.backend.observe();
+        if obs_after.restricts_addons() && !self.unmounts_for_reconcile(&obs_after, true).is_empty()
+        {
+            // Give the next reconcile tick a chance to evict residual overrides.
+            self.last_restricted_in_game = false;
+        }
         let active_after = if obs_after.is_connected {
             head_mounted_vpks(&obs_after.mounted_vpks)
         } else {

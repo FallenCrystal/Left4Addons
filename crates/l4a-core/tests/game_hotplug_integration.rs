@@ -4,8 +4,8 @@ use l4a_core::game::DiscoveredGameProcess;
 use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine};
 use l4a_mirror::MirrorRouter;
 use l4a_protocol::{
-    AppConfig, CoreEvent, GameInstanceState, GameSessionPhase, LaunchGameRequest, LoadoutProfile,
-    ProfileId, ReconcileAction, WorkshopId,
+    AddonOperationOutcome, AppConfig, CoreEvent, GameInstanceState, GameSessionPhase,
+    HotplugVpkScope, LaunchGameRequest, LoadoutProfile, ProfileId, ReconcileAction, WorkshopId,
 };
 use l4a_steam::MockSteamBridge;
 use l4a_vpk::{generate_dummy_vpk, write_vpk, AddonListFile, DummySpec, VpkFileToWrite};
@@ -13,6 +13,7 @@ use l4a_workshop::{
     SourceRoutingPolicy, SteamBridgeProvider, WebScraperPlaceholderProvider, WorkshopResolver,
 };
 use std::fs;
+use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
@@ -142,6 +143,1401 @@ fn make_engine_with_hook(
         events,
     )
     .unwrap()
+}
+
+fn write_mode_pack(path: &Path) {
+    write_vpk(
+        path,
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Mode Pack" }"#.to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "modes".into(),
+                filename: "hotplug_test_mode".into(),
+                content: b"\"hotplug_test_mode\" {}".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn restricted_hotplug_evicts_a_mounted_replacement_with_a_saved_zero_flag() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let stale = addons.join("stale_skin.vpk");
+    write_custom_vpk(&stale, "Stale Skin", None, true, false, false);
+    write_custom_vpk(
+        &addons.join("new_skin.vpk.disabled"),
+        "New Skin",
+        None,
+        true,
+        false,
+        false,
+    );
+    let addonlist = mod_dir.join("addonlist.txt");
+    fs::write(
+        &addonlist,
+        "\"AddonList\"\n{\n\t\"stale_skin.vpk\" \"0\"\n}\n",
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[stale.to_string_lossy().into_owned()]);
+    hook.set_server_policy(0, true, "versus");
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let id = &snapshot
+        .addons
+        .iter()
+        .find(|addon| addon.title == "New Skin")
+        .unwrap()
+        .id;
+
+    let report = engine
+        .toggle_addons(std::slice::from_ref(id), true, false)
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(hook.snapshot().mounted_vpks.is_empty());
+    assert!(hook.calls().iter().any(|call| {
+        matches!(call, MockHookCall::ApplyHotplug { unmount_vpks, desired_enabled_addon_vpks, .. }
+            if unmount_vpks.iter().any(|path| path.ends_with("stale_skin.vpk"))
+            && desired_enabled_addon_vpks.iter().all(|path| !path.ends_with("stale_skin.vpk")))
+    }));
+    assert!(stale.is_file());
+    assert!(AddonListFile::read(&addonlist)
+        .unwrap()
+        .entries
+        .contains(&("stale_skin.vpk".into(), false)));
+}
+
+#[test]
+fn a_batch_conflict_leaves_the_unattempted_active_mode_mounted() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let skin = addons.join("skin.vpk");
+    let campaign = addons.join("campaign.vpk");
+    let mode = addons.join("mode.vpk");
+    write_custom_vpk(&skin, "Skin", None, true, false, false);
+    write_custom_vpk(
+        &campaign,
+        "Campaign",
+        Some("mock_chapter"),
+        true,
+        false,
+        false,
+    );
+    write_mode_pack(&mode);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "mock_chapter");
+    hook.mount_and_lock_vpks(&[
+        skin.to_string_lossy().into_owned(),
+        campaign.to_string_lossy().into_owned(),
+        mode.to_string_lossy().into_owned(),
+        mod_dir.join("pak01_dir.vpk").to_string_lossy().into_owned(),
+    ]);
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let id_for = |filename: &str| {
+        snapshot
+            .addons
+            .iter()
+            .find(|addon| addon.current_file_name.as_deref() == Some(filename))
+            .unwrap()
+            .id
+            .clone()
+    };
+
+    let report = engine
+        .toggle_addons(
+            &[
+                id_for("skin.vpk"),
+                id_for("campaign.vpk"),
+                id_for("mode.vpk"),
+            ],
+            false,
+            false,
+        )
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(
+        matches!(&report.items[1].outcome, AddonOperationOutcome::Failed { error }
+        if error.message.contains("game.errors.activeMapUnload"))
+    );
+    assert_eq!(report.items[2].outcome, AddonOperationOutcome::NotAttempted);
+    assert!(hook.calls().iter().all(
+        |call| !matches!(call, MockHookCall::UnmountVpks { paths, .. }
+            if paths.iter().any(|path| path.ends_with("mode.vpk")))
+    ));
+    assert!(mode.is_file());
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("mode.vpk")));
+}
+
+#[test]
+fn live_disable_batch_protects_a_campaign_that_becomes_active_between_items() {
+    let root = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let skin = addons.join("skin.vpk");
+    let campaign = addons.join("campaign.vpk");
+    write_custom_vpk(&skin, "Skin", None, true, false, false);
+    write_custom_vpk(
+        &campaign,
+        "Campaign",
+        Some("next_chapter"),
+        true,
+        false,
+        false,
+    );
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[skin.to_string_lossy().into_owned()]);
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let ids = ["Skin", "Campaign"].map(|title| {
+        snapshot
+            .addons
+            .iter()
+            .find(|addon| addon.title == title)
+            .unwrap()
+            .id
+            .clone()
+    });
+    let weak_hook = Arc::downgrade(&hook);
+    let campaign_path = campaign.to_string_lossy().into_owned();
+    hook.after_next_unmount(move || {
+        let hook = weak_hook.upgrade().unwrap();
+        hook.set_in_game_map(true, true, "next_chapter");
+        hook.mount_and_lock_vpks(&[campaign_path]);
+    });
+
+    let report = engine.toggle_addons(&ids, false, false).unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(
+        matches!(&report.items[1].outcome, AddonOperationOutcome::Failed { error }
+        if error.message.contains("game.errors.activeMapUnload"))
+    );
+    assert!(campaign.is_file());
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("campaign.vpk")));
+    assert!(!hook.calls().iter().any(
+        |call| matches!(call, MockHookCall::UnmountVpks { paths, .. }
+        if paths.iter().any(|p| p.ends_with("campaign.vpk")))
+    ));
+}
+
+#[test]
+fn live_disable_batch_stops_hook_requests_after_an_unmount_timeout() {
+    let root = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let paths = ["first.vpk", "second.vpk", "third.vpk"].map(|name| addons.join(name));
+    for path in &paths {
+        write_custom_vpk(
+            path,
+            path.file_name().unwrap().to_str().unwrap(),
+            None,
+            true,
+            false,
+            false,
+        );
+    }
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&paths.each_ref().map(|p| p.to_string_lossy().into_owned()));
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let ids = paths.each_ref().map(|path| {
+        snapshot
+            .addons
+            .iter()
+            .find(|addon| {
+                addon.current_file_name.as_deref()
+                    == path.file_name().and_then(|name| name.to_str())
+            })
+            .unwrap()
+            .id
+            .clone()
+    });
+    let weak_hook = Arc::downgrade(&hook);
+    hook.after_next_unmount(move || {
+        weak_hook
+            .upgrade()
+            .unwrap()
+            .fail_next_unmount(io::Error::new(io::ErrorKind::TimedOut, "mock hook stalled").into());
+    });
+
+    let report = engine.toggle_addons(&ids, false, false).unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(
+        matches!(&report.items[1].outcome, AddonOperationOutcome::Failed { error }
+        if error.message.contains("game.errors.hookTimeout"))
+    );
+    assert_eq!(report.items[2].outcome, AddonOperationOutcome::NotAttempted);
+    assert!(!paths[0].is_file());
+    assert!(paths[1..].iter().all(|path| path.is_file()));
+    let calls = hook.calls();
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, MockHookCall::UnmountVpks { .. }))
+            .count(),
+        2
+    );
+    assert!(!calls
+        .iter()
+        .any(|call| matches!(call, MockHookCall::ApplyHotplug { .. })));
+}
+
+#[tokio::test]
+async fn a_profile_persists_successful_enables_after_a_later_unmount_timeout() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let enable = addons.join("enable.vpk.disabled");
+    let disable = addons.join("disable.vpk");
+    write_custom_vpk(&enable, "Enable", None, true, false, false);
+    write_custom_vpk(&disable, "Disable", None, true, false, false);
+    let addonlist = mod_dir.join("addonlist.txt");
+    fs::write(
+        &addonlist,
+        "\"AddonList\"\n{\n\t\"enable.vpk\" \"0\"\n\t\"disable.vpk\" \"1\"\n}\n",
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[disable.to_string_lossy().into_owned()]);
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let dashboard = engine.scan().unwrap();
+    let enabled_id = dashboard
+        .addons
+        .iter()
+        .find(|addon| addon.title == "Enable")
+        .unwrap()
+        .id
+        .clone();
+    let profile = engine
+        .save_profile(LoadoutProfile {
+            id: ProfileId("timeout".into()),
+            name: "Timeout".into(),
+            description: String::new(),
+            enabled_addon_ids: vec![enabled_id],
+        })
+        .unwrap();
+    hook.fail_next_unmount(io::Error::new(io::ErrorKind::TimedOut, "mock hook stalled").into());
+    let report = engine.apply_profile(&profile.id).unwrap();
+    assert_eq!(
+        report.batch.items[0].outcome,
+        AddonOperationOutcome::Applied
+    );
+    assert!(
+        matches!(&report.batch.items[1].outcome, AddonOperationOutcome::Failed { error }
+        if error.message.contains("game.errors.hookTimeout"))
+    );
+    assert!(AddonListFile::read(&addonlist)
+        .unwrap()
+        .entries
+        .contains(&("enable.vpk".into(), true)));
+    assert!(disable.is_file());
+    assert!(!hook
+        .calls()
+        .iter()
+        .any(|call| matches!(call, MockHookCall::ApplyHotplug { .. })));
+
+    assert!(engine.sync_game_hotplug(true).await.unwrap().applied);
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("enable.vpk")));
+}
+
+async fn wait_for_hotplug(condition: impl Fn() -> bool) {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !condition() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_deferred_addonlist_write_preserves_newer_checkboxes_and_their_order() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    write_custom_vpk(
+        &addons.join("new.vpk.disabled"),
+        "New Skin",
+        None,
+        true,
+        false,
+        false,
+    );
+    write_custom_vpk(
+        &addons.join("old.vpk"),
+        "Old Skin",
+        None,
+        true,
+        false,
+        false,
+    );
+    let addonlist = mod_dir.join("addonlist.txt");
+    let unindexed = Path::new(&cfg.workshop_dir).join("unindexed.vpk");
+    let initial = "\"AddonList\"\n{\n\t\"new.vpk\" \"0\"\n\t\"old.vpk\" \"1\"\n}\n";
+    fs::write(&addonlist, initial).unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let engine = Arc::new(make_engine_with_hook(
+        root.path(),
+        cfg,
+        hook.clone(),
+        Arc::default(),
+    ));
+    let snapshot = engine.scan().unwrap();
+    let id = &snapshot
+        .addons
+        .iter()
+        .find(|addon| addon.title == "New Skin")
+        .unwrap()
+        .id;
+    let game_writer = fs::OpenOptions::new().write(true).open(&addonlist).unwrap();
+    let report = engine
+        .toggle_addons(std::slice::from_ref(id), true, false)
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert_eq!(fs::read_to_string(&addonlist).unwrap(), initial);
+
+    write_custom_vpk(&unindexed, "Unindexed", None, true, false, false);
+    let newer = "\"AddonList\"\n{\n\t\"old.vpk\" \"0\"\n\t\"workshop\\unindexed.vpk\" \"0\"\n\t\"new.vpk\" \"0\"\n}\n";
+    fs::write(&addonlist, newer).unwrap();
+    drop(game_writer);
+    engine.start_game_monitor();
+    wait_for_hotplug(|| {
+        hook.calls()
+            .iter()
+            .any(|call| matches!(call, MockHookCall::ApplyHotplug { .. }))
+    })
+    .await;
+    assert_eq!(
+        AddonListFile::read(&addonlist).unwrap().entries,
+        vec![
+            ("old.vpk".into(), false),
+            (r"workshop\unindexed.vpk".into(), false),
+            ("new.vpk".into(), true),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_deferred_rename_waits_until_an_unrelated_active_campaign_can_be_unmounted() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, mut cfg) = setup_fake_game_layout(root.path());
+    cfg.game_exe_path = Some(exe.to_string_lossy().into_owned());
+    let custom_addons = root.path().join("custom-addons");
+    let workshop = custom_addons.join("workshop");
+    fs::create_dir_all(&workshop).unwrap();
+    cfg.loading_dir = custom_addons.to_string_lossy().into_owned();
+    cfg.workshop_dir = workshop.to_string_lossy().into_owned();
+    let old_path = custom_addons.join("old.vpk");
+    write_custom_vpk(&old_path, "Renamed Skin", None, true, false, false);
+    let campaign = custom_addons.join("campaign.vpk");
+    write_custom_vpk(
+        &campaign,
+        "Custom Campaign",
+        Some("custom_chapter"),
+        false,
+        false,
+        false,
+    );
+    fs::write(
+        mod_dir.join("addonlist.txt"),
+        "\"AddonList\"\n{\n\t\"campaign.vpk\" \"0\"\n}\n",
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[
+        old_path.to_string_lossy().into_owned(),
+        campaign.to_string_lossy().into_owned(),
+    ]);
+    let events = Arc::new(RecordedEvents::default());
+    let engine = Arc::new(make_engine_with_hook(
+        root.path(),
+        cfg,
+        hook.clone(),
+        events.clone(),
+    ));
+    let snapshot = engine.scan().unwrap();
+    let id = snapshot
+        .addons
+        .iter()
+        .find(|addon| addon.title == "Renamed Skin")
+        .unwrap()
+        .id
+        .clone();
+    let weak = Arc::downgrade(&hook);
+    hook.before_next_apply(move || weak.upgrade().unwrap().set_in_game_map(true, false, ""));
+
+    let rename = engine.apply_renames(&[(id, "new.vpk".into())]).unwrap();
+    assert_eq!(rename.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(custom_addons.join("new.vpk").is_file());
+    assert!(!old_path.exists());
+    assert!(events.drain().iter().any(
+        |event| matches!(event, CoreEvent::AddonHotplugApplied { report }
+        if report.warnings.iter().any(|warning| warning == "game.warnings.hotplugSyncQueued"))
+    ));
+    assert!(!hook
+        .calls()
+        .iter()
+        .any(|call| matches!(call, MockHookCall::ApplyHotplug { .. })));
+
+    hook.set_in_game_map(true, true, "custom_chapter");
+    let baseline = hook.query_count();
+    engine.start_game_monitor();
+    wait_for_hotplug(|| hook.query_count() >= baseline + 4).await;
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("campaign.vpk")));
+    assert!(!hook
+        .calls()
+        .iter()
+        .any(|call| matches!(call, MockHookCall::ApplyHotplug { .. })));
+
+    hook.set_in_game_map(false, false, "");
+    wait_for_hotplug(|| {
+        hook.snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|path| path.ends_with("new.vpk"))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn deferred_disable_keeps_the_removed_vpks_reload_hints() {
+    let root = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let skin = Path::new(&cfg.loading_dir).join("skin.vpk");
+    write_custom_vpk(&skin, "Skin", None, true, true, true);
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[skin.to_string_lossy().into_owned()]);
+    let events = Arc::new(RecordedEvents::default());
+    let engine = Arc::new(make_engine_with_hook(
+        root.path(),
+        cfg,
+        hook.clone(),
+        events.clone(),
+    ));
+    let snapshot = engine.scan().unwrap();
+    let weak_hook = Arc::downgrade(&hook);
+    hook.before_next_apply(move || {
+        weak_hook
+            .upgrade()
+            .unwrap()
+            .set_in_game_map(true, false, "")
+    });
+
+    let report = engine
+        .toggle_addons(std::slice::from_ref(&snapshot.addons[0].id), false, false)
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(!skin.exists());
+    assert!(hook.snapshot().mounted_vpks.is_empty());
+    hook.set_in_game_map(true, true, "c1m2_streets");
+    hook.set_server_policy(2, false, "coop");
+    engine.start_game_monitor();
+    wait_for_hotplug(|| {
+        events.drain().iter().any(|event| {
+            matches!(event, CoreEvent::AddonHotplugApplied { report }
+        if report.executed_commands.iter().any(|command| command.contains("r_flushlod"))
+            && report.executed_commands.iter().any(|command| command == "snd_async_flush"))
+        })
+    })
+    .await;
+    assert!(hook
+        .calls()
+        .iter()
+        .any(|call| matches!(call, MockHookCall::ApplyHotplug {
+        unmount_vpks, mount_vpks, hints, options, ..
+    } if unmount_vpks.is_empty() && mount_vpks.is_empty() && hints.has_models
+         && hints.has_materials && hints.has_sounds && options.pre_unmount_applied)));
+}
+
+#[tokio::test]
+async fn rollback_replans_the_restore_when_the_hook_rejects_the_previous_map() {
+    let root = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let skin = addons.join("skin.vpk");
+    let conflicting = addons.join("occupied.vpk");
+    write_custom_vpk(&skin, "Skin", None, true, false, false);
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[skin.to_string_lossy().into_owned()]);
+    let engine = Arc::new(make_engine_with_hook(
+        root.path(),
+        cfg,
+        hook.clone(),
+        Arc::default(),
+    ));
+    let snapshot = engine.scan().unwrap();
+    hook.after_next_unmount(move || fs::write(conflicting, b"occupied").unwrap());
+    let weak_hook = Arc::downgrade(&hook);
+    hook.before_next_apply(move || {
+        weak_hook
+            .upgrade()
+            .unwrap()
+            .set_in_game_map(true, false, "")
+    });
+
+    let report = engine
+        .apply_renames(&[(snapshot.addons[0].id.clone(), "occupied.vpk".into())])
+        .unwrap();
+    assert!(matches!(
+        &report.items[0].outcome,
+        AddonOperationOutcome::Failed { .. }
+    ));
+    assert!(skin.is_file());
+    assert!(hook.snapshot().mounted_vpks.is_empty());
+
+    hook.set_in_game_map(true, true, "c1m2_streets");
+    engine.start_game_monitor();
+    wait_for_hotplug(|| {
+        hook.snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|path| path.ends_with("skin.vpk"))
+    })
+    .await;
+    assert!(hook.calls().iter().any(|call| matches!(call, MockHookCall::ApplyHotplug { options, .. }
+        if options.temporary_restore && options.expected_map.as_ref().is_some_and(|map| map.level_name_short == "c1m2_streets"))));
+}
+
+#[test]
+fn workshop_update_reclassifies_a_replacement_at_a_previously_mounted_path() {
+    let root = tempdir().unwrap();
+    let (exe, _, mut cfg) = setup_fake_game_layout(root.path());
+    cfg.enable_dummy_bypass = true;
+    cfg.game_update_dummy_policy = l4a_protocol::GameUpdateDummyPolicy::Ask;
+    let loading_vpk = Path::new(&cfg.loading_dir).join("555111_skin.vpk");
+    let workshop_vpk = Path::new(&cfg.workshop_dir).join("555111.vpk");
+    write_custom_vpk(&loading_vpk, "Original Skin", None, true, false, false);
+    generate_dummy_vpk(
+        &loading_vpk,
+        &workshop_vpk,
+        &DummySpec {
+            workshop_id: WorkshopId(555111),
+            original_hash: l4a_vpk::extract_addon_metadata(&loading_vpk, root.path()).content_hash,
+            original_size: fs::metadata(&loading_vpk).unwrap().len(),
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), events.clone());
+    engine.scan().unwrap();
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[loading_vpk.to_string_lossy().into_owned()]);
+    write_custom_vpk(
+        &workshop_vpk,
+        "Updated Campaign",
+        Some("other_campaign"),
+        true,
+        false,
+        false,
+    );
+    let snapshot = engine.scan().unwrap();
+    let issue = snapshot
+        .open_issues
+        .iter()
+        .find(|issue| {
+            issue
+                .available_actions
+                .contains(&ReconcileAction::AdoptWorkshopUpdate)
+        })
+        .unwrap();
+
+    engine
+        .resolve_issue(&issue.id, ReconcileAction::AdoptWorkshopUpdate)
+        .unwrap();
+    assert!(
+        l4a_vpk::inspect_vpk_mount_scope(&loading_vpk)
+            .unwrap()
+            .has_missions
+    );
+    assert!(!hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("555111_skin.vpk")));
+    assert!(hook.calls().iter().any(
+        |call| matches!(call, MockHookCall::UnmountVpks { paths, .. }
+        if paths.iter().any(|p| p.ends_with("555111_skin.vpk")))
+    ));
+    assert!(hook.calls().iter().any(|call| matches!(call, MockHookCall::ApplyHotplug { options, .. }
+        if options.vpk_scopes.iter().any(|entry| entry.path.ends_with("555111_skin.vpk")
+            && matches!(&entry.scope, HotplugVpkScope::Selective { maps } if maps == &["other_campaign"])) )));
+    assert!(events.drain().iter().any(|event| matches!(event, CoreEvent::AddonHotplugApplied { report }
+        if report.mounted_vpks.is_empty() && report.warnings.iter().any(|warning| warning == "game.warnings.selectiveCampaignDeferred"))));
+}
+
+#[test]
+fn failed_mutation_restores_the_active_mode_when_addonlist_becomes_unreadable() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let mode = addons.join("mode.vpk");
+    write_mode_pack(&mode);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[mode.to_string_lossy().into_owned()]);
+    let engine = make_engine_with_hook(root.path(), cfg.clone(), hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+
+    let addonlist = mod_dir.join("addonlist.txt");
+    let unreadable_path = addonlist.clone();
+    let occupied_target = addons.join("target.vpk");
+    hook.after_next_unmount(move || {
+        fs::write(unreadable_path, b"\xff").unwrap();
+        fs::write(occupied_target, b"occupied").unwrap();
+    });
+
+    let report = engine
+        .apply_renames(&[(snapshot.addons[0].id.clone(), "target.vpk".into())])
+        .unwrap();
+    assert!(matches!(
+        &report.items[0].outcome,
+        AddonOperationOutcome::Failed { .. }
+    ));
+    assert_eq!(fs::read(&addonlist).unwrap(), b"\xff");
+    assert!(mode.is_file());
+    assert!(hook.calls().iter().any(|call| {
+        matches!(call, MockHookCall::ApplyHotplug { mount_vpks, options, .. }
+            if options.temporary_restore && mount_vpks.iter().any(|path| path.ends_with("mode.vpk")))
+    }));
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("mode.vpk")));
+}
+
+#[test]
+fn failed_rename_uses_a_newer_addonlist_checkbox_during_rollback() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let mode = addons.join("mode.vpk");
+    write_mode_pack(&mode);
+    let addonlist = mod_dir.join("addonlist.txt");
+    fs::write(&addonlist, "\"AddonList\"\n{\n\t\"mode.vpk\" \"1\"\n}\n").unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[mode.to_string_lossy().into_owned()]);
+    let target = addons.join("occupied.vpk");
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+
+    let edited = "\"AddonList\"\n{\n\t\"mode.vpk\" \"0\"\n}\n";
+    let edit_path = addonlist.clone();
+    hook.after_next_unmount(move || {
+        fs::write(edit_path, edited).unwrap();
+        fs::write(target, b"occupied").unwrap();
+    });
+    let report = engine
+        .apply_renames(&[(snapshot.addons[0].id.clone(), "occupied.vpk".into())])
+        .unwrap();
+    assert!(matches!(
+        &report.items[0].outcome,
+        AddonOperationOutcome::Failed { .. }
+    ));
+    assert!(mode.is_file());
+    assert_eq!(fs::read_to_string(&addonlist).unwrap(), edited);
+    assert!(!hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("mode.vpk")));
+    assert!(hook.calls().iter().any(|call| matches!(call, MockHookCall::ApplyHotplug {
+        mount_vpks, desired_enabled_addon_vpks, options, ..
+    } if options.temporary_restore && mount_vpks.is_empty() && desired_enabled_addon_vpks.is_empty())));
+}
+
+#[test]
+fn partial_batch_restores_an_attempted_active_mode_when_the_disk_change_fails() {
+    let root = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let addons = Path::new(&cfg.loading_dir);
+    let skin = addons.join("skin.vpk");
+    let mode = addons.join("mode.vpk");
+    write_custom_vpk(&skin, "Skin", None, true, false, false);
+    write_mode_pack(&mode);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[
+        skin.to_string_lossy().into_owned(),
+        mode.to_string_lossy().into_owned(),
+    ]);
+    let engine = make_engine_with_hook(root.path(), cfg.clone(), hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let id_for = |name: &str| {
+        snapshot
+            .addons
+            .iter()
+            .find(|addon| addon.current_file_name.as_deref() == Some(name))
+            .unwrap()
+            .id
+            .clone()
+    };
+
+    let occupied = addons.join("mode.vpk.disabled");
+    let hook_after_first = Arc::downgrade(&hook);
+    hook.after_next_unmount(move || {
+        hook_after_first
+            .upgrade()
+            .unwrap()
+            .after_next_unmount(move || {
+                fs::write(occupied, b"occupied").unwrap();
+            });
+    });
+    let report = engine
+        .toggle_addons(&[id_for("skin.vpk"), id_for("mode.vpk")], false, false)
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(matches!(
+        &report.items[1].outcome,
+        AddonOperationOutcome::Failed { .. }
+    ));
+    assert!(mode.is_file());
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("mode.vpk")));
+}
+
+#[tokio::test]
+async fn hotplug_matches_the_fallback_used_to_launch_with_a_missing_executable_override() {
+    let root = tempdir().unwrap();
+    let old_root = tempdir().unwrap();
+    let (fallback_exe, _, mut cfg) = setup_fake_game_layout(root.path());
+    let (old_exe, _, _) = setup_fake_game_layout(old_root.path());
+    cfg.game_exe_path = Some(old_exe.to_string_lossy().into_owned());
+    cfg.game_launch_args = "-insecure".into();
+    let hook = Arc::new(MockGameHookBridge::new());
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    assert_eq!(
+        engine
+            .get_game_instance_status()
+            .resolved_exe_path
+            .as_deref(),
+        old_exe.to_str()
+    );
+    fs::remove_file(old_exe).unwrap();
+
+    let launched = engine
+        .launch_game(LaunchGameRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(launched.exe_path.as_deref(), fallback_exe.to_str());
+    let ready = engine.get_game_instance_status();
+    assert_eq!(ready.state, GameInstanceState::HookReady);
+    assert!(ready.hook_attached);
+    assert_eq!(ready.resolved_exe_path.as_deref(), fallback_exe.to_str());
+    assert!(engine.sync_game_hotplug(false).await.unwrap().applied);
+}
+
+#[test]
+fn hotplug_matches_an_executable_override_restored_after_falling_back() {
+    let root = tempdir().unwrap();
+    let override_root = tempdir().unwrap();
+    let (fallback_exe, _, mut cfg) = setup_fake_game_layout(root.path());
+    let (override_exe, _, _) = setup_fake_game_layout(override_root.path());
+    cfg.game_exe_path = Some(override_exe.to_string_lossy().into_owned());
+    fs::remove_file(&override_exe).unwrap();
+    let hook = Arc::new(MockGameHookBridge::new());
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    assert_eq!(
+        engine
+            .get_game_instance_status()
+            .resolved_exe_path
+            .as_deref(),
+        fallback_exe.to_str()
+    );
+
+    fs::write(&override_exe, b"MZ_FAKE_L4D2").unwrap();
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(override_exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let status = engine.get_game_instance_status();
+    assert_eq!(status.resolved_exe_path.as_deref(), override_exe.to_str());
+    assert_eq!(status.state, GameInstanceState::HookReady);
+    assert!(status.hook_attached);
+}
+
+#[test]
+fn changing_the_executable_preserves_startup_locks_in_the_same_addons_directory() {
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let (exe, _, mut cfg) = setup_fake_game_layout(root.path());
+    let (other_exe, _, _) = setup_fake_game_layout(other.path());
+    let skin = Path::new(&cfg.loading_dir).join("startup.vpk");
+    write_custom_vpk(&skin, "Startup Skin", None, true, false, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    let engine = make_engine_with_hook(root.path(), cfg.clone(), hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let id = &snapshot.addons[0].id;
+    hook.set_process(DiscoveredGameProcess::SecuredInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+    });
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::RunningSecured
+    );
+
+    cfg.game_exe_path = Some(other_exe.to_string_lossy().into_owned());
+    engine.save_config(cfg).unwrap();
+    let error = engine
+        .toggle_addons(std::slice::from_ref(id), false, false)
+        .unwrap_err();
+    assert!(
+        matches!(error, CoreError::Conflict(key) if key == "game.errors.unhookedStartupVpkLocked")
+    );
+    assert!(skin.is_file());
+}
+
+#[tokio::test]
+async fn changing_installation_keeps_the_existing_hook_detachable() {
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let (other_exe, _, _) = setup_fake_game_layout(other.path());
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let engine = make_engine_with_hook(root.path(), cfg.clone(), hook.clone(), Arc::default());
+    assert!(engine.get_game_instance_status().hook_attached);
+    hook.set_simulate_map_load_stall(true);
+    hook.clear_calls();
+
+    let mut new_cfg = cfg;
+    new_cfg.game_exe_path = Some(other_exe.to_string_lossy().into_owned());
+    engine.save_config(new_cfg).unwrap();
+    let mismatch = engine.get_game_instance_status();
+    assert_eq!(mismatch.state, GameInstanceState::Error);
+    assert_eq!(
+        mismatch.last_error.as_deref(),
+        Some("game.errors.gameInstallMismatch")
+    );
+    assert!(mismatch.hook_attached);
+    assert!(!mismatch.can_attach_hook);
+    assert!(matches!(
+        engine.sync_game_hotplug(false).await,
+        Err(CoreError::Conflict(msg)) if msg == "game.errors.gameInstallMismatch"
+    ));
+
+    let detached = engine.detach_game_hook().await.unwrap();
+    assert!(!detached.hook_attached);
+    assert_eq!(
+        detached.last_error.as_deref(),
+        Some("game.errors.gameInstallMismatch")
+    );
+    assert_eq!(hook.calls(), vec![MockHookCall::DetachHook { pid: 5500 }]);
+}
+
+#[tokio::test]
+async fn installation_mismatch_allows_detaching_an_incompatible_hook_without_a_cached_snapshot() {
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let (_, _, cfg) = setup_fake_game_layout(root.path());
+    let addon = Path::new(&cfg.loading_dir).join("unrelated.vpk");
+    write_custom_vpk(&addon, "Unrelated", None, true, false, false);
+    let (other_exe, _, _) = setup_fake_game_layout(other.path());
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(other_exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_attached_protocol_version(4);
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+
+    let mismatch = engine.get_game_instance_status();
+    assert_eq!(
+        mismatch.last_error.as_deref(),
+        Some("game.errors.gameInstallMismatch")
+    );
+    assert!(mismatch.hook_attached);
+    assert!(mismatch.hook_protocol_version.is_none());
+    assert!(!mismatch.can_attach_hook);
+    assert!(!engine.detach_game_hook().await.unwrap().hook_attached);
+    assert_eq!(hook.calls(), vec![MockHookCall::DetachHook { pid: 5500 }]);
+    let report = engine
+        .toggle_addons(std::slice::from_ref(&snapshot.addons[0].id), false, false)
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(!addon.exists());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn hotplug_checks_the_installation_behind_an_addons_junction() {
+    let root = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let (configured_exe, _, mut cfg) = setup_fake_game_layout(root.path());
+    let (other_exe, _, _) = setup_fake_game_layout(other.path());
+    let target = std::path::PathBuf::from(&cfg.loading_dir);
+    let junction = root.path().join("managed-addons");
+    cfg.loading_dir = junction.to_string_lossy().into_owned();
+    cfg.workshop_dir = junction.join("workshop").to_string_lossy().into_owned();
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(other_exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    assert_eq!(
+        engine.get_game_instance_status().last_error.as_deref(),
+        Some("game.errors.gameInstallMismatch")
+    );
+
+    let result = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&junction)
+        .arg(&target)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let mismatch = engine.get_game_instance_status();
+    assert_eq!(
+        mismatch.last_error.as_deref(),
+        Some("game.errors.gameInstallMismatch")
+    );
+    assert_eq!(
+        fs::canonicalize(mismatch.resolved_exe_path.unwrap()).unwrap(),
+        fs::canonicalize(&configured_exe).unwrap()
+    );
+    assert!(
+        matches!(engine.sync_game_hotplug(true).await, Err(CoreError::Conflict(key))
+        if key == "game.errors.gameInstallMismatch")
+    );
+    assert!(hook.calls().is_empty());
+
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 6600,
+        exe_path: Some(configured_exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::HookReady
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn hotplug_uses_the_native_installation_when_addons_are_junctioned_out() {
+    let root = tempdir().unwrap();
+    let (exe, _, mut cfg) = setup_fake_game_layout(root.path());
+    let native_addons = std::path::PathBuf::from(&cfg.loading_dir);
+    let storage = root.path().join("standalone-addons");
+    fs::rename(&native_addons, &storage).unwrap();
+    let junction = std::process::Command::new("cmd.exe")
+        .args(["/C", "mklink", "/J"])
+        .arg(&native_addons)
+        .arg(&storage)
+        .output()
+        .unwrap();
+    assert!(
+        junction.status.success(),
+        "{}",
+        String::from_utf8_lossy(&junction.stderr)
+    );
+    cfg.inherit_steam_launch_args = false;
+    cfg.game_launch_args = "-insecure".into();
+    let hook = Arc::new(MockGameHookBridge::new());
+    let engine = make_engine_with_hook(root.path(), cfg, hook, Arc::default());
+
+    let launched = engine
+        .launch_game(LaunchGameRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::canonicalize(launched.exe_path.unwrap()).unwrap(),
+        fs::canonicalize(exe).unwrap()
+    );
+    assert_eq!(
+        engine.get_game_instance_status().state,
+        GameInstanceState::HookReady
+    );
+}
+
+#[tokio::test]
+async fn manual_sync_defers_campaign_unmount_while_a_map_is_loading() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let campaign = Path::new(&cfg.loading_dir).join("campaign.vpk");
+    write_custom_vpk(
+        &campaign,
+        "Campaign",
+        Some("custom_chapter"),
+        true,
+        false,
+        false,
+    );
+    let addonlist = mod_dir.join("addonlist.txt");
+    let disabled = "\"AddonList\"\n{\n\t\"campaign.vpk\" \"0\"\n}\n";
+    fs::write(&addonlist, disabled).unwrap();
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[campaign.to_string_lossy().into_owned()]);
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    engine.scan().unwrap();
+
+    for reported_map in ["", "c1m1_hotel"] {
+        hook.set_in_game_map(true, false, reported_map);
+        assert!(
+            matches!(engine.sync_game_hotplug(true).await, Err(CoreError::Conflict(key))
+            if key == "game.errors.mapChangedDuringHotplug")
+        );
+    }
+    hook.set_in_game_map(true, true, "custom_chapter");
+    assert!(
+        matches!(engine.sync_game_hotplug(true).await, Err(CoreError::Conflict(key))
+        if key.contains("game.errors.activeMapUnload"))
+    );
+    assert!(hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("campaign.vpk")));
+    assert!(!hook
+        .calls()
+        .iter()
+        .any(|call| matches!(call, MockHookCall::ApplyHotplug { .. })));
+    assert_eq!(fs::read_to_string(addonlist).unwrap(), disabled);
+
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    assert!(engine.sync_game_hotplug(true).await.unwrap().applied);
+    assert!(!hook
+        .snapshot()
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("campaign.vpk")));
+}
+
+#[tokio::test]
+async fn hotplug_and_manual_sync_preserve_addons_disabled_in_the_game_menu() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons_dir = Path::new(&cfg.loading_dir);
+    let unchecked = addons_dir.join("unchecked.vpk");
+    for (path, title) in [
+        (unchecked.clone(), "Unchecked"),
+        (addons_dir.join("first.vpk.disabled"), "First"),
+        (addons_dir.join("second.vpk.disabled"), "Second"),
+    ] {
+        write_custom_vpk(&path, title, None, true, false, false);
+    }
+    let addonlist = mod_dir.join("addonlist.txt");
+    fs::write(
+        &addonlist,
+        "\"AddonList\"\n{\n\t\"unchecked.vpk\" \"0\"\n}\n",
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+
+    for title in ["First", "Second"] {
+        let id = &snapshot
+            .addons
+            .iter()
+            .find(|addon| addon.title == title)
+            .unwrap()
+            .id;
+        let report = engine
+            .toggle_addons(std::slice::from_ref(id), true, false)
+            .unwrap();
+        assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+        assert!(hook
+            .snapshot()
+            .mounted_vpks
+            .iter()
+            .all(|path| !path.ends_with("unchecked.vpk")));
+        assert!(AddonListFile::read(&addonlist)
+            .unwrap()
+            .entries
+            .contains(&("unchecked.vpk".into(), false)));
+    }
+
+    // An add-on left mounted by a previous sync cannot turn a saved "0" back into "1".
+    hook.mount_and_lock_vpks(&[unchecked.to_string_lossy().into_owned()]);
+    for force in [false, true] {
+        engine.sync_game_hotplug(force).await.unwrap();
+        assert!(hook
+            .snapshot()
+            .mounted_vpks
+            .iter()
+            .all(|path| !path.ends_with("unchecked.vpk")));
+        assert!(AddonListFile::read(&addonlist)
+            .unwrap()
+            .entries
+            .contains(&("unchecked.vpk".into(), false)));
+    }
+}
+
+#[tokio::test]
+async fn rejects_hotplug_for_a_running_game_from_another_installation() {
+    let configured = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let (exe, mod_dir, mut cfg) = setup_fake_game_layout(configured.path());
+    let (other_exe, _, _) = setup_fake_game_layout(other.path());
+    cfg.game_exe_path = Some(exe.to_string_lossy().into_owned());
+    write_custom_vpk(
+        &Path::new(&cfg.loading_dir).join("configured.vpk"),
+        "Configured",
+        None,
+        true,
+        false,
+        false,
+    );
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5501,
+        exe_path: Some(other_exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let engine = make_engine_with_hook(configured.path(), cfg, hook.clone(), Arc::default());
+    engine.scan().unwrap();
+    let addonlist_path = mod_dir.join("addonlist.txt");
+    let original_addonlist = fs::read(&addonlist_path).unwrap();
+
+    let status = engine.get_game_instance_status();
+    assert_eq!(
+        status.last_error.as_deref(),
+        Some("game.errors.gameInstallMismatch")
+    );
+    assert!(!status.can_attach_hook);
+    let err = engine.sync_game_hotplug(false).await.unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(msg) if msg == "game.errors.gameInstallMismatch"));
+    assert!(hook.calls().iter().all(|call| !matches!(
+        call,
+        MockHookCall::EnsureAttached { .. } | MockHookCall::ApplyHotplug { .. }
+    )));
+    assert_eq!(fs::read(&addonlist_path).unwrap(), original_addonlist);
+
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5502,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let report = engine.sync_game_hotplug(false).await.unwrap();
+    assert!(report
+        .mounted_vpks
+        .iter()
+        .any(|path| path.ends_with("configured.vpk")));
+}
+
+#[tokio::test]
+async fn manual_sync_preserves_an_addonlist_it_cannot_decode() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addonlist = mod_dir.join("addonlist.txt");
+    let original = b"\"AddonList\"\n{\n\t\"accent\xe9.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
+    fs::write(&addonlist, original).unwrap();
+    write_custom_vpk(
+        &Path::new(&cfg.loading_dir).join("unchecked.vpk"),
+        "Unchecked",
+        None,
+        true,
+        false,
+        false,
+    );
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    engine.scan().unwrap();
+
+    let err = engine.sync_game_hotplug(true).await.unwrap_err();
+    assert!(matches!(err, CoreError::Conflict(msg) if msg == "game.errors.addonlistSyncFailed"));
+    assert_eq!(fs::read(&addonlist).unwrap(), original);
+    assert!(hook
+        .calls()
+        .iter()
+        .all(|call| !matches!(call, MockHookCall::ApplyHotplug { .. })));
+}
+
+#[test]
+fn batch_disable_keeps_items_applied_before_the_startup_locked_addon() {
+    let root = tempdir().unwrap();
+    let (exe, _, cfg) = setup_fake_game_layout(root.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    for (name, title) in [
+        ("startup.vpk", "Startup"),
+        ("first.vpk.disabled", "First"),
+        ("last.vpk.disabled", "Last"),
+    ] {
+        write_custom_vpk(&addons_dir.join(name), title, None, true, false, false);
+    }
+    let hook = Arc::new(MockGameHookBridge::new());
+    let engine = make_engine_with_hook(root.path(), cfg, hook.clone(), Arc::default());
+    let snapshot = engine.scan().unwrap();
+    let id_for = |title| {
+        snapshot
+            .addons
+            .iter()
+            .find(|addon| addon.title == title)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let first = id_for("First");
+    let startup = id_for("Startup");
+    let last = id_for("Last");
+    hook.set_process(DiscoveredGameProcess::SecuredInstance {
+        pid: 5500,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+    });
+    engine.get_game_instance_status();
+    engine
+        .toggle_addons(&[first.clone(), last.clone()], true, false)
+        .unwrap();
+
+    let report = engine
+        .toggle_addons(&[first, startup, last], false, false)
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(matches!(
+        &report.items[1].outcome,
+        AddonOperationOutcome::Failed { error } if error.message == "game.errors.unhookedStartupVpkLocked"
+    ));
+    assert_eq!(report.items[2].outcome, AddonOperationOutcome::NotAttempted);
+    assert!(addons_dir.join("first.vpk.disabled").is_file());
+    assert!(addons_dir.join("startup.vpk").is_file());
+    assert!(addons_dir.join("last.vpk").is_file());
 }
 
 #[test]
@@ -432,6 +1828,7 @@ async fn secured_game_is_never_injected_and_launch_detach_reattach_lifecycle_wor
     fs::write(&fake_steam_exe, b"MZ_FAKE_STEAM").unwrap();
     hook.set_process(DiscoveredGameProcess::NotRunning);
     hook.set_steam_exe(Some(fake_steam_exe));
+    hook.set_steam_game_exe(exe_path);
     hook.set_steam_launch_options(Some("-insecure -console".into()));
     let launch_status = engine
         .launch_game(LaunchGameRequest {
@@ -1098,6 +2495,7 @@ async fn master_switch_defaults_off_launches_via_steam_blocks_startup_vpk_disabl
 
     let hook = Arc::new(MockGameHookBridge::new());
     hook.set_steam_exe(Some(fake_steam_exe.clone()));
+    hook.set_steam_game_exe(exe_path);
     hook.set_steam_launch_options(Some("-novid -insecure".into()));
 
     let events = Arc::new(RecordedEvents::default());
@@ -1186,7 +2584,6 @@ async fn master_switch_defaults_off_launches_via_steam_blocks_startup_vpk_disabl
     assert_eq!(recovered_status.state, GameInstanceState::HookReady);
     assert_eq!(recovered_status.phase, GameSessionPhase::InGame);
     assert_eq!(recovered_status.current_map.as_deref(), Some("c1m1_hotel"));
-    let _ = exe_path;
 }
 
 #[tokio::test]
@@ -1325,7 +2722,7 @@ fn in_game_hotplug_syncs_addonlist_with_single_backslash_and_preserves_unpacked_
     write_custom_vpk(&ws_vpk, "Workshop Rifle", None, true, false, false);
     write_custom_vpk(&hot_skin_disabled, "Hot Skin", None, true, false, false);
 
-    // Pre-seed addonlist.txt with a stale "0" workshop entry and a disabled unpacked addon folder
+    // Retain the user's "0" flag even when a previous sync left the workshop VPK mounted.
     let addonlist_path = mod_dir.join("addonlist.txt");
     fs::write(
         &addonlist_path,
@@ -1378,7 +2775,7 @@ fn in_game_hotplug_syncs_addonlist_with_single_backslash_and_preserves_unpacked_
 
     let parsed = AddonListFile::parse(&raw);
     let map: std::collections::HashMap<_, _> = parsed.entries.into_iter().collect();
-    assert_eq!(map.get("workshop\\3732190680.vpk"), Some(&true));
+    assert_eq!(map.get("workshop\\3732190680.vpk"), Some(&false));
     assert_eq!(map.get("hot_skin.vpk"), Some(&true));
     assert_eq!(
         map.get("my_unpacked_addon"),

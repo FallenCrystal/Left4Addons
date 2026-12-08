@@ -301,12 +301,36 @@ pub fn resolve_l4d2_game_paths(
     }
 
     if !loading_dir.as_os_str().is_empty() {
-        for ancestor in loading_dir.ancestors() {
-            if let Some(paths) = paths_from_game_root(ancestor, None) {
-                return Some(paths);
+        let search = |start: &Path| {
+            start
+                .ancestors()
+                .find_map(|ancestor| paths_from_game_root(ancestor, None))
+        };
+        let Ok(resolved) = fs::canonicalize(loading_dir) else {
+            return search(loading_dir);
+        };
+        #[cfg(windows)]
+        let resolved = PathBuf::from(l4a_protocol::normalize_win_vpk_path(
+            &resolved.to_string_lossy(),
+        ));
+        if resolved == loading_dir {
+            return search(loading_dir);
+        }
+        let Some(physical) = search(&resolved) else {
+            return search(loading_dir);
+        };
+        if let Some(lexical) = search(loading_dir) {
+            // Preserve the configured spelling when both paths lead to the same install.
+            if let (Ok(lexical_root), Ok(physical_root)) = (
+                fs::canonicalize(&lexical.game_root),
+                fs::canonicalize(&physical.game_root),
+            ) {
+                if lexical_root == physical_root {
+                    return Some(lexical);
+                }
             }
         }
-        return None;
+        return Some(physical);
     }
 
     let detected_addons = detect_l4d2_addons_path()?;

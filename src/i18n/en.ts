@@ -829,6 +829,7 @@ export const en = {
         'Automatically attaches to eligible -insecure game instances and live-syncs VPKs whenever you toggle addons, switch profiles, install, update, rename, or delete. When off, you can click the plug icon in the title bar to attach manually.',
     },
     warnings: {
+      hotplugSyncQueued: 'Hotplug will sync automatically when the map is ready.',
       selectiveCampaignDeferred:
         'Deferred mounting other third-party campaign VPKs during an active match; they will sync upon returning to the Main Menu.',
       mapsDeferred:
@@ -851,6 +852,9 @@ export const en = {
       hookNotReady: 'Hotplug hook is not attached or ready.',
       engineNotReady: 'Game engine is still initializing. Please try again shortly.',
       insecureRequired: 'Hotplug requires a game instance launched with -insecure.',
+      gameInstallMismatch: 'Could not verify that the running game matches the configured installation.',
+      addonlistSyncFailed: 'Hotplug could not sync addonlist.txt. See the log for details.',
+      mapChangedDuringHotplug: 'The game changed maps during Hotplug. Try again once the map is ready.',
       unsupportedOs: 'In-memory Hotplug is only supported on Windows.',
       elevationRequired:
         'The game process is running as Administrator. Restart Left4Addons as Administrator to attach Hotplug.',
@@ -884,7 +888,7 @@ export const en = {
     toastHotplugSynced: 'Hotplug synced · +{{mounted}} / -{{unmounted}}',
     toastHotplugDeferred: 'Hotplug: match in progress, full search-path sync queued for Main Menu',
     toastEnabledWhileUnhooked:
-      'Enabled {{count}} addon(s) (Hotplug is not attached; new addons will take effect after restarting the game)',
+      'Enabled {{count}} addon(s). The changes will take effect after restarting the game.',
     toastEnabledWhileUnhookedCanHook:
       'Enabled {{count}} addon(s) (Hotplug is unattached — click the plug icon in the title bar to apply live, or restart the game)',
   },

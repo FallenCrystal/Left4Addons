@@ -82,7 +82,7 @@ export function useAddonActions({
       }
       if (counts.applied > 0) {
         const gs = gameStatusRef.current;
-        if (options?.enabledAction && gs.state !== 'stopped' && !gs.hookAttached) {
+        if (options?.enabledAction && gs.state !== 'stopped' && gs.state !== 'hook_ready') {
           notify(
             tRef.current(
               gs.canAttachHook

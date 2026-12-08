@@ -244,7 +244,7 @@ export function useOrganizeActions({
           }
 
           const gs = gameStatusRef.current;
-          if (gs.state !== 'stopped' && !gs.hookAttached && report.enabledCount > 0) {
+          if (gs.state !== 'stopped' && gs.state !== 'hook_ready' && report.enabledCount > 0) {
             const unhookedMsg = tRef.current(
               gs.canAttachHook
                 ? 'game.toastEnabledWhileUnhookedCanHook'

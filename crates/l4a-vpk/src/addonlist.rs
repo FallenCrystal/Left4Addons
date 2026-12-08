@@ -2,7 +2,9 @@ use crate::dummy::{inspect_dummy_vpk, DummyInspection};
 use crate::kv::parse_key_values;
 use crate::metadata::{decode_vpk_text, extract_mission_info_from_kv};
 use crate::reader::{parse_vpk, read_vpk_entry, VpkReadError};
-use l4a_protocol::{head_mounted_vpks, win_vpk_paths_eq, HotplugReloadHints};
+use l4a_protocol::{
+    head_mounted_vpks, win_vpk_paths_eq, HotplugReloadHints, HotplugVpkScope, HotplugVpkScopeEntry,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -232,6 +234,119 @@ pub fn vpk_backs_active_custom_map(
     false
 }
 
+fn campaign_maps_by_companion_crc(
+    all_enabled_vpks: &[String],
+    candidate_companion_crcs: &HashSet<u32>,
+) -> HashMap<u32, Vec<String>> {
+    let mut companion_mission_maps: HashMap<u32, Vec<String>> = HashMap::new();
+    if !candidate_companion_crcs.is_empty() {
+        for enabled_path in all_enabled_vpks {
+            let Ok(mut archive) = parse_vpk(Path::new(enabled_path)) else {
+                continue;
+            };
+            let mut ainfo_crc = None;
+            let mut mission_keys = Vec::new();
+            let mut bsp_stems = Vec::new();
+            for (raw_key, entry) in &archive.entries {
+                let norm = raw_key.trim().replace('\\', "/").to_ascii_lowercase();
+                if norm == "addoninfo.txt" {
+                    ainfo_crc = Some(entry.crc);
+                } else if norm.starts_with("missions/") && norm.ends_with(".txt") {
+                    mission_keys.push(raw_key.clone());
+                } else if norm.starts_with("maps/") && norm.ends_with(".bsp") {
+                    if let Some(stem) = Path::new(&norm).file_stem().and_then(|s| s.to_str()) {
+                        if !stem.is_empty() && !is_official_valve_map(stem) {
+                            bsp_stems.push(stem.to_string());
+                        }
+                    }
+                }
+            }
+            let Some(crc) = ainfo_crc.filter(|c| candidate_companion_crcs.contains(c)) else {
+                continue;
+            };
+            if mission_keys.is_empty() && bsp_stems.is_empty() {
+                continue;
+            }
+            let entry_maps = companion_mission_maps.entry(crc).or_default();
+            for stem in bsp_stems {
+                if !entry_maps.iter().any(|c| c == &stem) {
+                    entry_maps.push(stem);
+                }
+            }
+            for key in &mission_keys {
+                if let Some(entry) = archive.entries.get(key) {
+                    if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+                        let kv = parse_key_values(&decode_vpk_text(&bytes));
+                        let (parsed_maps, _) = extract_mission_info_from_kv(&kv);
+                        for m in parsed_maps {
+                            let code = m.code.trim().to_ascii_lowercase();
+                            if !code.is_empty()
+                                && !is_official_valve_map(&code)
+                                && !entry_maps.iter().any(|c| c == &code)
+                            {
+                                entry_maps.push(code);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    companion_mission_maps
+}
+
+/// Classifies the paths the hook may need to reconcile on a later map.
+pub fn inspect_hotplug_vpk_scopes(
+    paths: &[String],
+    all_enabled_vpks: &[String],
+) -> Vec<HotplugVpkScopeEntry> {
+    let inspected: Vec<_> = paths
+        .iter()
+        .map(|path| {
+            let scope = if Path::new(path).is_file() {
+                inspect_vpk_mount_scope(Path::new(path))
+            } else {
+                inspect_vpk_mount_scope(Path::new(&format!("{path}.disabled")))
+            };
+            (path.clone(), scope.ok())
+        })
+        .collect();
+    let companion_crcs = inspected
+        .iter()
+        .filter_map(|(_, scope)| scope.as_ref())
+        .filter(|scope| !scope.has_missions && !scope.has_bsp_maps && !scope.has_modes)
+        .filter_map(|scope| scope.addoninfo_crc)
+        .collect();
+    let companion_maps = campaign_maps_by_companion_crc(all_enabled_vpks, &companion_crcs);
+    inspected
+        .into_iter()
+        .map(|(path, scope)| {
+            let scope = match scope {
+                None => HotplugVpkScope::Unknown,
+                Some(scope) if scope.has_missions || scope.has_bsp_maps => {
+                    campaign_hotplug_scope(scope.custom_map_codes)
+                }
+                Some(scope) if scope.has_modes => HotplugVpkScope::Mode,
+                Some(scope) => scope
+                    .addoninfo_crc
+                    .and_then(|crc| companion_maps.get(&crc))
+                    .map_or(HotplugVpkScope::Global, |maps| {
+                        campaign_hotplug_scope(maps.clone())
+                    }),
+            };
+            HotplugVpkScopeEntry { path, scope }
+        })
+        .collect()
+}
+
+fn campaign_hotplug_scope(maps: Vec<String>) -> HotplugVpkScope {
+    if maps.is_empty() {
+        HotplugVpkScope::Unknown
+    } else {
+        HotplugVpkScope::Selective { maps }
+    }
+}
+
 /// Filters candidate in-game `mount_vpks` according to `engine.dll!ShouldLoadAddons`'s selective
 /// campaign/mode rules under an unrestricted server (`ServerAddonPolicy::default()`).
 pub fn plan_in_game_vpk_mounts(
@@ -355,61 +470,8 @@ pub fn plan_in_game_vpk_mounts_with_policy(
         ));
     }
 
-    // Lazily resolve multi-part companion CRCs (`engine.dll` `+0x17D486`) only when needed.
-    let mut companion_mission_maps: HashMap<u32, Vec<String>> = HashMap::new();
-    if !candidate_companion_crcs.is_empty() {
-        for enabled_path in all_enabled_vpks {
-            let Ok(mut archive) = parse_vpk(Path::new(enabled_path)) else {
-                continue;
-            };
-            let mut ainfo_crc = None;
-            let mut mission_keys = Vec::new();
-            let mut bsp_stems = Vec::new();
-            for (raw_key, entry) in &archive.entries {
-                let norm = raw_key.trim().replace('\\', "/").to_ascii_lowercase();
-                if norm == "addoninfo.txt" {
-                    ainfo_crc = Some(entry.crc);
-                } else if norm.starts_with("missions/") && norm.ends_with(".txt") {
-                    mission_keys.push(raw_key.clone());
-                } else if norm.starts_with("maps/") && norm.ends_with(".bsp") {
-                    if let Some(stem) = Path::new(&norm).file_stem().and_then(|s| s.to_str()) {
-                        if !stem.is_empty() && !is_official_valve_map(stem) {
-                            bsp_stems.push(stem.to_string());
-                        }
-                    }
-                }
-            }
-            let Some(crc) = ainfo_crc.filter(|c| candidate_companion_crcs.contains(c)) else {
-                continue;
-            };
-            if mission_keys.is_empty() {
-                continue;
-            }
-            let entry_maps = companion_mission_maps.entry(crc).or_default();
-            for stem in bsp_stems {
-                if !entry_maps.iter().any(|c| c == &stem) {
-                    entry_maps.push(stem);
-                }
-            }
-            for key in &mission_keys {
-                if let Some(entry) = archive.entries.get(key) {
-                    if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
-                        let kv = parse_key_values(&decode_vpk_text(&bytes));
-                        let (parsed_maps, _) = extract_mission_info_from_kv(&kv);
-                        for m in parsed_maps {
-                            let code = m.code.trim().to_ascii_lowercase();
-                            if !code.is_empty()
-                                && !is_official_valve_map(&code)
-                                && !entry_maps.iter().any(|c| c == &code)
-                            {
-                                entry_maps.push(code);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
+    let companion_mission_maps =
+        campaign_maps_by_companion_crc(all_enabled_vpks, &candidate_companion_crcs);
 
     let official_map = is_official_valve_map(&map_norm);
     let mut plan = InGameVpkMountPlan::default();
@@ -479,7 +541,9 @@ pub fn plan_in_game_vpk_mounts_with_policy(
                 }
             } else {
                 if restricts_addons {
-                    if is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted) {
+                    if !matches_custom_map
+                        && (is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted))
+                    {
                         plan.restricted_mounted_vpks.push(path_str.clone());
                     }
                 } else if evict_stray_campaigns && is_head_mounted {
@@ -515,7 +579,9 @@ pub fn plan_in_game_vpk_mounts_with_policy(
             }
         } else {
             if restricts_addons {
-                if is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted) {
+                if !matches_custom_map
+                    && (is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted))
+                {
                     plan.restricted_mounted_vpks.push(path_str.clone());
                 }
             } else if evict_stray_campaigns && is_head_mounted {
@@ -598,7 +664,22 @@ pub struct AddonListFile {
 }
 
 impl AddonListFile {
+    pub fn read(path: &Path) -> io::Result<Self> {
+        Ok(Self::parse(
+            Self::read_source(path)?.as_deref().unwrap_or_default(),
+        ))
+    }
+
+    pub fn read_source(path: &Path) -> io::Result<Option<String>> {
+        match fs::read_to_string(path) {
+            Ok(content) => Ok(Some(content)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     pub fn parse(content: &str) -> Self {
+        let content = content.strip_prefix('\u{feff}').unwrap_or(content);
         let mut entries: Vec<(String, bool)> = Vec::new();
         let mut in_body = false;
 
@@ -664,7 +745,7 @@ impl AddonListFile {
     /// 按当前磁盘上实际存在的 `.vpk` 相对路径列表对账更新 `AddonList`（与 `engine.dll!UpdateAddonListFile` 一致）：
     /// - 保留既有顺序、原始大小写、非 `.vpk` 解包目录型模组状态，以及**既有未操作 `.vpk` 条目原有的 `"0"` / `"1"` 状态**
     ///   （绝不把玩家在游戏内手动禁用的 `"0"` 模组擅自改回 `"1"`）；
-    /// - 仅对本次显式激活/已挂载的 `activated_relative_vpks` 将既有 `"0"` 置为 `"1"`，新出现的 `.vpk` 追加在末尾并置 `"1"`；
+    /// - 仅对本次显式激活的 `activated_relative_vpks` 将既有 `"0"` 置为 `"1"`，新出现的 `.vpk` 追加在末尾并置 `"1"`；
     /// - 已不存在或已被重命名为 `.vpk.disabled` 的旧 `.vpk` 条目予以剔除。
     pub fn reconcile_vpks(
         &mut self,
@@ -722,30 +803,114 @@ impl AddonListFile {
         on_disk_relative_vpks: &[String],
         activated_relative_vpks: &[String],
     ) -> io::Result<()> {
-        let existing = if path.is_file() {
-            fs::read_to_string(path).unwrap_or_default()
-        } else {
-            String::new()
-        };
-        let mut list = Self::parse(&existing);
+        let mut list = Self::read(path)?;
         list.reconcile_vpks(on_disk_relative_vpks, activated_relative_vpks);
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let tmp_path = path.with_extension("txt.l4a-tmp");
-        fs::write(&tmp_path, list.serialize())?;
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            if path.exists() {
-                let _ = fs::remove_file(path);
-                fs::rename(&tmp_path, path)?;
-            } else {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(err);
-            }
-        }
+        list.write(path)
+    }
+
+    pub fn write(&self, path: &Path) -> io::Result<()> {
+        self.stage_write(path)?.persist(path)?;
         Ok(())
+    }
+
+    pub fn write_if_unchanged(&self, path: &Path, original: Option<&str>) -> io::Result<()> {
+        let Some(original) = original else {
+            self.stage_write(path)?.persist_noclobber(path)?;
+            return Ok(());
+        };
+        #[cfg(windows)]
+        {
+            self.write_locked(path, original)
+        }
+        #[cfg(not(windows))]
+        {
+            let temporary = self.stage_write(path)?;
+            if Self::read_source(path)?.as_deref() != Some(original) {
+                return Err(io::Error::other(
+                    "addonlist.txt changed during synchronization",
+                ));
+            }
+            temporary.persist(path)?;
+            Ok(())
+        }
+    }
+
+    #[cfg(windows)]
+    fn write_locked(&self, path: &Path, original: &str) -> io::Result<()> {
+        use std::io::{Read, Seek, Write};
+        use std::os::windows::fs::OpenOptionsExt;
+
+        // Hold the same handle for validation and writing so the game cannot save
+        // a checkbox or replace the file between the two operations.
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(path)?;
+        let mut current = String::new();
+        file.read_to_string(&mut current)?;
+        if current != original {
+            return Err(io::Error::other(
+                "addonlist.txt changed during synchronization",
+            ));
+        }
+        let new_content = self.serialize();
+        if new_content == current {
+            return Ok(());
+        }
+        Self::write_with_recovery_copy(path, &current, &new_content, |content| {
+            file.rewind()?;
+            file.write_all(content.as_bytes())?;
+            file.set_len(content.len() as u64)?;
+            file.sync_all()
+        })
+    }
+
+    #[cfg(windows)]
+    fn write_with_recovery_copy(
+        path: &Path,
+        original: &str,
+        updated: &str,
+        mut write: impl FnMut(&str) -> io::Result<()>,
+    ) -> io::Result<()> {
+        use std::io::Write;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let mut backup = tempfile::Builder::new()
+            .prefix("addonlist.txt.l4a-backup-")
+            .tempfile_in(parent)?;
+        backup.write_all(original.as_bytes())?;
+        backup.as_file().sync_all()?;
+        let (backup_file, backup_path) = backup.keep()?;
+        drop(backup_file);
+
+        let result = write(updated);
+        if let Err(error) = &result {
+            write(original).map_err(|restore_error| {
+                io::Error::other(format!(
+                    "addonlist.txt write failed ({error}) and restoring it failed ({restore_error}). The original is saved at {}",
+                    backup_path.display()
+            ))
+            })?;
+        }
+        let _ = fs::remove_file(backup_path);
+        result
+    }
+
+    fn stage_write(&self, path: &Path) -> io::Result<tempfile::NamedTempFile> {
+        use std::io::Write;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(self.serialize().as_bytes())?;
+        Ok(temporary)
     }
 }
 
@@ -801,6 +966,86 @@ fn parse_quoted_tokens(line: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn addonlist_keeps_a_durable_backup_when_write_and_restore_fail() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("addonlist.txt");
+        let original = "\"AddonList\"\n{\n\t\"skin.vpk\" \"0\"\n}\n";
+        let updated = "\"AddonList\"\n{\n\t\"skin.vpk\" \"1\"\n}\n";
+        fs::write(&path, original).unwrap();
+        let backups = || {
+            fs::read_dir(root.path())
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("addonlist.txt.l4a-backup-")
+                })
+                .collect::<Vec<_>>()
+        };
+        let error = AddonListFile::write_with_recovery_copy(&path, original, updated, |content| {
+            let copies = backups();
+            assert_eq!(copies.len(), 1);
+            assert_eq!(fs::read_to_string(&copies[0]).unwrap(), original);
+            fs::write(&path, &content[..10])?;
+            Err(io::Error::other("injected write failure"))
+        })
+        .unwrap_err();
+        let retained = backups();
+        assert_eq!(retained.len(), 1);
+        assert!(error
+            .to_string()
+            .contains(retained[0].to_string_lossy().as_ref()));
+        assert_eq!(fs::read_to_string(&retained[0]).unwrap(), original);
+        let partial = fs::read_to_string(&path).unwrap();
+        assert_ne!(partial, original);
+
+        AddonListFile::parse(updated)
+            .write_if_unchanged(&path, Some(&partial))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            AddonListFile::parse(updated).serialize()
+        );
+        assert_eq!(backups(), retained);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn checked_addonlist_write_defers_to_an_open_game_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("addonlist.txt");
+        let original = "\"AddonList\"\n{\n\t\"skin.vpk\" \"1\"\n}\n";
+        let saved_by_game = "\"AddonList\"\n{\n\t\"skin.vpk\" \"0\"\n}\n";
+        fs::write(&path, original).unwrap();
+        let game_writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let stale = AddonListFile::parse(original);
+
+        let error = stale.write_if_unchanged(&path, Some(original)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(32));
+        fs::write(&path, saved_by_game).unwrap();
+        drop(game_writer);
+
+        assert!(stale.write_if_unchanged(&path, Some(original)).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), saved_by_game);
+    }
+
+    #[test]
+    fn syncing_non_utf8_addonlist_preserves_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("addonlist.txt");
+        let original =
+            b"\"AddonList\"\n{\n\t\"accent\xe9.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
+        fs::write(&path, original).unwrap();
+
+        let result = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
 
     #[test]
     fn classifies_vpk_entries_accurately() {
@@ -998,6 +1243,16 @@ mod tests {
             ak47_skin.to_string_lossy().into_owned(),
         ];
 
+        let scopes = inspect_hotplug_vpk_scopes(&all_enabled, &all_enabled);
+        assert_eq!(
+            scopes[1].scope,
+            HotplugVpkScope::Selective {
+                maps: vec!["lb_m1".into()]
+            }
+        );
+        assert_eq!(scopes[2].scope, scopes[1].scope);
+        assert_eq!(scopes[3].scope, HotplugVpkScope::Global);
+
         // On official map `c2m1_highway`: ONLY `ak47_skin.vpk` mounts; all campaigns & companion packs defer!
         let plan_official =
             plan_in_game_vpk_mounts(&all_enabled, &all_enabled, &[], "c2m1_highway", false);
@@ -1104,6 +1359,25 @@ mod tests {
         );
         assert!(plan_sv_pure_2.mount_vpks.is_empty());
         assert_eq!(plan_sv_pure_2.restricted_mounted_vpks, vec![ak47_str]);
+
+        let mounted_with_active_tail = vec![
+            all_enabled[1].clone(),
+            r"G:\L4D2\left4dead2\pak01_dir.vpk".into(),
+            all_enabled[2].clone(),
+        ];
+        let plan_active_tail = plan_in_game_vpk_mounts_with_policy(
+            &[],
+            &all_enabled,
+            &mounted_with_active_tail,
+            "lb_m1",
+            false,
+            ServerAddonPolicy {
+                sv_pure_level: 2,
+                ..Default::default()
+            },
+        );
+        assert!(plan_active_tail.restricted_mounted_vpks.is_empty());
+        assert!(plan_active_tail.mount_vpks.is_empty());
 
         // Singleplayer / local server (`sv.IsActive() != 0`): `ShouldLoadAddons` mounts inactive
         // campaigns at `PATH_ADD_TO_TAIL` *behind* `pak01_dir.vpk`. Planning with `evict_stray_campaigns = true`

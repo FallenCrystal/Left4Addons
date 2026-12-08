@@ -7,9 +7,9 @@ use crate::engine::EventSink;
 use crate::error::CoreError;
 use l4a_protocol::{
     head_mounted_vpks, normalize_win_vpk_path, split_command_line_tokens, strip_win_dir_prefix,
-    win_vpk_match_key, AddonId, AppConfig, CoreEvent, GameInstanceState, GameInstanceStatus,
-    GameSessionPhase, HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport,
-    LaunchGameRequest,
+    win_vpk_match_key, win_vpk_paths_eq, AddonId, AppConfig, CoreEvent, GameInstanceState,
+    GameInstanceStatus, GameSessionPhase, HookRuntimeSnapshot, HotplugApplyOptions,
+    HotplugMapState, HotplugReloadHints, HotplugSyncReport, LaunchGameRequest,
 };
 use l4a_steam::{detect_steam_exe_path, resolve_l4d2_game_paths};
 use std::collections::HashSet;
@@ -46,6 +46,15 @@ impl DiscoveredGameProcess {
             | Self::InsecureInstance { pid, .. } => Some(*pid),
         }
     }
+
+    pub(crate) fn exe_path(&self) -> Option<&str> {
+        match self {
+            Self::NotRunning => None,
+            Self::ElevationRequired { exe_path, .. }
+            | Self::SecuredInstance { exe_path, .. }
+            | Self::InsecureInstance { exe_path, .. } => exe_path.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -56,6 +65,12 @@ pub struct StartupLockedSet {
 
 pub fn normalize_lock_vpk_path(path: &str) -> String {
     win_vpk_match_key(path)
+}
+
+fn loading_dir_cache_key(cfg: &AppConfig) -> String {
+    std::fs::canonicalize(&cfg.loading_dir)
+        .map(|target| target.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| cfg.loading_dir.clone())
 }
 
 pub(crate) fn collect_managed_vpk_dir_prefixes(
@@ -110,10 +125,12 @@ pub trait GameHookBridge: Send + Sync {
     }
     fn ensure_attached(&self, pid: u32) -> Result<HookRuntimeSnapshot, CoreError>;
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot>;
+    fn hook_is_present(&self, pid: u32) -> bool;
     fn unmount_vpks(
         &self,
         pid: u32,
         paths: &[String],
+        expected_map: &HotplugMapState,
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError>;
     fn apply_hotplug(
         &self,
@@ -122,6 +139,7 @@ pub trait GameHookBridge: Send + Sync {
         mount_vpks: &[String],
         desired_enabled_addon_vpks: &[String],
         hints: &HotplugReloadHints,
+        options: &HotplugApplyOptions,
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError>;
     fn detach_hook(&self, pid: u32) -> Result<(), CoreError>;
     fn spawn_game(
@@ -157,10 +175,15 @@ impl GameHookBridge for NullGameHookBridge {
         None
     }
 
+    fn hook_is_present(&self, _pid: u32) -> bool {
+        false
+    }
+
     fn unmount_vpks(
         &self,
         _pid: u32,
         _paths: &[String],
+        _expected_map: &HotplugMapState,
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
         Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
     }
@@ -172,6 +195,7 @@ impl GameHookBridge for NullGameHookBridge {
         _mount_vpks: &[String],
         _desired_enabled_addon_vpks: &[String],
         _hints: &HotplugReloadHints,
+        _options: &HotplugApplyOptions,
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
         Err(CoreError::Unsupported("game.errors.unsupportedOs".into()))
     }
@@ -202,6 +226,7 @@ const AUTO_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
 const LAUNCHING_GRACE_WINDOW: Duration = Duration::from_secs(30);
 const HOOK_MAP_LOADING_GRACE_TIMEOUT: Duration = Duration::from_secs(60);
 const HOOK_TRANSITION_GRACE_TIMEOUT: Duration = Duration::from_secs(45);
+const GAME_INSTALL_MISMATCH: &str = "game.errors.gameInstallMismatch";
 
 struct ManagerState {
     cached_status: GameInstanceStatus,
@@ -270,23 +295,165 @@ impl GameInstanceManager {
     }
 
     fn resolve_exe_path_cached(&self, cfg: &AppConfig) -> Option<String> {
-        {
+        let loading_key = loading_dir_cache_key(cfg);
+        let cached = {
             let st = self.state.lock().unwrap();
-            if let Some((ref l_dir, ref g_exe, ref resolved)) = st.resolved_exe_cache {
-                if l_dir == &cfg.loading_dir && g_exe == &cfg.game_exe_path {
-                    return resolved.clone();
-                }
-            }
+            st.resolved_exe_cache
+                .as_ref()
+                .filter(|(loading, override_path, _)| {
+                    loading == &loading_key && override_path == &cfg.game_exe_path
+                })
+                .map(|(_, _, resolved)| resolved.clone())
+        };
+        let configured_override = cfg
+            .game_exe_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        if let Some(resolved) = cached.flatten().filter(|path| {
+            Path::new(path).is_file()
+                && configured_override
+                    .is_none_or(|override_path| win_vpk_paths_eq(override_path, path))
+        }) {
+            return Some(resolved);
         }
         let resolved =
             resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
                 .map(|p| p.exe_path.to_string_lossy().into_owned());
-        self.state.lock().unwrap().resolved_exe_cache = Some((
-            cfg.loading_dir.clone(),
-            cfg.game_exe_path.clone(),
-            resolved.clone(),
-        ));
+        self.state.lock().unwrap().resolved_exe_cache =
+            Some((loading_key, cfg.game_exe_path.clone(), resolved.clone()));
         resolved
+    }
+
+    pub(crate) fn matches_configured_install(
+        &self,
+        cfg: &AppConfig,
+        running_exe: Option<&str>,
+    ) -> bool {
+        let expected = self.resolve_exe_path_cached(cfg);
+        let Some(expected) = expected.as_deref() else {
+            return false;
+        };
+        running_exe.is_some_and(|actual| {
+            win_vpk_paths_eq(expected, actual)
+                || match (
+                    std::fs::canonicalize(expected),
+                    std::fs::canonicalize(actual),
+                ) {
+                    (Ok(expected), Ok(actual)) => {
+                        win_vpk_paths_eq(&expected.to_string_lossy(), &actual.to_string_lossy())
+                    }
+                    _ => false,
+                }
+        })
+    }
+
+    pub(crate) fn process_uses_managed_addons(
+        &self,
+        cfg: &AppConfig,
+        process: &DiscoveredGameProcess,
+    ) -> bool {
+        let Some(pid) = process.pid() else {
+            return false;
+        };
+        let Some(exe_path) = process.exe_path() else {
+            return true;
+        };
+        if self.matches_configured_install(cfg, Some(exe_path)) {
+            return true;
+        }
+
+        let managed_dirs = collect_managed_vpk_dir_prefixes(cfg, None);
+        let in_managed_dir = |path: &str| {
+            managed_dirs
+                .iter()
+                .any(|dir| strip_win_dir_prefix(path, dir).is_some())
+        };
+        {
+            let state = self.state.lock().unwrap();
+            if state
+                .startup_lock
+                .as_ref()
+                .is_some_and(|(locked_pid, locked)| {
+                    *locked_pid == Some(pid)
+                        && locked.vpk_paths.iter().any(|path| in_managed_dir(path))
+                })
+            {
+                return true;
+            }
+        }
+        self.native_addon_dirs(pid, exe_path)
+            .iter()
+            .any(|game_dir| {
+                in_managed_dir(game_dir)
+                    || managed_dirs.iter().any(|managed| {
+                        win_vpk_paths_eq(managed, game_dir)
+                            || strip_win_dir_prefix(managed, game_dir).is_some()
+                    })
+            })
+    }
+
+    fn native_addon_dirs(&self, pid: u32, exe_path: &str) -> Vec<String> {
+        let observed_mod_dir = {
+            let state = self.state.lock().unwrap();
+            state
+                .last_hooked_snapshot
+                .as_ref()
+                .filter(|(cached_pid, _, _)| *cached_pid == pid)
+                .map(|(_, _, snapshot)| snapshot.mod_dir.clone())
+                .filter(|dir| !dir.trim().is_empty())
+        };
+        let mod_dir = observed_mod_dir.or_else(|| {
+            Path::new(exe_path)
+                .parent()
+                .map(|parent| parent.join("left4dead2").to_string_lossy().into_owned())
+        });
+        collect_managed_vpk_dir_prefixes(&AppConfig::default(), mod_dir.as_deref())
+    }
+
+    fn scope_startup_locks(
+        &self,
+        cfg: &AppConfig,
+        pid: u32,
+        exe_path: Option<&str>,
+        mut captured: StartupLockedSet,
+    ) -> StartupLockedSet {
+        let Some(exe_path) = exe_path else {
+            return captured;
+        };
+        if self.matches_configured_install(cfg, Some(exe_path)) {
+            return captured;
+        }
+        let native_dirs = self.native_addon_dirs(pid, exe_path);
+        let in_native_dir = |path: &str| {
+            native_dirs
+                .iter()
+                .any(|dir| strip_win_dir_prefix(path, dir).is_some())
+        };
+        let state = self.state.lock().unwrap();
+        let existing = state
+            .startup_lock
+            .as_ref()
+            .filter(|(old_pid, _)| *old_pid == Some(pid));
+        let mounted = state
+            .last_hooked_snapshot
+            .as_ref()
+            .filter(|(old_pid, _, _)| *old_pid == pid);
+        captured.addon_ids.clear();
+        captured.vpk_paths.retain(|path| {
+            in_native_dir(path)
+                || std::fs::canonicalize(path).is_ok_and(|target| {
+                    in_native_dir(&normalize_win_vpk_path(&target.to_string_lossy()))
+                })
+                || existing.is_some_and(|(_, known)| known.vpk_paths.contains(path))
+                || mounted.is_some_and(|(_, _, snapshot)| {
+                    snapshot
+                        .mounted_vpks
+                        .iter()
+                        .any(|vpk| win_vpk_paths_eq(vpk, path))
+                })
+        });
+        captured
     }
 
     pub fn bridge(&self) -> &Arc<dyn GameHookBridge> {
@@ -309,23 +476,36 @@ impl GameInstanceManager {
         }
     }
 
-    pub fn ensure_startup_lock_for_process<F>(&self, pid: Option<u32>, capture_fn: F)
-    where
+    pub(crate) fn ensure_startup_lock_for_process<F>(
+        &self,
+        cfg: &AppConfig,
+        process: &DiscoveredGameProcess,
+        capture_fn: F,
+    ) where
         F: FnOnce() -> StartupLockedSet,
     {
-        let mut st = self.state.lock().unwrap();
-        match (pid, &mut st.startup_lock) {
-            (Some(running_pid), Some((slot_pid @ None, _))) => {
-                *slot_pid = Some(running_pid);
+        let Some(pid) = process.pid() else { return };
+        let pending_launch = {
+            let state = self.state.lock().unwrap();
+            match &state.startup_lock {
+                Some((None, locked)) => Some(locked.clone()),
+                Some((Some(existing_pid), _)) if *existing_pid == pid => return,
+                _ => None,
             }
-            (Some(running_pid), Some((Some(existing_pid), _))) if *existing_pid == running_pid => {}
-            (Some(running_pid), slot) => {
-                *slot = Some((Some(running_pid), capture_fn()));
-            }
-            (None, None) => {
-                st.startup_lock = Some((None, capture_fn()));
-            }
-            (None, Some(_)) => {}
+        };
+        let captured = self.scope_startup_locks(
+            cfg,
+            pid,
+            process.exe_path(),
+            pending_launch.unwrap_or_else(capture_fn),
+        );
+        let mut state = self.state.lock().unwrap();
+        if !state
+            .startup_lock
+            .as_ref()
+            .is_some_and(|(existing_pid, _)| *existing_pid == Some(pid))
+        {
+            state.startup_lock = Some((Some(pid), captured));
         }
     }
 
@@ -392,6 +572,10 @@ impl GameInstanceManager {
                 exe_path,
                 engine_ready,
             } => {
+                if !self.matches_configured_install(cfg, exe_path.as_deref()) {
+                    let _ = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
+                    return Err(CoreError::Conflict(GAME_INSTALL_MISMATCH.into()));
+                }
                 if !engine_ready {
                     let _ = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
                     return Err(CoreError::Conflict("game.errors.engineNotReady".into()));
@@ -448,15 +632,21 @@ impl GameInstanceManager {
         let discovered = self.bridge.probe_process();
         let mut detach_res = Ok(());
         if let DiscoveredGameProcess::InsecureInstance { pid, .. } = discovered {
-            let locked_set = capture_fn();
+            let locked_set = self
+                .process_uses_managed_addons(cfg, &discovered)
+                .then(|| self.scope_startup_locks(cfg, pid, discovered.exe_path(), capture_fn()));
+            detach_res = self.bridge.detach_hook(pid);
             {
                 let mut st = self.state.lock().unwrap();
                 st.manually_detached_pid = Some(pid);
                 st.auto_attach_backoff = None;
-                st.last_hooked_snapshot = None;
-                st.startup_lock = Some((Some(pid), locked_set));
+                if detach_res.is_ok() {
+                    st.last_hooked_snapshot = None;
+                }
+                if let Some(locked_set) = locked_set {
+                    st.startup_lock = Some((Some(pid), locked_set));
+                }
             }
-            detach_res = self.bridge.detach_hook(pid);
         }
         let status = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
         detach_res?;
@@ -532,6 +722,9 @@ impl GameInstanceManager {
             spawned_pid = Some(pid);
         }
 
+        let resolved_exe_str = resolved_paths
+            .as_ref()
+            .map(|p| p.exe_path.to_string_lossy().into_owned());
         {
             let mut st = self.state.lock().unwrap();
             st.manually_detached_pid = None;
@@ -539,11 +732,13 @@ impl GameInstanceManager {
             st.auto_attach_backoff = None;
             st.last_hooked_snapshot = None;
             st.startup_lock = Some((spawned_pid, startup_set));
+            st.resolved_exe_cache = Some((
+                loading_dir_cache_key(cfg),
+                cfg.game_exe_path.clone(),
+                resolved_exe_str.clone(),
+            ));
         }
 
-        let resolved_exe_str = resolved_paths
-            .as_ref()
-            .map(|p| p.exe_path.to_string_lossy().into_owned());
         let status = GameInstanceStatus {
             state: GameInstanceState::Launching,
             phase: GameSessionPhase::Unknown,
@@ -586,6 +781,9 @@ impl GameInstanceManager {
         else {
             return Ok(None);
         };
+        if !self.matches_configured_install(cfg, exe_path.as_deref()) {
+            return Ok(None);
+        }
 
         if let Some(snapshot) = self.bridge.query_attached(pid) {
             self.record_hooked_snapshot(pid, &snapshot);
@@ -646,6 +844,9 @@ impl GameInstanceManager {
         else {
             return None;
         };
+        if !self.matches_configured_install(cfg, exe_path.as_deref()) {
+            return None;
+        }
         if let Some(snapshot) = self.bridge.query_attached(pid) {
             self.record_hooked_snapshot(pid, &snapshot);
             self.clear_auto_attach_backoff(pid);
@@ -756,9 +957,10 @@ impl GameInstanceManager {
             .bridge
             .probe_process_for_monitor(cfg.enable_hotplug || has_active_hook_cache);
 
-        if let Some(pid) = discovered.pid() {
+        let matches_install = self.matches_configured_install(cfg, discovered.exe_path());
+        if matches_install || self.process_uses_managed_addons(cfg, &discovered) {
             if let Some(cap) = capture_fn {
-                self.ensure_startup_lock_for_process(Some(pid), cap);
+                self.ensure_startup_lock_for_process(cfg, &discovered, cap);
             }
         }
 
@@ -851,7 +1053,7 @@ impl GameInstanceManager {
                 };
 
                 if !cfg.enable_hotplug {
-                    if self.bridge.query_attached(pid).is_some() {
+                    if self.bridge.hook_is_present(pid) {
                         let _ = self.bridge.detach_hook(pid);
                     }
                     self.state.lock().unwrap().last_hooked_snapshot = None;
@@ -866,6 +1068,37 @@ impl GameInstanceManager {
                         can_attach_hook: false,
                         ..Default::default()
                     }
+                } else if !matches_install {
+                    let snapshot = if let Some(snapshot) = self.bridge.query_attached(pid) {
+                        self.record_hooked_snapshot(pid, &snapshot);
+                        Some(snapshot)
+                    } else {
+                        // A blocked status query can be temporary. Keep the last managed
+                        // hook detachable until we successfully detach it or lose the process.
+                        self.state
+                            .lock()
+                            .unwrap()
+                            .last_hooked_snapshot
+                            .as_ref()
+                            .filter(|(cached_pid, _, _)| *cached_pid == pid)
+                            .map(|(_, _, snapshot)| snapshot.clone())
+                    };
+                    let mut status = if let Some(snapshot) = snapshot {
+                        self.status_from_snapshot(cfg, exe_path, &snapshot)
+                    } else {
+                        GameInstanceStatus {
+                            pid: Some(pid),
+                            exe_path,
+                            resolved_exe_path,
+                            hook_dll_staged,
+                            hook_attached: self.bridge.hook_is_present(pid),
+                            insecure_mode: true,
+                            ..Default::default()
+                        }
+                    };
+                    status.state = GameInstanceState::Error;
+                    status.last_error = Some(GAME_INSTALL_MISMATCH.into());
+                    status
                 } else if self.mutation_in_flight.load(Ordering::Acquire) > 0 {
                     if let Some(cached_snap) = (!manually_detached)
                         .then(|| self.unmodified_cached_snapshot(pid))
@@ -1164,16 +1397,21 @@ mod tests {
 
     #[test]
     fn refresh_during_inflight_mutation_preserves_main_menu_phase() {
+        let installation = tempfile::tempdir().unwrap();
+        let executable = installation.path().join("left4dead2.exe");
+        std::fs::write(&executable, b"fake game executable").unwrap();
+        let exe_path = executable.to_string_lossy().into_owned();
         let hook = Arc::new(mock::MockGameHookBridge::new());
         hook.set_process(DiscoveredGameProcess::InsecureInstance {
             pid: 5501,
-            exe_path: Some("C:\\Left 4 Dead 2\\left4dead2.exe".into()),
+            exe_path: Some(exe_path.clone()),
             engine_ready: true,
         });
         let manager = GameInstanceManager::new(hook, Arc::new(crate::engine::NullEventSink));
         let cfg = AppConfig {
             enable_hotplug: true,
             enable_live_hotplug: true,
+            game_exe_path: Some(exe_path),
             ..Default::default()
         };
 

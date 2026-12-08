@@ -86,6 +86,7 @@ pub struct L4aEngine {
     pub(crate) game_manager: Arc<GameInstanceManager>,
     game_monitor_started: AtomicBool,
     game_monitor_cancel: CancellationToken,
+    deferred_hotplug: Mutex<Option<game::DeferredHotplug>>,
     token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
@@ -178,6 +179,7 @@ impl L4aEngine {
             game_manager,
             game_monitor_started: AtomicBool::new(false),
             game_monitor_cancel: CancellationToken::new(),
+            deferred_hotplug: Mutex::new(None),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -254,6 +256,7 @@ impl L4aEngine {
             game_manager,
             game_monitor_started: AtomicBool::new(false),
             game_monitor_cancel: CancellationToken::new(),
+            deferred_hotplug: Mutex::new(None),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -698,7 +701,8 @@ impl L4aEngine {
                 };
 
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _ = strong.get_game_instance_status();
+                    let status = strong.get_game_instance_status();
+                    strong.retry_deferred_hotplug(&status);
                 })
                 .await;
 

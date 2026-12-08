@@ -7,20 +7,66 @@ use crate::game::{
 use crate::ops::addon_path;
 use l4a_protocol::{
     head_mounted_vpks, normalize_win_vpk_path, strip_win_dir_prefix, win_vpk_match_key,
-    win_vpk_paths_eq, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus,
-    HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport, InstallState, IssueId,
-    LaunchGameRequest,
+    win_vpk_paths_eq, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceState,
+    GameInstanceStatus, HookRuntimeSnapshot, HotplugApplyOptions, HotplugMapState,
+    HotplugReloadHints, HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
 };
 use l4a_steam::resolve_l4d2_game_paths;
 use l4a_vpk::{
-    inspect_vpk_mount_scope, inspect_vpk_reload_hints, is_official_valve_map,
-    normalize_addonlist_key, plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map,
-    AddonListFile, ServerAddonPolicy,
+    inspect_dummy_vpk, inspect_hotplug_vpk_scopes, inspect_vpk_mount_scope,
+    inspect_vpk_reload_hints, is_official_valve_map, normalize_addonlist_key,
+    plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map, AddonListFile,
+    DummyInspection, ServerAddonPolicy,
 };
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::path::{Path, PathBuf};
 
 const WARNING_SELECTIVE_CAMPAIGN_DEFERRED: &str = "game.warnings.selectiveCampaignDeferred";
+const ADDONLIST_SYNC_FAILED: &str = "game.errors.addonlistSyncFailed";
+const STARTUP_VPK_LOCKED: &str = "game.errors.unhookedStartupVpkLocked";
+const HOTPLUG_MAP_CHANGED: &str = "game.errors.mapChangedDuringHotplug";
+const HOOK_TIMEOUT: &str = "game.errors.hookTimeout";
+const HOTPLUG_SYNC_QUEUED: &str = "game.warnings.hotplugSyncQueued";
+const ACTIVE_CUSTOM_MAP_UNLOAD: &str = "i18n:game.errors.activeMapUnload:";
+
+fn has_active_map(snapshot: &HookRuntimeSnapshot) -> bool {
+    snapshot.is_in_game && !snapshot.level_name_short.trim().is_empty()
+}
+
+fn hotplug_apply_options(
+    snapshot: &HookRuntimeSnapshot,
+    unmounts: &[String],
+    candidates: &[String],
+    desired: &[String],
+    on_disk: &[String],
+) -> HotplugApplyOptions {
+    let mut targets = if snapshot.is_connected {
+        candidates.to_vec()
+    } else {
+        let native_addons = format!(r"{}\addons", normalize_win_vpk_path(&snapshot.mod_dir));
+        desired
+            .iter()
+            .filter(|path| {
+                strip_win_dir_prefix(&normalize_win_vpk_path(path), &native_addons).is_none()
+            })
+            .cloned()
+            .collect()
+    };
+    for path in unmounts {
+        push_unique_path(&mut targets, path.clone());
+    }
+    let mut scope_pool = on_disk.to_vec();
+    for path in head_mounted_vpks(&snapshot.mounted_vpks) {
+        push_unique_path(&mut scope_pool, path.clone());
+    }
+    HotplugApplyOptions {
+        expected_map: Some(HotplugMapState::from(snapshot)),
+        vpk_scopes: inspect_hotplug_vpk_scopes(&targets, &scope_pool),
+        ..Default::default()
+    }
+}
 
 fn policy_from_snapshot(snap: &HookRuntimeSnapshot) -> ServerAddonPolicy {
     if !snap.is_connected {
@@ -61,14 +107,119 @@ pub(super) struct VpkMutationTarget {
     pub addon_ids: Vec<AddonId>,
     pub extra_paths: Vec<PathBuf>,
     pub include_workshop_dummies: bool,
+    pub report_addon_conflicts: bool,
+}
+
+#[derive(Default)]
+struct VpkUnmountTargets {
+    paths: Vec<String>,
+    addon_paths: Vec<(AddonId, Vec<String>)>,
+}
+
+#[derive(Clone)]
+struct UnmountedHeadVpk {
+    path: String,
+    content_hash: String,
+    map: String,
+    mode: String,
 }
 
 struct PreparedHotplugTx {
-    active_pid: Option<u32>,
+    original_session: Option<(u32, HookRuntimeSnapshot)>,
     unhooked_running: bool,
     pre_enabled_vpks: Vec<String>,
+    pre_desired_vpks: Option<Vec<String>>,
     pre_unmounted_candidates: Vec<String>,
+    pre_unmounted_head: Vec<UnmountedHeadVpk>,
     pre_hints: HotplugReloadHints,
+    addons: HashMap<AddonId, AddonSummary>,
+    batch_unmounts: HashMap<AddonId, Result<VpkUnmountTargets, CoreError>>,
+    hook_unavailable: bool,
+}
+
+#[derive(PartialEq, Eq)]
+struct HotplugDirectories {
+    loading: PathBuf,
+    workshop: PathBuf,
+    addonlist: Option<PathBuf>,
+}
+
+impl From<&AppConfig> for HotplugDirectories {
+    fn from(cfg: &AppConfig) -> Self {
+        let resolve =
+            |path: &str| std::fs::canonicalize(path).unwrap_or_else(|_| PathBuf::from(path));
+        Self {
+            loading: resolve(&cfg.loading_dir),
+            workshop: resolve(&cfg.workshop_dir),
+            addonlist: resolve_addonlist_context(cfg, false).map(|(path, _)| path),
+        }
+    }
+}
+
+pub(super) struct DeferredHotplug {
+    directories: HotplugDirectories,
+    // Some also requests persistence when the batch only disabled or removed files.
+    activated: Option<Vec<String>>,
+    live: Option<DeferredLiveHotplug>,
+}
+
+struct DeferredLiveHotplug {
+    pid: u32,
+    sync_hints: Option<HotplugReloadHints>,
+    restores: VecDeque<VpkRestore>,
+}
+
+impl DeferredLiveHotplug {
+    fn sync(pid: u32, hints: HotplugReloadHints) -> Self {
+        Self {
+            pid,
+            sync_hints: Some(hints),
+            restores: VecDeque::new(),
+        }
+    }
+}
+
+struct VpkRestore {
+    paths: Vec<String>,
+    previous_head: Vec<UnmountedHeadVpk>,
+    previous_desired: Vec<String>,
+    previous_enabled: Vec<String>,
+}
+
+fn mounts_for_scope<'a>(
+    previous_head: &[UnmountedHeadVpk],
+    cfg: &AppConfig,
+    snapshot: &'a HookRuntimeSnapshot,
+) -> Cow<'a, [String]> {
+    if !has_active_map(snapshot) || snapshot.addons_restricted_by_server() {
+        return Cow::Borrowed(&snapshot.mounted_vpks);
+    }
+
+    let previously_active: Vec<_> = previous_head
+        .iter()
+        .filter(|saved| {
+            snapshot.level_name_short.eq_ignore_ascii_case(&saved.map)
+                && snapshot.game_mode.eq_ignore_ascii_case(&saved.mode)
+                && real_vpk_content_hash(&saved.path).as_deref()
+                    == Some(saved.content_hash.as_str())
+        })
+        .map(|saved| saved.path.clone())
+        .collect();
+    if previously_active.is_empty() {
+        return Cow::Borrowed(&snapshot.mounted_vpks);
+    }
+
+    // An unchanged archive can retain the map or mode scope it had before the temporary unmount.
+    let mut mounted = expand_engine_path_aliases(&previously_active, cfg, &snapshot.mod_dir);
+    mounted.extend_from_slice(&snapshot.mounted_vpks);
+    Cow::Owned(mounted)
+}
+
+fn real_vpk_content_hash(path: &str) -> Option<String> {
+    match inspect_dummy_vpk(Path::new(path)) {
+        DummyInspection::RealVpk { content_hash, .. } => Some(content_hash),
+        _ => None,
+    }
 }
 
 fn paths_eq(a: &str, b: &str) -> bool {
@@ -78,6 +229,9 @@ fn paths_eq(a: &str, b: &str) -> bool {
 /// Resolves NTFS junction / symlink equivalence between a configured directory (`cfg.loading_dir` /
 /// `cfg.workshop_dir`) and L4D2's `<mod_dir>\addons` so VPK paths match across junctions.
 fn expand_engine_path_aliases(paths: &[String], cfg: &AppConfig, mod_dir: &str) -> Vec<String> {
+    if paths.is_empty() {
+        return Vec::new();
+    }
     let norm_mod = normalize_win_vpk_path(mod_dir);
     if norm_mod.is_empty() {
         return paths.to_vec();
@@ -149,7 +303,7 @@ fn check_active_custom_map_unload_conflict(
     candidate_unmounts: &[String],
     all_enabled_vpks: &[String],
     addons_by_id: &HashMap<AddonId, AddonSummary>,
-    touched_addons: &[(AddonSummary, Vec<String>)],
+    touched_addons: &[(&AddonSummary, Vec<String>)],
 ) -> Result<(), CoreError> {
     let current_map = current_map.trim();
     if current_map.is_empty() || is_official_valve_map(current_map) {
@@ -160,7 +314,7 @@ fn check_active_custom_map_unload_conflict(
         let title_json = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
         let map_json = serde_json::to_string(current_map).unwrap_or_else(|_| "\"\"".to_string());
         CoreError::Conflict(format!(
-            r#"i18n:game.errors.activeMapUnload:{{"title":{title_json},"map":{map_json}}}"#
+            r#"{ACTIVE_CUSTOM_MAP_UNLOAD}{{"title":{title_json},"map":{map_json}}}"#
         ))
     };
 
@@ -297,6 +451,138 @@ impl L4aEngine {
             .refresh_status_with_capture(&cfg, || self.capture_startup_locked_set(&cfg))
     }
 
+    fn defer_hotplug(
+        &self,
+        cfg: &AppConfig,
+        live: Option<DeferredLiveHotplug>,
+        activated: Option<Vec<String>>,
+    ) {
+        let directories = HotplugDirectories::from(cfg);
+        let mut deferred = self.deferred_hotplug.lock().unwrap();
+        if let Some(pending) = deferred
+            .as_mut()
+            .filter(|pending| pending.directories == directories)
+        {
+            if let Some(paths) = activated {
+                let queued = pending.activated.get_or_insert_with(Vec::new);
+                for path in paths {
+                    push_unique_path(queued, path);
+                }
+            }
+            if let Some(mut new) = live {
+                if let Some(previous) = pending
+                    .live
+                    .as_mut()
+                    .filter(|previous| previous.pid == new.pid)
+                {
+                    if let Some(hints) = new.sync_hints {
+                        previous
+                            .sync_hints
+                            .get_or_insert_with(HotplugReloadHints::default)
+                            .merge(&hints);
+                    }
+                    previous.restores.append(&mut new.restores);
+                } else {
+                    pending.live = Some(new);
+                }
+            }
+        } else {
+            *deferred = Some(DeferredHotplug {
+                directories,
+                activated,
+                live,
+            });
+        }
+    }
+
+    pub(super) fn retry_deferred_hotplug(&self, status: &GameInstanceStatus) {
+        if self.deferred_hotplug.lock().unwrap().is_none() {
+            return;
+        }
+        let Ok(_workspace) = self.lock_workspace() else {
+            return;
+        };
+        let cfg = self.config();
+        let Some(mut pending) = self.deferred_hotplug.lock().unwrap().take() else {
+            return;
+        };
+        if !cfg.enable_hotplug || HotplugDirectories::from(&cfg) != pending.directories {
+            return;
+        }
+
+        if let Some(activated) = &pending.activated {
+            let result = self
+                .collect_all_enabled_disk_vpks_ordered(&cfg, &[])
+                .and_then(|paths| {
+                    let paths: Vec<_> = paths
+                        .into_iter()
+                        .filter(|path| is_enabled_vpk_path(Path::new(path)))
+                        .collect();
+                    let mut desired = Vec::new();
+                    reconcile_addonlist(&cfg, &paths, activated, &mut desired, false)
+                        .and_then(write_addonlist)
+                        .map_err(CoreError::Io)
+                });
+            if result.is_ok() {
+                pending.activated = None;
+            }
+        }
+
+        pending.live = pending.live.filter(|live| status.pid == Some(live.pid));
+        if pending.activated.is_none() && status.state == GameInstanceState::HookReady {
+            if let Some(live) = pending.live.as_mut() {
+                let pid = live.pid;
+                if let Some(snapshot) = self
+                    .game_manager
+                    .bridge()
+                    .query_attached(pid)
+                    .filter(|snap| !snap.is_connected || has_active_map(snap))
+                {
+                    let result = if let Some(restore) = live.restores.front() {
+                        self.restore_vpks(&cfg, pid, &snapshot, restore)
+                    } else if let Some(hints) = live.sync_hints.as_ref() {
+                        self.clone_game_sync_ctx()
+                            .sync_attached(pid, &snapshot, false, hints)
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    match result {
+                        Err(CoreError::Conflict(key))
+                            if key == HOTPLUG_MAP_CHANGED
+                                || key == ADDONLIST_SYNC_FAILED
+                                || key.starts_with(ACTIVE_CUSTOM_MAP_UNLOAD) => {}
+                        result => {
+                            if let Err(err) = result {
+                                tracing::warn!(pid, error = %err, "Deferred Hotplug sync failed");
+                            }
+                            if live.restores.pop_front().is_none() {
+                                live.sync_hints = None;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        pending.live = pending
+            .live
+            .filter(|live| live.sync_hints.is_some() || !live.restores.is_empty());
+        if pending.activated.is_some() || pending.live.is_some() {
+            *self.deferred_hotplug.lock().unwrap() = Some(pending);
+        }
+    }
+
+    fn emit_hotplug_queued(&self, snapshot: &HookRuntimeSnapshot) {
+        self.events.emit(CoreEvent::AddonHotplugApplied {
+            report: HotplugSyncReport {
+                phase: snapshot.session_phase(),
+                warnings: vec![HOTPLUG_SYNC_QUEUED.into()],
+                ..Default::default()
+            },
+        });
+    }
+
     pub async fn launch_game(
         &self,
         request: LaunchGameRequest,
@@ -348,6 +634,7 @@ impl L4aEngine {
             addon_ids: addon_ids.to_vec(),
             extra_paths: Vec::new(),
             include_workshop_dummies: true,
+            report_addon_conflicts: addon_ids.len() > 1,
         }
     }
 
@@ -359,6 +646,7 @@ impl L4aEngine {
             addon_ids: addon_ids.to_vec(),
             extra_paths: Vec::new(),
             include_workshop_dummies: false,
+            report_addon_conflicts: addon_ids.len() > 1,
         }
     }
 
@@ -391,6 +679,7 @@ impl L4aEngine {
             addon_ids,
             extra_paths: Vec::new(),
             include_workshop_dummies: false,
+            report_addon_conflicts: true,
         }
     }
 
@@ -424,19 +713,27 @@ impl L4aEngine {
         target: VpkMutationTarget,
         mutate_fn: impl FnOnce() -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
-        self.run_with_vpk_hotplug_if(cfg, target, mutate_fn, |_| true)
+        self.run_with_vpk_hotplug_if(cfg, target, |_| mutate_fn(), |_| true)
     }
 
     pub(super) fn run_with_vpk_hotplug_if<T>(
         &self,
         cfg: &AppConfig,
         target: VpkMutationTarget,
-        mutate_fn: impl FnOnce() -> Result<T, CoreError>,
+        mutate_fn: impl FnOnce(
+            &mut dyn FnMut(&AddonId) -> Result<(), CoreError>,
+        ) -> Result<T, CoreError>,
         did_mutate: impl FnOnce(&T) -> bool,
     ) -> Result<T, CoreError> {
-        let prepared = self.prepare_vpk_hotplug(cfg, &target)?;
+        let mut prepared = self.prepare_vpk_hotplug(cfg, &target)?;
+        let result = mutate_fn(&mut |id| {
+            if let Some(targets) = prepared.batch_unmounts.remove(id) {
+                self.pre_unmount_vpks(cfg, &mut prepared, targets?)?;
+            }
+            Ok(())
+        });
 
-        match mutate_fn() {
+        match result {
             Ok(value) => {
                 if did_mutate(&value) {
                     self.commit_vpk_hotplug(cfg, prepared);
@@ -468,64 +765,18 @@ impl L4aEngine {
             .map(|a| (a.id.clone(), a))
             .collect();
 
-        let mut candidate_vpks = Vec::new();
-        let mut touched_addons: Vec<(AddonSummary, Vec<String>)> = Vec::new();
-
-        for id in &target.addon_ids {
-            if let Some(addon) = addons.get(id) {
-                let mut addon_paths = Vec::new();
-                if let Ok(path) = addon_path(cfg, addon) {
-                    let path_str = path.to_string_lossy().into_owned();
-                    addon_paths.push(path_str.clone());
-                    if is_enabled_vpk_path(path) {
-                        push_unique_path(&mut candidate_vpks, path_str);
-                    }
-                }
-                if let Some(ref cp) = addon.current_path {
-                    push_unique_path(&mut addon_paths, cp.clone());
-                }
-                if target.include_workshop_dummies {
-                    if let Some(wid) = addon
-                        .workshop_id
-                        .filter(|_| !cfg.workshop_dir.trim().is_empty())
-                    {
-                        let ws_path = Path::new(&cfg.workshop_dir).join(format!("{wid}.vpk"));
-                        let ws_str = ws_path.to_string_lossy().into_owned();
-                        push_unique_path(&mut addon_paths, ws_str.clone());
-                        if is_enabled_vpk_path(&ws_path) {
-                            push_unique_path(&mut candidate_vpks, ws_str);
-                        }
-                    }
-                }
-                touched_addons.push((addon.clone(), addon_paths));
-            }
-        }
-
-        for extra in &target.extra_paths {
-            if is_enabled_vpk_path(extra) {
-                let extra_str = extra.to_string_lossy().into_owned();
-                push_unique_path(&mut candidate_vpks, extra_str.clone());
-                for addon in addons.values() {
-                    if addon
-                        .current_path
-                        .as_deref()
-                        .is_some_and(|cp| paths_eq(cp, &extra_str))
-                    {
-                        touched_addons.push((addon.clone(), vec![extra_str.clone()]));
-                    }
-                }
-            }
-        }
-
         let discovered = self.game_manager.bridge().probe_running_only();
-        if let Some(pid) = discovered.pid() {
+        let game_pid = discovered.pid().filter(|_| {
             self.game_manager
-                .ensure_startup_lock_for_process(Some(pid), || {
+                .process_uses_managed_addons(cfg, &discovered)
+        });
+        if game_pid.is_some() {
+            self.game_manager
+                .ensure_startup_lock_for_process(cfg, &discovered, || {
                     self.capture_startup_locked_set(cfg)
                 });
         }
-        let is_game_running = discovered.pid().is_some() || self.game_manager.is_launching();
-
+        let is_game_running = game_pid.is_some() || self.game_manager.is_launching();
         let active_session = if !cfg.enable_hotplug {
             None
         } else if cfg.enable_live_hotplug {
@@ -542,119 +793,234 @@ impl L4aEngine {
         } else {
             self.game_manager.attached_hook_session_only(cfg)
         };
-
         let unhooked_running = is_game_running && active_session.is_none();
 
-        // While the game is running without an active Hotplug hook, block disabling or mutating
-        // VPKs that were already enabled when the game started (including startup-enabled Dummy
-        // files in `workshop/` belonging to disabled `loading/` addons).
-        if unhooked_running {
-            for (addon, addon_paths) in &touched_addons {
-                if addon.enabled && self.game_manager.is_startup_locked(&addon.id, addon_paths) {
-                    return Err(CoreError::Conflict(
-                        "game.errors.unhookedStartupVpkLocked".into(),
-                    ));
-                }
-            }
-            let dummy_id = AddonId(String::new());
-            if !candidate_vpks.is_empty()
-                && self
-                    .game_manager
-                    .is_startup_locked(&dummy_id, &candidate_vpks)
-            {
-                return Err(CoreError::Conflict(
-                    "game.errors.unhookedStartupVpkLocked".into(),
-                ));
-            }
-            for extra in &target.extra_paths {
-                if is_enabled_vpk_path(extra) {
-                    let extra_str = extra.to_string_lossy().into_owned();
-                    if self
+        let no_addon_id = AddonId(String::new());
+        let check_startup_lock =
+            |candidate_paths: &[String], touched_addons: &[(&AddonSummary, Vec<String>)]| {
+                if unhooked_running
+                    && (touched_addons.iter().any(|(addon, paths)| {
+                        addon.enabled && self.game_manager.is_startup_locked(&addon.id, paths)
+                    }) || self
                         .game_manager
-                        .is_startup_locked(&dummy_id, std::slice::from_ref(&extra_str))
+                        .is_startup_locked(&no_addon_id, candidate_paths))
+                {
+                    return Err(CoreError::Conflict(STARTUP_VPK_LOCKED.into()));
+                }
+                Ok(())
+            };
+        let mut immediate_unmounts = VpkUnmountTargets::default();
+        let mut batch_unmounts = HashMap::new();
+
+        for id in &target.addon_ids {
+            if let Some(addon) = addons.get(id) {
+                let mut addon_paths = Vec::new();
+                let mut addon_candidates = Vec::new();
+                if let Ok(path) = addon_path(cfg, addon) {
+                    let path_str = path.to_string_lossy().into_owned();
+                    addon_paths.push(path_str.clone());
+                    if is_enabled_vpk_path(path) {
+                        addon_candidates.push(path_str);
+                    }
+                }
+                if let Some(ref cp) = addon.current_path {
+                    push_unique_path(&mut addon_paths, cp.clone());
+                }
+                if target.include_workshop_dummies {
+                    if let Some(wid) = addon
+                        .workshop_id
+                        .filter(|_| !cfg.workshop_dir.trim().is_empty())
                     {
-                        return Err(CoreError::Conflict(
-                            "game.errors.unhookedStartupVpkLocked".into(),
-                        ));
+                        let ws_path = Path::new(&cfg.workshop_dir).join(format!("{wid}.vpk"));
+                        let ws_str = ws_path.to_string_lossy().into_owned();
+                        push_unique_path(&mut addon_paths, ws_str.clone());
+                        if is_enabled_vpk_path(&ws_path) {
+                            push_unique_path(&mut addon_candidates, ws_str);
+                        }
                     }
+                }
+                let checked =
+                    check_startup_lock(&addon_candidates, &[(addon, addon_paths.clone())]).map(
+                        |()| VpkUnmountTargets {
+                            paths: addon_candidates,
+                            addon_paths: vec![(id.clone(), addon_paths)],
+                        },
+                    );
+                if target.report_addon_conflicts {
+                    batch_unmounts.insert(id.clone(), checked);
+                } else {
+                    let targets = checked?;
+                    for path in targets.paths {
+                        push_unique_path(&mut immediate_unmounts.paths, path);
+                    }
+                    immediate_unmounts.addon_paths.extend(targets.addon_paths);
                 }
             }
         }
 
-        let mut active_pid = None;
-        let mut pre_unmounted_candidates = Vec::new();
-        let mut pre_hints = HotplugReloadHints::default();
-
-        if let Some((pid, snapshot)) = active_session {
-            // In-game safety gate: forbid unloading the custom map BSP / companion VPK currently running
-            // (never falsely blocking Mutation packs on official Valve maps `c1m1`..`c14m2`).
-            if snapshot.is_connected && !snapshot.level_name_short.trim().is_empty() {
-                check_active_custom_map_unload_conflict(
-                    &snapshot.level_name_short,
-                    &candidate_vpks,
-                    &pre_enabled_vpks,
-                    &addons,
-                    &touched_addons,
-                )?;
-            }
-
-            let head_mounted = head_mounted_vpks(&snapshot.mounted_vpks);
-            for path_str in &candidate_vpks {
-                if !snapshot.is_connected
-                    || path_in_list_with_junctions(head_mounted, path_str, cfg, &snapshot.mod_dir)
-                {
-                    if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
-                        pre_hints.merge(&hints);
-                    }
-                }
-            }
-
-            active_pid = Some(pid);
-            if !candidate_vpks.is_empty() {
-                let unmount_requests =
-                    expand_engine_path_aliases(&candidate_vpks, cfg, &snapshot.mod_dir);
-                let _mutation_guard = self.game_manager.enter_mutation_rpc();
-                match self
-                    .game_manager
-                    .bridge()
-                    .unmount_vpks(pid, &unmount_requests)
-                {
-                    Ok((actually_unmounted, updated_snap)) => {
-                        self.game_manager.update_from_snapshot(cfg, &updated_snap);
-                        pre_unmounted_candidates = actually_unmounted;
-                    }
-                    Err(err) => {
-                        tracing::warn!(
-                            pid,
-                            error = %err,
-                            "Failed to pre-unmount VPKs via game hook; proceeding with disk operation"
-                        );
-                    }
-                }
-            }
-        } else {
-            for path_str in &candidate_vpks {
-                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
-                    pre_hints.merge(&hints);
-                }
+        for extra in &target.extra_paths {
+            if is_enabled_vpk_path(extra) {
+                let extra_str = extra.to_string_lossy().into_owned();
+                let touched_addons: Vec<_> = addons
+                    .values()
+                    .filter(|addon| {
+                        addon
+                            .current_path
+                            .as_deref()
+                            .is_some_and(|cp| paths_eq(cp, &extra_str))
+                    })
+                    .map(|addon| (addon, vec![extra_str.clone()]))
+                    .collect();
+                check_startup_lock(std::slice::from_ref(&extra_str), &touched_addons)?;
+                immediate_unmounts.addon_paths.extend(
+                    touched_addons
+                        .into_iter()
+                        .map(|(addon, paths)| (addon.id.clone(), paths)),
+                );
+                push_unique_path(&mut immediate_unmounts.paths, extra_str);
             }
         }
 
-        Ok(PreparedHotplugTx {
-            active_pid,
+        let mut prepared = PreparedHotplugTx {
+            original_session: active_session,
             unhooked_running,
             pre_enabled_vpks,
-            pre_unmounted_candidates,
-            pre_hints,
-        })
+            pre_desired_vpks: None,
+            pre_unmounted_candidates: Vec::new(),
+            pre_unmounted_head: Vec::new(),
+            pre_hints: HotplugReloadHints::default(),
+            addons,
+            batch_unmounts,
+            hook_unavailable: false,
+        };
+        self.pre_unmount_vpks(cfg, &mut prepared, immediate_unmounts)?;
+        Ok(prepared)
+    }
+
+    fn pre_unmount_vpks(
+        &self,
+        cfg: &AppConfig,
+        prepared: &mut PreparedHotplugTx,
+        targets: VpkUnmountTargets,
+    ) -> Result<(), CoreError> {
+        let paths = &targets.paths;
+        let Some(pid) = prepared
+            .original_session
+            .as_ref()
+            .filter(|_| !paths.is_empty())
+            .map(|(pid, _)| *pid)
+        else {
+            return Ok(());
+        };
+        if prepared.hook_unavailable {
+            return Err(CoreError::Conflict(HOOK_TIMEOUT.into()));
+        }
+        if prepared.pre_desired_vpks.is_none() {
+            let mut desired = prepared.pre_enabled_vpks.clone();
+            reconcile_addonlist(cfg, &prepared.pre_enabled_vpks, &[], &mut desired, false)
+                .map_err(|err| {
+                    tracing::warn!(pid, error = %err, "Failed to read addonlist.txt before VPK mutation");
+                    CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
+                })?;
+            prepared.pre_desired_vpks = Some(desired);
+        }
+
+        let _mutation_guard = self.game_manager.enter_mutation_rpc();
+        let Some(snapshot) = self.game_manager.bridge().query_attached(pid) else {
+            prepared.hook_unavailable = true;
+            return Err(CoreError::Conflict(HOOK_TIMEOUT.into()));
+        };
+        if snapshot.is_connected {
+            if !has_active_map(&snapshot) {
+                return Err(CoreError::Conflict(HOTPLUG_MAP_CHANGED.into()));
+            }
+            let touched_addons: Vec<_> = targets
+                .addon_paths
+                .into_iter()
+                .filter_map(|(id, paths)| prepared.addons.get(&id).map(|addon| (addon, paths)))
+                .collect();
+            let mut map_vpks = prepared.pre_enabled_vpks.clone();
+            map_vpks.extend(head_mounted_vpks(&snapshot.mounted_vpks).iter().cloned());
+            check_active_custom_map_unload_conflict(
+                &snapshot.level_name_short,
+                paths,
+                &map_vpks,
+                &prepared.addons,
+                &touched_addons,
+            )?;
+        }
+
+        let head_mounted = head_mounted_vpks(&snapshot.mounted_vpks);
+        let mut pre_hints = Vec::new();
+        let mut unmounted_head = Vec::new();
+        for path in paths {
+            let at_head = path_in_list_with_junctions(head_mounted, path, cfg, &snapshot.mod_dir);
+            if !snapshot.is_connected || at_head {
+                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path)) {
+                    pre_hints.push((path, hints));
+                }
+            }
+            if snapshot.is_connected && at_head {
+                if let Some(content_hash) = real_vpk_content_hash(path) {
+                    unmounted_head.push(UnmountedHeadVpk {
+                        path: path.clone(),
+                        content_hash,
+                        map: snapshot.level_name_short.clone(),
+                        mode: snapshot.game_mode.clone(),
+                    });
+                }
+            }
+        }
+        let unmount_requests = expand_engine_path_aliases(paths, cfg, &snapshot.mod_dir);
+        let expected_map = HotplugMapState::from(&snapshot);
+        match self
+            .game_manager
+            .bridge()
+            .unmount_vpks(pid, &unmount_requests, &expected_map)
+        {
+            Ok((actually_unmounted, updated_snap)) => {
+                let actual_aliases =
+                    expand_engine_path_aliases(&actually_unmounted, cfg, &snapshot.mod_dir);
+                for (path, hints) in pre_hints {
+                    if path_in_list(&actual_aliases, path) {
+                        prepared.pre_hints.merge(&hints);
+                    }
+                }
+                prepared.pre_unmounted_head.extend(
+                    unmounted_head
+                        .into_iter()
+                        .filter(|saved| path_in_list(&actual_aliases, &saved.path)),
+                );
+                for path in actually_unmounted {
+                    push_unique_path(&mut prepared.pre_unmounted_candidates, path);
+                }
+                self.game_manager.update_from_snapshot(cfg, &updated_snap);
+                Ok(())
+            }
+            Err(err) => {
+                if !matches!(&err, CoreError::Conflict(message) if message == HOTPLUG_MAP_CHANGED) {
+                    prepared.hook_unavailable = true;
+                    tracing::warn!(pid, error = %err, "Deferring hotplug after a failed unmount");
+                }
+                match &err {
+                    CoreError::Io(io_err) if io_err.kind() == io::ErrorKind::TimedOut => {
+                        Err(CoreError::Conflict(HOOK_TIMEOUT.into()))
+                    }
+                    _ => Err(err),
+                }
+            }
+        }
     }
 
     fn commit_vpk_hotplug(&self, cfg: &AppConfig, prepared: PreparedHotplugTx) {
-        let maybe_snap = prepared
-            .active_pid
+        let active_pid = prepared.original_session.as_ref().map(|(pid, _)| *pid);
+        let maybe_snap = active_pid
+            .filter(|_| !prepared.hook_unavailable)
             .and_then(|pid| self.game_manager.snapshot_for_active_pid(pid));
-        let fallback_head = maybe_snap
+        let fallback_snap = maybe_snap
             .as_ref()
+            .or_else(|| prepared.original_session.as_ref().map(|(_, snap)| snap));
+        let fallback_head = fallback_snap
             .map(|s| head_mounted_vpks(&s.mounted_vpks))
             .unwrap_or(&[]);
 
@@ -665,6 +1031,7 @@ impl L4aEngine {
         let all_enabled_disk_vpks = self
             .collect_all_enabled_disk_vpks_ordered(cfg, fallback_head)
             .unwrap_or_else(|_| post_enabled_vpks.clone());
+        let mut desired_vpks = post_enabled_vpks.clone();
 
         let mut unmounted_vpks: Vec<String> = prepared
             .pre_enabled_vpks
@@ -673,59 +1040,104 @@ impl L4aEngine {
             .cloned()
             .collect();
 
-        let mounted_vpks: Vec<String> = post_enabled_vpks
+        let unmounted_aliases = expand_engine_path_aliases(
+            &prepared.pre_unmounted_candidates,
+            cfg,
+            fallback_snap
+                .map(|snap| snap.mod_dir.as_str())
+                .unwrap_or_default(),
+        );
+        let mount_candidates: Vec<String> = post_enabled_vpks
             .iter()
             .filter(|post| {
                 !path_in_list(&prepared.pre_enabled_vpks, post)
-                    || path_in_list(&prepared.pre_unmounted_candidates, post)
+                    || path_in_list(&unmounted_aliases, post)
             })
             .cloned()
             .collect();
 
-        if unmounted_vpks.is_empty() && mounted_vpks.is_empty() {
+        if unmounted_vpks.is_empty() && mount_candidates.is_empty() {
             return;
         }
 
-        if let Some(pid) = prepared.active_pid.filter(|_| maybe_snap.is_some()) {
+        let activated_vpks: Vec<_> = mount_candidates
+            .iter()
+            .filter(|path| !path_in_list(&prepared.pre_enabled_vpks, path))
+            .cloned()
+            .collect();
+        if cfg.enable_hotplug && !prepared.unhooked_running {
+            if let Err(err) = reconcile_addonlist(
+                cfg,
+                &all_enabled_disk_vpks,
+                &activated_vpks,
+                &mut desired_vpks,
+                active_pid.is_none(),
+            )
+            .and_then(write_addonlist)
+            {
+                tracing::warn!(error = %err, "Deferring addonlist.txt sync after VPK mutation");
+                self.defer_hotplug(
+                    cfg,
+                    active_pid
+                        .filter(|_| !prepared.hook_unavailable)
+                        .map(|pid| DeferredLiveHotplug::sync(pid, prepared.pre_hints.clone())),
+                    Some(activated_vpks),
+                );
+                self.rollback_vpk_hotplug(cfg, &prepared);
+                self.events.emit(CoreEvent::AddonHotplugApplied {
+                    report: HotplugSyncReport {
+                        phase: fallback_snap
+                            .map(|snap| snap.session_phase())
+                            .unwrap_or_default(),
+                        warnings: vec![ADDONLIST_SYNC_FAILED.into()],
+                        ..Default::default()
+                    },
+                });
+                return;
+            }
+        }
+
+        if prepared.hook_unavailable {
+            self.events.emit(CoreEvent::AddonHotplugApplied {
+                report: HotplugSyncReport {
+                    warnings: vec!["game.errors.hookNotReady".into()],
+                    ..Default::default()
+                },
+            });
+            return;
+        }
+
+        if let (Some(pid), Some(snap)) = (active_pid, maybe_snap.as_ref()) {
+            let mounted_vpks: Vec<_> = mount_candidates
+                .iter()
+                .filter(|path| path_in_list(&desired_vpks, path))
+                .cloned()
+                .collect();
             let mut effective_mounts = mounted_vpks.clone();
             let mut deferred_selective_vpks = Vec::new();
             let mut deferred_restricted_vpks = Vec::new();
             let mut evicted_restricted_vpks = Vec::new();
 
-            if let Some(ref snap) = maybe_snap {
-                let mut activated = mounted_vpks.clone();
-                let active_in_engine = if snap.is_connected {
-                    head_mounted_vpks(&snap.mounted_vpks)
-                } else {
-                    snap.mounted_vpks.as_slice()
-                };
-                for m in active_in_engine {
-                    push_unique_path(&mut activated, m.clone());
+            if snap.is_connected {
+                let plan = plan_in_game_vpk_mounts_with_policy(
+                    &mounted_vpks,
+                    &post_enabled_vpks,
+                    &mounts_for_scope(&prepared.pre_unmounted_head, cfg, snap),
+                    &snap.level_name_short,
+                    false,
+                    policy_from_snapshot(snap),
+                );
+                for restricted in &plan.restricted_mounted_vpks {
+                    push_unique_path(&mut unmounted_vpks, restricted.clone());
                 }
-                // Keep `addonlist.txt` reconciled on disk during hotplug while preserving `"0"` on
-                // any untouched VPKs the player disabled inside L4D2's Add-ons menu.
-                sync_addonlist_file(cfg, &all_enabled_disk_vpks, &activated, false);
-                if snap.is_connected {
-                    let plan = plan_in_game_vpk_mounts_with_policy(
-                        &mounted_vpks,
-                        &post_enabled_vpks,
-                        &snap.mounted_vpks,
-                        &snap.level_name_short,
-                        false,
-                        policy_from_snapshot(snap),
-                    );
-                    for restricted in &plan.restricted_mounted_vpks {
-                        push_unique_path(&mut unmounted_vpks, restricted.clone());
-                    }
-                    effective_mounts = plan.mount_vpks;
-                    deferred_selective_vpks = plan.deferred_selective_vpks;
-                    deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
-                    evicted_restricted_vpks = plan.restricted_mounted_vpks;
-                }
-                unmounted_vpks = expand_engine_path_aliases(&unmounted_vpks, cfg, &snap.mod_dir);
+                effective_mounts = plan.mount_vpks;
+                deferred_selective_vpks = plan.deferred_selective_vpks;
+                deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
+                evicted_restricted_vpks = plan.restricted_mounted_vpks;
             }
+            unmounted_vpks = expand_engine_path_aliases(&unmounted_vpks, cfg, &snap.mod_dir);
 
-            let mut merged_hints = prepared.pre_hints;
+            let mut merged_hints = prepared.pre_hints.clone();
             for path_str in &effective_mounts {
                 if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
                     merged_hints.merge(&hints);
@@ -737,23 +1149,30 @@ impl L4aEngine {
                 }
             }
 
+            let options = HotplugApplyOptions {
+                pre_unmount_applied: prepared.pre_hints != HotplugReloadHints::default(),
+                ..hotplug_apply_options(
+                    snap,
+                    &unmounted_vpks,
+                    &mount_candidates,
+                    &desired_vpks,
+                    &post_enabled_vpks,
+                )
+            };
             let _mutation_guard = self.game_manager.enter_mutation_rpc();
             match self.game_manager.bridge().apply_hotplug(
                 pid,
                 &unmounted_vpks,
                 &effective_mounts,
-                &post_enabled_vpks,
+                &desired_vpks,
                 &merged_hints,
+                &options,
             ) {
                 Ok((mut report, updated_snap)) => {
-                    if let Some(ref snap) = maybe_snap {
-                        if !deferred_restricted_vpks.is_empty()
-                            || !evicted_restricted_vpks.is_empty()
-                        {
-                            let warn = format_server_restriction_warning(snap);
-                            if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
-                                report.warnings.insert(0, warn);
-                            }
+                    if !deferred_restricted_vpks.is_empty() || !evicted_restricted_vpks.is_empty() {
+                        let warn = format_server_restriction_warning(snap);
+                        if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
+                            report.warnings.insert(0, warn);
                         }
                     }
                     if !deferred_selective_vpks.is_empty()
@@ -769,6 +1188,14 @@ impl L4aEngine {
                     self.game_manager.update_from_snapshot(cfg, &updated_snap);
                     self.events.emit(CoreEvent::AddonHotplugApplied { report });
                 }
+                Err(CoreError::Conflict(message)) if message == HOTPLUG_MAP_CHANGED => {
+                    self.defer_hotplug(
+                        cfg,
+                        Some(DeferredLiveHotplug::sync(pid, prepared.pre_hints)),
+                        None,
+                    );
+                    self.emit_hotplug_queued(snap);
+                }
                 Err(err) => {
                     tracing::warn!(pid, error = %err, "Failed to apply post-mutation VPK hotplug");
                     let _ = self
@@ -776,71 +1203,121 @@ impl L4aEngine {
                         .refresh_status_with_capture(cfg, || self.capture_startup_locked_set(cfg));
                 }
             }
-        } else if cfg.enable_hotplug && !prepared.unhooked_running {
-            sync_addonlist_file(cfg, &all_enabled_disk_vpks, &mounted_vpks, true);
         }
     }
 
     fn rollback_vpk_hotplug(&self, cfg: &AppConfig, prepared: &PreparedHotplugTx) {
-        let Some(pid) = prepared.active_pid else {
+        if prepared.hook_unavailable {
+            return;
+        }
+        let (Some((pid, original)), Some(pre_desired)) = (
+            prepared.original_session.as_ref(),
+            prepared.pre_desired_vpks.as_ref(),
+        ) else {
             return;
         };
         if prepared.pre_unmounted_candidates.is_empty() {
             return;
         }
-        let maybe_snap = self.game_manager.snapshot_for_active_pid(pid);
-        let fallback_head = maybe_snap
-            .as_ref()
-            .map(|s| {
-                if s.is_connected {
-                    head_mounted_vpks(&s.mounted_vpks)
-                } else {
-                    s.mounted_vpks.as_slice()
-                }
-            })
-            .unwrap_or(&[]);
-        let desired = self
-            .collect_enabled_real_vpks_ordered(cfg, fallback_head)
-            .unwrap_or_else(|_| prepared.pre_enabled_vpks.clone());
-        let mut still_on_disk: Vec<String> = prepared
-            .pre_unmounted_candidates
+        let latest = self.game_manager.snapshot_for_active_pid(*pid);
+        let snap = latest.as_ref().unwrap_or(original);
+        let restore = VpkRestore {
+            paths: prepared.pre_unmounted_candidates.clone(),
+            previous_head: prepared.pre_unmounted_head.clone(),
+            previous_desired: pre_desired.clone(),
+            previous_enabled: prepared.pre_enabled_vpks.clone(),
+        };
+        match self.restore_vpks(cfg, *pid, snap, &restore) {
+            Err(CoreError::Conflict(key)) if key == HOTPLUG_MAP_CHANGED => {
+                self.defer_hotplug(
+                    cfg,
+                    Some(DeferredLiveHotplug {
+                        pid: *pid,
+                        sync_hints: None,
+                        restores: VecDeque::from([restore]),
+                    }),
+                    None,
+                );
+                self.emit_hotplug_queued(snap);
+            }
+            Err(err) => {
+                tracing::warn!(pid, error = %err, "Failed to restore temporarily unmounted VPKs")
+            }
+            Ok(()) => {}
+        }
+    }
+
+    fn restore_vpks(
+        &self,
+        cfg: &AppConfig,
+        pid: u32,
+        snap: &HookRuntimeSnapshot,
+        restore: &VpkRestore,
+    ) -> Result<(), CoreError> {
+        if snap.is_connected && !has_active_map(snap) {
+            return Err(CoreError::Conflict(HOTPLUG_MAP_CHANGED.into()));
+        }
+        let on_disk: Vec<String> = self
+            .collect_enabled_real_vpks_ordered(cfg, head_mounted_vpks(&snap.mounted_vpks))
+            .unwrap_or_else(|_| restore.previous_enabled.clone())
+            .into_iter()
+            .filter(|path| is_enabled_vpk_path(Path::new(path)))
+            .collect();
+        let mut desired = on_disk.clone();
+        let current_addonlist = reconcile_addonlist(cfg, &on_disk, &[], &mut desired, false);
+        if !matches!(
+            current_addonlist,
+            Ok(Some(AddonListUpdate {
+                original: Some(_),
+                ..
+            }))
+        ) {
+            desired.retain(|path| path_in_list(&restore.previous_desired, path));
+        }
+        let mut still_on_disk: Vec<String> = restore
+            .paths
             .iter()
             .filter(|p| {
-                let mod_dir = maybe_snap
-                    .as_ref()
-                    .map(|s| s.mod_dir.as_str())
-                    .unwrap_or("");
-                path_in_list_with_junctions(&desired, p, cfg, mod_dir)
+                path_in_list_with_junctions(&desired, p, cfg, &snap.mod_dir)
                     && is_enabled_vpk_path(Path::new(p))
             })
             .cloned()
             .collect();
-        if let Some(ref snap) = maybe_snap {
-            if snap.is_connected {
-                still_on_disk = plan_in_game_vpk_mounts_with_policy(
-                    &still_on_disk,
-                    &desired,
-                    &snap.mounted_vpks,
-                    &snap.level_name_short,
-                    false,
-                    policy_from_snapshot(snap),
-                )
-                .mount_vpks;
+        if snap.is_connected {
+            still_on_disk = plan_in_game_vpk_mounts_with_policy(
+                &still_on_disk,
+                &on_disk,
+                &mounts_for_scope(&restore.previous_head, cfg, snap),
+                &snap.level_name_short,
+                false,
+                policy_from_snapshot(snap),
+            )
+            .mount_vpks;
+        }
+        if still_on_disk.is_empty() && desired == restore.previous_desired {
+            return Ok(());
+        }
+        let mut hints = HotplugReloadHints::default();
+        for path in &still_on_disk {
+            if let Ok(mounted_hints) = inspect_vpk_reload_hints(Path::new(path)) {
+                hints.merge(&mounted_hints);
             }
         }
-        if still_on_disk.is_empty() {
-            return;
-        }
+        let options = HotplugApplyOptions {
+            temporary_restore: true,
+            ..hotplug_apply_options(snap, &[], &restore.paths, &desired, &on_disk)
+        };
         let _mutation_guard = self.game_manager.enter_mutation_rpc();
-        if let Ok((_, snap)) = self.game_manager.bridge().apply_hotplug(
+        let (_, snap) = self.game_manager.bridge().apply_hotplug(
             pid,
             &[],
             &still_on_disk,
             &desired,
-            &HotplugReloadHints::default(),
-        ) {
-            self.game_manager.update_from_snapshot(cfg, &snap);
-        }
+            &hints,
+            &options,
+        )?;
+        self.game_manager.update_from_snapshot(cfg, &snap);
+        Ok(())
     }
 
     fn collect_enabled_real_vpks_ordered(
@@ -941,8 +1418,7 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
     let mut addonlist_rank: HashMap<String, usize> = HashMap::new();
     if let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, true) {
         addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
-        if let Ok(content) = std::fs::read_to_string(&addonlist_path) {
-            let parsed = AddonListFile::parse(&content);
+        if let Ok(parsed) = AddonListFile::read(&addonlist_path) {
             for (idx, (key, _)) in parsed.entries.into_iter().enumerate() {
                 addonlist_rank.entry(key.to_lowercase()).or_insert(idx);
             }
@@ -973,44 +1449,94 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
     });
 }
 
-fn sync_addonlist_file(
+struct AddonListUpdate {
+    path: PathBuf,
+    original: Option<String>,
+    list: AddonListFile,
+}
+
+fn addonlist_entry_exists(key: &str, addons_dir: &Path, cfg: &AppConfig) -> bool {
+    let mut components = key.split('\\');
+    if components
+        .clone()
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains([':', '/']))
+    {
+        return false;
+    }
+    let is_workshop = components
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("workshop"));
+    let relative: PathBuf = key.split('\\').collect();
+    let exists = |root: &Path, relative: &Path| {
+        !root.as_os_str().is_empty()
+            && match std::fs::metadata(root.join(relative)) {
+                Ok(metadata) => metadata.is_file(),
+                Err(err) => err.kind() != io::ErrorKind::NotFound,
+            }
+    };
+    exists(addons_dir, &relative)
+        || exists(Path::new(&cfg.loading_dir), &relative)
+        || (is_workshop
+            && exists(
+                Path::new(&cfg.workshop_dir),
+                &components.collect::<PathBuf>(),
+            ))
+}
+
+fn reconcile_addonlist(
     cfg: &AppConfig,
     on_disk_full_paths: &[String],
     activated_full_paths: &[String],
+    desired_full_paths: &mut Vec<String>,
     require_existing_file: bool,
-) {
+) -> io::Result<Option<AddonListUpdate>> {
     let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, require_existing_file)
     else {
-        return;
+        return Ok(None);
     };
     let addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
     let loading_prefix = normalize_win_vpk_path(&cfg.loading_dir);
     let workshop_prefix = normalize_win_vpk_path(&cfg.workshop_dir);
 
-    let to_rel = |list: &[String]| -> Vec<String> {
-        let mut out = Vec::with_capacity(list.len());
-        for full in list {
-            let rel =
-                relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
-            if !rel.is_empty() {
-                out.push(rel);
-            }
-        }
-        out
+    let to_rel = |full: &String| {
+        relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix)
     };
 
-    let rel_on_disk = to_rel(on_disk_full_paths);
-    let rel_activated = to_rel(activated_full_paths);
+    let mut rel_on_disk: Vec<_> = on_disk_full_paths.iter().map(to_rel).collect();
+    let rel_activated: Vec<_> = activated_full_paths.iter().map(to_rel).collect();
+    let original = AddonListFile::read_source(&addonlist_path)?;
+    let mut list = AddonListFile::parse(original.as_deref().unwrap_or_default());
+    let indexed: HashSet<_> = rel_on_disk.iter().map(|key| key.to_lowercase()).collect();
+    // The game can save entries before the next workspace scan finds their VPKs.
+    rel_on_disk.extend(list.entries.iter().filter_map(|(key, _)| {
+        let folded = key.to_lowercase();
+        (folded.ends_with(".vpk")
+            && !indexed.contains(&folded)
+            && addonlist_entry_exists(key, &addons_dir, cfg))
+        .then(|| key.clone())
+    }));
+    list.reconcile_vpks(&rel_on_disk, &rel_activated);
+    let disabled: HashSet<_> = list
+        .entries
+        .iter()
+        .filter(|(_, enabled)| !enabled)
+        .map(|(key, _)| key.to_lowercase())
+        .collect();
+    desired_full_paths.retain(|path| !disabled.contains(&to_rel(path).to_lowercase()));
+    Ok(Some(AddonListUpdate {
+        path: addonlist_path,
+        original,
+        list,
+    }))
+}
 
-    if let Err(err) =
-        AddonListFile::sync_file_selective(&addonlist_path, &rel_on_disk, &rel_activated)
-    {
-        tracing::warn!(
-            path = %addonlist_path.display(),
-            error = %err,
-            "Failed to sync addonlist.txt"
-        );
+fn write_addonlist(plan: Option<AddonListUpdate>) -> io::Result<()> {
+    if let Some(update) = plan {
+        update
+            .list
+            .write_if_unchanged(&update.path, update.original.as_deref())?;
     }
+    Ok(())
 }
 
 struct GameSyncCtx {
@@ -1038,7 +1564,21 @@ impl GameSyncCtx {
             .bridge()
             .query_attached(pid)
             .ok_or_else(|| CoreError::Conflict("game.errors.hookNotReady".into()))?;
+        self.sync_attached(
+            pid,
+            &snapshot,
+            force_full_reload,
+            &HotplugReloadHints::default(),
+        )
+    }
 
+    fn sync_attached(
+        &self,
+        pid: u32,
+        snapshot: &HookRuntimeSnapshot,
+        force_full_reload: bool,
+        pre_unmount_hints: &HotplugReloadHints,
+    ) -> Result<HotplugSyncReport, CoreError> {
         let active_mounted = if snapshot.is_connected {
             head_mounted_vpks(&snapshot.mounted_vpks)
         } else {
@@ -1059,18 +1599,19 @@ impl GameSyncCtx {
             .map(|r| r.record.path)
             .collect();
         order_vpks_by_addonlist(&self.config, &mut post_enabled_vpks, active_mounted);
+        let mut desired_vpks = post_enabled_vpks.clone();
 
-        let activated_for_sync: Vec<String> = if force_full_reload {
-            post_enabled_vpks.clone()
-        } else {
-            active_mounted.to_vec()
-        };
-        sync_addonlist_file(
+        let addonlist = reconcile_addonlist(
             &self.config,
             &all_enabled_disk_vpks,
-            &activated_for_sync,
+            &[],
+            &mut desired_vpks,
             false,
-        );
+        )
+        .map_err(|err| {
+            tracing::warn!(pid, error = %err, "Failed to read addonlist.txt for manual hotplug");
+            CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
+        })?;
 
         let managed_prefixes =
             collect_managed_vpk_dir_prefixes(&self.config, Some(&snapshot.mod_dir));
@@ -1087,7 +1628,7 @@ impl GameSyncCtx {
             .filter(|mounted| {
                 is_managed_addon_vpk(mounted)
                     && !path_in_list_with_junctions(
-                        &post_enabled_vpks,
+                        &desired_vpks,
                         mounted,
                         &self.config,
                         &snapshot.mod_dir,
@@ -1096,10 +1637,51 @@ impl GameSyncCtx {
             .cloned()
             .collect();
 
-        if snapshot.is_connected
-            && !snapshot.level_name_short.trim().is_empty()
-            && !to_unmount.is_empty()
-        {
+        let raw_to_mount: Vec<String> = if force_full_reload {
+            desired_vpks.clone()
+        } else {
+            desired_vpks
+                .iter()
+                .filter(|disk_vpk| {
+                    !path_in_list_with_junctions(
+                        active_mounted,
+                        disk_vpk,
+                        &self.config,
+                        &snapshot.mod_dir,
+                    )
+                })
+                .cloned()
+                .collect()
+        };
+
+        let mut deferred_restricted_vpks = Vec::new();
+        let mut evicted_restricted_vpks = Vec::new();
+        let to_mount: Vec<String> = if snapshot.is_connected {
+            let plan = plan_in_game_vpk_mounts_with_policy(
+                &raw_to_mount,
+                &post_enabled_vpks,
+                &snapshot.mounted_vpks,
+                &snapshot.level_name_short,
+                force_full_reload,
+                policy_from_snapshot(snapshot),
+            );
+            for stray in plan.stray_mounted_campaign_vpks {
+                push_unique_path(&mut to_unmount, stray);
+            }
+            for restricted in &plan.restricted_mounted_vpks {
+                push_unique_path(&mut to_unmount, restricted.clone());
+            }
+            deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
+            evicted_restricted_vpks = plan.restricted_mounted_vpks;
+            plan.mount_vpks
+        } else {
+            raw_to_mount.clone()
+        };
+
+        if snapshot.is_connected && !to_unmount.is_empty() {
+            if !has_active_map(snapshot) {
+                return Err(CoreError::Conflict(HOTPLUG_MAP_CHANGED.into()));
+            }
             let addons_by_id: HashMap<AddonId, AddonSummary> = self
                 .db
                 .list_addons()
@@ -1136,52 +1718,10 @@ impl GameSyncCtx {
             }
         }
 
-        let raw_to_mount: Vec<String> = if force_full_reload {
-            post_enabled_vpks.clone()
-        } else {
-            post_enabled_vpks
-                .iter()
-                .filter(|disk_vpk| {
-                    !path_in_list_with_junctions(
-                        active_mounted,
-                        disk_vpk,
-                        &self.config,
-                        &snapshot.mod_dir,
-                    )
-                })
-                .cloned()
-                .collect()
-        };
-
-        let mut deferred_restricted_vpks = Vec::new();
-        let mut evicted_restricted_vpks = Vec::new();
-        let to_mount: Vec<String> = if snapshot.is_connected {
-            let plan = plan_in_game_vpk_mounts_with_policy(
-                &raw_to_mount,
-                &post_enabled_vpks,
-                &snapshot.mounted_vpks,
-                &snapshot.level_name_short,
-                force_full_reload,
-                policy_from_snapshot(&snapshot),
-            );
-            for stray in plan.stray_mounted_campaign_vpks {
-                push_unique_path(&mut to_unmount, stray);
-            }
-            for restricted in &plan.restricted_mounted_vpks {
-                push_unique_path(&mut to_unmount, restricted.clone());
-            }
-            deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
-            evicted_restricted_vpks = plan.restricted_mounted_vpks;
-            plan.mount_vpks
-        } else {
-            raw_to_mount
-        };
-
-        let mut hints = if force_full_reload && !snapshot.addons_restricted_by_server() {
-            HotplugReloadHints::full()
-        } else {
-            HotplugReloadHints::default()
-        };
+        let mut hints = pre_unmount_hints.clone();
+        if force_full_reload && !snapshot.addons_restricted_by_server() {
+            hints.merge(&HotplugReloadHints::full());
+        }
         for p in &to_mount {
             if let Ok(file_hints) = inspect_vpk_reload_hints(Path::new(p)) {
                 hints.merge(&file_hints);
@@ -1203,14 +1743,29 @@ impl GameSyncCtx {
             }
         }
 
+        let options = HotplugApplyOptions {
+            pre_unmount_applied: *pre_unmount_hints != HotplugReloadHints::default(),
+            ..hotplug_apply_options(
+                snapshot,
+                &to_unmount,
+                &raw_to_mount,
+                &desired_vpks,
+                &post_enabled_vpks,
+            )
+        };
+        write_addonlist(addonlist).map_err(|err| {
+            tracing::warn!(pid, error = %err, "Failed to write addonlist.txt for manual hotplug");
+            CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
+        })?;
         let (mut report, updated_snapshot) = {
             let _mutation_guard = self.game_manager.enter_mutation_rpc();
             self.game_manager.bridge().apply_hotplug(
                 pid,
                 &to_unmount,
                 &to_mount,
-                &post_enabled_vpks,
+                &desired_vpks,
                 &hints,
+                &options,
             )?
         };
         if snapshot.addons_restricted_by_server()
@@ -1218,7 +1773,7 @@ impl GameSyncCtx {
                 || !evicted_restricted_vpks.is_empty()
                 || force_full_reload)
         {
-            let warn = format_server_restriction_warning(&snapshot);
+            let warn = format_server_restriction_warning(snapshot);
             if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
                 report.warnings.insert(0, warn);
             }
@@ -1229,5 +1784,42 @@ impl GameSyncCtx {
             report: report.clone(),
         });
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addonlist_transaction_preserves_a_checkbox_saved_after_planning() {
+        let root = tempfile::tempdir().unwrap();
+        let addons_dir = root.path().join("addons");
+        let addonlist = root.path().join("addonlist.txt");
+        std::fs::create_dir(&addons_dir).unwrap();
+        let cfg = AppConfig {
+            loading_dir: addons_dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let disk = vec![addons_dir.join("skin.vpk").to_string_lossy().into_owned()];
+        let mut desired = disk.clone();
+        let first = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false).unwrap();
+        write_addonlist(first).unwrap();
+
+        let plan = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false).unwrap();
+        assert_eq!(desired, disk);
+        let saved_by_game = "\"AddonList\"\n{\n\t\"skin.vpk\" \"0\"\n}\n";
+        std::fs::write(&addonlist, saved_by_game).unwrap();
+
+        assert!(write_addonlist(plan).is_err());
+        assert_eq!(std::fs::read_to_string(&addonlist).unwrap(), saved_by_game);
+
+        let next = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false).unwrap();
+        assert!(desired.is_empty());
+        write_addonlist(next).unwrap();
+        assert_eq!(
+            AddonListFile::read(&addonlist).unwrap().entries,
+            vec![("skin.vpk".into(), false)]
+        );
     }
 }

@@ -5,7 +5,8 @@ use l4a_logging::process::CommandAudit;
 use l4a_protocol::{
     has_insecure_launch_flag, hook_failed_event_name, hook_pipe_name, hook_ready_event_name,
     hook_unhook_event_name, HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot,
-    HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION, HOOK_UNHOOK_EXPORT_NAME,
+    HotplugApplyOptions, HotplugMapState, HotplugReloadHints, HotplugSyncReport,
+    HOOK_PROTOCOL_VERSION, HOOK_UNHOOK_EXPORT_NAME,
 };
 use std::ffi::c_void;
 use std::fs;
@@ -948,6 +949,9 @@ fn send_pipe_rpc_to_name(
         .map_err(|e| CoreError::InvalidInput(format!("Failed to parse hook RPC response: {e}")))?;
 
     if let HookRpcResponse::Error { code, message } = decoded {
+        if code == "main_thread_timeout" {
+            return Err(CoreError::Conflict("game.errors.hookTimeout".into()));
+        }
         return Err(CoreError::Conflict(format!(
             "In-process hook RPC failed ({code}): {message}"
         )));
@@ -1025,6 +1029,10 @@ impl GameHookBridge for WindowsGameHookBridge {
         };
         (snapshot.protocol_version == HOOK_PROTOCOL_VERSION && snapshot.insecure_verified)
             .then_some(snapshot)
+    }
+
+    fn hook_is_present(&self, pid: u32) -> bool {
+        matches!(query_any_hook_module(pid), ModulePresence::Present { .. })
     }
 
     fn ensure_attached(&self, pid: u32) -> Result<HookRuntimeSnapshot, CoreError> {
@@ -1329,12 +1337,14 @@ impl GameHookBridge for WindowsGameHookBridge {
         &self,
         pid: u32,
         paths: &[String],
+        expected_map: &HotplugMapState,
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
         match send_pipe_rpc(
             pid,
             &HookRpcRequest::UnmountVpks {
                 paths: paths.to_vec(),
                 record_session_unmount: false,
+                expected_map: Some(expected_map.clone()),
             },
             2_500,
             PIPE_MUTATION_IO_TIMEOUT_MS,
@@ -1343,6 +1353,9 @@ impl GameHookBridge for WindowsGameHookBridge {
                 unmounted_vpks,
                 snapshot,
             } => Ok((unmounted_vpks, snapshot)),
+            HookRpcResponse::MapChanged => Err(CoreError::Conflict(
+                "game.errors.mapChangedDuringHotplug".into(),
+            )),
             other => Err(CoreError::InvalidInput(format!(
                 "Unexpected response for UnmountVpks: {other:?}"
             ))),
@@ -1356,6 +1369,7 @@ impl GameHookBridge for WindowsGameHookBridge {
         mount_vpks: &[String],
         desired_enabled_addon_vpks: &[String],
         hints: &HotplugReloadHints,
+        options: &HotplugApplyOptions,
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
         match send_pipe_rpc(
             pid,
@@ -1364,11 +1378,15 @@ impl GameHookBridge for WindowsGameHookBridge {
                 mount_vpks: mount_vpks.to_vec(),
                 desired_enabled_addon_vpks: desired_enabled_addon_vpks.to_vec(),
                 hints: hints.clone(),
+                options: options.clone(),
             },
             5_000,
             PIPE_MUTATION_IO_TIMEOUT_MS,
         )? {
             HookRpcResponse::HotplugApplied { report, snapshot } => Ok((report, snapshot)),
+            HookRpcResponse::MapChanged => Err(CoreError::Conflict(
+                "game.errors.mapChangedDuringHotplug".into(),
+            )),
             other => Err(CoreError::InvalidInput(format!(
                 "Unexpected response for ApplyHotplug: {other:?}"
             ))),

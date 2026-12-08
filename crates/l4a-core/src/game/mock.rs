@@ -1,8 +1,8 @@
 use super::{DiscoveredGameProcess, GameHookBridge};
 use crate::error::CoreError;
 use l4a_protocol::{
-    head_mounted_vpks, is_official_base_pak01_vpk, HookRuntimeSnapshot, HotplugReloadHints,
-    HotplugSyncReport, HOOK_PROTOCOL_VERSION,
+    head_mounted_vpks, is_official_base_pak01_vpk, HookRuntimeSnapshot, HotplugApplyOptions,
+    HotplugMapState, HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION,
 };
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,7 @@ pub enum MockHookCall {
         mount_vpks: Vec<String>,
         desired_enabled_addon_vpks: Vec<String>,
         hints: HotplugReloadHints,
+        options: HotplugApplyOptions,
     },
     DetachHook {
         pid: u32,
@@ -44,11 +45,16 @@ struct Inner {
     simulate_map_load_stall: bool,
     attach_error: Option<String>,
     steam_exe: Option<PathBuf>,
+    steam_game_exe: Option<PathBuf>,
     steam_launch_options: Option<String>,
     snapshot: HookRuntimeSnapshot,
     calls: Vec<MockHookCall>,
+    queries: usize,
     held_vpk_handles: Vec<(String, File)>,
     hold_real_os_locks: bool,
+    after_next_unmount: Option<Box<dyn FnOnce() + Send>>,
+    before_next_apply: Option<Box<dyn FnOnce() + Send>>,
+    unmount_error: Option<CoreError>,
 }
 
 /// 面向单测与无界面集成测试的确定性 `GameHookBridge` Mock。
@@ -76,6 +82,7 @@ impl MockGameHookBridge {
                 simulate_map_load_stall: false,
                 attach_error: None,
                 steam_exe: None,
+                steam_game_exe: None,
                 steam_launch_options: None,
                 snapshot: HookRuntimeSnapshot {
                     pid: 4242,
@@ -93,8 +100,12 @@ impl MockGameHookBridge {
                     game_mode: String::new(),
                 },
                 calls: Vec::new(),
+                queries: 0,
                 held_vpk_handles: Vec::new(),
                 hold_real_os_locks: false,
+                after_next_unmount: None,
+                before_next_apply: None,
+                unmount_error: None,
             }),
         }
     }
@@ -193,12 +204,34 @@ impl MockGameHookBridge {
         self.inner.lock().unwrap().attach_error = err;
     }
 
+    pub fn set_attached_protocol_version(&self, version: u32) {
+        let mut guard = self.inner.lock().unwrap();
+        guard.attached = true;
+        guard.snapshot.protocol_version = version;
+    }
+
     pub fn set_simulate_map_load_stall(&self, stall: bool) {
         self.inner.lock().unwrap().simulate_map_load_stall = stall;
     }
 
+    pub fn after_next_unmount(&self, action: impl FnOnce() + Send + 'static) {
+        self.inner.lock().unwrap().after_next_unmount = Some(Box::new(action));
+    }
+
+    pub fn before_next_apply(&self, action: impl FnOnce() + Send + 'static) {
+        self.inner.lock().unwrap().before_next_apply = Some(Box::new(action));
+    }
+
+    pub fn fail_next_unmount(&self, error: CoreError) {
+        self.inner.lock().unwrap().unmount_error = Some(error);
+    }
+
     pub fn set_steam_exe(&self, path: Option<PathBuf>) {
         self.inner.lock().unwrap().steam_exe = path;
+    }
+
+    pub fn set_steam_game_exe(&self, path: PathBuf) {
+        self.inner.lock().unwrap().steam_game_exe = Some(path);
     }
 
     pub fn set_steam_launch_options(&self, opts: Option<String>) {
@@ -207,6 +240,10 @@ impl MockGameHookBridge {
 
     pub fn calls(&self) -> Vec<MockHookCall> {
         self.inner.lock().unwrap().calls.clone()
+    }
+
+    pub fn query_count(&self) -> usize {
+        self.inner.lock().unwrap().queries
     }
 
     pub fn clear_calls(&self) {
@@ -265,6 +302,7 @@ impl GameHookBridge for MockGameHookBridge {
                 }
                 guard.attached = true;
                 guard.snapshot.pid = pid;
+                guard.snapshot.protocol_version = HOOK_PROTOCOL_VERSION;
                 Ok(guard.snapshot.clone())
             }
             DiscoveredGameProcess::SecuredInstance { .. } => Err(CoreError::Unsupported(
@@ -275,26 +313,48 @@ impl GameHookBridge for MockGameHookBridge {
     }
 
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
-        let guard = self.inner.lock().unwrap();
+        let mut guard = self.inner.lock().unwrap();
+        guard.queries += 1;
         if guard.simulate_map_load_stall {
             return None;
         }
-        (guard.attached && guard.snapshot.pid == pid).then(|| guard.snapshot.clone())
+        (guard.attached
+            && guard.snapshot.pid == pid
+            && guard.snapshot.protocol_version == HOOK_PROTOCOL_VERSION)
+            .then(|| guard.snapshot.clone())
+    }
+
+    fn hook_is_present(&self, pid: u32) -> bool {
+        let guard = self.inner.lock().unwrap();
+        guard.attached && guard.snapshot.pid == pid
     }
 
     fn unmount_vpks(
         &self,
         pid: u32,
         paths: &[String],
+        expected_map: &HotplugMapState,
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
         let mut guard = self.inner.lock().unwrap();
         if !guard.attached || guard.snapshot.pid != pid {
             return Err(CoreError::Conflict("Game hook is not attached".into()));
         }
+        if !expected_map.matches(
+            guard.snapshot.session_phase(),
+            &guard.snapshot.level_name_short,
+            &guard.snapshot.game_mode,
+        ) {
+            return Err(CoreError::Conflict(
+                "game.errors.mapChangedDuringHotplug".into(),
+            ));
+        }
         guard.calls.push(MockHookCall::UnmountVpks {
             pid,
             paths: paths.to_vec(),
         });
+        if let Some(error) = guard.unmount_error.take() {
+            return Err(error);
+        }
 
         let mut removed = Vec::new();
         for target in paths {
@@ -310,7 +370,13 @@ impl GameHookBridge for MockGameHookBridge {
                 removed.push(target.clone());
             }
         }
-        Ok((removed, guard.snapshot.clone()))
+        let snapshot = guard.snapshot.clone();
+        let action = guard.after_next_unmount.take();
+        drop(guard);
+        if let Some(action) = action {
+            action();
+        }
+        Ok((removed, snapshot))
     }
 
     fn apply_hotplug(
@@ -320,10 +386,29 @@ impl GameHookBridge for MockGameHookBridge {
         mount_vpks: &[String],
         desired_enabled_addon_vpks: &[String],
         hints: &HotplugReloadHints,
+        options: &HotplugApplyOptions,
     ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
+        let action = self.inner.lock().unwrap().before_next_apply.take();
+        if let Some(action) = action {
+            action();
+        }
         let mut guard = self.inner.lock().unwrap();
         if !guard.attached || guard.snapshot.pid != pid {
             return Err(CoreError::Conflict("Game hook is not attached".into()));
+        }
+        if options.expected_map.as_ref().is_some_and(|map| {
+            !map.matches(
+                guard.snapshot.session_phase(),
+                &guard.snapshot.level_name_short,
+                &guard.snapshot.game_mode,
+            )
+        }) || (!unmount_vpks.is_empty()
+            && guard.snapshot.is_connected
+            && (!guard.snapshot.is_in_game || guard.snapshot.level_name_short.trim().is_empty()))
+        {
+            return Err(CoreError::Conflict(
+                "game.errors.mapChangedDuringHotplug".into(),
+            ));
         }
         guard.calls.push(MockHookCall::ApplyHotplug {
             pid,
@@ -331,6 +416,7 @@ impl GameHookBridge for MockGameHookBridge {
             mount_vpks: mount_vpks.to_vec(),
             desired_enabled_addon_vpks: desired_enabled_addon_vpks.to_vec(),
             hints: hints.clone(),
+            options: options.clone(),
         });
 
         let restricted = guard.snapshot.addons_restricted_by_server();
@@ -437,8 +523,10 @@ impl GameHookBridge for MockGameHookBridge {
         let warnings = Vec::new();
         let deferred_to_main_menu = if guard.snapshot.is_connected {
             guard.snapshot.dirty_in_game = true;
-            let did_effective_change =
-                !restricted || !unmount_vpks.is_empty() || !mounted_now.is_empty();
+            let did_effective_change = !restricted
+                || options.pre_unmount_applied
+                || !unmount_vpks.is_empty()
+                || !mounted_now.is_empty();
             if did_effective_change {
                 if hints.has_models
                     || hints.has_materials
@@ -534,17 +622,18 @@ impl GameHookBridge for MockGameHookBridge {
             steam_exe: steam_exe.to_string_lossy().into_owned(),
             extra_args: extra_args.to_vec(),
         });
+        let exe_path = guard
+            .steam_game_exe
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
         guard.process = if has_insecure {
             DiscoveredGameProcess::InsecureInstance {
                 pid,
-                exe_path: None,
+                exe_path,
                 engine_ready: true,
             }
         } else {
-            DiscoveredGameProcess::SecuredInstance {
-                pid,
-                exe_path: None,
-            }
+            DiscoveredGameProcess::SecuredInstance { pid, exe_path }
         };
         guard.snapshot.pid = pid;
         guard.snapshot.insecure_verified = has_insecure;

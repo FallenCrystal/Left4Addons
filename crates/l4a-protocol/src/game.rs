@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 /// 跨进程组件管理 Hook 协议版本。宿主与进程内 DLL 版本不一致时，宿主应触发安全卸载并重注新版 DLL。
-pub const HOOK_PROTOCOL_VERSION: u32 = 4;
+pub const HOOK_PROTOCOL_VERSION: u32 = 9;
 
 /// 进程内 32 位 DLL 暴露给远程安全脱钩兜底的导出符号名（`extern "system" fn(*mut c_void) -> u32`）。
 pub const HOOK_UNHOOK_EXPORT_NAME: &str = "L4AGameHookUnhook";
@@ -235,6 +235,18 @@ pub enum GameSessionPhase {
     InGame,
 }
 
+impl GameSessionPhase {
+    pub fn from_connection(is_connected: bool, is_in_game: bool) -> Self {
+        if is_in_game {
+            Self::InGame
+        } else if is_connected {
+            Self::LoadingMap
+        } else {
+            Self::MainMenu
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GameInstanceStatus {
@@ -387,13 +399,7 @@ pub struct HookRuntimeSnapshot {
 
 impl HookRuntimeSnapshot {
     pub fn session_phase(&self) -> GameSessionPhase {
-        if self.is_in_game {
-            GameSessionPhase::InGame
-        } else if self.is_connected {
-            GameSessionPhase::LoadingMap
-        } else {
-            GameSessionPhase::MainMenu
-        }
+        GameSessionPhase::from_connection(self.is_connected, self.is_in_game)
     }
 
     /// 当前连接的服务器是否通过 `addonconfig.cfg` (`SVC_ServerInfo::m_bIsVanilla` / `RestrictAddons`，
@@ -401,6 +407,70 @@ impl HookRuntimeSnapshot {
     pub fn addons_restricted_by_server(&self) -> bool {
         self.is_connected && (self.server_vanilla_mode || self.sv_pure_level > 0)
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotplugMapState {
+    pub phase: GameSessionPhase,
+    pub level_name_short: String,
+    #[serde(default)]
+    pub game_mode: Option<String>,
+}
+
+impl HotplugMapState {
+    pub fn matches(
+        &self,
+        phase: GameSessionPhase,
+        level_name_short: &str,
+        game_mode: &str,
+    ) -> bool {
+        self.phase == phase
+            && self
+                .level_name_short
+                .trim()
+                .eq_ignore_ascii_case(level_name_short.trim())
+            && self
+                .game_mode
+                .as_deref()
+                .is_none_or(|mode| mode.trim().eq_ignore_ascii_case(game_mode.trim()))
+    }
+}
+
+impl From<&HookRuntimeSnapshot> for HotplugMapState {
+    fn from(snapshot: &HookRuntimeSnapshot) -> Self {
+        Self {
+            phase: snapshot.session_phase(),
+            level_name_short: snapshot.level_name_short.clone(),
+            game_mode: snapshot.is_connected.then(|| snapshot.game_mode.clone()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum HotplugVpkScope {
+    Global,
+    Mode,
+    Selective { maps: Vec<String> },
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HotplugVpkScopeEntry {
+    pub path: String,
+    pub scope: HotplugVpkScope,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct HotplugApplyOptions {
+    pub expected_map: Option<HotplugMapState>,
+    pub temporary_restore: bool,
+    /// Reload hints include an earlier removal that already changed the active mounts.
+    pub pre_unmount_applied: bool,
+    pub vpk_scopes: Vec<HotplugVpkScopeEntry>,
 }
 
 fn default_true_bool() -> bool {
@@ -415,6 +485,8 @@ pub enum HookRpcRequest {
         paths: Vec<String>,
         #[serde(default = "default_true_bool")]
         record_session_unmount: bool,
+        #[serde(default)]
+        expected_map: Option<HotplugMapState>,
     },
     ApplyHotplug {
         #[serde(default)]
@@ -425,6 +497,8 @@ pub enum HookRpcRequest {
         desired_enabled_addon_vpks: Vec<String>,
         #[serde(default)]
         hints: HotplugReloadHints,
+        #[serde(default)]
+        options: HotplugApplyOptions,
     },
     Shutdown,
 }
@@ -444,6 +518,7 @@ pub enum HookRpcResponse {
         unmounted_vpks: Vec<String>,
         snapshot: HookRuntimeSnapshot,
     },
+    MapChanged,
     HotplugApplied {
         report: HotplugSyncReport,
         snapshot: HookRuntimeSnapshot,
@@ -517,6 +592,19 @@ mod tests {
                 has_materials: true,
                 has_sounds: false,
                 ..Default::default()
+            },
+            options: HotplugApplyOptions {
+                expected_map: Some(HotplugMapState {
+                    phase: GameSessionPhase::InGame,
+                    level_name_short: "c1m1_hotel".into(),
+                    game_mode: Some("coop".into()),
+                }),
+                temporary_restore: true,
+                pre_unmount_applied: true,
+                vpk_scopes: vec![HotplugVpkScopeEntry {
+                    path: r"G:\L4D2\left4dead2\addons\new.vpk".into(),
+                    scope: HotplugVpkScope::Global,
+                }],
             },
         };
         let encoded = serde_json::to_string(&req).unwrap();

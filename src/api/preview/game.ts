@@ -33,6 +33,7 @@ function resolvePreviewExePath(config: AppConfig): string {
 
 const DEFAULT_RESTRICTED_MODES = new Set(['versus', 'scavenge', 'mutation12', 'mutation15']);
 const DEFAULT_PREVIEW_STEAM_LAUNCH_ARGS = '-novid -console';
+const PREVIEW_HOOK_PROTOCOL_VERSION = 9;
 
 function hasInsecureLaunchFlag(argsText: string): boolean {
   return /(?:^|\s)-insecure(?:\s|$)/i.test(argsText);
@@ -225,7 +226,7 @@ export class PreviewGameRuntime {
       insecureMode: options.insecureMode,
       canAttachHook: false,
       hookAttached: autoAttach,
-      hookProtocolVersion: autoAttach ? 4 : null,
+      hookProtocolVersion: autoAttach ? PREVIEW_HOOK_PROTOCOL_VERSION : null,
       currentMap: autoAttach ? map : null,
       currentGameMode: autoAttach ? mode : null,
       svPureLevel: autoAttach ? svPureLevel : 0,
@@ -295,7 +296,7 @@ export class PreviewGameRuntime {
       insecureMode,
       canAttachHook: false,
       hookAttached: autoAttach,
-      hookProtocolVersion: autoAttach ? 4 : null,
+      hookProtocolVersion: autoAttach ? PREVIEW_HOOK_PROTOCOL_VERSION : null,
       currentMap: autoAttach ? map : null,
       currentGameMode: autoAttach && map ? mode : null,
       svPureLevel: autoAttach ? svPureLevel : 0,
@@ -377,7 +378,7 @@ export class PreviewGameRuntime {
       phase: this.status.phase === 'unknown' ? 'main_menu' : this.status.phase,
       insecureMode: true,
       hookAttached: true,
-      hookProtocolVersion: 4,
+      hookProtocolVersion: PREVIEW_HOOK_PROTOCOL_VERSION,
       mountedVpkCount: mountedAddonVpks.length,
       mountedAddonVpks,
       pendingMainMenuSync: false,
