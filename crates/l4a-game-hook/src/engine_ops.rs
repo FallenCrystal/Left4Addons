@@ -5,8 +5,8 @@ use core::ops::{Deref, DerefMut};
 use std::collections::HashSet;
 
 use l4a_protocol::{
-    head_mounted_vpks, HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot, HotplugReloadHints,
-    HotplugSyncReport, HOOK_PROTOCOL_VERSION,
+    head_mounted_vpks, strip_win_dir_prefix, HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot,
+    HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,7 @@ pub const IN_GAME_SOUNDSCRIPT_RELOAD_CMD: &str =
 pub const MODEL_AND_MAT_RELOAD_PSEUDO_CMD: &str = "r_flushlod; mat_reloadallmaterials";
 
 pub const WARNING_MAPS_DEFERRED: &str = "game.warnings.mapsDeferred";
+pub const WARNING_NON_ACP_PATH_SKIPPED: &str = "game.warnings.nonAcpPathSkipped";
 
 pub fn format_server_restriction_warning(
     server_vanilla_mode: bool,
@@ -160,6 +161,10 @@ pub trait EngineBackend {
     fn reload_textures_unlocked(&mut self);
 
     fn path_exists_on_disk(&self, path: &str) -> bool;
+
+    fn can_encode_vpk_path(&self, _path: &str) -> bool {
+        true
+    }
 }
 
 /// Normalizes a Windows file path to Source Engine `VFileSystem018` conventions:
@@ -302,6 +307,9 @@ pub struct HookStateMachine<B: EngineBackend> {
     dirty_hud_in_game: bool,
     session_reordered: bool,
     pending_transition_reload: bool,
+    pending_main_menu_post_sync: bool,
+    pending_main_menu_post_sync_model_reload: bool,
+    pending_main_menu_unmounts: Vec<String>,
     pending_in_game_soundemitter_reload: bool,
     reloaded_soundscripts_in_map: bool,
     was_connected: bool,
@@ -328,6 +336,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
             dirty_hud_in_game: false,
             session_reordered: false,
             pending_transition_reload: false,
+            pending_main_menu_post_sync: false,
+            pending_main_menu_post_sync_model_reload: false,
+            pending_main_menu_unmounts: Vec::new(),
             pending_in_game_soundemitter_reload: false,
             reloaded_soundscripts_in_map: false,
             was_connected: initial.is_connected,
@@ -349,6 +360,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
     pub fn is_dirty_in_game(&self) -> bool {
         self.dirty_in_game
+    }
+
+    pub fn needs_periodic_reconcile(&self) -> bool {
+        self.dirty_in_game || self.pending_main_menu_post_sync
     }
 
     pub fn session_unmounted_vpks(&self) -> &[String] {
@@ -450,9 +465,19 @@ impl<B: EngineBackend> HookStateMachine<B> {
     /// Mounts/reorders an ordered slice `[v0, v1, ..., vN]` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`)
     /// by iterating in reverse so `v0` ends up at `m_VPKFiles[0]` (highest priority), ahead of `pak01_dir.vpk`.
     /// Canonicalizes directory prefixes to lowercase and purges any differently-cased `strcmp` duplicates.
-    fn mount_ordered_at_head(&mut self, ordered_paths: &[String], currently_mounted: &[String]) {
+    /// Returns `true` if any existing on-disk path could not be encoded in the active Windows `CP_ACP` (and had no 8.3 short path).
+    fn mount_ordered_at_head(
+        &mut self,
+        ordered_paths: &[String],
+        currently_mounted: &[String],
+    ) -> bool {
+        let mut skipped_non_acp = false;
         for path in ordered_paths.iter().rev() {
             if !self.backend.path_exists_on_disk(path) {
+                continue;
+            }
+            if !self.backend.can_encode_vpk_path(path) {
+                skipped_non_acp = true;
                 continue;
             }
             let canonical = canonicalize_engine_vpk_path(path);
@@ -475,6 +500,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
             self.backend.reorder_or_add_vpk_head(&final_path);
         }
+        skipped_non_acp
     }
 
     /// Builds the unified ordered addon list `[v0, ..., vN]` to place at `m_VPKFiles` HEAD
@@ -619,7 +645,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.dirty_hud_in_game = false;
                 self.session_reordered = false;
                 self.pending_transition_reload = false;
-                self.session_unmounted_vpks.clear();
+                self.pending_main_menu_post_sync = !self.desired_enabled_addon_vpks.is_empty()
+                    || !self.session_unmounted_vpks.is_empty();
+                self.pending_main_menu_post_sync_model_reload = false;
+                self.pending_main_menu_unmounts = std::mem::take(&mut self.session_unmounted_vpks);
                 self.session_mounted_vpks.clear();
                 self.was_connected = false;
                 self.last_restricted_in_game = false;
@@ -681,7 +710,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         let should_reorder_head = (!session_mounts.is_empty() || has_reordering)
                             && !head_order.is_empty();
                         if should_reorder_head {
-                            scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                            let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
                         }
                         if unmounted_from_head || should_reorder_head {
                             if state.is_in_game {
@@ -726,7 +755,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
                         if (!session_mounts.is_empty() || has_reordering) && !head_order.is_empty()
                         {
-                            scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                            let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
                         }
                         scope.reload_models_materials_and_textures();
                         scope.pending_transition_reload = false;
@@ -735,12 +764,18 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.last_restricted_in_game = restricted;
             }
         } else if state.is_connected {
+            self.pending_main_menu_post_sync = false;
+            self.pending_main_menu_post_sync_model_reload = false;
+            self.pending_main_menu_unmounts.clear();
             let new_map = state.level_name_short.trim();
             if !new_map.is_empty() {
                 self.last_level_name_short = new_map.to_string();
             }
             self.last_restricted_in_game = restricted;
         } else {
+            if self.pending_main_menu_post_sync {
+                self.reconcile_post_main_menu_cmd();
+            }
             if self.reloaded_soundscripts_in_map {
                 self.pending_in_game_soundemitter_reload = true;
                 self.reloaded_soundscripts_in_map = false;
@@ -762,6 +797,82 @@ impl<B: EngineBackend> HookStateMachine<B> {
         self.was_connected = state.is_connected;
     }
 
+    /// Converges `m_VPKFiles` on the frame *after* `ExecuteClientCmd("update_addon_paths; ...")`
+    /// (`Cbuf_AddText` -> `CEngine::Frame` -> `Cbuf_Execute`) finishes running at the Main Menu:
+    /// - Evicts any `DummyV1`/`DummyV2` placeholder `.vpk`s or disabled addons that `ShouldLoadAddons`
+    ///   re-mounted from `addons\` / `addons\workshop\` (releasing their Win32 `CPackedStore` file locks);
+    /// - Restores exact `desired_enabled_addon_vpks` `PATH_ADD_TO_HEAD` priority order if `ShouldLoadAddons`
+    ///   altered it or unmounted custom-directory VPKs.
+    fn reconcile_post_main_menu_cmd(&mut self) {
+        self.pending_main_menu_post_sync = false;
+        let reload_models =
+            std::mem::replace(&mut self.pending_main_menu_post_sync_model_reload, false);
+        let pending_unmounts = std::mem::take(&mut self.pending_main_menu_unmounts);
+
+        let obs = self.backend.observe();
+        if obs.is_connected {
+            return;
+        }
+
+        let head_now = head_mounted_vpks(&obs.mounted_vpks);
+        let desired_keys: HashSet<String> = self
+            .desired_enabled_addon_vpks
+            .iter()
+            .map(|p| vpk_match_key(p))
+            .collect();
+        let addons_dir = if obs.mod_dir.trim().is_empty() {
+            String::new()
+        } else {
+            format!("{}\\addons", normalize_win_path(&obs.mod_dir))
+        };
+
+        let mut to_evict = Vec::new();
+        for u in &pending_unmounts {
+            if obs.mounted_vpks.iter().any(|m| vpk_paths_equivalent(m, u)) {
+                to_evict.push(u.clone());
+            }
+        }
+        if !desired_keys.is_empty() && !addons_dir.is_empty() {
+            for mounted in head_now {
+                let norm_m = normalize_win_path(mounted);
+                if strip_win_dir_prefix(&norm_m, &addons_dir).is_some()
+                    && !desired_keys.contains(&vpk_match_key(&norm_m))
+                    && !to_evict.iter().any(|e| vpk_paths_equivalent(e, &norm_m))
+                {
+                    to_evict.push(norm_m);
+                }
+            }
+        }
+
+        let expected_head: Vec<String> = self
+            .desired_enabled_addon_vpks
+            .iter()
+            .filter(|p| self.backend.path_exists_on_disk(p) && self.backend.can_encode_vpk_path(p))
+            .cloned()
+            .collect();
+        let head_order_drifted = !expected_head.is_empty()
+            && (head_now.len() < expected_head.len()
+                || expected_head
+                    .iter()
+                    .enumerate()
+                    .any(|(idx, exp)| !vpk_paths_equivalent(&head_now[idx], exp)));
+
+        if to_evict.is_empty() && !head_order_drifted {
+            return;
+        }
+
+        let mut scope = self.enter_mutation_scope(reload_models);
+        if !to_evict.is_empty() {
+            let _ = scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
+        }
+        if head_order_drifted {
+            let _ = scope.mount_ordered_at_head(&expected_head, &obs.mounted_vpks);
+        }
+        if reload_models {
+            scope.reload_models_materials_and_textures();
+        }
+    }
+
     pub fn handle_request(&mut self, request: HookRpcRequest) -> HookRpcResponse {
         match request {
             HookRpcRequest::GetStatus => {
@@ -769,11 +880,18 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 let snapshot = self.build_snapshot(&obs);
                 HookRpcResponse::Status { snapshot }
             }
-            HookRpcRequest::UnmountVpks { paths } => {
+            HookRpcRequest::UnmountVpks {
+                paths,
+                record_session_unmount,
+            } => {
                 let obs_before = self.backend.observe();
                 let unmounted_vpks = {
                     let mut scope = self.enter_mutation_scope(false);
-                    scope.unmount_paths_internal(&paths, &obs_before.mounted_vpks, true)
+                    scope.unmount_paths_internal(
+                        &paths,
+                        &obs_before.mounted_vpks,
+                        record_session_unmount,
+                    )
                 };
                 let obs_after = self.backend.observe();
                 let snapshot = self.build_snapshot(&obs_after);
@@ -911,6 +1029,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 .collect();
             let head_order = self.build_target_head_order(&norm_mounts);
 
+            let mut skipped_non_acp = false;
             if !lingering_unmounts.is_empty() || !head_order.is_empty() || needs_model_or_mat_reload
             {
                 let mut scope = self.enter_mutation_scope(needs_model_or_mat_reload);
@@ -921,7 +1040,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         false,
                     );
                 }
-                scope.mount_ordered_at_head(&head_order, &obs_mid.mounted_vpks);
+                skipped_non_acp = scope.mount_ordered_at_head(&head_order, &obs_mid.mounted_vpks);
                 if needs_model_or_mat_reload {
                     scope.reload_models_materials_and_textures();
                     report
@@ -929,6 +1048,19 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         .push(MODEL_AND_MAT_RELOAD_PSEUDO_CMD.to_string());
                 }
             }
+            if skipped_non_acp {
+                report
+                    .warnings
+                    .push(WARNING_NON_ACP_PATH_SKIPPED.to_string());
+            }
+
+            // Because `ExecuteClientCmd("update_addon_paths; mission_reload")` queues into `Cbuf_AddText`
+            // and runs later inside `CEngine::Frame -> Cbuf_Execute()`, arm a post-frame reconciliation
+            // tick to evict any Dummy VPKs re-mounted by `ShouldLoadAddons` and re-enforce head priority.
+            self.pending_main_menu_post_sync =
+                !lingering_unmounts.is_empty() || !self.desired_enabled_addon_vpks.is_empty();
+            self.pending_main_menu_post_sync_model_reload = needs_model_or_mat_reload;
+            self.pending_main_menu_unmounts = lingering_unmounts;
 
             self.dirty_in_game = false;
             self.dirty_hud_in_game = false;
@@ -970,6 +1102,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             let should_reload_subsystems = if restricted { has_vpk_mutations } else { true };
             let lock_for_models = needs_model_or_mat_reload && should_reload_subsystems;
 
+            let mut skipped_non_acp = false;
             let mut reloaded_models_in_scope = false;
             if has_vpk_mutations || lock_for_models {
                 let mut scope = self.enter_mutation_scope(lock_for_models);
@@ -983,7 +1116,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
                         &obs_before.mounted_vpks,
                         &norm_unmounts,
                     );
-                    scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
+                    skipped_non_acp =
+                        scope.mount_ordered_at_head(&head_order, &obs_before.mounted_vpks);
                     if !head_order.is_empty() {
                         scope.session_reordered = true;
                     }
@@ -1055,6 +1189,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 }
             }
 
+            if skipped_non_acp {
+                report
+                    .warnings
+                    .push(WARNING_NON_ACP_PATH_SKIPPED.to_string());
+            }
             if restricted
                 && (suppressed_mounts
                     || hints.force_full_reload

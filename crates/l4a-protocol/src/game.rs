@@ -53,35 +53,28 @@ pub fn head_mounted_vpks(mounted_vpks: &[String]) -> &[String] {
     }
 }
 
-/// 严格按命令行参数边界检测是否显式携带 `-insecure` 启动参数。
+/// 严格按 Source 引擎 `tier0.dll!CCommandLine::ParseCommandLine` 引号与空白边界切分命令行参数。
 ///
-/// 避免仅靠子串匹配把诸如 `"D:\games-insecure\left4dead2.exe"` 或 `"-insecure_test"` 误判为 `-insecure`，
-/// 这是防止向受 VAC 保护的正常游戏实例注入代码的硬性安全门禁。
-pub fn split_command_line_tokens(command_line: &str) -> Vec<String> {
+/// 注意：Windows 路径参数常以反斜杠结尾（例如 `-game "G:\L4D2\left4dead2\"`），`tier0` 不会将 `\`
+/// 视作引号转义符（遇到 `"` 始终翻转引号状态）。若错误地将 `\"` 当作转义双引号，会反转后续整条命令行的引号奇偶性。
+fn split_command_line_tokens_with_quote_meta(command_line: &str) -> Vec<(String, bool)> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
+    let mut was_quoted = false;
     let mut token_started = false;
-    let mut chars = command_line.chars().peekable();
 
-    while let Some(ch) = chars.next() {
+    for ch in command_line.chars() {
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
-                token_started = true;
-            }
-            '\\' if in_quotes => {
-                if let Some(&'"') = chars.peek() {
-                    current.push('"');
-                    chars.next();
-                } else {
-                    current.push('\\');
-                }
+                was_quoted = true;
                 token_started = true;
             }
             c if c.is_whitespace() && !in_quotes => {
                 if token_started {
-                    tokens.push(std::mem::take(&mut current));
+                    tokens.push((std::mem::take(&mut current), was_quoted));
+                    was_quoted = false;
                     token_started = false;
                 }
             }
@@ -93,26 +86,128 @@ pub fn split_command_line_tokens(command_line: &str) -> Vec<String> {
     }
 
     if token_started {
-        tokens.push(current);
+        tokens.push((current, was_quoted));
     }
 
     tokens
 }
 
-/// 判断命令行参数列表中是否包含独立的 `-insecure` 标志（第一项程序路径本身不计入启动标志）。
+pub fn split_command_line_tokens(command_line: &str) -> Vec<String> {
+    split_command_line_tokens_with_quote_meta(command_line)
+        .into_iter()
+        .map(|(tok, _)| tok)
+        .collect()
+}
+
+/// 判断命令行参数列表中是否包含独立的、非引号包裹的 `-insecure` 启动标志
+/// （第一项程序路径本身不计入启动标志，且拒绝 `+hostname "-insecure"` 等引号参数值误判）。
 pub fn has_insecure_launch_flag(command_line: &str) -> bool {
-    let tokens = split_command_line_tokens(command_line);
+    let tokens = split_command_line_tokens_with_quote_meta(command_line);
     if tokens.is_empty() {
         return false;
     }
-    let start_idx = if tokens[0].eq_ignore_ascii_case("-insecure") {
+    let start_idx = if !tokens[0].1 && tokens[0].0.eq_ignore_ascii_case("-insecure") {
         0
     } else {
         1
     };
     tokens[start_idx..]
         .iter()
-        .any(|tok| tok.eq_ignore_ascii_case("-insecure"))
+        .any(|(tok, was_quoted)| !was_quoted && tok.eq_ignore_ascii_case("-insecure"))
+}
+
+/// 规范化 Windows 文件/目录路径（剥离 `\\?\UNC\` / `\\?\`，统一 `\`，折叠重复斜杠，去除非盘符末尾 `\`）。
+pub fn normalize_win_vpk_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let mut replaced: String = trimmed
+        .chars()
+        .map(|c| if c == '/' { '\\' } else { c })
+        .collect();
+
+    let upper_prefix: String = replaced
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if upper_prefix.starts_with(r"\\?\UNC\") {
+        replaced = format!(r"\\{}", &replaced[8..]);
+    } else if replaced.starts_with(r"\\?\") {
+        replaced = replaced[4..].to_string();
+    }
+
+    let is_unc = replaced.starts_with(r"\\");
+    let mut out = String::with_capacity(replaced.len());
+    let mut prev_backslash = false;
+
+    for (idx, ch) in replaced.chars().enumerate() {
+        if ch == '\\' {
+            if is_unc && idx < 2 {
+                out.push('\\');
+                prev_backslash = idx == 1;
+                continue;
+            }
+            if !prev_backslash {
+                out.push('\\');
+                prev_backslash = true;
+            }
+        } else {
+            out.push(ch);
+            prev_backslash = false;
+        }
+    }
+
+    while out.len() > 3 && out.ends_with('\\') {
+        let bytes = out.as_bytes();
+        if out.len() == 3 && bytes[1] == b':' {
+            break;
+        }
+        out.pop();
+    }
+
+    out
+}
+
+/// 生成完整 Unicode 大小写折叠且将 `_dir.vpk` 归一为 `.vpk` 的路径比较键。
+pub fn win_vpk_match_key(path: &str) -> String {
+    let norm = normalize_win_vpk_path(path).to_lowercase();
+    if let Some(stem) = norm.strip_suffix("_dir.vpk") {
+        format!("{stem}.vpk")
+    } else {
+        norm
+    }
+}
+
+pub fn win_vpk_paths_eq(a: &str, b: &str) -> bool {
+    let ka = win_vpk_match_key(a);
+    !ka.is_empty() && ka == win_vpk_match_key(b)
+}
+
+/// 按字符边界与目录分隔符边界（`\`）剥离忽略 Unicode 大小写的父目录前缀。
+///
+/// 绝不按原始字节长度对 UTF-8 字符串直接切片（避免 `求生之路.vpk` 等多字节路径触发 char boundary panic），
+/// 同时严格要求前缀后紧跟 `\` 目录分隔符（避免 `...\addons` 误匹配同级 `...\addons_extra`）。
+pub fn strip_win_dir_prefix<'a>(norm_path: &'a str, norm_prefix: &str) -> Option<&'a str> {
+    let clean_prefix = norm_prefix.trim_end_matches('\\');
+    if clean_prefix.is_empty() {
+        return None;
+    }
+    let mut path_chars = norm_path.char_indices();
+    for p_ch in clean_prefix.chars() {
+        let (_, ch) = path_chars.next()?;
+        if ch != p_ch && !ch.to_lowercase().eq(p_ch.to_lowercase()) {
+            return None;
+        }
+    }
+    let (sep_idx, sep_ch) = path_chars.next()?;
+    if sep_ch != '\\' {
+        return None;
+    }
+    let rest = &norm_path[sep_idx + 1..];
+    (!rest.is_empty()).then_some(rest)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -308,12 +403,18 @@ impl HookRuntimeSnapshot {
     }
 }
 
+fn default_true_bool() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum HookRpcRequest {
     GetStatus,
     UnmountVpks {
         paths: Vec<String>,
+        #[serde(default = "default_true_bool")]
+        record_session_unmount: bool,
     },
     ApplyHotplug {
         #[serde(default)]
@@ -372,6 +473,38 @@ mod tests {
             "left4dead2.exe -insecure_custom -novid"
         ));
         assert!(!has_insecure_launch_flag("left4dead2.exe -steam -console"));
+        // Trailing backslash inside quoted directory argument MUST NOT invert quote parity:
+        assert!(has_insecure_launch_flag(
+            r#""G:\SteamLibrary\Left 4 Dead 2\left4dead2.exe" -game "G:\SteamLibrary\Left 4 Dead 2\left4dead2\" -insecure -novid"#
+        ));
+        assert!(!has_insecure_launch_flag(
+            r#""G:\SteamLibrary\Left 4 Dead 2\left4dead2.exe" -steam -game "G:\SteamLibrary\Left 4 Dead 2\left4dead2\" +hostname "my -insecure server""#
+        ));
+        assert!(!has_insecure_launch_flag(
+            r#"left4dead2.exe -steam +sv_search_key "-insecure""#
+        ));
+    }
+
+    #[test]
+    fn strip_win_dir_prefix_is_utf8_safe_and_enforces_dir_boundary() {
+        let addons = normalize_win_vpk_path(r"D:\Steam\left4dead2\addons");
+        let workshop = normalize_win_vpk_path(r"D:\Steam\left4dead2\addons\workshop");
+        let cjk_vpk = normalize_win_vpk_path(r"D:\Steam\left4dead2\addons\求生之路.vpk");
+        let sibling_vpk = normalize_win_vpk_path(r"D:\Steam\left4dead2\addons_extra\mod.vpk");
+        let cyrillic_dir = normalize_win_vpk_path(r"Д:\Игры\left4dead2\addons");
+        let cyrillic_vpk = normalize_win_vpk_path(r"д:\игры\left4dead2\addons\skin.vpk");
+
+        // Must never panic when workshop prefix byte length lands mid-UTF8 character in `求生之路.vpk`!
+        assert_eq!(strip_win_dir_prefix(&cjk_vpk, &workshop), None);
+        assert_eq!(
+            strip_win_dir_prefix(&cjk_vpk, &addons),
+            Some("求生之路.vpk")
+        );
+        assert_eq!(strip_win_dir_prefix(&sibling_vpk, &addons), None);
+        assert_eq!(
+            strip_win_dir_prefix(&cyrillic_vpk, &cyrillic_dir),
+            Some("skin.vpk")
+        );
     }
 
     #[test]

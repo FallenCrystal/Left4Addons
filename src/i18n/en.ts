@@ -833,6 +833,8 @@ export const en = {
         'Deferred mounting other third-party campaign VPKs during an active match; they will sync upon returning to the Main Menu.',
       mapsDeferred:
         'Match in progress: map-bearing addons will complete full search-path sync upon returning to the Main Menu.',
+      nonAcpPathSkipped:
+        'Skipped live-mounting VPK(s) whose filenames contain characters unsupported by the active Windows code page without an 8.3 short path.',
       serverRestrictedBoth:
         'Server restricts third-party addons (mode restriction + sv_pure {{level}}); disk changes will sync at the Main Menu.',
       serverRestrictedModeNamed:

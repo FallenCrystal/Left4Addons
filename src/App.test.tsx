@@ -3339,4 +3339,114 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     });
     expect(await screen.findByRole('button', { name: 'Launch Game' })).toBeTruthy();
   });
+
+  it('flushes unsaved game draft from TitleBar Attach button and allows TitleBar Launch while SettingsView has no dirty game draft during scan', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+    snapshot.config.enableLiveHotplug = false;
+
+    let currentStatus: GameInstanceStatus = {
+      state: 'stopped',
+      phase: 'unknown',
+      pid: null,
+      exePath: null,
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: false,
+      canAttachHook: false,
+      hookAttached: false,
+      hookProtocolVersion: null,
+      currentMap: null,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+
+    let releaseScan: (() => void) | null = null;
+    const callOrder: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_game_instance_status') return currentStatus;
+      if (cmd === 'scan_workspace') {
+        if (releaseScan) {
+          await new Promise<void>((resolve) => {
+            releaseScan = resolve;
+          });
+        }
+        return snapshot;
+      }
+      if (cmd === 'launch_game') {
+        callOrder.push('launch_game');
+        currentStatus = {
+          ...currentStatus,
+          state: 'running_insecure_unattached',
+          pid: 17770,
+          exePath: currentStatus.resolvedExePath,
+          insecureMode: true,
+          canAttachHook: true,
+        };
+        return currentStatus;
+      }
+      if (cmd === 'save_config') {
+        callOrder.push('save_config');
+        const nextConfig = args?.config as typeof snapshot.config;
+        snapshot.config = nextConfig;
+        return nextConfig;
+      }
+      if (cmd === 'attach_game_hook') {
+        callOrder.push('attach_game_hook');
+        currentStatus = {
+          ...currentStatus,
+          state: 'hook_ready',
+          phase: 'main_menu',
+          canAttachHook: false,
+          hookAttached: true,
+          hookProtocolVersion: 4,
+        };
+        return currentStatus;
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+
+    // 1. Trigger a background scan from Library so `busy === true`, then open Settings -> Game & Hotplug
+    //    with zero unsaved draft: clicking TitleBar "Launch Game" must NOT be blocked by flushGameDraft!
+    const scanButton = await screen.findByRole('button', { name: 'Scan' });
+    releaseScan = () => {};
+    fireEvent.click(scanButton);
+
+    fireEvent.click(screen.getByRole('button', { name: 'Game & Hotplug Settings' }));
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
+
+    const titlebarLaunchBtns = screen.getAllByRole('button', { name: 'Launch Game' });
+    fireEvent.click(titlebarLaunchBtns[0]);
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(['launch_game']);
+    });
+
+    await act(async () => {
+      releaseScan?.();
+    });
+
+    // 2. Edit game executable path without saving, then click the TitleBar Plug ("Attach Hotplug") button:
+    //    must flush `save_config` BEFORE `attach_game_hook`!
+    const exeInput = screen.getByLabelText(
+      'Game Executable Path (left4dead2.exe, Optional Override)',
+    );
+    fireEvent.change(exeInput, {
+      target: { value: 'E:/Games/Left 4 Dead 2/left4dead2.exe' },
+    });
+
+    const titlebarAttachBtns = screen.getAllByRole('button', { name: 'Attach Hotplug' });
+    fireEvent.click(titlebarAttachBtns[0]);
+
+    await waitFor(() => {
+      expect(callOrder).toEqual(['launch_game', 'save_config', 'attach_game_hook']);
+    });
+    expect(snapshot.config.gameExePath).toBe('E:/Games/Left 4 Dead 2/left4dead2.exe');
+  });
 });

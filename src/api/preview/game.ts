@@ -359,7 +359,7 @@ export class PreviewGameRuntime {
       throw new IpcError('not_found', 'game.errors.notRunning');
     }
     if (this.status.state === 'elevation_required') {
-      throw new IpcError('permission_denied', 'game.errors.elevationRequired');
+      throw new IpcError('unsupported', 'game.errors.elevationRequired');
     }
     if (!this.status.insecureMode || this.status.state === 'running_secured') {
       throw new IpcError('unsupported', 'game.errors.insecureRequired');
@@ -368,7 +368,9 @@ export class PreviewGameRuntime {
       throw new IpcError('conflict', 'game.errors.engineNotReady');
     }
     this.manuallyDetached = false;
-    const mountedAddonVpks = computeEnabledAddonVpks(state);
+    const mountedAddonVpks = this.status.addonsRestrictedByServer
+      ? []
+      : computeEnabledAddonVpks(state);
     this.status = {
       ...this.status,
       state: 'hook_ready',

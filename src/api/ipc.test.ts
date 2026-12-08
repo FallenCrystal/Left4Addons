@@ -563,6 +563,7 @@ describe('v2 IPC client wrapper', () => {
           resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
           hookDllStaged: true,
           insecureMode: true,
+          canAttachHook: false,
           hookAttached: true,
           hookProtocolVersion: 1,
           currentMap: null,

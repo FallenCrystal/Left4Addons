@@ -1462,3 +1462,304 @@ fn game_monitor_with_explicit_handle_emits_live_status_changes_from_non_tokio_se
 
     rt.block_on(engine.shutdown());
 }
+
+#[test]
+fn disabling_addon_with_cjk_vpk_and_missing_or_disabled_addonlist_never_panics_or_flips_zero_flags()
+{
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, mut cfg) = setup_fake_game_layout(dir.path());
+    cfg.enable_hotplug = false;
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+
+    // 1. `addonlist.txt` does NOT exist yet, and `addons/` contains `求生之路.vpk` + `target_mod.vpk`:
+    //    disabling `target_mod.vpk` with hotplug OFF must never panic on UTF-8 char boundaries!
+    let cjk_vpk = addons_dir.join("求生之路.vpk");
+    let target_vpk = addons_dir.join("target_mod.vpk");
+    let in_game_disabled_vpk = addons_dir.join("player_unchecked.vpk");
+    write_custom_vpk(&cjk_vpk, "Left 4 Dead CN", None, true, false, false);
+    write_custom_vpk(&target_vpk, "Target Mod", None, true, false, false);
+    write_custom_vpk(
+        &in_game_disabled_vpk,
+        "Player Unchecked In Game",
+        None,
+        true,
+        false,
+        false,
+    );
+
+    let addonlist_path = mod_dir.join("addonlist.txt");
+    fs::remove_file(&addonlist_path).unwrap();
+    assert!(!addonlist_path.exists());
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg.clone(), hook.clone(), events);
+    let snap = engine.scan().unwrap();
+
+    let target_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Target Mod")
+        .unwrap()
+        .id
+        .clone();
+    let cjk_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Left 4 Dead CN")
+        .unwrap()
+        .id
+        .clone();
+
+    engine
+        .toggle_addons(std::slice::from_ref(&target_id), false, false)
+        .unwrap();
+    assert!(addons_dir.join("target_mod.vpk.disabled").is_file());
+    assert!(
+        !addonlist_path.exists(),
+        "disabling an addon with hotplug OFF must not create or rewrite addonlist.txt"
+    );
+
+    // 2. Seed `addonlist.txt` where the player unchecked `player_unchecked.vpk` (`"0"`) inside L4D2.
+    //    Disabling/enabling `target_mod.vpk` with hotplug OFF must NOT touch `addonlist.txt`.
+    let initial_addonlist =
+        "\"AddonList\"\n{\n\t\"求生之路.vpk\"\t\t\"1\"\n\t\"player_unchecked.vpk\"\t\t\"0\"\n}\n";
+    fs::write(&addonlist_path, initial_addonlist).unwrap();
+
+    engine
+        .toggle_addons(std::slice::from_ref(&target_id), true, false)
+        .unwrap();
+    engine
+        .toggle_addons(std::slice::from_ref(&target_id), false, false)
+        .unwrap();
+    assert_eq!(
+        fs::read_to_string(&addonlist_path).unwrap(),
+        initial_addonlist,
+        "addonlist.txt must remain completely untouched when enable_hotplug is false"
+    );
+
+    // 3. Turn hotplug ON with an attached `-insecure` game where `player_unchecked.vpk` is NOT mounted:
+    //    disabling `求生之路.vpk` removes `求生之路.vpk` while preserving `"player_unchecked.vpk" "0"`!
+    let mut cfg_on = cfg;
+    cfg_on.enable_hotplug = true;
+    engine.save_config(cfg_on).unwrap();
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9666,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[
+        cjk_vpk.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    engine
+        .toggle_addons(std::slice::from_ref(&cjk_id), false, false)
+        .unwrap();
+    let parsed = AddonListFile::parse(&fs::read_to_string(&addonlist_path).unwrap());
+    assert_eq!(
+        parsed.entries,
+        vec![("player_unchecked.vpk".to_string(), false)],
+        "hotplug addonlist sync must preserve \"0\" on untouched VPKs disabled by the player in-game"
+    );
+}
+
+#[tokio::test]
+async fn hotplug_rolls_back_failed_batches_defers_campaigns_during_map_load_and_guards_companion_vpks(
+) {
+    use l4a_vpk::{write_vpk, VpkFileToWrite};
+
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons_dir = std::path::PathBuf::from(&cfg.loading_dir);
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    // 1. Multi-part custom campaign (`lb_m1`) + companion asset pack sharing identical `addoninfo.txt` CRC,
+    //    plus a Mutation mode pack that lists official `c1m1_hotel` in `missions/*.txt` without any `.bsp`,
+    //    plus two normal skins for conflict-rollback testing, plus a disabled foreign campaign (`yichang01`).
+    let shared_addoninfo =
+        b"\"AddonInfo\"\n{\n  \"addontitle\" \"Last Breath\"\n  \"addonauthor\" \"jaiz\"\n}\n"
+            .to_vec();
+    let lb_main = addons_dir.join("lb_part1.vpk");
+    write_vpk(
+        &lb_main,
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: shared_addoninfo.clone(),
+            },
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "missions".into(),
+                filename: "lb".into(),
+                content: b"\"mission\"\n{\n  \"Name\" \"LastBreath\"\n  \"modes\" { \"coop\" { \"1\" { \"Map\" \"lb_m1\" } } }\n}\n".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+    let lb_companion = addons_dir.join("lb_assets.vpk");
+    write_vpk(
+        &lb_companion,
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: shared_addoninfo,
+            },
+            VpkFileToWrite {
+                ext: "mdl".into(),
+                path: "models/props".into(),
+                filename: "lb_tree".into(),
+                content: b"IDST0_TREE".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let mutation_on_official = addons_dir.join("mutation_official.vpk");
+    write_vpk(
+        &mutation_on_official,
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: b"\"AddonInfo\"\n{\n  \"addontitle\" \"Official Map Mutation\"\n}\n"
+                    .to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "modes".into(),
+                filename: "mymut".into(),
+                content: b"\"mymut\"\n{\n  \"base\" \"coop\"\n}\n".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "missions".into(),
+                filename: "campaign1_mut".into(),
+                content: b"\"mission\"\n{\n  \"Name\" \"L4D2C1\"\n  \"modes\" { \"mymut\" { \"1\" { \"Map\" \"c1m1_hotel\" } } }\n}\n".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let skin_a = addons_dir.join("skin_a.vpk");
+    let skin_b = addons_dir.join("skin_b.vpk");
+    let foreign_camp_disabled = addons_dir.join("foreign_yichang.vpk.disabled");
+    write_custom_vpk(&skin_a, "Skin A", None, true, false, true);
+    write_custom_vpk(&skin_b, "Skin B", None, true, false, true);
+    write_custom_vpk(
+        &foreign_camp_disabled,
+        "Foreign Yichang",
+        Some("yichang01"),
+        true,
+        false,
+        true,
+    );
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 9777,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    let snap = engine.scan().unwrap();
+    let find_id = |title: &str| {
+        snap.addons
+            .iter()
+            .find(|a| a.title == title)
+            .unwrap_or_else(|| panic!("missing addon {title}"))
+            .id
+            .clone()
+    };
+    let skin_a_id = find_id("Skin A");
+    let mut_id = find_id("Official Map Mutation");
+    let foreign_id = find_id("Foreign Yichang");
+    let lb_companion_id = snap
+        .addons
+        .iter()
+        .find(|a| a.current_file_name.as_deref() == Some("lb_assets.vpk"))
+        .unwrap()
+        .id
+        .clone();
+
+    // A) Failed rename conflict (`skin_a.vpk` -> `skin_b.vpk` already occupied) MUST roll back
+    //    without emitting `AddonHotplugApplied` or flushing models!
+    hook.set_in_game_map(true, true, "c1m1_hotel");
+    hook.mount_and_lock_vpks(&[
+        skin_a.to_string_lossy().into_owned(),
+        skin_b.to_string_lossy().into_owned(),
+        mutation_on_official.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+    events.drain();
+    hook.clear_calls();
+    let conflict_report = engine
+        .apply_renames(&[(skin_a_id, "skin_b.vpk".to_string())])
+        .unwrap();
+    assert!(conflict_report
+        .items
+        .iter()
+        .all(|i| i.outcome != l4a_protocol::AddonOperationOutcome::Applied));
+    assert!(
+        !events
+            .drain()
+            .iter()
+            .any(|ev| matches!(ev, CoreEvent::AddonHotplugApplied { .. })),
+        "failed batch must roll back instead of emitting AddonHotplugApplied"
+    );
+    assert!(
+        hook.snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|p| p.ends_with("skin_a.vpk")),
+        "pre-unmounted skin_a.vpk must be restored after failed rename batch"
+    );
+
+    // B) Disabling a Mutation pack that lists official `c1m1_hotel` while playing `c1m1_hotel` MUST succeed!
+    engine
+        .toggle_addons(std::slice::from_ref(&mut_id), false, false)
+        .unwrap();
+    assert!(addons_dir.join("mutation_official.vpk.disabled").is_file());
+
+    // C) During LoadingMap (`is_connected = true`, `level_name_short = ""`), enabling a foreign campaign
+    //    MUST defer mounting instead of hoisting it ahead of `pak01_dir.vpk`!
+    hook.set_in_game_map(true, false, "");
+    engine
+        .toggle_addons(std::slice::from_ref(&foreign_id), true, false)
+        .unwrap();
+    assert!(
+        !hook
+            .snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|p| p.ends_with("foreign_yichang.vpk")),
+        "foreign campaign must not be force-mounted at HEAD while map name is empty during LoadingMap"
+    );
+
+    // D) While playing custom map `lb_m1`, disabling the companion asset VPK (`lb_assets.vpk`) MUST be blocked,
+    //    and manual `sync_game_hotplug` must also refuse to unmount an externally disabled active campaign VPK!
+    hook.set_in_game_map(true, true, "lb_m1");
+    hook.mount_and_lock_vpks(&[
+        lb_main.to_string_lossy().into_owned(),
+        lb_companion.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+    let companion_err = engine
+        .toggle_addons(std::slice::from_ref(&lb_companion_id), false, false)
+        .unwrap_err();
+    assert!(
+        matches!(companion_err, CoreError::Conflict(ref msg) if msg.contains("lb_m1")),
+        "companion VPK of active custom map must be protected: {companion_err:?}"
+    );
+}

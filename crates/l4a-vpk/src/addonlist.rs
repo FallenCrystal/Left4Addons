@@ -2,7 +2,7 @@ use crate::dummy::{inspect_dummy_vpk, DummyInspection};
 use crate::kv::parse_key_values;
 use crate::metadata::{decode_vpk_text, extract_mission_info_from_kv};
 use crate::reader::{parse_vpk, read_vpk_entry, VpkReadError};
-use l4a_protocol::{head_mounted_vpks, HotplugReloadHints};
+use l4a_protocol::{head_mounted_vpks, win_vpk_paths_eq, HotplugReloadHints};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -189,8 +189,47 @@ pub struct InGameVpkMountPlan {
 }
 
 fn same_vpk_path(a: &str, b: &str) -> bool {
-    a.replace('/', "\\")
-        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    win_vpk_paths_eq(a, b)
+}
+
+/// Checks whether `candidate_vpk` provides the active custom `.bsp` map or is a companion asset
+/// VPK (sharing `addoninfo.txt` CRC32) for the custom campaign currently running on `current_map`.
+///
+/// Always returns `false` on official Valve maps (`c1m1_hotel`..`c14m2_lighthouse`) and on pure
+/// `modes/*.txt` mutation addons that ship no `.bsp` / custom campaign maps.
+pub fn vpk_backs_active_custom_map(
+    candidate_vpk: &Path,
+    all_enabled_vpks: &[String],
+    current_map: &str,
+) -> bool {
+    let map_norm = current_map.trim().to_ascii_lowercase();
+    if map_norm.is_empty() || is_official_valve_map(&map_norm) {
+        return false;
+    }
+    let Ok(scope) = inspect_vpk_mount_scope(candidate_vpk) else {
+        return false;
+    };
+    if (scope.has_bsp_maps || scope.has_missions)
+        && scope.custom_map_codes.iter().any(|c| c == &map_norm)
+    {
+        return true;
+    }
+    if !scope.has_missions && !scope.has_modes && !scope.has_bsp_maps {
+        if let Some(crc) = scope.addoninfo_crc {
+            for enabled_path in all_enabled_vpks {
+                let p = Path::new(enabled_path);
+                if let Ok(other) = inspect_vpk_mount_scope(p) {
+                    if other.addoninfo_crc == Some(crc)
+                        && (other.has_missions || other.has_bsp_maps)
+                        && other.custom_map_codes.iter().any(|c| c == &map_norm)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Filters candidate in-game `mount_vpks` according to `engine.dll!ShouldLoadAddons`'s selective
@@ -235,32 +274,28 @@ pub fn plan_in_game_vpk_mounts_with_policy(
 ) -> InGameVpkMountPlan {
     let restricts_addons = policy.restricts_third_party_addons();
     let map_norm = current_map.trim().to_ascii_lowercase();
-    if map_norm.is_empty() {
-        if restricts_addons {
-            let mut restricted_mounted = Vec::new();
-            for mounted in already_mounted_vpks {
-                if (candidates.iter().any(|c| same_vpk_path(c, mounted))
-                    || all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted)))
-                    && !restricted_mounted
-                        .iter()
-                        .any(|m: &String| same_vpk_path(m, mounted))
-                {
-                    restricted_mounted.push(mounted.clone());
-                }
+    let map_unknown_loading = map_norm.is_empty();
+    if map_unknown_loading && restricts_addons {
+        let mut restricted_mounted = Vec::new();
+        for mounted in already_mounted_vpks {
+            if (candidates.iter().any(|c| same_vpk_path(c, mounted))
+                || all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted)))
+                && !restricted_mounted
+                    .iter()
+                    .any(|m: &String| same_vpk_path(m, mounted))
+            {
+                restricted_mounted.push(mounted.clone());
             }
-            return InGameVpkMountPlan {
-                mount_vpks: Vec::new(),
-                deferred_server_restricted_vpks: candidates.to_vec(),
-                restricted_mounted_vpks: restricted_mounted,
-                ..Default::default()
-            };
         }
         return InGameVpkMountPlan {
-            mount_vpks: candidates.to_vec(),
+            mount_vpks: Vec::new(),
+            deferred_server_restricted_vpks: candidates.to_vec(),
+            restricted_mounted_vpks: restricted_mounted,
             ..Default::default()
         };
     }
 
+    let evict_stray_campaigns = evict_stray_campaigns && !map_unknown_loading;
     let head_mounted = head_mounted_vpks(already_mounted_vpks);
 
     // Build evaluation list: all explicit `candidates` (`is_candidate = true`), plus:
@@ -421,7 +456,8 @@ pub fn plan_in_game_vpk_mounts_with_policy(
             continue;
         }
 
-        let matches_custom_map = !official_map
+        let matches_custom_map = !map_unknown_loading
+            && !official_map
             && (scope.custom_map_codes.iter().any(|c| c == &map_norm)
                 || companion_maps.is_some_and(|codes| codes.iter().any(|c| c == &map_norm)));
 
@@ -466,9 +502,11 @@ pub fn plan_in_game_vpk_mounts_with_policy(
 
         let allowed_campaign = if policy.sv_pure_level >= 2 {
             // Strict `sv_pure 2`: only preserve an already head-mounted custom map VPK for the active custom map.
-            is_head_mounted && matches_custom_map
+            is_head_mounted && (matches_custom_map || map_unknown_loading)
         } else {
-            matches_custom_map || (is_head_mounted && !official_map && !has_known_custom_maps)
+            matches_custom_map
+                || (is_head_mounted
+                    && (map_unknown_loading || (!official_map && !has_known_custom_maps)))
         };
 
         if allowed_campaign {
@@ -623,52 +661,74 @@ impl AddonListFile {
         out
     }
 
-    /// 按当前磁盘上实际启用的相对 VPK 列表（如 `my_mod.vpk`、`workshop\12345.vpk`）对账更新 `AddonList`：
-    /// - 保留既有顺序、原始大小写，以及非 `.vpk` 解包目录型模组原有的 `"0"` / `"1"` 启停状态；
-    /// - 已启用 `.vpk` 统一置为 `"1"`，新出现的启用 `.vpk` 追加在末尾；
-    /// - 已不存在或已被重命名为 `.vpk.disabled` 的旧 `.vpk` 条目予以剔除（与 `engine.dll!UpdateAddonListFile` 行为一致）。
-    pub fn reconcile_enabled_vpks(&mut self, enabled_relative_vpks: &[String]) {
-        let normalized_active: Vec<String> = enabled_relative_vpks
+    /// 按当前磁盘上实际存在的 `.vpk` 相对路径列表对账更新 `AddonList`（与 `engine.dll!UpdateAddonListFile` 一致）：
+    /// - 保留既有顺序、原始大小写、非 `.vpk` 解包目录型模组状态，以及**既有未操作 `.vpk` 条目原有的 `"0"` / `"1"` 状态**
+    ///   （绝不把玩家在游戏内手动禁用的 `"0"` 模组擅自改回 `"1"`）；
+    /// - 仅对本次显式激活/已挂载的 `activated_relative_vpks` 将既有 `"0"` 置为 `"1"`，新出现的 `.vpk` 追加在末尾并置 `"1"`；
+    /// - 已不存在或已被重命名为 `.vpk.disabled` 的旧 `.vpk` 条目予以剔除。
+    pub fn reconcile_vpks(
+        &mut self,
+        on_disk_relative_vpks: &[String],
+        activated_relative_vpks: &[String],
+    ) {
+        let normalized_on_disk: Vec<String> = on_disk_relative_vpks
+            .iter()
+            .map(|p| normalize_addonlist_key(p))
+            .filter(|p| !p.is_empty())
+            .collect();
+        let normalized_activated: Vec<String> = activated_relative_vpks
             .iter()
             .map(|p| normalize_addonlist_key(p))
             .filter(|p| !p.is_empty())
             .collect();
 
         self.entries.retain(|(existing_key, _)| {
-            !existing_key.to_ascii_lowercase().ends_with(".vpk")
-                || normalized_active
+            !existing_key.to_lowercase().ends_with(".vpk")
+                || normalized_on_disk
                     .iter()
-                    .any(|active| active.eq_ignore_ascii_case(existing_key))
+                    .any(|disk| disk.to_lowercase() == existing_key.to_lowercase())
         });
 
         for (existing_key, enabled) in &mut self.entries {
-            if normalized_active
+            if normalized_activated
                 .iter()
-                .any(|active| active.eq_ignore_ascii_case(existing_key))
+                .any(|act| act.to_lowercase() == existing_key.to_lowercase())
             {
                 *enabled = true;
             }
         }
 
-        for active in normalized_active {
+        for disk_vpk in normalized_on_disk {
             if !self
                 .entries
                 .iter()
-                .any(|(existing, _)| existing.eq_ignore_ascii_case(&active))
+                .any(|(existing, _)| existing.to_lowercase() == disk_vpk.to_lowercase())
             {
-                self.entries.push((active, true));
+                self.entries.push((disk_vpk, true));
             }
         }
     }
 
-    pub fn sync_file(path: &Path, enabled_relative_vpks: &[String]) -> io::Result<()> {
+    pub fn reconcile_enabled_vpks(&mut self, on_disk_relative_vpks: &[String]) {
+        self.reconcile_vpks(on_disk_relative_vpks, &[]);
+    }
+
+    pub fn sync_file(path: &Path, on_disk_relative_vpks: &[String]) -> io::Result<()> {
+        Self::sync_file_selective(path, on_disk_relative_vpks, &[])
+    }
+
+    pub fn sync_file_selective(
+        path: &Path,
+        on_disk_relative_vpks: &[String],
+        activated_relative_vpks: &[String],
+    ) -> io::Result<()> {
         let existing = if path.is_file() {
             fs::read_to_string(path).unwrap_or_default()
         } else {
             String::new()
         };
         let mut list = Self::parse(&existing);
-        list.reconcile_enabled_vpks(enabled_relative_vpks);
+        list.reconcile_vpks(on_disk_relative_vpks, activated_relative_vpks);
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
                 fs::create_dir_all(parent)?;
@@ -728,15 +788,9 @@ fn parse_quoted_tokens(line: &str) -> Vec<String> {
                 in_quotes = true;
             }
         } else if in_quotes {
-            if ch == '\\' {
-                if let Some(&next) = chars.peek() {
-                    if next == '\\' || next == '"' {
-                        current.push(next);
-                        chars.next();
-                        continue;
-                    }
-                }
-            }
+            // `engine.dll!LoadAddonListFile` uses `KeyValues("", 0, 0)` (`m_bHasEscapeSequences = 0`),
+            // so `\` is literal and `"` unconditionally closes the token (preventing trailing-backslash
+            // unpacked folder names like `"my_mod\"` from swallowing their closing quote).
             current.push(ch);
         }
     }
@@ -775,25 +829,30 @@ mod tests {
 
     #[test]
     fn addonlist_preserves_order_casing_and_unpacked_state_with_single_backslash_format() {
-        // Mix real L4D2 single-backslash (`workshop\999.vpk`), legacy escaped (`workshop\\123456.vpk`),
+        // Mix real L4D2 single-backslash (`workshop\999.vpk`, disabled in-game as `"0"` and untouched),
+        // legacy escaped (`workshop\\123456.vpk`, explicitly re-activated), trailing-backslash unpacked dir,
         // and both enabled + disabled unpacked addon folders.
-        let raw = "\"AddonList\"\n{\n\t\"MyCustomSkin.vpk\"\t\t\"1\"\n\t\"OldDisabled.vpk\"\t\t\"1\"\n\t\"workshop\\\\123456.vpk\"\t\t\"0\"\n\t\"workshop\\999.vpk\"\t\t\"0\"\n\t\"unpacked_enabled\"\t\t\"1\"\n\t\"unpacked_disabled\"\t\t\"0\"\n}\n";
+        let raw = "\"AddonList\"\n{\n\t\"MyCustomSkin.vpk\"\t\t\"1\"\n\t\"OldDisabled.vpk\"\t\t\"1\"\n\t\"workshop\\\\123456.vpk\"\t\t\"0\"\n\t\"workshop\\999.vpk\"\t\t\"0\"\n\t\"unpacked_enabled\"\t\t\"1\"\n\t\"unpacked_disabled\"\t\t\"0\"\n\t\"trailing_slash_dir\\\"\t\t\"1\"\n}\n";
         let mut parsed = AddonListFile::parse(raw);
-        parsed.reconcile_enabled_vpks(&[
-            "mycustomskin.vpk".to_string(),
-            "workshop/123456.vpk".to_string(),
-            r"workshop\999.vpk".to_string(),
-            "NewlyAdded.vpk".to_string(),
-        ]);
+        parsed.reconcile_vpks(
+            &[
+                "mycustomskin.vpk".to_string(),
+                "workshop/123456.vpk".to_string(),
+                r"workshop\999.vpk".to_string(),
+                "NewlyAdded.vpk".to_string(),
+            ],
+            &["workshop/123456.vpk".to_string()],
+        );
 
         assert_eq!(
             parsed.entries,
             vec![
                 ("MyCustomSkin.vpk".to_string(), true),
                 (r"workshop\123456.vpk".to_string(), true),
-                (r"workshop\999.vpk".to_string(), true),
+                (r"workshop\999.vpk".to_string(), false),
                 ("unpacked_enabled".to_string(), true),
                 ("unpacked_disabled".to_string(), false),
+                ("trailing_slash_dir\\".to_string(), true),
                 ("NewlyAdded.vpk".to_string(), true),
             ]
         );
@@ -1065,9 +1124,37 @@ mod tests {
             plan_sp_tail.mount_vpks,
             vec![ak47_skin.to_string_lossy().into_owned()]
         );
-        assert!(
-            plan_sp_tail.stray_mounted_campaign_vpks.is_empty(),
-            "tail-mounted inactive campaign behind pak01_dir.vpk must not be evicted or hoisted"
+        // During LoadingMap (`current_map == ""`), foreign campaigns & companion packs MUST still be deferred!
+        let plan_loading_unknown_map =
+            plan_in_game_vpk_mounts(&all_enabled, &all_enabled, &[], "", false);
+        assert_eq!(
+            plan_loading_unknown_map.mount_vpks,
+            vec![ak47_skin.to_string_lossy().into_owned()],
+            "empty current_map during LoadingMap grace window must not force-mount foreign campaigns at HEAD"
         );
+        assert_eq!(plan_loading_unknown_map.deferred_selective_vpks.len(), 3);
+
+        // Active custom map ownership check: true for `lb_part1` and companion `lb_content` on `lb_m1`,
+        // false on official maps and unrelated campaigns!
+        assert!(vpk_backs_active_custom_map(
+            &lb_part1,
+            &all_enabled,
+            "lb_m1"
+        ));
+        assert!(vpk_backs_active_custom_map(
+            &lb_content,
+            &all_enabled,
+            "lb_m1"
+        ));
+        assert!(!vpk_backs_active_custom_map(
+            &yichang_vpk,
+            &all_enabled,
+            "lb_m1"
+        ));
+        assert!(!vpk_backs_active_custom_map(
+            &lb_part1,
+            &all_enabled,
+            "c1m1_hotel"
+        ));
     }
 }

@@ -22,11 +22,24 @@ use std::path::{Path, PathBuf};
 use tauri::State;
 use tokio::process::Command;
 
+async fn run_engine_blocking<T, F>(state: &State<'_, TauriState>, work: F) -> Result<T, CoreError>
+where
+    T: Send + 'static,
+    F: FnOnce(&l4a_core::L4aEngine) -> Result<T, CoreError> + Send + 'static,
+{
+    let engine = state.engine.clone();
+    tokio::task::spawn_blocking(move || work(&engine))
+        .await
+        .map_err(|err| CoreError::Io(io::Error::other(err)))?
+}
+
 #[tauri::command]
 pub async fn get_dashboard_snapshot(
     state: State<'_, TauriState>,
 ) -> Result<DashboardSnapshot, DesktopError> {
-    state.engine.snapshot().map_err(Into::into)
+    run_engine_blocking(&state, |engine| engine.snapshot())
+        .await
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -37,7 +50,7 @@ pub async fn scan_workspace(
         "scan_workspace",
         String::new(),
         |snapshot: &DashboardSnapshot| format!("addons={}", snapshot.addons.len()),
-        async { state.engine.scan() },
+        run_engine_blocking(&state, |engine| engine.scan()),
     )
     .await?;
     crate::spawn_workshop_hydration(&state.engine);
@@ -249,7 +262,7 @@ pub async fn save_config(
             config.filter.mode
         ),
         no_summary,
-        engine.save_config_async(config),
+        async move { engine.save_config_nonblocking(config).await },
     )
     .await?;
     crate::spawn_workshop_hydration(&state.engine);
@@ -420,11 +433,14 @@ pub async fn resolve_reconcile_issue(
     action: ReconcileAction,
     state: State<'_, TauriState>,
 ) -> Result<DashboardSnapshot, DesktopError> {
+    let detail = format!("issue_id={issue_id:?} action={action:?}");
     audited(
         "resolve_reconcile_issue",
-        format!("issue_id={issue_id:?} action={action:?}"),
+        detail,
         no_summary,
-        async { state.engine.resolve_issue(&issue_id, action) },
+        run_engine_blocking(&state, move |engine| {
+            engine.resolve_issue(&issue_id, action)
+        }),
     )
     .await
 }
@@ -434,11 +450,12 @@ pub async fn resolve_reconcile_issues_batch(
     items: Vec<ReconcileBatchItem>,
     state: State<'_, TauriState>,
 ) -> Result<ReconcileBatchReport, DesktopError> {
+    let detail = format!("count={}", items.len());
     audited(
         "resolve_reconcile_issues_batch",
-        format!("count={}", items.len()),
+        detail,
         reconcile_summary,
-        async { state.engine.resolve_issues_batch(&items) },
+        run_engine_blocking(&state, move |engine| engine.resolve_issues_batch(&items)),
     )
     .await
 }
@@ -449,11 +466,14 @@ pub async fn move_addons(
     target_dir_type: AddonDirType,
     state: State<'_, TauriState>,
 ) -> Result<AddonBatchReport, DesktopError> {
+    let detail = format!("{} target={target_dir_type:?}", ids_detail(&addon_ids));
     audited(
         "move_addons",
-        format!("{} target={target_dir_type:?}", ids_detail(&addon_ids)),
+        detail,
         batch_summary,
-        async { state.engine.move_addons(&addon_ids, target_dir_type) },
+        run_engine_blocking(&state, move |engine| {
+            engine.move_addons(&addon_ids, target_dir_type)
+        }),
     )
     .await
 }
@@ -466,18 +486,17 @@ pub async fn toggle_addons(
     state: State<'_, TauriState>,
 ) -> Result<AddonBatchReport, DesktopError> {
     let allow_workshop_dir = allow_workshop_dir.unwrap_or(false);
+    let detail = format!(
+        "{} enabled={enabled} allow_workshop_dir={allow_workshop_dir}",
+        ids_detail(&addon_ids)
+    );
     audited(
         "toggle_addons",
-        format!(
-            "{} enabled={enabled} allow_workshop_dir={allow_workshop_dir}",
-            ids_detail(&addon_ids)
-        ),
+        detail,
         batch_summary,
-        async {
-            state
-                .engine
-                .toggle_addons(&addon_ids, enabled, allow_workshop_dir)
-        },
+        run_engine_blocking(&state, move |engine| {
+            engine.toggle_addons(&addon_ids, enabled, allow_workshop_dir)
+        }),
     )
     .await
 }
@@ -488,10 +507,11 @@ pub async fn preview_rename(
     addon_ids: Vec<AddonId>,
     state: State<'_, TauriState>,
 ) -> Result<Vec<RenamePreviewItem>, DesktopError> {
-    state
-        .engine
-        .preview_rename(&rules, &addon_ids)
-        .map_err(Into::into)
+    run_engine_blocking(&state, move |engine| {
+        engine.preview_rename(&rules, &addon_ids)
+    })
+    .await
+    .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -504,11 +524,12 @@ pub async fn apply_renames(
         .take(20)
         .map(|(id, name)| format!("{id}->{name}"))
         .collect();
+    let detail = format!("count={} renames=[{}]", renames.len(), preview.join(", "));
     audited(
         "apply_renames",
-        format!("count={} renames=[{}]", renames.len(), preview.join(", ")),
+        detail,
         batch_summary,
-        async { state.engine.apply_renames(&renames) },
+        run_engine_blocking(&state, move |engine| engine.apply_renames(&renames)),
     )
     .await
 }
@@ -520,18 +541,17 @@ pub async fn delete_addons(
     purge_known_record: bool,
     state: State<'_, TauriState>,
 ) -> Result<AddonBatchReport, DesktopError> {
+    let detail = format!(
+        "{} delete_disk_file={delete_disk_file} purge_known_record={purge_known_record}",
+        ids_detail(&addon_ids)
+    );
     audited(
         "delete_addons",
-        format!(
-            "{} delete_disk_file={delete_disk_file} purge_known_record={purge_known_record}",
-            ids_detail(&addon_ids)
-        ),
+        detail,
         batch_summary,
-        async {
-            state
-                .engine
-                .delete_addons(&addon_ids, delete_disk_file, purge_known_record)
-        },
+        run_engine_blocking(&state, move |engine| {
+            engine.delete_addons(&addon_ids, delete_disk_file, purge_known_record)
+        }),
     )
     .await
 }
@@ -543,19 +563,20 @@ pub async fn safe_delete_obsolete_dependency(
     purge_known_record: bool,
     state: State<'_, TauriState>,
 ) -> Result<AddonBatchReport, DesktopError> {
+    let detail = format!(
+        "workshop_id={workshop_id} delete_disk_file={delete_disk_file} purge_known_record={purge_known_record}"
+    );
     audited(
         "safe_delete_obsolete_dependency",
-        format!(
-            "workshop_id={workshop_id} delete_disk_file={delete_disk_file} purge_known_record={purge_known_record}"
-        ),
+        detail,
         batch_summary,
-        async {
-            state.engine.safe_delete_obsolete_dependency(
+        run_engine_blocking(&state, move |engine| {
+            engine.safe_delete_obsolete_dependency(
                 workshop_id,
                 delete_disk_file,
                 purge_known_record,
             )
-        },
+        }),
     )
     .await
 }
@@ -714,11 +735,12 @@ pub async fn apply_profile(
     profile_id: ProfileId,
     state: State<'_, TauriState>,
 ) -> Result<ProfileApplyReport, DesktopError> {
+    let detail = format!("profile_id={profile_id:?}");
     audited(
         "apply_profile",
-        format!("profile_id={profile_id:?}"),
+        detail,
         profile_summary,
-        async { state.engine.apply_profile(&profile_id) },
+        run_engine_blocking(&state, move |engine| engine.apply_profile(&profile_id)),
     )
     .await
 }

@@ -956,6 +956,23 @@ fn send_pipe_rpc_to_name(
     Ok(decoded)
 }
 
+fn is_event_handle_signaled(handle: Option<&HandleGuard>) -> bool {
+    let Some(g) = handle else {
+        return false;
+    };
+    unsafe { WaitForSingleObject(g.0, 0) == WAIT_OBJECT_0 }
+}
+
+fn create_or_open_manual_event(name: &str) -> Option<HandleGuard> {
+    let wide = to_wide_nul(name);
+    let h = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        None
+    } else {
+        Some(HandleGuard(h))
+    }
+}
+
 fn is_named_event_signaled(name: &str) -> bool {
     let wide = to_wide_nul(name);
     unsafe {
@@ -1063,8 +1080,29 @@ impl GameHookBridge for WindowsGameHookBridge {
         self.prune_stale_cached_hook_dlls(Some(pid));
         let runtime_dll = self.runtime_dll_path(pid);
         let failed_name = hook_failed_event_name(pid);
+        let ready_name = hook_ready_event_name(pid);
+        let unhook_name = hook_unhook_event_name(pid);
 
-        match query_any_hook_module(pid) {
+        // Hold open handles to both lifecycle events across injection so their signaled state is
+        // preserved by the kernel even if `l4a-game-hook.dll` fails self-check and unloads immediately.
+        let failed_event_guard = create_or_open_manual_event(&failed_name);
+        let ready_event_guard = create_or_open_manual_event(&ready_name);
+
+        let mut presence = query_any_hook_module(pid);
+        if matches!(presence, ModulePresence::Present { .. })
+            && is_named_event_signaled(&unhook_name)
+        {
+            let settle_deadline = Instant::now() + Duration::from_millis(1_200);
+            while Instant::now() < settle_deadline {
+                presence = query_any_hook_module(pid);
+                if !matches!(presence, ModulePresence::Present { .. }) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
+        }
+
+        match presence {
             ModulePresence::Unknown => {
                 tracing::warn!(
                     pid,
@@ -1073,7 +1111,9 @@ impl GameHookBridge for WindowsGameHookBridge {
                 return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
             }
             ModulePresence::Present { .. } => {
-                if is_named_event_signaled(&failed_name) {
+                if is_event_handle_signaled(failed_event_guard.as_ref())
+                    || is_named_event_signaled(&failed_name)
+                {
                     tracing::warn!(
                         pid,
                         "In-process hook is in fail-closed pass-through mode due to a vtable conflict"
@@ -1082,6 +1122,16 @@ impl GameHookBridge for WindowsGameHookBridge {
                 }
             }
             ModulePresence::Absent => {
+                if let Some(ref fg) = failed_event_guard {
+                    unsafe {
+                        let _ = ResetEvent(fg.0);
+                    }
+                }
+                if let Some(ref rg) = ready_event_guard {
+                    unsafe {
+                        let _ = ResetEvent(rg.0);
+                    }
+                }
                 fs::copy(&source_dll, &runtime_dll).map_err(|err| {
                     tracing::error!(
                         pid,
@@ -1223,17 +1273,20 @@ impl GameHookBridge for WindowsGameHookBridge {
             }
         }
 
-        let ready_name = hook_ready_event_name(pid);
         let deadline = Instant::now() + Duration::from_secs(20);
 
         while Instant::now() < deadline {
-            if is_named_event_signaled(&failed_name) {
+            if is_event_handle_signaled(failed_event_guard.as_ref())
+                || is_named_event_signaled(&failed_name)
+            {
                 tracing::warn!(pid, "In-process hook initialization self-check failed");
                 return Err(CoreError::Conflict(
                     "game.errors.hookSelfCheckFailed".into(),
                 ));
             }
-            if is_named_event_signaled(&ready_name) {
+            if is_event_handle_signaled(ready_event_guard.as_ref())
+                || is_named_event_signaled(&ready_name)
+            {
                 if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
                     pid,
                     &HookRpcRequest::GetStatus,
@@ -1249,6 +1302,21 @@ impl GameHookBridge for WindowsGameHookBridge {
                 PIPE_STATUS_IO_TIMEOUT_MS,
             ) {
                 return Ok(snapshot);
+            }
+            if matches!(query_any_hook_module(pid), ModulePresence::Absent) {
+                if is_event_handle_signaled(failed_event_guard.as_ref())
+                    || is_named_event_signaled(&failed_name)
+                {
+                    tracing::warn!(pid, "In-process hook exited after self-check failure");
+                    return Err(CoreError::Conflict(
+                        "game.errors.hookSelfCheckFailed".into(),
+                    ));
+                }
+                tracing::warn!(
+                    pid,
+                    "In-process hook unloaded unexpectedly before signaling ready"
+                );
+                return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
             }
             thread::sleep(Duration::from_millis(50));
         }
@@ -1266,6 +1334,7 @@ impl GameHookBridge for WindowsGameHookBridge {
             pid,
             &HookRpcRequest::UnmountVpks {
                 paths: paths.to_vec(),
+                record_session_unmount: false,
             },
             2_500,
             PIPE_MUTATION_IO_TIMEOUT_MS,

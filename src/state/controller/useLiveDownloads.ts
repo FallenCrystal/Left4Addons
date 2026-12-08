@@ -26,6 +26,7 @@ export interface UseLiveDownloadsParams {
   snapshotRef: RefObject<DashboardSnapshot | null>;
   gameStatusRef: RefObject<GameInstanceStatus>;
   getHotplugNotifySeq: () => number;
+  hasHotplugNotifiedForAddon?: (sinceSeq: number, fileNameOrPath?: string | null) => boolean;
   tRef: RefObject<TranslateFn>;
   onOpenReconcileRef: RefObject<(() => void) | undefined>;
   notify: NotifyFn;
@@ -53,6 +54,7 @@ export function useLiveDownloads({
   snapshotRef,
   gameStatusRef,
   getHotplugNotifySeq,
+  hasHotplugNotifiedForAddon,
   tRef,
   onOpenReconcileRef,
   notify,
@@ -440,7 +442,10 @@ export function useLiveDownloads({
           return copy;
         });
         await refresh();
-        if (getHotplugNotifySeq() !== seqBefore) {
+        const suppressedByHotplug = hasHotplugNotifiedForAddon
+          ? hasHotplugNotifiedForAddon(seqBefore, summary.currentFileName ?? summary.currentPath)
+          : getHotplugNotifySeq() !== seqBefore;
+        if (suppressedByHotplug) {
           return summary;
         }
         const toastTitle = shouldRedactTitle(summary.title, summary.id, { transferKind: kind })
@@ -500,7 +505,16 @@ export function useLiveDownloads({
         return null;
       }
     },
-    [client, gameStatusRef, getHotplugNotifySeq, notify, refresh, snapshotRef, tRef],
+    [
+      client,
+      gameStatusRef,
+      getHotplugNotifySeq,
+      hasHotplugNotifiedForAddon,
+      notify,
+      refresh,
+      snapshotRef,
+      tRef,
+    ],
   );
 
   const downloadWorkshopItem = useCallback(

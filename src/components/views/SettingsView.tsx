@@ -258,7 +258,6 @@ export function SettingsView({
   }, []);
 
   const flushGameDraft = useCallback(async (): Promise<AppConfig | null> => {
-    if (busy || filterStatusBusy || gameBusy) return null;
     if (!draft) return config;
     const nextConfig: AppConfig = {
       ...config,
@@ -271,6 +270,7 @@ export function SettingsView({
     if (JSON.stringify(nextConfig) === JSON.stringify(config)) {
       return config;
     }
+    if (busy || filterStatusBusy || gameBusy) return null;
     const saved = await onSaveConfig(nextConfig, false);
     if (saved) {
       setDraft((curr) => {

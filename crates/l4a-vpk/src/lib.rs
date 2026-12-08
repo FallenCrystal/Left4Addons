@@ -8,8 +8,8 @@ pub mod writer;
 pub use addonlist::{
     classify_vpk_entry_paths, inspect_vpk_mount_scope, inspect_vpk_reload_hints,
     is_official_valve_map, normalize_addonlist_key, plan_in_game_vpk_mounts,
-    plan_in_game_vpk_mounts_with_policy, AddonListFile, InGameVpkMountPlan, ServerAddonPolicy,
-    VpkMountScope,
+    plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map, AddonListFile,
+    InGameVpkMountPlan, ServerAddonPolicy, VpkMountScope,
 };
 pub use dummy::{generate_dummy_vpk, inspect_dummy_vpk, DummyInspection, DummyMetadata, DummySpec};
 pub use kv::{parse_key_values, KvValue};

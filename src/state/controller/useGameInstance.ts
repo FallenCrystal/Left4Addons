@@ -135,12 +135,47 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const lastProbeAtRef = useRef(0);
   const manualSyncInFlightRef = useRef(false);
   const hotplugNotifySeqRef = useRef(0);
+  const hotplugNotifyHistoryRef = useRef<
+    Array<{ seq: number; vpkBaseNames: string[]; deferredOrWarned: boolean }>
+  >([]);
 
   useEffect(() => {
     gameBusyRef.current = gameBusy;
   }, [gameBusy]);
 
   const getHotplugNotifySeq = useCallback(() => hotplugNotifySeqRef.current, []);
+
+  const hasHotplugNotifiedForAddon = useCallback(
+    (sinceSeq: number, fileNameOrPath?: string | null): boolean => {
+      if (hotplugNotifySeqRef.current === sinceSeq) {
+        return false;
+      }
+      const rawTarget = fileNameOrPath?.trim() ?? '';
+      const targetBase = rawTarget
+        ? (rawTarget.replace(/\\/g, '/').split('/').pop() ?? rawTarget)
+            .replace(/\.disabled$/i, '')
+            .toLowerCase()
+        : '';
+      for (const entry of hotplugNotifyHistoryRef.current) {
+        if (entry.seq <= sinceSeq) continue;
+        if (!targetBase) {
+          return true;
+        }
+        if (entry.vpkBaseNames.includes(targetBase)) {
+          return true;
+        }
+        if (
+          entry.vpkBaseNames.length === 0 &&
+          entry.deferredOrWarned &&
+          gameStatusRef.current.hookAttached
+        ) {
+          return true;
+        }
+      }
+      return false;
+    },
+    [],
+  );
 
   const commitGameStatus = useCallback((seq: number, next: GameInstanceStatus) => {
     if (seq < lastCommittedSeqRef.current) {
@@ -242,14 +277,29 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       if (manualSyncInFlightRef.current) {
         return;
       }
-      if (report.warnings.length > 0) {
+      const recordNotifiedReport = (rep: HotplugSyncReport) => {
         hotplugNotifySeqRef.current += 1;
+        const vpkBaseNames = [...rep.mountedVpks, ...rep.unmountedVpks]
+          .map((p) => (p.replace(/\\/g, '/').split('/').pop() ?? p).replace(/\.disabled$/i, '').toLowerCase())
+          .filter(Boolean);
+        hotplugNotifyHistoryRef.current.push({
+          seq: hotplugNotifySeqRef.current,
+          vpkBaseNames,
+          deferredOrWarned: rep.deferredToMainMenu || rep.warnings.length > 0,
+        });
+        if (hotplugNotifyHistoryRef.current.length > 32) {
+          hotplugNotifyHistoryRef.current.splice(0, hotplugNotifyHistoryRef.current.length - 32);
+        }
+      };
+
+      if (report.warnings.length > 0) {
+        recordNotifiedReport(report);
         notify(translateBackendMessage(report.warnings[0], tRef.current));
       } else if (report.deferredToMainMenu) {
-        hotplugNotifySeqRef.current += 1;
+        recordNotifiedReport(report);
         notify(tRef.current('game.toastHotplugDeferred'));
       } else if (report.applied) {
-        hotplugNotifySeqRef.current += 1;
+        recordNotifiedReport(report);
         notify(
           tRef.current('game.toastHotplugSynced', {
             mounted: report.mountedVpks.length,
@@ -379,6 +429,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     gameBusy,
     lastHotplugReport,
     getHotplugNotifySeq,
+    hasHotplugNotifiedForAddon,
     refreshGameStatus,
     launchGame,
     attachGameHook,

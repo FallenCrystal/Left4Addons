@@ -339,6 +339,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     snapshotRef,
     gameStatusRef: gameInstance.gameStatusRef,
     getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
+    hasHotplugNotifiedForAddon: gameInstance.hasHotplugNotifiedForAddon,
     tRef,
     onOpenReconcileRef,
     notify,

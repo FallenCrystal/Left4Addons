@@ -20,7 +20,8 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::Environment::GetCommandLineW;
 use windows_sys::Win32::System::LibraryLoader::{
-    DisableThreadLibraryCalls, FreeLibraryAndExitThread,
+    DisableThreadLibraryCalls, FreeLibraryAndExitThread, GetModuleHandleExW,
+    GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
 };
 use windows_sys::Win32::System::Memory::{VirtualProtect, PAGE_READWRITE};
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
@@ -150,7 +151,7 @@ fn drain_and_reconcile_main_thread(force_lock: bool) {
             continue;
         }
         let res = dispatch_rpc_json_line(&mut ctx.machine, &task.line);
-        DIRTY_IN_GAME_HINT.store(ctx.machine.is_dirty_in_game(), Ordering::Relaxed);
+        DIRTY_IN_GAME_HINT.store(ctx.machine.needs_periodic_reconcile(), Ordering::Relaxed);
         task.complete(res);
     }
 
@@ -162,7 +163,7 @@ fn drain_and_reconcile_main_thread(force_lock: bool) {
         ctx.machine.tick_reconcile();
         ctx.last_reconcile_exec_ms = now;
         LAST_RECONCILE_MS.store(now, Ordering::Relaxed);
-        DIRTY_IN_GAME_HINT.store(ctx.machine.is_dirty_in_game(), Ordering::Relaxed);
+        DIRTY_IN_GAME_HINT.store(ctx.machine.needs_periodic_reconcile(), Ordering::Relaxed);
     }
 }
 
@@ -644,11 +645,8 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         Sleep(DRAIN_SETTLE_MS);
     }
 
-    if unhook_ok {
-        // Only clear `ORIG_POLL_INPUT_STATE` once `vtable[9]` is restored and all in-flight
-        // callers have exited; if fail-closed (`!unhook_ok`), preserve it so pass-through stays valid.
-        ORIG_POLL_INPUT_STATE.store(0, Ordering::SeqCst);
-    }
+    // Intentionally keep `ORIG_POLL_INPUT_STATE` populated until `FreeLibraryAndExitThread` unmaps
+    // the module so any thread stalled right before `InFlightGuard::enter()` still forwards cleanly.
 
     clear_main_thread_ctx();
     clear_unhook_event_slot();
@@ -700,13 +698,32 @@ unsafe extern "system" fn hook_worker_thread(param: *mut c_void) -> u32 {
 /// `left4dead2.exe` process; `_param` is unused.
 #[no_mangle]
 pub unsafe extern "system" fn L4AGameHookUnhook(_param: *mut c_void) -> u32 {
-    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
-    if let Ok(guard) = UNHOOK_EVENT_SLOT.lock() {
-        if let Some(raw_handle) = *guard {
-            unsafe {
-                let _ = SetEvent(raw_handle as HANDLE);
+    // Pin an extra OS loader reference on this DLL BEFORE signaling `SHUTDOWN_REQUESTED` so
+    // `hook_worker_thread`'s `FreeLibraryAndExitThread` cannot unmap our `.text` pages while
+    // this remote thread is still dropping `UNHOOK_EVENT_SLOT` or executing its epilogue.
+    let mut pinned_hmod: HMODULE = ptr::null_mut();
+    let pinned = unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            L4AGameHookUnhook as *const () as *const u16,
+            &mut pinned_hmod,
+        )
+    } != FALSE
+        && !pinned_hmod.is_null();
+
+    {
+        SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+        if let Ok(guard) = UNHOOK_EVENT_SLOT.lock() {
+            if let Some(raw_handle) = *guard {
+                unsafe {
+                    let _ = SetEvent(raw_handle as HANDLE);
+                }
             }
         }
+    }
+
+    if pinned {
+        unsafe { FreeLibraryAndExitThread(pinned_hmod, 0) }
     }
     0
 }

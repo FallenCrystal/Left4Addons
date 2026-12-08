@@ -6,9 +6,10 @@ pub mod win32;
 use crate::engine::EventSink;
 use crate::error::CoreError;
 use l4a_protocol::{
-    head_mounted_vpks, split_command_line_tokens, AddonId, AppConfig, CoreEvent, GameInstanceState,
-    GameInstanceStatus, GameSessionPhase, HookRuntimeSnapshot, HotplugReloadHints,
-    HotplugSyncReport, LaunchGameRequest,
+    head_mounted_vpks, normalize_win_vpk_path, split_command_line_tokens, strip_win_dir_prefix,
+    win_vpk_match_key, AddonId, AppConfig, CoreEvent, GameInstanceState, GameInstanceStatus,
+    GameSessionPhase, HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport,
+    LaunchGameRequest,
 };
 use l4a_steam::{detect_steam_exe_path, resolve_l4d2_game_paths};
 use std::collections::HashSet;
@@ -54,7 +55,47 @@ pub struct StartupLockedSet {
 }
 
 pub fn normalize_lock_vpk_path(path: &str) -> String {
-    path.trim().replace('/', "\\").to_ascii_lowercase()
+    win_vpk_match_key(path)
+}
+
+pub(crate) fn collect_managed_vpk_dir_prefixes(
+    cfg: &AppConfig,
+    mod_dir: Option<&str>,
+) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    let mut push_dir = |raw: &str| {
+        let norm = normalize_win_vpk_path(raw);
+        if !norm.is_empty()
+            && !prefixes
+                .iter()
+                .any(|existing: &String| existing.to_lowercase() == norm.to_lowercase())
+        {
+            prefixes.push(norm);
+        }
+        if !raw.trim().is_empty() {
+            if let Ok(canon) = std::fs::canonicalize(raw.trim()) {
+                let canon_norm = normalize_win_vpk_path(&canon.to_string_lossy());
+                if !canon_norm.is_empty()
+                    && !prefixes
+                        .iter()
+                        .any(|existing| existing.to_lowercase() == canon_norm.to_lowercase())
+                {
+                    prefixes.push(canon_norm);
+                }
+            }
+        }
+    };
+
+    push_dir(&cfg.loading_dir);
+    push_dir(&cfg.workshop_dir);
+    if let Some(md) = mod_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_mod = normalize_win_vpk_path(md);
+        if !norm_mod.is_empty() {
+            push_dir(&format!(r"{norm_mod}\addons"));
+            push_dir(&format!(r"{norm_mod}\addons\workshop"));
+        }
+    }
+    prefixes
 }
 
 pub trait GameHookBridge: Send + Sync {
@@ -923,8 +964,7 @@ impl GameInstanceManager {
             .resolve_exe_path_cached(cfg)
             .or_else(|| exe_path.clone());
 
-        let loading_prefix = cfg.loading_dir.replace('/', "\\").to_ascii_lowercase();
-        let workshop_prefix = cfg.workshop_dir.replace('/', "\\").to_ascii_lowercase();
+        let managed_prefixes = collect_managed_vpk_dir_prefixes(cfg, Some(&snapshot.mod_dir));
         let active_vpks = if snapshot.is_connected {
             head_mounted_vpks(&snapshot.mounted_vpks)
         } else {
@@ -933,12 +973,13 @@ impl GameInstanceManager {
         let mounted_addon_vpks: Vec<String> = active_vpks
             .iter()
             .filter(|p| {
-                let norm = p.replace('/', "\\").to_ascii_lowercase();
-                if !loading_prefix.is_empty() || !workshop_prefix.is_empty() {
-                    (!loading_prefix.is_empty() && norm.starts_with(&loading_prefix))
-                        || (!workshop_prefix.is_empty() && norm.starts_with(&workshop_prefix))
+                let norm = normalize_win_vpk_path(p);
+                if !managed_prefixes.is_empty() {
+                    managed_prefixes
+                        .iter()
+                        .any(|prefix| strip_win_dir_prefix(&norm, prefix).is_some())
                 } else {
-                    norm.contains("\\addons\\")
+                    norm.to_lowercase().contains("\\addons\\")
                 }
             })
             .cloned()

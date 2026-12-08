@@ -540,6 +540,23 @@ impl L4aEngine {
         Ok(saved)
     }
 
+    pub async fn save_config_nonblocking(
+        self: &Arc<Self>,
+        next: AppConfig,
+    ) -> Result<AppConfig, CoreError> {
+        let engine = Arc::clone(self);
+        let (saved, filter_params_changed) =
+            tokio::task::spawn_blocking(move || engine.apply_saved_config(next))
+                .await
+                .map_err(|err| CoreError::Io(io::Error::other(err)))??;
+        if filter_params_changed {
+            if let Err(err) = self.local_filter.reconfigure_to_desired().await {
+                tracing::warn!(error = %err, "Failed to hot-reload local filter runtime parameters");
+            }
+        }
+        Ok(saved)
+    }
+
     pub fn scan(&self) -> Result<DashboardSnapshot, CoreError> {
         self.scan_internal(false)
     }

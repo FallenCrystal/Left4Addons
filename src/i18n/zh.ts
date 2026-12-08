@@ -828,6 +828,7 @@ export const zh = {
     warnings: {
       selectiveCampaignDeferred: '已跳过其他第三方地图组件的对局内挂载，返回主菜单后将完整同步。',
       mapsDeferred: '对局进行中，包含地图的组件将在返回主菜单时完成完整路径同步。',
+      nonAcpPathSkipped: '部分组件文件名包含当前系统区域代码页不支持且无 8.3 短路径的字符，已跳过热挂载。',
       serverRestrictedBoth:
         '当前服务器限制第三方组件（模式禁用组件 + sv_pure {{level}}），磁盘更改将在返回主菜单时同步。',
       serverRestrictedModeNamed:

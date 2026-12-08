@@ -1,15 +1,20 @@
 use super::L4aEngine;
 use crate::error::CoreError;
-use crate::game::{normalize_lock_vpk_path, DiscoveredGameProcess, StartupLockedSet};
+use crate::game::{
+    collect_managed_vpk_dir_prefixes, normalize_lock_vpk_path, DiscoveredGameProcess,
+    StartupLockedSet,
+};
 use crate::ops::addon_path;
 use l4a_protocol::{
-    head_mounted_vpks, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus,
+    head_mounted_vpks, normalize_win_vpk_path, strip_win_dir_prefix, win_vpk_match_key,
+    win_vpk_paths_eq, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceStatus,
     HookRuntimeSnapshot, HotplugReloadHints, HotplugSyncReport, InstallState, IssueId,
     LaunchGameRequest,
 };
 use l4a_steam::resolve_l4d2_game_paths;
 use l4a_vpk::{
-    inspect_vpk_reload_hints, normalize_addonlist_key, plan_in_game_vpk_mounts_with_policy,
+    inspect_vpk_mount_scope, inspect_vpk_reload_hints, is_official_valve_map,
+    normalize_addonlist_key, plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map,
     AddonListFile, ServerAddonPolicy,
 };
 use std::collections::{HashMap, HashSet};
@@ -67,8 +72,133 @@ struct PreparedHotplugTx {
 }
 
 fn paths_eq(a: &str, b: &str) -> bool {
-    a.replace('/', "\\")
-        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    win_vpk_paths_eq(a, b)
+}
+
+/// Resolves NTFS junction / symlink equivalence between a configured directory (`cfg.loading_dir` /
+/// `cfg.workshop_dir`) and L4D2's `<mod_dir>\addons` so VPK paths match across junctions.
+fn expand_engine_path_aliases(paths: &[String], cfg: &AppConfig, mod_dir: &str) -> Vec<String> {
+    let norm_mod = normalize_win_vpk_path(mod_dir);
+    if norm_mod.is_empty() {
+        return paths.to_vec();
+    }
+    let engine_addons = format!(r"{norm_mod}\addons");
+    let engine_workshop = format!(r"{engine_addons}\workshop");
+    let norm_loading = normalize_win_vpk_path(&cfg.loading_dir);
+    let norm_workshop = normalize_win_vpk_path(&cfg.workshop_dir);
+
+    let same_canon = |a: &str, b: &str| -> bool {
+        if a.is_empty() || b.is_empty() {
+            return false;
+        }
+        if a.to_lowercase() == b.to_lowercase() {
+            return false;
+        }
+        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+            (Ok(ca), Ok(cb)) => ca == cb,
+            _ => false,
+        }
+    };
+    let loading_junctioned = same_canon(&norm_loading, &engine_addons);
+    let workshop_junctioned = same_canon(&norm_workshop, &engine_workshop);
+    if !loading_junctioned && !workshop_junctioned {
+        return paths.to_vec();
+    }
+
+    let mut out = Vec::with_capacity(paths.len() * 2);
+    for p in paths {
+        push_unique_path(&mut out, p.clone());
+        let norm_p = normalize_win_vpk_path(p);
+        if workshop_junctioned {
+            if let Some(rel) = strip_win_dir_prefix(&norm_p, &norm_workshop) {
+                push_unique_path(&mut out, format!(r"{engine_workshop}\{rel}"));
+                continue;
+            }
+            if let Some(rel) = strip_win_dir_prefix(&norm_p, &engine_workshop) {
+                push_unique_path(&mut out, format!(r"{norm_workshop}\{rel}"));
+                continue;
+            }
+        }
+        if loading_junctioned {
+            if let Some(rel) = strip_win_dir_prefix(&norm_p, &norm_loading) {
+                push_unique_path(&mut out, format!(r"{engine_addons}\{rel}"));
+            } else if let Some(rel) = strip_win_dir_prefix(&norm_p, &engine_addons) {
+                push_unique_path(&mut out, format!(r"{norm_loading}\{rel}"));
+            }
+        }
+    }
+    out
+}
+
+fn path_in_list_with_junctions(
+    list: &[String],
+    target: &str,
+    cfg: &AppConfig,
+    mod_dir: &str,
+) -> bool {
+    if path_in_list(list, target) {
+        return true;
+    }
+    let aliases =
+        expand_engine_path_aliases(std::slice::from_ref(&target.to_string()), cfg, mod_dir);
+    aliases.iter().any(|alias| path_in_list(list, alias))
+}
+
+fn check_active_custom_map_unload_conflict(
+    current_map: &str,
+    candidate_unmounts: &[String],
+    all_enabled_vpks: &[String],
+    addons_by_id: &HashMap<AddonId, AddonSummary>,
+    touched_addons: &[(AddonSummary, Vec<String>)],
+) -> Result<(), CoreError> {
+    let current_map = current_map.trim();
+    if current_map.is_empty() || is_official_valve_map(current_map) {
+        return Ok(());
+    }
+
+    let make_err = |title: &str| -> CoreError {
+        let title_json = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".to_string());
+        let map_json = serde_json::to_string(current_map).unwrap_or_else(|_| "\"\"".to_string());
+        CoreError::Conflict(format!(
+            r#"i18n:game.errors.activeMapUnload:{{"title":{title_json},"map":{map_json}}}"#
+        ))
+    };
+
+    for (addon, addon_paths) in touched_addons {
+        if !addon.enabled {
+            continue;
+        }
+        let map_listed = addon
+            .maps
+            .iter()
+            .any(|m| m.code.eq_ignore_ascii_case(current_map));
+        let pure_mode_only = addon_paths.iter().any(|p| {
+            inspect_vpk_mount_scope(Path::new(p))
+                .is_ok_and(|sc| sc.has_modes && !sc.has_bsp_maps && !sc.has_missions)
+        });
+        if map_listed && !pure_mode_only {
+            return Err(make_err(&addon.title));
+        }
+    }
+
+    for vpk_str in candidate_unmounts {
+        let vpk_path = Path::new(vpk_str);
+        if vpk_backs_active_custom_map(vpk_path, all_enabled_vpks, current_map) {
+            let owner_title = addons_by_id
+                .values()
+                .find(|a| {
+                    a.current_path
+                        .as_deref()
+                        .is_some_and(|cp| paths_eq(cp, vpk_str))
+                })
+                .map(|a| a.title.as_str())
+                .or_else(|| vpk_path.file_name().and_then(|n| n.to_str()))
+                .unwrap_or(vpk_str.as_str());
+            return Err(make_err(owner_title));
+        }
+    }
+
+    Ok(())
 }
 
 fn path_in_list(list: &[String], target: &str) -> bool {
@@ -294,11 +424,25 @@ impl L4aEngine {
         target: VpkMutationTarget,
         mutate_fn: impl FnOnce() -> Result<T, CoreError>,
     ) -> Result<T, CoreError> {
+        self.run_with_vpk_hotplug_if(cfg, target, mutate_fn, |_| true)
+    }
+
+    pub(super) fn run_with_vpk_hotplug_if<T>(
+        &self,
+        cfg: &AppConfig,
+        target: VpkMutationTarget,
+        mutate_fn: impl FnOnce() -> Result<T, CoreError>,
+        did_mutate: impl FnOnce(&T) -> bool,
+    ) -> Result<T, CoreError> {
         let prepared = self.prepare_vpk_hotplug(cfg, &target)?;
 
         match mutate_fn() {
             Ok(value) => {
-                self.commit_vpk_hotplug(cfg, prepared);
+                if did_mutate(&value) {
+                    self.commit_vpk_hotplug(cfg, prepared);
+                } else {
+                    self.rollback_vpk_hotplug(cfg, &prepared);
+                }
                 Ok(value)
             }
             Err(err) => {
@@ -442,30 +586,23 @@ impl L4aEngine {
         let mut pre_hints = HotplugReloadHints::default();
 
         if let Some((pid, snapshot)) = active_session {
-            // In-game safety gate: forbid unloading the custom map BSP currently running.
+            // In-game safety gate: forbid unloading the custom map BSP / companion VPK currently running
+            // (never falsely blocking Mutation packs on official Valve maps `c1m1`..`c14m2`).
             if snapshot.is_connected && !snapshot.level_name_short.trim().is_empty() {
-                let current_map = snapshot.level_name_short.trim();
-                for (addon, _) in &touched_addons {
-                    if addon.enabled
-                        && addon
-                            .maps
-                            .iter()
-                            .any(|m| m.code.eq_ignore_ascii_case(current_map))
-                    {
-                        let title_json = serde_json::to_string(&addon.title)
-                            .unwrap_or_else(|_| "\"\"".to_string());
-                        let map_json = serde_json::to_string(current_map)
-                            .unwrap_or_else(|_| "\"\"".to_string());
-                        return Err(CoreError::Conflict(format!(
-                            r#"i18n:game.errors.activeMapUnload:{{"title":{title_json},"map":{map_json}}}"#
-                        )));
-                    }
-                }
+                check_active_custom_map_unload_conflict(
+                    &snapshot.level_name_short,
+                    &candidate_vpks,
+                    &pre_enabled_vpks,
+                    &addons,
+                    &touched_addons,
+                )?;
             }
 
             let head_mounted = head_mounted_vpks(&snapshot.mounted_vpks);
             for path_str in &candidate_vpks {
-                if !snapshot.is_connected || path_in_list(head_mounted, path_str) {
+                if !snapshot.is_connected
+                    || path_in_list_with_junctions(head_mounted, path_str, cfg, &snapshot.mod_dir)
+                {
                     if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
                         pre_hints.merge(&hints);
                     }
@@ -474,19 +611,17 @@ impl L4aEngine {
 
             active_pid = Some(pid);
             if !candidate_vpks.is_empty() {
+                let unmount_requests =
+                    expand_engine_path_aliases(&candidate_vpks, cfg, &snapshot.mod_dir);
                 let _mutation_guard = self.game_manager.enter_mutation_rpc();
                 match self
                     .game_manager
                     .bridge()
-                    .unmount_vpks(pid, &candidate_vpks)
+                    .unmount_vpks(pid, &unmount_requests)
                 {
                     Ok((actually_unmounted, updated_snap)) => {
                         self.game_manager.update_from_snapshot(cfg, &updated_snap);
-                        pre_unmounted_candidates = if snapshot.is_connected {
-                            actually_unmounted
-                        } else {
-                            candidate_vpks
-                        };
+                        pre_unmounted_candidates = actually_unmounted;
                     }
                     Err(err) => {
                         tracing::warn!(
@@ -558,11 +693,18 @@ impl L4aEngine {
             let mut evicted_restricted_vpks = Vec::new();
 
             if let Some(ref snap) = maybe_snap {
-                // `engine.dll!LoadAddonListFile` (+0x17E2E0) never holds `addonlist.txt` open across
-                // frames and `update_addon_paths` never touches it while `is_connected == true`.
-                // Always keeping `addonlist.txt` reconciled on disk prevents stale `"0"` flags from
-                // disabling in-game-enabled addons upon Main Menu return or direct game exit.
-                self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
+                let mut activated = mounted_vpks.clone();
+                let active_in_engine = if snap.is_connected {
+                    head_mounted_vpks(&snap.mounted_vpks)
+                } else {
+                    snap.mounted_vpks.as_slice()
+                };
+                for m in active_in_engine {
+                    push_unique_path(&mut activated, m.clone());
+                }
+                // Keep `addonlist.txt` reconciled on disk during hotplug while preserving `"0"` on
+                // any untouched VPKs the player disabled inside L4D2's Add-ons menu.
+                sync_addonlist_file(cfg, &all_enabled_disk_vpks, &activated, false);
                 if snap.is_connected {
                     let plan = plan_in_game_vpk_mounts_with_policy(
                         &mounted_vpks,
@@ -580,6 +722,7 @@ impl L4aEngine {
                     deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
                     evicted_restricted_vpks = plan.restricted_mounted_vpks;
                 }
+                unmounted_vpks = expand_engine_path_aliases(&unmounted_vpks, cfg, &snap.mod_dir);
             }
 
             let mut merged_hints = prepared.pre_hints;
@@ -633,8 +776,8 @@ impl L4aEngine {
                         .refresh_status_with_capture(cfg, || self.capture_startup_locked_set(cfg));
                 }
             }
-        } else if !prepared.unhooked_running {
-            self.sync_addonlist_if_present(cfg, &all_enabled_disk_vpks);
+        } else if cfg.enable_hotplug && !prepared.unhooked_running {
+            sync_addonlist_file(cfg, &all_enabled_disk_vpks, &mounted_vpks, true);
         }
     }
 
@@ -662,7 +805,14 @@ impl L4aEngine {
         let mut still_on_disk: Vec<String> = prepared
             .pre_unmounted_candidates
             .iter()
-            .filter(|p| path_in_list(&desired, p) && is_enabled_vpk_path(Path::new(p)))
+            .filter(|p| {
+                let mod_dir = maybe_snap
+                    .as_ref()
+                    .map(|s| s.mod_dir.as_str())
+                    .unwrap_or("");
+                path_in_list_with_junctions(&desired, p, cfg, mod_dir)
+                    && is_enabled_vpk_path(Path::new(p))
+            })
             .cloned()
             .collect();
         if let Some(ref snap) = maybe_snap {
@@ -723,10 +873,6 @@ impl L4aEngine {
         Ok(paths)
     }
 
-    fn sync_addonlist_if_present(&self, cfg: &AppConfig, enabled_full_paths: &[String]) {
-        sync_addonlist_file_if_present(cfg, enabled_full_paths);
-    }
-
     fn clone_game_sync_ctx(&self) -> GameSyncCtx {
         GameSyncCtx {
             db: self.db.clone(),
@@ -737,11 +883,17 @@ impl L4aEngine {
     }
 }
 
-fn resolve_addonlist_context(cfg: &AppConfig) -> Option<(PathBuf, PathBuf)> {
+fn resolve_addonlist_context(
+    cfg: &AppConfig,
+    require_existing_file: bool,
+) -> Option<(PathBuf, PathBuf)> {
     if let Some(game_paths) =
         resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
     {
-        if game_paths.addonlist_path.is_file() {
+        if game_paths.addonlist_path.is_file()
+            || (!require_existing_file
+                && game_paths.addonlist_path.parent().is_some_and(Path::is_dir))
+        {
             return Some((game_paths.addonlist_path, game_paths.addons_dir));
         }
     }
@@ -749,7 +901,7 @@ fn resolve_addonlist_context(cfg: &AppConfig) -> Option<(PathBuf, PathBuf)> {
     if !loading.as_os_str().is_empty() {
         if let Some(mod_dir) = loading.parent() {
             let candidate = mod_dir.join("addonlist.txt");
-            if candidate.is_file() {
+            if candidate.is_file() || (!require_existing_file && mod_dir.is_dir()) {
                 return Some((candidate, loading.to_path_buf()));
             }
         }
@@ -763,25 +915,13 @@ fn relative_addonlist_key(
     loading_prefix: &str,
     workshop_prefix: &str,
 ) -> String {
-    let norm = full.replace('/', "\\");
-    if !addons_prefix.is_empty()
-        && norm.len() > addons_prefix.len() + 1
-        && norm[..addons_prefix.len()].eq_ignore_ascii_case(addons_prefix)
-        && norm.as_bytes()[addons_prefix.len()] == b'\\'
-    {
-        normalize_addonlist_key(&norm[addons_prefix.len() + 1..])
-    } else if !workshop_prefix.is_empty()
-        && norm.len() > workshop_prefix.len() + 1
-        && norm[..workshop_prefix.len()].eq_ignore_ascii_case(workshop_prefix)
-        && norm.as_bytes()[workshop_prefix.len()] == b'\\'
-    {
-        normalize_addonlist_key(&format!("workshop\\{}", &norm[workshop_prefix.len() + 1..]))
-    } else if !loading_prefix.is_empty()
-        && norm.len() > loading_prefix.len() + 1
-        && norm[..loading_prefix.len()].eq_ignore_ascii_case(loading_prefix)
-        && norm.as_bytes()[loading_prefix.len()] == b'\\'
-    {
-        normalize_addonlist_key(&norm[loading_prefix.len() + 1..])
+    let norm = normalize_win_vpk_path(full);
+    if let Some(rel) = strip_win_dir_prefix(&norm, workshop_prefix) {
+        normalize_addonlist_key(&format!("workshop\\{rel}"))
+    } else if let Some(rel) = strip_win_dir_prefix(&norm, addons_prefix) {
+        normalize_addonlist_key(rel)
+    } else if let Some(rel) = strip_win_dir_prefix(&norm, loading_prefix) {
+        normalize_addonlist_key(rel)
     } else if let Some(name) = Path::new(full).file_name().and_then(|n| n.to_str()) {
         normalize_addonlist_key(name)
     } else {
@@ -794,33 +934,17 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
         return;
     }
 
-    let loading_prefix = cfg
-        .loading_dir
-        .trim()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    let workshop_prefix = cfg
-        .workshop_dir
-        .trim()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
+    let loading_prefix = normalize_win_vpk_path(&cfg.loading_dir);
+    let workshop_prefix = normalize_win_vpk_path(&cfg.workshop_dir);
 
     let mut addons_prefix = String::new();
     let mut addonlist_rank: HashMap<String, usize> = HashMap::new();
-    if let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg) {
-        addons_prefix = addons_dir
-            .to_string_lossy()
-            .replace('/', "\\")
-            .trim_end_matches('\\')
-            .to_string();
+    if let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, true) {
+        addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
         if let Ok(content) = std::fs::read_to_string(&addonlist_path) {
             let parsed = AddonListFile::parse(&content);
             for (idx, (key, _)) in parsed.entries.into_iter().enumerate() {
-                addonlist_rank
-                    .entry(key.to_ascii_lowercase())
-                    .or_insert(idx);
+                addonlist_rank.entry(key.to_lowercase()).or_insert(idx);
             }
         }
     }
@@ -828,15 +952,15 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
     let mut fallback_rank: HashMap<String, usize> = HashMap::new();
     if addonlist_rank.is_empty() && fallback_head_order.len() >= 2 {
         for (idx, mounted) in fallback_head_order.iter().enumerate() {
-            let norm_lower = mounted.replace('/', "\\").to_ascii_lowercase();
+            let norm_lower = win_vpk_match_key(mounted);
             fallback_rank.entry(norm_lower).or_insert(idx);
         }
     }
 
     paths.sort_by_cached_key(|full| {
         let rel = relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
-        let rel_lower = rel.to_ascii_lowercase();
-        let full_lower = full.replace('/', "\\").to_ascii_lowercase();
+        let rel_lower = rel.to_lowercase();
+        let full_lower = win_vpk_match_key(full);
         let r_addonlist = addonlist_rank
             .get(&rel_lower)
             .copied()
@@ -849,37 +973,38 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
     });
 }
 
-fn sync_addonlist_file_if_present(cfg: &AppConfig, enabled_full_paths: &[String]) {
-    let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg) else {
+fn sync_addonlist_file(
+    cfg: &AppConfig,
+    on_disk_full_paths: &[String],
+    activated_full_paths: &[String],
+    require_existing_file: bool,
+) {
+    let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, require_existing_file)
+    else {
         return;
     };
-    let addons_prefix = addons_dir
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    let loading_prefix = cfg
-        .loading_dir
-        .trim()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
-    let workshop_prefix = cfg
-        .workshop_dir
-        .trim()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_string();
+    let addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
+    let loading_prefix = normalize_win_vpk_path(&cfg.loading_dir);
+    let workshop_prefix = normalize_win_vpk_path(&cfg.workshop_dir);
 
-    let mut rel_vpks = Vec::with_capacity(enabled_full_paths.len());
-    for full in enabled_full_paths {
-        let rel = relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
-        if !rel.is_empty() {
-            rel_vpks.push(rel);
+    let to_rel = |list: &[String]| -> Vec<String> {
+        let mut out = Vec::with_capacity(list.len());
+        for full in list {
+            let rel =
+                relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
+            if !rel.is_empty() {
+                out.push(rel);
+            }
         }
-    }
+        out
+    };
 
-    if let Err(err) = AddonListFile::sync_file(&addonlist_path, &rel_vpks) {
+    let rel_on_disk = to_rel(on_disk_full_paths);
+    let rel_activated = to_rel(activated_full_paths);
+
+    if let Err(err) =
+        AddonListFile::sync_file_selective(&addonlist_path, &rel_on_disk, &rel_activated)
+    {
         tracing::warn!(
             path = %addonlist_path.display(),
             error = %err,
@@ -935,39 +1060,95 @@ impl GameSyncCtx {
             .collect();
         order_vpks_by_addonlist(&self.config, &mut post_enabled_vpks, active_mounted);
 
-        sync_addonlist_file_if_present(&self.config, &all_enabled_disk_vpks);
+        let activated_for_sync: Vec<String> = if force_full_reload {
+            post_enabled_vpks.clone()
+        } else {
+            active_mounted.to_vec()
+        };
+        sync_addonlist_file(
+            &self.config,
+            &all_enabled_disk_vpks,
+            &activated_for_sync,
+            false,
+        );
 
-        let loading_prefix = self
-            .config
-            .loading_dir
-            .replace('/', "\\")
-            .to_ascii_lowercase();
-        let workshop_prefix = self
-            .config
-            .workshop_dir
-            .replace('/', "\\")
-            .to_ascii_lowercase();
+        let managed_prefixes =
+            collect_managed_vpk_dir_prefixes(&self.config, Some(&snapshot.mod_dir));
         let is_managed_addon_vpk = |p: &str| -> bool {
-            let norm = p.replace('/', "\\").to_ascii_lowercase();
-            (!loading_prefix.is_empty() && norm.starts_with(&loading_prefix))
-                || (!workshop_prefix.is_empty() && norm.starts_with(&workshop_prefix))
+            let norm = normalize_win_vpk_path(p);
+            managed_prefixes
+                .iter()
+                .any(|prefix| strip_win_dir_prefix(&norm, prefix).is_some())
         };
 
         let mut to_unmount: Vec<String> = snapshot
             .mounted_vpks
             .iter()
             .filter(|mounted| {
-                is_managed_addon_vpk(mounted) && !path_in_list(&post_enabled_vpks, mounted)
+                is_managed_addon_vpk(mounted)
+                    && !path_in_list_with_junctions(
+                        &post_enabled_vpks,
+                        mounted,
+                        &self.config,
+                        &snapshot.mod_dir,
+                    )
             })
             .cloned()
             .collect();
+
+        if snapshot.is_connected
+            && !snapshot.level_name_short.trim().is_empty()
+            && !to_unmount.is_empty()
+        {
+            let addons_by_id: HashMap<AddonId, AddonSummary> = self
+                .db
+                .list_addons()
+                .unwrap_or_default()
+                .into_iter()
+                .map(|a| (a.id.clone(), a))
+                .collect();
+            let mut check_pool = post_enabled_vpks.clone();
+            for u in &to_unmount {
+                let candidate = Path::new(u);
+                let disabled_path = format!("{u}.disabled");
+                if candidate.is_file() {
+                    push_unique_path(&mut check_pool, u.clone());
+                } else if Path::new(&disabled_path).is_file() {
+                    push_unique_path(&mut check_pool, disabled_path);
+                }
+            }
+            for u in &to_unmount {
+                let disabled_path = format!("{u}.disabled");
+                let probe_str = if Path::new(u).is_file() {
+                    u.as_str()
+                } else if Path::new(&disabled_path).is_file() {
+                    disabled_path.as_str()
+                } else {
+                    u.as_str()
+                };
+                check_active_custom_map_unload_conflict(
+                    &snapshot.level_name_short,
+                    &[probe_str.to_string()],
+                    &check_pool,
+                    &addons_by_id,
+                    &[],
+                )?;
+            }
+        }
 
         let raw_to_mount: Vec<String> = if force_full_reload {
             post_enabled_vpks.clone()
         } else {
             post_enabled_vpks
                 .iter()
-                .filter(|disk_vpk| !path_in_list(active_mounted, disk_vpk))
+                .filter(|disk_vpk| {
+                    !path_in_list_with_junctions(
+                        active_mounted,
+                        disk_vpk,
+                        &self.config,
+                        &snapshot.mod_dir,
+                    )
+                })
                 .cloned()
                 .collect()
         };

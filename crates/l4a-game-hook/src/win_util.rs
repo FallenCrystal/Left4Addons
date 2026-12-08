@@ -23,7 +23,7 @@ use windows_sys::Win32::Security::{
     SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FlushFileBuffers, GetFileAttributesW, GetShortPathNameW, ReadFile, WriteFile,
+    FlushFileBuffers, GetFileAttributesW, GetLongPathNameW, GetShortPathNameW, ReadFile, WriteFile,
     FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OVERLAPPED, INVALID_FILE_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -162,12 +162,50 @@ fn encode_wide_to_acp(wide_with_nul: &[u16]) -> Option<(Vec<u8>, bool)> {
     Some((out, used_default != FALSE))
 }
 
-/// Converts a UTF-8 path/command into a null-terminated `CP_ACP` byte buffer suitable for
-/// Source Engine's `filesystem_stdio.dll` (`FindFirstFileA` / `CreateFileA`).
+/// Resolves an 8.3 short path (containing `'~'`) back to its full UTF-8 long path when present on disk.
+pub fn try_long_path_utf8(path: &str) -> Option<String> {
+    if path.is_empty() || !path.contains('~') {
+        return None;
+    }
+    let wide = wide_null(path);
+    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), ptr::null_mut(), 0) };
+    if needed == 0 {
+        return None;
+    }
+    let mut buf = vec![0u16; (needed as usize) + 1];
+    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if written == 0 || (written as usize) >= buf.len() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..written as usize]))
+}
+
+/// Lowercases the directory prefix (up to and including the last `\` or `/`) of an ASCII/8.3
+/// null-terminated path buffer so `GetShortPathNameW` output preserves `ShouldLoadAddons` casing.
+fn lowercase_ascii_dir_prefix_in_place(c_bytes: &mut [u8]) {
+    let end = c_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(c_bytes.len());
+    if let Some(sep_idx) = c_bytes[..end]
+        .iter()
+        .rposition(|&b| b == b'\\' || b == b'/')
+    {
+        for b in &mut c_bytes[..=sep_idx] {
+            if *b == b'/' {
+                *b = b'\\';
+            } else {
+                b.make_ascii_lowercase();
+            }
+        }
+    }
+}
+
+/// Encodes a VPK file path into a null-terminated `CP_ACP` byte string, returning `(acp_bytes, used_8dot3_short_path)`.
 ///
-/// If `path` contains Unicode characters outside the active Windows code page (`CP_ACP`) and
-/// exists on disk, falls back to `GetShortPathNameW` (8.3 ASCII short path) when available.
-pub fn utf8_to_acp_cstring(s: &str) -> Option<Vec<u8>> {
+/// Returns `None` if `path` contains Unicode characters unmappable in `CP_ACP` and no 8.3 short
+/// path is available (e.g. on NTFS data volumes with 8.3 disabled), rather than returning corrupted `'?'` bytes.
+pub fn utf8_vpk_path_to_acp_cstring(s: &str) -> Option<(Vec<u8>, bool)> {
     if s.bytes().any(|b| b == 0) {
         return None;
     }
@@ -175,19 +213,32 @@ pub fn utf8_to_acp_cstring(s: &str) -> Option<Vec<u8>> {
         let mut out = Vec::with_capacity(s.len() + 1);
         out.extend_from_slice(s.as_bytes());
         out.push(0);
-        return Some(out);
+        return Some((out, false));
     }
 
     let wide = wide_null(s);
     let (acp, had_unmapped) = encode_wide_to_acp(&wide)?;
-    if had_unmapped {
-        if let Some(short_wide) = try_short_path_wide(&wide) {
-            if let Some((short_acp, false)) = encode_wide_to_acp(&short_wide) {
-                return Some(short_acp);
-            }
-        }
+    if !had_unmapped {
+        return Some((acp, false));
     }
-    Some(acp)
+
+    let short_wide = try_short_path_wide(&wide)?;
+    let (mut short_acp, short_unmapped) = encode_wide_to_acp(&short_wide)?;
+    if short_unmapped {
+        return None;
+    }
+    lowercase_ascii_dir_prefix_in_place(&mut short_acp);
+    Some((short_acp, true))
+}
+
+/// Converts a UTF-8 path/command into a null-terminated `CP_ACP` byte buffer suitable for
+/// Source Engine's `filesystem_stdio.dll` (`FindFirstFileA` / `CreateFileA`).
+///
+/// If `path` contains Unicode characters outside the active Windows code page (`CP_ACP`) and
+/// exists on disk, falls back to `GetShortPathNameW` (8.3 ASCII short path) when available,
+/// or returns `None` if unmappable without an 8.3 short name.
+pub fn utf8_to_acp_cstring(s: &str) -> Option<Vec<u8>> {
+    utf8_vpk_path_to_acp_cstring(s).map(|(bytes, _)| bytes)
 }
 
 /// Converts a `CP_ACP` byte slice (without trailing NUL) returned by `VFileSystem018` into UTF-8.

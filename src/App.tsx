@@ -93,6 +93,13 @@ export function App() {
     }
     await ctrl.launchGame();
   }, [ctrl]);
+  const handleTitleBarAttach = useCallback(async () => {
+    if (flushGameDraftRef.current) {
+      const ok = await flushGameDraftRef.current();
+      if (!ok) return;
+    }
+    await ctrl.attachGameHook();
+  }, [ctrl]);
 
   const handleChangeTheme = useCallback((next: ThemePreference) => {
     setThemePref(next);
@@ -324,7 +331,7 @@ export function App() {
         gameStatus={ctrl.gameStatus}
         gameBusy={ctrl.gameBusy}
         onLaunchGame={() => void handleTitleBarLaunch()}
-        onAttachGameHook={() => void ctrl.attachGameHook()}
+        onAttachGameHook={() => void handleTitleBarAttach()}
         onOpenGameSettings={openGameSettings}
       />
 

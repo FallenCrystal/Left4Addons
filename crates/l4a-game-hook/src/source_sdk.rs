@@ -12,17 +12,19 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::engine_ops::{
-    canonicalize_engine_vpk_path, normalize_win_path, EngineBackend, EngineObservation,
-    LightweightSessionState,
+    canonicalize_engine_vpk_path, normalize_win_path, vpk_match_key, EngineBackend,
+    EngineObservation, LightweightSessionState,
 };
 use crate::win_util::{
-    acp_bytes_to_utf8, acp_ptr_to_utf8, path_exists_win32, utf8_to_acp_cstring, wide_null,
+    acp_bytes_to_utf8, acp_ptr_to_utf8, path_exists_win32, try_long_path_utf8, utf8_to_acp_cstring,
+    utf8_vpk_path_to_acp_cstring, wide_null,
 };
 use crate::x86_introspect::{
     decode_dynamic_prop_bone_followers, decode_server_invalidate_mdl_cache,
     decode_set_model_bone_cache_destroy, verify_create_bone_followers_prologue,
     DecodedFollowerSolidSync,
 };
+use std::collections::HashMap;
 
 const PREREQUISITE_MODULES: &[&str] = &[
     "engine.dll",
@@ -894,6 +896,8 @@ pub struct SourceEngineBackend {
     fs_whitelist_ptr_verified: bool,
     net_messages_offset: Option<Option<usize>>,
     server_anim: Option<Option<ServerAnimIntrospection>>,
+    acp_short_aliases_by_key: HashMap<String, Vec<Vec<u8>>>,
+    long_path_by_short_lower: HashMap<String, String>,
     map_access_active: bool,
     mat_lock_active: bool,
     mat_lock_token: *mut c_void,
@@ -962,6 +966,8 @@ impl SourceEngineBackend {
                 fs_whitelist_ptr_verified,
                 net_messages_offset: None,
                 server_anim: None,
+                acp_short_aliases_by_key: HashMap::new(),
+                long_path_by_short_lower: HashMap::new(),
                 map_access_active: false,
                 mat_lock_active: false,
                 mat_lock_token: ptr::null_mut(),
@@ -1001,7 +1007,26 @@ impl SourceEngineBackend {
         normalize_win_path(first)
     }
 
-    fn query_mounted_vpks(&self) -> Vec<String> {
+    fn record_short_path_alias(&mut self, long_path: &str, short_cstr: &[u8]) {
+        let key = vpk_match_key(long_path);
+        if key.is_empty() || short_cstr.is_empty() {
+            return;
+        }
+        let short_utf8 = normalize_win_path(&acp_bytes_to_utf8(short_cstr));
+        if !short_utf8.is_empty() {
+            self.long_path_by_short_lower
+                .insert(short_utf8.to_lowercase(), normalize_win_path(long_path));
+        }
+        let entry = self.acp_short_aliases_by_key.entry(key).or_default();
+        if !entry
+            .iter()
+            .any(|existing| existing.as_slice() == short_cstr)
+        {
+            entry.push(short_cstr.to_vec());
+        }
+    }
+
+    fn query_mounted_vpks(&mut self) -> Vec<String> {
         let mut vec_utl = CUtlVectorUtlString {
             p_memory: ptr::null_mut(),
             alloc_count: 0,
@@ -1021,10 +1046,33 @@ impl SourceEngineBackend {
             for idx in 0..count {
                 let elem = unsafe { &mut *vec_utl.p_memory.add(idx) };
                 if elem.actual_length > 0 && !elem.p_memory.is_null() {
-                    let s = unsafe { acp_ptr_to_utf8(elem.p_memory) };
+                    let raw_len = elem.actual_length as usize;
+                    let mut raw_cstr = Vec::with_capacity(raw_len + 1);
+                    let raw_slice = unsafe { core::slice::from_raw_parts(elem.p_memory, raw_len) };
+                    let nul_pos = raw_slice.iter().position(|&b| b == 0).unwrap_or(raw_len);
+                    raw_cstr.extend_from_slice(&raw_slice[..nul_pos]);
+                    raw_cstr.push(0);
+
+                    let s = acp_bytes_to_utf8(&raw_cstr);
                     let norm = normalize_win_path(&s);
                     if !norm.is_empty() {
-                        out.push(norm);
+                        let resolved = if norm.contains('~') {
+                            try_long_path_utf8(&norm)
+                                .map(|lp| normalize_win_path(&lp))
+                                .or_else(|| {
+                                    self.long_path_by_short_lower
+                                        .get(&norm.to_lowercase())
+                                        .cloned()
+                                })
+                        } else {
+                            None
+                        };
+                        if let Some(long_norm) = resolved {
+                            self.record_short_path_alias(&long_norm, &raw_cstr);
+                            out.push(long_norm);
+                        } else {
+                            out.push(norm);
+                        }
                     }
                 }
                 if elem.grow_size >= 0 && !elem.p_memory.is_null() {
@@ -1441,9 +1489,12 @@ impl EngineBackend for SourceEngineBackend {
 
     fn add_vpk_head(&mut self, path: &str) {
         let norm = canonicalize_engine_vpk_path(path);
-        let Some(c_str) = utf8_to_acp_cstring(&norm) else {
+        let Some((c_str, used_short)) = utf8_vpk_path_to_acp_cstring(&norm) else {
             return;
         };
+        if used_short {
+            self.record_short_path_alias(&norm, &c_str);
+        }
         let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_ADD_VPK_FILE) };
         let add_vpk: FsAddVpkFileFn = unsafe { core::mem::transmute(raw_fn) };
         unsafe {
@@ -1457,9 +1508,12 @@ impl EngineBackend for SourceEngineBackend {
 
     fn reorder_or_add_vpk_head(&mut self, path: &str) {
         let norm = canonicalize_engine_vpk_path(path);
-        let Some(c_str) = utf8_to_acp_cstring(&norm) else {
+        let Some((c_str, used_short)) = utf8_vpk_path_to_acp_cstring(&norm) else {
             return;
         };
+        if used_short {
+            self.record_short_path_alias(&norm, &c_str);
+        }
         let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_REORDER_OR_ADD_VPK_FILE) };
         let reorder_or_add: FsReorderOrAddVpkFileFn = unsafe { core::mem::transmute(raw_fn) };
         unsafe {
@@ -1472,13 +1526,34 @@ impl EngineBackend for SourceEngineBackend {
     }
 
     fn remove_vpk(&mut self, path: &str) {
-        let Some(c_str) = utf8_to_acp_cstring(path) else {
-            return;
-        };
         let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_REMOVE_VPK_FILE) };
         let remove_vpk: FsRemoveVpkFileFn = unsafe { core::mem::transmute(raw_fn) };
-        unsafe {
-            remove_vpk(self.file_system, c_str.as_ptr().cast::<c_char>());
+
+        let mut candidates: Vec<Vec<u8>> = Vec::new();
+        if let Some(c_str) = utf8_to_acp_cstring(path) {
+            candidates.push(c_str);
+        }
+        let canon = canonicalize_engine_vpk_path(path);
+        if canon != path {
+            if let Some(c_str) = utf8_to_acp_cstring(&canon) {
+                if !candidates.iter().any(|c| c == &c_str) {
+                    candidates.push(c_str);
+                }
+            }
+        }
+        let key = vpk_match_key(path);
+        if let Some(aliases) = self.acp_short_aliases_by_key.get(&key) {
+            for alias in aliases {
+                if !candidates.iter().any(|c| c == alias) {
+                    candidates.push(alias.clone());
+                }
+            }
+        }
+
+        for c_str in candidates {
+            unsafe {
+                remove_vpk(self.file_system, c_str.as_ptr().cast::<c_char>());
+            }
         }
     }
 
@@ -1560,5 +1635,9 @@ impl EngineBackend for SourceEngineBackend {
 
     fn path_exists_on_disk(&self, path: &str) -> bool {
         path_exists_win32(path)
+    }
+
+    fn can_encode_vpk_path(&self, path: &str) -> bool {
+        utf8_to_acp_cstring(&canonicalize_engine_vpk_path(path)).is_some()
     }
 }
