@@ -290,6 +290,7 @@ impl CatalogTools {
             Ok(item) => item,
             Err(error) => return error,
         };
+        // catalog_get_image only serves locally indexed items, so unindexed hybrid hits report 0.
         let preview_count = if principal.policy.allow_images {
             item.as_ref().map_or(0, |item| {
                 filter::collect_item_preview_urls(item, PREVIEW_LIMIT, false).len()

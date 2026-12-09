@@ -54,10 +54,21 @@ pub(super) struct ErrorView<'a> {
     pub retry_after_secs: Option<u64>,
 }
 
+fn stylesheet() -> &'static str {
+    static NORMALIZED: OnceLock<String> = OnceLock::new();
+    if STYLESHEET.contains('\r') {
+        NORMALIZED
+            .get_or_init(|| STYLESHEET.replace("\r\n", "\n").replace('\r', "\n"))
+            .as_str()
+    } else {
+        STYLESHEET
+    }
+}
+
 fn style_src_hash() -> &'static str {
     static HASH: OnceLock<String> = OnceLock::new();
     HASH.get_or_init(|| {
-        let digest = Sha256::digest(STYLESHEET.as_bytes());
+        let digest = Sha256::digest(stylesheet().as_bytes());
         format!("'sha256-{}'", STANDARD.encode(digest))
     })
 }
@@ -169,8 +180,9 @@ fn wrap_document(
 ) -> String {
     let title = escape_html(title);
     let description = escape_html(description);
+    let css = stylesheet();
     format!(
-        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark light"><meta name="description" content="{description}"><title>{title}</title><style>{STYLESHEET}</style></head><body><div class="shell"><main class="{card_class}">{content}</main><p class="footnote">{ICON_SHIELD}<span>{footer}</span></p></div></body></html>"#
+        r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark light"><meta name="description" content="{description}"><title>{title}</title><style>{css}</style></head><body><div class="shell"><main class="{card_class}">{content}</main><p class="footnote">{ICON_SHIELD}<span>{footer}</span></p></div></body></html>"#
     )
 }
 

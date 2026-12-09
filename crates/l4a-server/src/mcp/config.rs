@@ -182,7 +182,8 @@ impl McpConfig {
             }
         }
         let mut hashes = HashSet::new();
-        for token in self.tokens.values() {
+        for (id, token) in &self.tokens {
+            ensure!(!id.is_empty(), "MCP token requires an ID");
             let digest = hex::decode(&token.token_sha256)
                 .map_err(|_| anyhow::anyhow!("invalid MCP token_sha256"))?;
             ensure!(

@@ -767,3 +767,81 @@ async fn invalid_dedicated_token_renders_retryable_consent_page_with_strict_csp(
         StatusCode::OK
     );
 }
+
+#[tokio::test]
+async fn repeated_invalid_dedicated_token_attempts_invalidate_the_pending_form() {
+    let fixture = Fixture::start(true, false).await;
+    let consent = fixture.consent(REDIRECT).await;
+    assert_eq!(consent.status(), StatusCode::OK);
+    let cookie = consent.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = consent.text().await.unwrap();
+    let form_id = html
+        .split("name=\"form_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    for attempt in 1..=5 {
+        let response = fixture
+            .client
+            .post(format!("{}/mcp/oauth/authorize", fixture.base))
+            .header(header::COOKIE, &cookie)
+            .header(header::ORIGIN, ORIGIN)
+            .form(&[
+                ("form_id", form_id.as_str()),
+                ("action", "token"),
+                ("token", "wrong-secret"),
+            ])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response.text().await.unwrap();
+        if attempt < 5 {
+            assert!(body.contains(&format!("name=\"form_id\" value=\"{form_id}\"")));
+        } else {
+            assert!(!body.contains(&format!("name=\"form_id\" value=\"{form_id}\"")));
+            assert!(body.contains("access_denied"));
+        }
+    }
+
+    let after = fixture
+        .client
+        .post(format!("{}/mcp/oauth/authorize", fixture.base))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("form_id", form_id.as_str()),
+            ("action", "token"),
+            ("token", SECRET),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn malformed_token_form_returns_oauth_invalid_request_json() {
+    let fixture = Fixture::start(true, false).await;
+    let response = fixture
+        .client
+        .post(format!("{}/mcp/oauth/token", fixture.base))
+        .form(&[("grant_type", "authorization_code"), ("client_id", "test")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["error"], "invalid_request");
+}

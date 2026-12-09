@@ -4,14 +4,16 @@ import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { createServer, request } from 'node:http'
-import { createServer as createTlsServer } from 'node:https'
+import { createServer } from 'node:http'
+import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
+import { createServer as createTlsServer } from 'node:tls'
 import { setTimeout as delay } from 'node:timers/promises'
 
 const temp = await mkdtemp(join(tmpdir(), 'catalog-mcp-browser-'))
 const servers = []
+const sockets = new Set()
 const children = []
 let socket
 
@@ -52,17 +54,26 @@ try {
     res.end('MCP client callback')
   }))}/callback`
   const reserve = createServer()
-  const backend = `http://127.0.0.1:${await listen(reserve)}`
+  const backendPort = await listen(reserve)
+  const backend = `http://127.0.0.1:${backendPort}`
   await new Promise(resolve => reserve.close(resolve))
   const proxy = createTlsServer({
     key: await readFile(keyPath), cert: await readFile(certPath),
-  }, (req, res) => {
-    const forward = request(new URL(req.url, backend), { method: req.method, headers: req.headers }, upstream => {
-      res.writeHead(upstream.statusCode, upstream.headers)
-      upstream.pipe(res)
+  }, client => {
+    const upstream = connect(backendPort, '127.0.0.1')
+    sockets.add(client)
+    sockets.add(upstream)
+    client.on('error', () => upstream.destroy())
+    upstream.on('error', () => client.destroy())
+    client.on('close', () => {
+      sockets.delete(client)
+      upstream.destroy()
     })
-    forward.on('error', () => res.writeHead(503).end())
-    req.pipe(forward)
+    upstream.on('close', () => {
+      sockets.delete(upstream)
+    })
+    client.pipe(upstream)
+    upstream.pipe(client)
   })
   const origin = `https://127.0.0.1:${await listen(proxy)}`
   const resource = `${origin}/mcp`
@@ -169,6 +180,7 @@ token_sha256 = "${createHash('sha256').update(dedicated).digest('hex')}"
       await stopped
     }
   }
+  for (const active of sockets) active.destroy()
   for (const server of servers) server.close()
   await rm(temp, { recursive: true, force: true, maxRetries: 3 })
 }
