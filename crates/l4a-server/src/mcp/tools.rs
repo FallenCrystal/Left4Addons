@@ -1,5 +1,14 @@
-use super::oauth::{OAuth, Principal};
-use crate::{filter, hybrid_search::SearchExecutionMode, image_prep, ServerState};
+use super::{
+    config::EffectiveToolSpec,
+    oauth::{ChargeError, Principal},
+    ActiveMcp, McpRequestAuth,
+};
+use crate::{
+    config::CatalogConfigStore,
+    filter::{self, CatalogFilterService},
+    hybrid_search::{HybridSearchService, SearchExecutionMode, SearchPolicy},
+    image_prep,
+};
 use axum::http::request::Parts;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use l4a_protocol::{
@@ -9,7 +18,6 @@ use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandl
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{borrow::Cow, sync::Arc, time::Instant};
-use tokio::sync::Semaphore;
 
 const SEARCH: &str = "catalog_search";
 const DETAIL: &str = "catalog_get_item";
@@ -18,10 +26,13 @@ const PREVIEW_LIMIT: usize = 16;
 
 #[derive(Clone)]
 pub(super) struct CatalogTools {
-    server: ServerState,
-    oauth: Arc<OAuth>,
+    config_store: Arc<CatalogConfigStore>,
+    search: Arc<HybridSearchService>,
+    filter: Arc<CatalogFilterService>,
+    origin: String,
     image_max_bytes: usize,
-    image_slots: Arc<Semaphore>,
+    server_name: String,
+    tool_spec: EffectiveToolSpec,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +40,7 @@ pub(super) struct CatalogTools {
 struct SearchArgs {
     query: Option<String>,
     tag: Option<String>,
+    search_target: Option<String>,
     file_type: Option<WorkshopFileType>,
     language: Option<String>,
     sort: Option<String>,
@@ -50,42 +62,57 @@ struct ImageArgs {
     image_index: usize,
 }
 
-fn definition(name: &str) -> Option<Tool> {
+fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
     let id = json!({"type":"string","pattern":"^[0-9]{1,20}$","description":"Steam Workshop ID"});
     let (name, description, schema) = match name {
-        SEARCH => (SEARCH, "Search public Left 4 Dead 2 Workshop add-ons or collections. Results are paginated and calls count toward a shared quota.", json!({
-            "type":"object","additionalProperties":false,"properties":{
-                "query":{"type":"string","maxLength":512,"description":"Search text, exact #ID, or a Workshop link"},
-                "tag":{"type":"string","maxLength":128},
-                "fileType":{"enum":["item","collection"]},
-                "language":{"type":"string","maxLength":32},
-                "sort":{"enum":["relevance","trend","toprated","subscriptions","updated","newest","updated_asc","title"],"description":"Trend and toprated require Steam ranking. Hybrid search can append local matches ranked by subscriptions."},
-                "page":{"type":"integer","minimum":1,"default":1},
-                "pageSize":{"type":"integer","minimum":1,"default":10}
-            }
-        })),
-        DETAIL => (DETAIL, "Read the public details of one Workshop add-on or collection.", json!({
-            "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{"workshopId":id}
-        })),
-        IMAGE => (IMAGE, "Return one preview from an indexed public Workshop item. Index zero selects the first available preview.", json!({
-            "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{
-                "workshopId":id,"imageIndex":{"type":"integer","minimum":0,"maximum":PREVIEW_LIMIT-1,"default":0}
-            }
-        })),
+        SEARCH => (
+            SEARCH,
+            spec.search_description.as_str(),
+            json!({
+                "type":"object","additionalProperties":false,"properties":{
+                    "query":{"type":"string","maxLength":512,"description":"Specific search keywords (English or Chinese), exact #ID, or a Workshop link. Strongly preferred over empty browsing or tag-only filtering."},
+                    "tag":{"type":"string","maxLength":128,"description":"Optional exact English Steam Workshop tag (e.g. Campaigns, Weapons, Survivors, Infected, Items, Sounds, Scripts, UI, Models, Textures, Miscellaneous, Co-op, Versus, Survival, Realism, Mutations, or a specific survivor/weapon/infected name). Warning: authors frequently spam or omit tags; prefer query keywords."},
+                    "searchTarget":{"enum":["all","title","description"],"description":"Fields to match query against (default: all). Use 'title' to look up a specific mod name without description noise."},
+                    "fileType":{"enum":["item","collection"],"description":"Filter by single add-on ('item') or player-curated collection ('collection'). Collections are great for discovering themed mod lists beyond noisy tags."},
+                    "language":{"type":"string","maxLength":32,"description":"Optional Steam search language when hybrid search is enabled (e.g. english, schinese, tchinese)."},
+                    "sort":{"enum":["relevance","trend","toprated","subscriptions","updated","newest","updated_asc","title"],"description":"Sorting order. Note: empty query with relevance falls back to subscriptions (dominated by 2013-2017 classics and multi-part uploads). Trend and toprated require Steam ranking."},
+                    "page":{"type":"integer","minimum":1,"default":1,"description":"Page number starting at 1. Use deeper pages (page > 2) when browsing beyond all-time classics."},
+                    "pageSize":{"type":"integer","minimum":1,"default":10}
+                }
+            }),
+        ),
+        DETAIL => (
+            DETAIL,
+            spec.detail_description.as_str(),
+            json!({
+                "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{"workshopId":id}
+            }),
+        ),
+        IMAGE => (
+            IMAGE,
+            spec.image_description.as_str(),
+            json!({
+                "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{
+                    "workshopId":id,"imageIndex":{"type":"integer","minimum":0,"maximum":PREVIEW_LIMIT-1,"default":0}
+                }
+            }),
+        ),
         _ => return None,
     };
     Some(
-        Tool::new(name, description, schema.as_object().unwrap().clone())
-            .with_annotations(ToolAnnotations::new().read_only(true)),
+        Tool::new(
+            name,
+            description.to_owned(),
+            schema.as_object().unwrap().clone(),
+        )
+        .with_annotations(ToolAnnotations::new().read_only(true)),
     )
 }
 
-fn principal(context: &RequestContext<RoleServer>) -> Result<&Principal, ErrorData> {
-    context
-        .extensions
-        .get::<Parts>()
-        .and_then(|parts| parts.extensions.get::<Principal>())
-        .ok_or_else(|| ErrorData::internal_error("Missing OAuth request context", None))
+struct ToolAuthorization<'a> {
+    request_auth: &'a McpRequestAuth,
+    active: Arc<ActiveMcp>,
+    principal: Principal,
 }
 
 fn arguments<T: DeserializeOwned>(args: Option<JsonObject>) -> Result<T, CallToolResult> {
@@ -118,8 +145,136 @@ fn shorten(value: &str, limit: usize) -> &str {
         .map_or(value.len(), |(end, _)| end)]
 }
 
-fn summary(item: &WorkshopItemRecord) -> Value {
-    json!({
+fn is_steam_bbcode_tag(tag_body: &str) -> bool {
+    let trimmed = tag_body.trim();
+    let name = trimmed.strip_prefix('/').unwrap_or(trimmed);
+    let name = name.split('=').next().unwrap_or(name);
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "b" | "i"
+            | "u"
+            | "s"
+            | "strike"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "url"
+            | "img"
+            | "list"
+            | "olist"
+            | "*"
+            | "quote"
+            | "code"
+            | "spoiler"
+            | "noparse"
+            | "table"
+            | "tr"
+            | "th"
+            | "td"
+            | "hr"
+            | "previewyoutube"
+    )
+}
+
+fn description_snippet(raw: Option<&str>, limit: usize) -> Option<String> {
+    if limit == 0 {
+        return None;
+    }
+    let raw = raw?;
+    let mut collapsed = String::with_capacity(limit.saturating_mul(2).min(raw.len()));
+    let mut count = 0usize;
+    let mut truncated = false;
+    let mut pending_space = false;
+
+    let push_slice = |slice: &str,
+                      collapsed: &mut String,
+                      count: &mut usize,
+                      pending_space: &mut bool,
+                      truncated: &mut bool|
+     -> bool {
+        for ch in slice.chars() {
+            if ch.is_whitespace() || ch.is_control() {
+                if *count > 0 {
+                    *pending_space = true;
+                }
+            } else {
+                let needed = usize::from(*pending_space) + 1;
+                if *count + needed > limit {
+                    *truncated = true;
+                    return true;
+                }
+                if *pending_space {
+                    collapsed.push(' ');
+                    *count += 1;
+                    *pending_space = false;
+                }
+                collapsed.push(ch);
+                *count += 1;
+            }
+        }
+        false
+    };
+
+    let mut rest = raw;
+    while !rest.is_empty() {
+        let Some(open) = rest.find('[') else {
+            push_slice(
+                rest,
+                &mut collapsed,
+                &mut count,
+                &mut pending_space,
+                &mut truncated,
+            );
+            break;
+        };
+        if push_slice(
+            &rest[..open],
+            &mut collapsed,
+            &mut count,
+            &mut pending_space,
+            &mut truncated,
+        ) {
+            break;
+        }
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open
+            .as_bytes()
+            .iter()
+            .take(161)
+            .position(|&b| b == b']')
+        {
+            let inside = &after_open[..close];
+            if is_steam_bbcode_tag(inside) {
+                if count > 0 {
+                    pending_space = true;
+                }
+                rest = &after_open[close + 1..];
+                continue;
+            }
+        }
+        if push_slice(
+            "[",
+            &mut collapsed,
+            &mut count,
+            &mut pending_space,
+            &mut truncated,
+        ) {
+            break;
+        }
+        rest = after_open;
+    }
+
+    if collapsed.is_empty() {
+        return None;
+    }
+    if truncated {
+        collapsed.push('…');
+    }
+    Some(collapsed)
+}
+
+fn summary(item: &WorkshopItemRecord, include_snippet: bool) -> Value {
+    let mut obj = json!({
         "workshopId": item.workshop_id,
         "title": shorten(&item.title, 256),
         "fileType": item.file_type,
@@ -127,7 +282,28 @@ fn summary(item: &WorkshopItemRecord) -> Value {
         "tags": item.tags.iter().take(20).map(|tag| shorten(tag, 128)).collect::<Vec<_>>(),
         "timeUpdated": item.time_updated,
         "subscriptions": item.subscriptions
-    })
+    });
+    if let Some(created) = item.time_created {
+        obj["timeCreated"] = json!(created);
+    }
+    if let Some(size) = item.file_size {
+        obj["fileSize"] = json!(size);
+    }
+    if let Some(favorites) = item.favorites {
+        obj["favorites"] = json!(favorites);
+    }
+    if include_snippet {
+        if let Some(snippet) = description_snippet(item.description.as_deref(), 220) {
+            obj["descriptionSnippet"] = json!(snippet);
+        }
+    }
+    if !item.dependencies.is_empty() {
+        obj["dependencyCount"] = json!(item.dependencies.len());
+    }
+    if !item.collection_children.is_empty() {
+        obj["collectionChildCount"] = json!(item.collection_children.len());
+    }
+    obj
 }
 
 fn preview_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -145,26 +321,92 @@ fn preview_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 impl CatalogTools {
-    pub fn new(server: ServerState, oauth: Arc<OAuth>, image_max_bytes: usize) -> Self {
+    pub fn new(
+        config_store: Arc<CatalogConfigStore>,
+        search: Arc<HybridSearchService>,
+        filter: Arc<CatalogFilterService>,
+        origin: String,
+        image_max_bytes: usize,
+        server_name: String,
+        tool_spec: EffectiveToolSpec,
+    ) -> Self {
         Self {
-            server,
-            oauth,
+            config_store,
+            search,
+            filter,
+            origin,
             image_max_bytes,
-            image_slots: Arc::new(Semaphore::new(4)),
+            server_name,
+            tool_spec,
         }
     }
 
-    fn charge(&self, principal: &Principal, tool: &str) -> Result<(), CallToolResult> {
-        self.oauth.charge(principal).map_err(|seconds| {
-            tracing::info!(tool, retry_after_seconds = seconds, "MCP quota exhausted");
-            CallToolResult::structured_error(json!({
-                "code":"rate_limit_exceeded","message":"Wait for the shared Catalog tool quota to reset.",
-                "retryAfterSeconds":seconds
-            }))
-        })
+    async fn authorize<'a>(
+        &self,
+        context: &'a RequestContext<RoleServer>,
+    ) -> Result<ToolAuthorization<'a>, ErrorData> {
+        let request_auth = context
+            .extensions
+            .get::<Parts>()
+            .and_then(|parts| parts.extensions.get::<McpRequestAuth>())
+            .ok_or_else(|| ErrorData::internal_error("Missing OAuth request context", None))?;
+
+        // The transport may have waited for the request body while authorization changed.
+        let slot = request_auth.mcp.slot.read().await;
+        slot.active
+            .as_ref()
+            .filter(|active| active.oauth.origin == self.origin)
+            .and_then(|active| {
+                let principal = active.oauth.authenticate(&request_auth.credential)?;
+                Some(ToolAuthorization {
+                    request_auth,
+                    active: Arc::clone(active),
+                    principal,
+                })
+            })
+            .ok_or_else(|| {
+                ErrorData::new(
+                    ErrorCode(-32001),
+                    "MCP credential is no longer authorized",
+                    None,
+                )
+            })
     }
 
-    async fn search(&self, args: SearchArgs, principal: &Principal) -> CallToolResult {
+    async fn charge(auth: &ToolAuthorization<'_>, tool: &str) -> Result<(), CallToolResult> {
+        let slot = auth.request_auth.mcp.slot.read().await;
+        if !slot
+            .active
+            .as_ref()
+            .is_some_and(|active| Arc::ptr_eq(active, &auth.active))
+        {
+            return Err(tool_error(
+                "configuration_changed",
+                "MCP configuration changed. Retry the call.",
+            ));
+        }
+        match auth
+            .active
+            .oauth
+            .charge(&auth.request_auth.credential, &auth.principal)
+        {
+            Ok(()) => Ok(()),
+            Err(ChargeError::Unauthorized) => Err(tool_error(
+                "invalid_token",
+                "MCP credential is no longer authorized.",
+            )),
+            Err(ChargeError::QuotaExceeded(seconds)) => {
+                tracing::info!(tool, retry_after_seconds = seconds, "MCP quota exhausted");
+                Err(CallToolResult::structured_error(json!({
+                    "code":"rate_limit_exceeded","message":"Wait for the shared Catalog tool quota to reset.",
+                    "retryAfterSeconds":seconds
+                })))
+            }
+        }
+    }
+
+    async fn search(&self, args: SearchArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
+        let principal = &auth.principal;
         let page = args.page.unwrap_or(1);
         let size = args.page_size.unwrap_or(10);
         let valid_sort = args.sort.as_deref().is_none_or(|sort| {
@@ -180,10 +422,15 @@ impl CatalogTools {
                     | "title"
             )
         });
+        let valid_search_target = args
+            .search_target
+            .as_deref()
+            .is_none_or(|target| matches!(target, "all" | "title" | "description"));
         if page == 0
             || page > principal.policy.max_page
             || size == 0
             || !valid_sort
+            || !valid_search_target
             || args.query.as_ref().is_some_and(|q| q.chars().count() > 512)
             || args
                 .tag
@@ -199,42 +446,46 @@ impl CatalogTools {
                 "Check search filters, input lengths and the configured page limit.",
             );
         }
+        let allows_hash_exact = matches!(args.search_target.as_deref(), None | Some("all"));
         let direct_exact = args
             .query
             .as_deref()
             .and_then(crate::search::parse_query)
             .is_some_and(|parsed| {
                 parsed.exact_workshop_id.is_some()
-                    && (parsed.numeric_prefix.is_none() || parsed.raw_trimmed.starts_with('#'))
+                    && (parsed.numeric_prefix.is_none()
+                        || (allows_hash_exact && parsed.raw_trimmed.starts_with('#')))
             });
         let requires_steam_ranking =
             !direct_exact && matches!(args.sort.as_deref(), Some("trend" | "toprated"));
         if requires_steam_ranking
             && (!principal.policy.allow_hybrid
-                || !self.server.config_store.get().search.enable_hybrid_search)
+                || !self.config_store.get().search.enable_hybrid_search)
         {
             return steam_ranking_unavailable();
         }
-        if let Err(error) = self.charge(principal, SEARCH) {
+        if let Err(error) = Self::charge(auth, SEARCH).await {
             return error;
         }
         let query = SearchQuery {
             query: args.query,
             tag: args.tag,
+            search_target: args.search_target,
             file_type: args.file_type,
             language: args.language,
             sort: args.sort,
             page,
             page_size: size.min(principal.policy.max_results),
             status: Some(WorkshopItemStatus::Active),
-            ..Default::default()
         };
-        let Ok(result) = self
-            .server
-            .search
-            .search_with_policy(&query, None, principal.policy.allow_hybrid)
-            .await
-        else {
+        let policy = if requires_steam_ranking {
+            SearchPolicy::SteamRanked
+        } else if principal.policy.allow_hybrid {
+            SearchPolicy::Hybrid
+        } else {
+            SearchPolicy::LocalOnly
+        };
+        let Ok(result) = self.search.search_with_policy(&query, None, policy).await else {
             return tool_error(
                 "search_unavailable",
                 "Catalog search is unavailable. Try again later.",
@@ -251,7 +502,7 @@ impl CatalogTools {
         let has_more = page < principal.policy.max_page
             && u64::from(page) * u64::from(response.page_size) < response.total;
         CallToolResult::structured(json!({
-            "items":response.items.iter().map(summary).collect::<Vec<_>>(),
+            "items":response.items.iter().map(|item| summary(item, true)).collect::<Vec<_>>(),
             "page":response.page,"pageSize":response.page_size,"total":response.total,
             "hasMore":has_more,"mode":mode
         }))
@@ -268,10 +519,14 @@ impl CatalogTools {
             status: Some(WorkshopItemStatus::Active),
             ..Default::default()
         };
+        let policy = if hybrid {
+            SearchPolicy::Hybrid
+        } else {
+            SearchPolicy::LocalOnly
+        };
         let output = self
-            .server
             .search
-            .search_with_policy(&query, None, hybrid)
+            .search_with_policy(&query, None, policy)
             .await
             .map_err(|_| tool_error("lookup_unavailable", "Catalog lookup is unavailable."))?;
         tracing::debug!(
@@ -285,14 +540,15 @@ impl CatalogTools {
             .find(|item| item.workshop_id == id))
     }
 
-    async fn detail(&self, args: DetailArgs, principal: &Principal) -> CallToolResult {
+    async fn detail(&self, args: DetailArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
+        let principal = &auth.principal;
         let Some(id) = workshop_id(&args.workshop_id) else {
             return tool_error(
                 "invalid_arguments",
                 "Specify a positive Workshop ID as a decimal string.",
             );
         };
-        if let Err(error) = self.charge(principal, DETAIL) {
+        if let Err(error) = Self::charge(auth, DETAIL).await {
             return error;
         }
         let mut item = match self.exact(id, false).await {
@@ -316,7 +572,7 @@ impl CatalogTools {
         let Some(item) = item else {
             return tool_error("not_found", "No public Workshop entry found for this ID.");
         };
-        let mut result = summary(&item);
+        let mut result = summary(&item, false);
         result["description"] = json!(item
             .description
             .as_deref()
@@ -325,13 +581,38 @@ impl CatalogTools {
             .creator_name
             .as_deref()
             .map(|value| shorten(value, 256)));
+        if !item.dependencies.is_empty() {
+            result["dependencies"] = json!(item
+                .dependencies
+                .iter()
+                .take(64)
+                .map(|dep| {
+                    let mut d = json!({
+                        "workshopId": dep.workshop_id,
+                        "required": dep.required,
+                    });
+                    if let Some(title) = dep.title.as_deref() {
+                        d["title"] = json!(shorten(title, 160));
+                    }
+                    d
+                })
+                .collect::<Vec<_>>());
+        }
+        if !item.collection_children.is_empty() {
+            result["collectionChildren"] = json!(item
+                .collection_children
+                .iter()
+                .take(100)
+                .copied()
+                .collect::<Vec<_>>());
+        }
         if principal.policy.allow_images {
             result["previewCount"] = json!(preview_count);
         }
         CallToolResult::structured(result)
     }
 
-    async fn image(&self, args: ImageArgs, principal: &Principal) -> CallToolResult {
+    async fn image(&self, args: ImageArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
         let Some(id) = workshop_id(&args.workshop_id).filter(|_| args.image_index < PREVIEW_LIMIT)
         else {
             return tool_error(
@@ -339,10 +620,10 @@ impl CatalogTools {
                 "Specify a positive Workshop ID and an imageIndex from 0 to 15.",
             );
         };
-        let Ok(_slot) = self.image_slots.try_acquire() else {
+        let Ok(_slot) = auth.request_auth.mcp.image_slots.try_acquire() else {
             return tool_error("image_busy", "Image downloads are busy. Try again later.");
         };
-        if let Err(error) = self.charge(principal, IMAGE) {
+        if let Err(error) = Self::charge(auth, IMAGE).await {
             return error;
         }
         let item = match self.exact(id, false).await {
@@ -362,7 +643,6 @@ impl CatalogTools {
             );
         };
         let bytes = match self
-            .server
             .filter
             .download_mcp_preview(&url, self.image_max_bytes)
             .await
@@ -391,13 +671,17 @@ impl ServerHandler for CatalogTools {
     }
 
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_server_info(
-            Implementation::new("left4addons-catalog", env!("CARGO_PKG_VERSION")),
-        )
+        let mut info = Implementation::new("left4addons-catalog", env!("CARGO_PKG_VERSION"));
+        info.title = Some(self.server_name.clone());
+        info.description =
+            Some("Left 4 Dead 2 Steam Workshop Catalog read-only MCP server.".into());
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(info)
+            .with_instructions(self.tool_spec.instructions.clone())
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
-        definition(name)
+        definition(name, &self.tool_spec)
     }
 
     async fn list_tools(
@@ -405,11 +689,11 @@ impl ServerHandler for CatalogTools {
         _: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let principal = principal(&context)?;
+        let auth = self.authorize(&context).await?;
         let tools = [SEARCH, DETAIL, IMAGE]
             .into_iter()
-            .filter(|name| *name != IMAGE || principal.policy.allow_images)
-            .filter_map(definition)
+            .filter(|name| *name != IMAGE || auth.principal.policy.allow_images)
+            .filter_map(|name| definition(name, &auth.active.tools.tool_spec))
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -419,20 +703,20 @@ impl ServerHandler for CatalogTools {
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let principal = principal(&context)?;
+        let auth = self.authorize(&context).await?;
         let tool = request.name.as_ref();
         let started = Instant::now();
         let result = match tool {
             SEARCH => match arguments(request.arguments) {
-                Ok(args) => self.search(args, principal).await,
+                Ok(args) => auth.active.tools.search(args, &auth).await,
                 Err(error) => error,
             },
             DETAIL => match arguments(request.arguments) {
-                Ok(args) => self.detail(args, principal).await,
+                Ok(args) => auth.active.tools.detail(args, &auth).await,
                 Err(error) => error,
             },
-            IMAGE if principal.policy.allow_images => match arguments(request.arguments) {
-                Ok(args) => self.image(args, principal).await,
+            IMAGE if auth.principal.policy.allow_images => match arguments(request.arguments) {
+                Ok(args) => auth.active.tools.image(args, &auth).await,
                 Err(error) => error,
             },
             _ => return Err(ErrorData::invalid_params("Unknown Catalog tool", None)),
@@ -458,5 +742,33 @@ mod tests {
         gif[6..8].copy_from_slice(&5000u16.to_le_bytes());
         assert_eq!(preview_mime(&gif), None);
         assert_eq!(preview_mime(b"<html>Not an image</html>"), None);
+    }
+
+    #[test]
+    fn description_snippet_strips_steam_bbcode_and_preserves_plain_brackets() {
+        let raw = "[h1][2025] Urban Remake[/h1]\n[b]5-map campaign[/b] with [url=https://example.com]custom finale[/url] and [CN] subtitle.";
+        let snippet = description_snippet(Some(raw), 200).unwrap();
+        assert_eq!(
+            snippet,
+            "[2025] Urban Remake 5-map campaign with custom finale and [CN] subtitle."
+        );
+        let short = description_snippet(Some(raw), 19).unwrap();
+        assert_eq!(short, "[2025] Urban Remake…");
+        assert_eq!(description_snippet(Some("   [b][/b]\n\t"), 200), None);
+        // Exact limit followed by closing BBCode tag must not emit a false ellipsis.
+        assert_eq!(
+            description_snippet(Some("[b]hello[/b]  "), 5).as_deref(),
+            Some("hello")
+        );
+        // Multi-byte UTF-8 and pathological brackets stay bounded and exact.
+        assert_eq!(
+            description_snippet(Some("[h1]求生之路二[/h1] 战役"), 5).as_deref(),
+            Some("求生之路二…")
+        );
+        let pathological = "[".repeat(10_000);
+        assert_eq!(
+            description_snippet(Some(&pathological), 10).as_deref(),
+            Some("[[[[[[[[[[…")
+        );
     }
 }

@@ -97,7 +97,7 @@
 ## 3. 控制台运维与 SteamKit CM 接口
 
 ### 总览、同步与审计
-- `GET /api/v1/admin/overview` — 获取缓存统计、Steam CM 状态、同步引擎进度、内容过滤服务状态 (`filter`) 与实例配置路径
+- `GET /api/v1/admin/overview` — 获取缓存统计、Steam CM 状态、同步引擎进度、内容过滤服务状态 (`filter`)、MCP 服务状态 (`mcp`) 与实例配置路径
 - `GET /api/v1/admin/stats` — 获取缓存分类计数 (`CatalogStats`)
 - `GET /api/v1/admin/audit?limit=200` — 查询运维与下架墓碑审计日志
 - `GET /api/v1/admin/sync/status` — 获取同步策略与游标进度
@@ -111,6 +111,16 @@
 - `PATCH /api/v1/admin/config/filter` — 更新 `[filter]` 后端模式与模型校准参数，持久化写回 `catalog.toml`，热更新 `ManagedPython` 参数或切换后端，并写入 `filter_config_update` 审计日志。`deployDir` 和 `pythonBin` 只能通过主机上的 `catalog.toml` 修改，控制台显示当前值。
 - `POST /api/v1/admin/filter/restart` — 重启托管 Python 过滤子进程或重新探测 `UpstreamHttp` 健康状态，清空推理缓存并写入 `filter_restart` 审计日志
 - `POST /api/v1/admin/filter/test` — 管理员在线概率试算沙盒接口（输入 `FilterPredictRequest`，返回 `FilterProbabilities`）
+
+### MCP 接入与 OAuth 管理
+- `GET /api/v1/admin/mcp/status` — 获取 MCP 配置、运行状态、端点地址、专用 Token 列表（返回 SHA-256 前缀指纹、权限、配额和策略版本，不返回明文）、动态注册客户端总数与会话计数 (`CatalogMcpStatus`)
+- `GET /api/v1/admin/mcp/dynamic-clients?page=1&pageSize=25` — 按 Client ID 分页获取动态注册客户端的名称、回调地址与活跃会话数。每页最多 50 条。`overview` 与 `mcp/status` 仅返回动态客户端总数 `dynamicClientCount`
+- `PATCH /api/v1/admin/config/mcp` — 更新 `[mcp]` 开关、公开 `origin`、服务显示名称、AI 全局引导 (`instructions`) 与工具描述 (`toolDescriptions`)、动态客户端注册（DCR）开关、受信任反代 IP、Public 策略与静态预置客户端，持久化至 `catalog.toml` 并立即热生效（保留同源下仍有效的 OAuth 会话）。请求的 `If-Match` 需使用编辑所依据的 MCP 状态中的 `configRevision`（含引号）。缺失时返回 `428`，配置已变更时返回 `412`
+- `POST /api/v1/admin/mcp/tokens` — 生成高熵专用 Token（`l4amcp_...`），仅保存 SHA-256 摘要至 `catalog.toml` 并热生效，本次响应一次性返回明文 Token
+- `PATCH /api/v1/admin/mcp/token?id=<token_id>`（兼容路径形式 `PATCH /api/v1/admin/mcp/tokens/{token_id}`）— 更新指定专用 Token 的混合搜索、看图、静态 Bearer 直连与配额策略（不改变原密钥，查询参数形式兼容 `.`、`..` 等历史遗留标识）。请求的 `If-Match` 需使用该 Token 的 `policyRevision`（含引号）。缺失时返回 `428`，策略或密钥已变更时返回 `412`
+- `POST /api/v1/admin/mcp/token/rotate?id=<token_id>`（兼容路径形式 `POST /api/v1/admin/mcp/tokens/{token_id}/rotate`）— 轮换指定专用 Token 密钥、立即吊销旧会话，并一次性返回新明文 Token。请求须通过 `If-Match` 提交确认时的 `policyRevision`（含引号）
+- `DELETE /api/v1/admin/mcp/token?id=<token_id>`（兼容路径形式 `DELETE /api/v1/admin/mcp/tokens/{token_id}`）— 删除指定专用 Token 并立即吊销其所有活跃会话与直连权限。请求须通过 `If-Match` 提交确认时的 `policyRevision`（含引号）
+- `POST /api/v1/admin/mcp/revoke` — 立即吊销内存中的全部 MCP OAuth 会话（可选 `revokeDynamicClients: true` 同步清空 DCR 客户端）
 
 ### SteamKit CM 账号会话
 - `GET /api/v1/admin/steam/status` — 查看当前 CM 连接详情与进行中的认证流状态

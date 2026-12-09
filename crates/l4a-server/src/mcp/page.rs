@@ -22,7 +22,10 @@ const ICON_SHIELD: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="curren
 
 pub(super) struct ConsentView<'a> {
     pub origin: &'a str,
+    pub server_name: &'a str,
     pub client_id: &'a str,
+    pub client_display_name: Option<&'a str>,
+    pub is_dynamic_client: bool,
     pub redirect_uri: &'a str,
     pub scope: &'a str,
     pub form_id: &'a str,
@@ -41,13 +44,16 @@ pub(super) enum CallbackOutcome {
 
 pub(super) struct CallbackView<'a> {
     pub origin: &'a str,
+    pub server_name: &'a str,
     pub client_id: &'a str,
+    pub client_display_name: Option<&'a str>,
     pub callback_url: &'a Url,
     pub outcome: CallbackOutcome,
 }
 
 pub(super) struct ErrorView<'a> {
     pub origin: &'a str,
+    pub server_name: &'a str,
     pub code: &'a str,
     pub title: &'a str,
     pub message: &'a str,
@@ -164,11 +170,35 @@ fn format_quotas(quotas: &[Quota]) -> String {
         .join(" / ")
 }
 
-fn render_brand_bar(origin: &str) -> String {
+fn render_brand_bar(origin: &str, server_name: &str) -> String {
     let host = escape_html(&format_origin_host(origin));
+    let brand = escape_html(server_name);
     format!(
-        r#"<header class="brand-bar"><div class="brand"><div class="brand-mark">{ICON_BRAND}</div><div class="brand-copy"><span class="brand-name">Left4Addons Catalog</span><span class="brand-sub">MCP OAuth 授权服务</span></div></div><span class="origin-host mono" title="{host}">{host}</span></header>"#
+        r#"<header class="brand-bar"><div class="brand"><div class="brand-mark">{ICON_BRAND}</div><div class="brand-copy"><span class="brand-name">{brand}</span><span class="brand-sub">MCP OAuth 授权服务</span></div></div><span class="origin-host mono" title="{host}">{host}</span></header>"#
     )
+}
+
+fn format_client_label(
+    client_id: &str,
+    display_name: Option<&str>,
+    is_dynamic_client: bool,
+) -> String {
+    let escaped_id = escape_html(client_id);
+    let badge = if is_dynamic_client {
+        r#" <code class="scope-code">动态注册</code>"#
+    } else {
+        ""
+    };
+    match display_name
+        .map(str::trim)
+        .filter(|name| !name.is_empty() && *name != client_id)
+    {
+        Some(name) => {
+            let escaped_name = escape_html(name);
+            format!(r#"{escaped_name} <code class="inline-code mono">{escaped_id}</code>{badge}"#)
+        }
+        None => format!(r#"<span class="mono">{escaped_id}</span>{badge}"#),
+    }
 }
 
 fn wrap_document(
@@ -180,6 +210,7 @@ fn wrap_document(
 ) -> String {
     let title = escape_html(title);
     let description = escape_html(description);
+    let footer = escape_html(footer);
     let css = stylesheet();
     format!(
         r#"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark light"><meta name="description" content="{description}"><title>{title}</title><style>{css}</style></head><body><div class="shell"><main class="{card_class}">{content}</main><p class="footnote">{ICON_SHIELD}<span>{footer}</span></p></div></body></html>"#
@@ -187,8 +218,12 @@ fn wrap_document(
 }
 
 pub(super) fn render_consent_html(view: &ConsentView<'_>) -> String {
-    let brand_bar = render_brand_bar(view.origin);
-    let client_id = escape_html(view.client_id);
+    let brand_bar = render_brand_bar(view.origin, view.server_name);
+    let client_html = format_client_label(
+        view.client_id,
+        view.client_display_name,
+        view.is_dynamic_client,
+    );
     let redirect_display = escape_html(&format_redirect_display(view.redirect_uri));
     let redirect_full = escape_html(view.redirect_uri);
     let scope = escape_html(view.scope);
@@ -234,11 +269,12 @@ pub(super) fn render_consent_html(view: &ConsentView<'_>) -> String {
     };
 
     let content = format!(
-        r#"{brand_bar}<div class="hero"><h1 class="title">授权 MCP 客户端访问</h1><p class="lead">确认后将向该客户端签发只读凭证，用于检索创意工坊目录。</p></div>{alert_html}<section class="well" aria-label="授权详情"><dl class="meta-list"><dt>客户端</dt><dd class="mono">{client_id}</dd><dt>回调目标</dt><dd class="mono" title="{redirect_full}">{redirect_display}</dd><dt>权限范围</dt><dd><code class="scope-code mono">{scope}</code></dd></dl><hr class="well-sep"><ul class="perm-list"><li class="perm-item perm-allow">{ICON_CHECK}<span>检索公开《求生之路 2》创意工坊目录与合集</span></li><li class="perm-item perm-allow">{ICON_CHECK}<span>读取已收录模组的元数据与条目详情</span></li><li class="perm-item perm-guard">{ICON_LOCK}<span>仅限只读工具，不含管理控制台或写入权限</span></li></ul></section><form class="auth-form" method="post" action="{action}"><input type="hidden" name="form_id" value="{form_id}">{token_section}{divider_html}{public_section}<div class="cancel-row"><button type="submit" class="btn btn-ghost" name="action" value="deny">取消授权</button></div></form>"#
+        r#"{brand_bar}<div class="hero"><h1 class="title">授权 MCP 客户端访问</h1><p class="lead">确认后将向该客户端签发只读凭证，用于检索创意工坊目录。</p></div>{alert_html}<section class="well" aria-label="授权详情"><dl class="meta-list"><dt>客户端</dt><dd>{client_html}</dd><dt>回调目标</dt><dd class="mono" title="{redirect_full}">{redirect_display}</dd><dt>权限范围</dt><dd><code class="scope-code mono">{scope}</code></dd></dl><hr class="well-sep"><ul class="perm-list"><li class="perm-item perm-allow">{ICON_CHECK}<span>检索公开《求生之路 2》创意工坊目录与合集</span></li><li class="perm-item perm-allow">{ICON_CHECK}<span>读取已收录模组的元数据与条目详情</span></li><li class="perm-item perm-guard">{ICON_LOCK}<span>仅限只读工具，不含管理控制台或写入权限</span></li></ul></section><form class="auth-form" method="post" action="{action}"><input type="hidden" name="form_id" value="{form_id}">{token_section}{divider_html}{public_section}<div class="cancel-row"><button type="submit" class="btn btn-ghost" name="action" value="deny">取消授权</button></div></form>"#
     );
 
+    let title = format!("MCP 授权 · {}", view.server_name);
     wrap_document(
-        "Catalog MCP 授权 · Left4Addons",
+        &title,
         "授权 MCP 客户端只读访问 Left4Addons Catalog 工坊目录。",
         "card",
         &content,
@@ -271,44 +307,49 @@ pub(super) fn consent_response(
 }
 
 pub(super) fn render_callback_html(view: &CallbackView<'_>) -> String {
-    let brand_bar = render_brand_bar(view.origin);
-    let client_id = escape_html(view.client_id);
+    let brand_bar = render_brand_bar(view.origin, view.server_name);
+    let client_label = escape_html(
+        view.client_display_name
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(view.client_id),
+    );
     let redirect_target = escape_html(&format_url_target(view.callback_url));
     let href = escape_html(view.callback_url.as_str());
 
     let (page_title, icon_class, icon_svg, heading, lead, identity_label, cta_class, note) =
         match view.outcome {
             CallbackOutcome::ApprovedPublic => (
-                "授权已确认 · Left4Addons Catalog",
+                format!("授权已确认 · {}", view.server_name),
                 "status-icon status-icon-success",
                 ICON_CHECK,
                 "授权已确认",
                 format!(
-                    r#"已为客户端 <code class="inline-code mono">{client_id}</code> 签发只读授权码，请点击下方按钮返回客户端完成连接。"#
+                    r#"已为客户端 <code class="inline-code mono">{client_label}</code> 签发只读授权码，请点击下方按钮返回客户端完成连接。"#
                 ),
                 "Public 公开只读",
                 "btn btn-primary",
                 "授权码有效期 2 分钟且仅可使用一次，返回客户端后可关闭此页面。",
             ),
             CallbackOutcome::ApprovedDedicated => (
-                "授权已确认 · Left4Addons Catalog",
+                format!("授权已确认 · {}", view.server_name),
                 "status-icon status-icon-success",
                 ICON_CHECK,
                 "授权已确认",
                 format!(
-                    r#"已验证专用 Token 并为客户端 <code class="inline-code mono">{client_id}</code> 签发授权码，请点击下方按钮返回客户端完成连接。"#
+                    r#"已验证专用 Token 并为客户端 <code class="inline-code mono">{client_label}</code> 签发授权码，请点击下方按钮返回客户端完成连接。"#
                 ),
                 "专用 Token 凭证",
                 "btn btn-primary",
                 "授权码有效期 2 分钟且仅可使用一次，返回客户端后可关闭此页面。",
             ),
             CallbackOutcome::Denied => (
-                "已取消授权 · Left4Addons Catalog",
+                format!("已取消授权 · {}", view.server_name),
                 "status-icon status-icon-warning",
                 ICON_DENIED,
                 "已取消授权",
                 format!(
-                    r#"已拒绝客户端 <code class="inline-code mono">{client_id}</code> 的本次访问请求，请点击下方按钮返回客户端同步状态。"#
+                    r#"已拒绝客户端 <code class="inline-code mono">{client_label}</code> 的本次访问请求，请点击下方按钮返回客户端同步状态。"#
                 ),
                 "未授权（已取消）",
                 "btn btn-secondary",
@@ -322,7 +363,7 @@ pub(super) fn render_callback_html(view: &CallbackView<'_>) -> String {
     );
 
     wrap_document(
-        page_title,
+        &page_title,
         "点击继续返回 MCP 客户端完成 OAuth 回调。",
         "card card-compact",
         &content,
@@ -344,7 +385,7 @@ pub(super) fn callback_response(view: &CallbackView<'_>) -> Response {
 }
 
 pub(super) fn render_error_html(view: &ErrorView<'_>) -> String {
-    let brand_bar = render_brand_bar(view.origin);
+    let brand_bar = render_brand_bar(view.origin, view.server_name);
     let title = escape_html(view.title);
     let message = escape_html(view.message);
     let code = escape_html(view.code);
@@ -358,11 +399,11 @@ pub(super) fn render_error_html(view: &ErrorView<'_>) -> String {
     );
 
     wrap_document(
-        &format!("{} · Left4Addons Catalog", view.title),
+        &format!("{} · {}", view.title, view.server_name),
         "Left4Addons Catalog MCP OAuth 授权错误提示。",
         "card card-compact",
         &content,
-        "Left4Addons Catalog MCP OAuth",
+        &format!("{} MCP OAuth", view.server_name),
     )
 }
 
@@ -409,7 +450,10 @@ mod tests {
         let policy = PublicConfig::default().policy();
         let html = render_consent_html(&ConsentView {
             origin: "https://catalog.example.test:8443",
+            server_name: "Left4Addons Catalog",
             client_id: r#"client<"test">&'1'"#,
+            client_display_name: None,
+            is_dynamic_client: false,
             redirect_uri: "http://127.0.0.1:51687/callback",
             scope: "catalog:read",
             form_id: "form_abc_123",
@@ -439,7 +483,9 @@ mod tests {
         .unwrap();
         let html = render_callback_html(&CallbackView {
             origin: "https://catalog.example.test",
+            server_name: "Left4Addons Catalog",
             client_id: "desktop",
+            client_display_name: None,
             callback_url: &url,
             outcome: CallbackOutcome::ApprovedPublic,
         });
@@ -464,7 +510,10 @@ mod tests {
         let policy = PublicConfig::default().policy();
         let public_only = render_consent_html(&ConsentView {
             origin: "https://catalog.example.com",
+            server_name: "Left4Addons Catalog",
             client_id: "desktop",
+            client_display_name: Some("桌面客户端"),
+            is_dynamic_client: true,
             redirect_uri: "http://127.0.0.1:51687/callback",
             scope: "catalog:read",
             form_id: "form_pub",
@@ -476,10 +525,15 @@ mod tests {
         assert!(!public_only.contains(r#"name="token""#));
         assert!(!public_only.contains(r#"class="divider""#));
         assert!(public_only.contains(r#"class="btn btn-primary" name="action" value="public""#));
+        assert!(public_only.contains("桌面客户端"));
+        assert!(public_only.contains("动态注册"));
 
         let token_only = render_consent_html(&ConsentView {
             origin: "https://catalog.example.com",
+            server_name: "Left4Addons Catalog",
             client_id: "desktop",
+            client_display_name: None,
+            is_dynamic_client: false,
             redirect_uri: "http://127.0.0.1:51687/callback",
             scope: "catalog:read",
             form_id: "form_tok",
@@ -491,5 +545,58 @@ mod tests {
         assert!(token_only.contains(r#"name="token""#));
         assert!(!token_only.contains(r#"value="public""#));
         assert!(!token_only.contains(r#"class="divider""#));
+    }
+
+    #[test]
+    fn server_name_and_client_display_name_are_html_escaped_across_all_views() {
+        let policy = PublicConfig::default().policy();
+        let hostile_server = r#"Catalog <script>alert("x")</script> & 'Co'"#;
+        let hostile_client = r#"<img src=x onerror=1> & "Client""#;
+
+        let consent = render_consent_html(&ConsentView {
+            origin: "https://catalog.example.com",
+            server_name: hostile_server,
+            client_id: "desktop",
+            client_display_name: Some(hostile_client),
+            is_dynamic_client: false,
+            redirect_uri: "http://127.0.0.1:51687/callback",
+            scope: "catalog:read",
+            form_id: "form_xss",
+            authorize_action: "/mcp/oauth/authorize",
+            public_policy: Some(&policy),
+            allow_dedicated_token: false,
+            error_message: None,
+        });
+        assert!(!consent.contains("<script>"));
+        assert!(!consent.contains("<img"));
+        assert!(consent.contains("&lt;script&gt;"));
+        assert!(consent.contains("&lt;img"));
+
+        let url = Url::parse(
+            "http://127.0.0.1:51687/callback?code=abc&iss=https%3A%2F%2Fcatalog.example.com",
+        )
+        .unwrap();
+        let callback = render_callback_html(&CallbackView {
+            origin: "https://catalog.example.com",
+            server_name: hostile_server,
+            client_id: "desktop",
+            client_display_name: Some(hostile_client),
+            callback_url: &url,
+            outcome: CallbackOutcome::ApprovedPublic,
+        });
+        assert!(!callback.contains("<script>"));
+        assert!(!callback.contains("<img"));
+        assert!(callback.contains("&lt;script&gt;"));
+
+        let err = render_error_html(&ErrorView {
+            origin: "https://catalog.example.com",
+            server_name: hostile_server,
+            code: "invalid_request",
+            title: "错误",
+            message: "msg",
+            retry_after_secs: None,
+        });
+        assert!(!err.contains("<script>"));
+        assert!(err.contains("Catalog &lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;Co&#39; MCP OAuth"));
     }
 }

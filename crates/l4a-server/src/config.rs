@@ -338,6 +338,15 @@ impl CatalogConfig {
             {
                 parsed.sync.listing_recheck_ttl_secs = parsed.sync.item_ttl_secs;
             }
+            if let Some(mcp_table) = document.get("mcp").and_then(toml::Value::as_table) {
+                if !mcp_table.contains_key("allow_dynamic_client_registration")
+                    && !parsed.mcp.clients.is_empty()
+                {
+                    // Preserve strict static-client allowlist on upgrade when existing configs had
+                    // static [mcp.clients.*] entries without an explicit DCR flag.
+                    parsed.mcp.allow_dynamic_client_registration = false;
+                }
+            }
             parsed.normalize();
             parsed.mcp.validate()?;
             let admin = document
@@ -386,6 +395,7 @@ impl CatalogConfig {
         self.search.steam_timeout_ms = self.search.steam_timeout_ms.clamp(500, 15_000);
         self.search.cache_ttl_secs = self.search.cache_ttl_secs.min(3_600);
         self.filter.normalize();
+        self.mcp.normalize();
     }
 
     pub fn save_to(&self, path: &Path) -> anyhow::Result<()> {
@@ -397,6 +407,22 @@ impl CatalogConfig {
         Ok(())
     }
 }
+
+#[derive(Debug)]
+pub enum ConfigUpdateError {
+    Invalid(anyhow::Error),
+    Persist(anyhow::Error),
+}
+
+impl std::fmt::Display for ConfigUpdateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Invalid(err) | Self::Persist(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for ConfigUpdateError {}
 
 pub struct CatalogConfigStore {
     path: Option<PathBuf>,
@@ -422,17 +448,30 @@ impl CatalogConfigStore {
         self.inner.read().unwrap().clone()
     }
 
-    pub fn update(&self, f: impl FnOnce(&mut CatalogConfig)) -> anyhow::Result<CatalogConfig> {
+    pub fn try_update(
+        &self,
+        f: impl FnOnce(&mut CatalogConfig) -> anyhow::Result<()>,
+    ) -> Result<CatalogConfig, ConfigUpdateError> {
         let _update = self.update_lock.lock().unwrap();
         let mut next = self.get();
-        f(&mut next);
+        f(&mut next).map_err(ConfigUpdateError::Invalid)?;
         next.normalize();
-        next.mcp.validate()?;
+        next.mcp.validate().map_err(ConfigUpdateError::Invalid)?;
         if let Some(ref path) = self.path {
-            next.save_to(path)?;
+            next.save_to(path).map_err(ConfigUpdateError::Persist)?;
         }
         *self.inner.write().unwrap() = next.clone();
         Ok(next)
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut CatalogConfig)) -> anyhow::Result<CatalogConfig> {
+        self.try_update(|cfg| {
+            f(cfg);
+            Ok(())
+        })
+        .map_err(|err| match err {
+            ConfigUpdateError::Invalid(e) | ConfigUpdateError::Persist(e) => e,
+        })
     }
 
     pub async fn update_async(
@@ -536,5 +575,165 @@ mod tests {
         update.await.unwrap().unwrap();
         assert_eq!(snapshot, Some(committed_ttl));
         assert_eq!(store.get().sync.item_ttl_secs, 321);
+    }
+
+    #[test]
+    fn legacy_mcp_config_with_static_clients_keeps_dcr_disabled_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy.toml");
+        fs::write(
+            &legacy_path,
+            r#"
+            [admin]
+            password = "fixture-password"
+            [mcp]
+            enabled = true
+            origin = "https://catalog.example.com"
+            [mcp.public]
+            enabled = true
+            [mcp.clients.desktop]
+            redirect_uris = ["http://127.0.0.1/callback"]
+            "#,
+        )
+        .unwrap();
+        let (legacy, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert!(!legacy.mcp.allow_dynamic_client_registration);
+
+        let explicit_path = dir.path().join("explicit.toml");
+        fs::write(
+            &explicit_path,
+            r#"
+            [admin]
+            password = "fixture-password"
+            [mcp]
+            enabled = true
+            origin = "https://catalog.example.com"
+            allow_dynamic_client_registration = true
+            [mcp.public]
+            enabled = true
+            [mcp.clients.desktop]
+            redirect_uris = ["http://127.0.0.1/callback"]
+            "#,
+        )
+        .unwrap();
+        let (explicit, _) = CatalogConfig::load_or_init(&explicit_path).unwrap();
+        assert!(explicit.mcp.allow_dynamic_client_registration);
+
+        let (fresh, _) = CatalogConfig::load_or_init(&dir.path().join("fresh.toml")).unwrap();
+        assert!(fresh.mcp.allow_dynamic_client_registration);
+    }
+
+    #[test]
+    fn legacy_mcp_config_with_quoted_token_ids_loads_and_saves_on_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy-token.toml");
+        let sha = "a".repeat(64);
+        fs::write(
+            &legacy_path,
+            format!(
+                r#"
+                [admin]
+                password = "fixture-password"
+                [mcp]
+                enabled = true
+                origin = "https://catalog.example.com"
+                [mcp.clients.desktop]
+                redirect_uris = ["http://127.0.0.1/callback"]
+                [mcp.tokens."team east"]
+                token_sha256 = "{sha}"
+                allow_direct_bearer = true
+                "#
+            ),
+        )
+        .unwrap();
+
+        let (loaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert!(loaded.mcp.tokens.contains_key("team east"));
+
+        let store = CatalogConfigStore::new(Some(legacy_path.clone()), loaded);
+        let mut dto = store.get().mcp.to_admin_dto();
+        dto.server_name = Some("Upgraded Catalog".to_owned());
+        store
+            .try_update(|cfg| cfg.mcp.apply_admin_dto(&dto))
+            .unwrap();
+
+        let (reloaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert!(reloaded.mcp.tokens.contains_key("team east"));
+        assert_eq!(
+            reloaded.mcp.server_name.as_deref(),
+            Some("Upgraded Catalog")
+        );
+    }
+
+    #[test]
+    fn legacy_mcp_config_with_long_and_many_static_callbacks_loads_and_enforces_limits_on_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_path = dir.path().join("legacy-clients.toml");
+        let long_uri = format!("https://client.example.com/cb/{}", "a".repeat(1400));
+        assert!(long_uri.len() > 1024);
+        let mut uris = vec![long_uri.clone()];
+        for idx in 0..34 {
+            uris.push(format!("https://client.example.com/cb-{idx}"));
+        }
+        assert_eq!(uris.len(), 35);
+        let uris_toml = uris
+            .iter()
+            .map(|u| format!("\"{u}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        fs::write(
+            &legacy_path,
+            format!(
+                r#"
+                [admin]
+                password = "fixture-password"
+                [mcp]
+                enabled = true
+                origin = "https://catalog.example.com"
+                [mcp.public]
+                enabled = true
+                [mcp.clients.legacy_desktop]
+                redirect_uris = [{uris_toml}]
+                "#
+            ),
+        )
+        .unwrap();
+
+        // Startup succeeds without rejecting legacy >32 or >1,024-byte static callbacks.
+        let (loaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert_eq!(loaded.mcp.clients["legacy_desktop"].redirect_uris.len(), 35);
+
+        // Saving unrelated MCP edits (or adding a display name without changing callbacks) succeeds.
+        let store = CatalogConfigStore::new(Some(legacy_path.clone()), loaded);
+        let mut dto = store.get().mcp.to_admin_dto();
+        dto.instructions = Some("Keep legacy static client intact.".to_owned());
+        dto.clients[0].name = Some("Legacy Desktop".to_owned());
+        store
+            .try_update(|cfg| cfg.mcp.apply_admin_dto(&dto))
+            .unwrap();
+
+        let (reloaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert_eq!(
+            reloaded.mcp.clients["legacy_desktop"].redirect_uris.len(),
+            35
+        );
+        assert_eq!(
+            reloaded.mcp.clients["legacy_desktop"].name.as_deref(),
+            Some("Legacy Desktop")
+        );
+
+        // Editing the callbacks or adding a new client enforces the new 32-URI and 1,024-byte caps.
+        let mut edited_many = reloaded.mcp.to_admin_dto();
+        edited_many.clients[0].redirect_uris.remove(0); // 34 callbacks (modified, still > 32)
+        assert!(store
+            .try_update(|cfg| cfg.mcp.apply_admin_dto(&edited_many))
+            .is_err());
+
+        let mut edited_long = reloaded.mcp.to_admin_dto();
+        edited_long.clients[0].redirect_uris = vec![long_uri]; // 1 callback, modified, > 1,024 bytes
+        assert!(store
+            .try_update(|cfg| cfg.mcp.apply_admin_dto(&edited_long))
+            .is_err());
     }
 }
