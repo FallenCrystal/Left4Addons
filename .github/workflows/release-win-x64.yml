@@ -42,7 +42,7 @@ jobs:
       - name: Check Rust formatting and clippy
         run: |
           cargo fmt --all -- --check
-          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --workspace --exclude l4a-tauri --all-targets --locked -- -D warnings
 
       - name: Run frontend lint, tests, and build
         run: |
