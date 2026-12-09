@@ -199,7 +199,16 @@ impl CatalogTools {
                 "Check search filters, input lengths and the configured page limit.",
             );
         }
-        let requires_steam_ranking = matches!(args.sort.as_deref(), Some("trend" | "toprated"));
+        let direct_exact = args
+            .query
+            .as_deref()
+            .and_then(crate::search::parse_query)
+            .is_some_and(|parsed| {
+                parsed.exact_workshop_id.is_some()
+                    && (parsed.numeric_prefix.is_none() || parsed.raw_trimmed.starts_with('#'))
+            });
+        let requires_steam_ranking =
+            !direct_exact && matches!(args.sort.as_deref(), Some("trend" | "toprated"));
         if requires_steam_ranking
             && (!principal.policy.allow_hybrid
                 || !self.server.config_store.get().search.enable_hybrid_search)

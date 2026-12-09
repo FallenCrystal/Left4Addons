@@ -33,12 +33,11 @@ pub(crate) fn router(server: &ServerState) -> Router {
         }
     };
     let handler = tools::CatalogTools::new(server.clone(), Arc::clone(&oauth), image_max_bytes);
-    let mut transport = StreamableHttpServerConfig::default();
     let public_authority = oauth
         .origin
         .strip_prefix("https://")
         .expect("validated MCP origin");
-    transport.allowed_hosts.push(public_authority.to_owned());
+    let transport = StreamableHttpServerConfig::default().with_allowed_hosts([public_authority]);
     let service = StreamableHttpService::new(
         move || Ok(handler.clone()),
         Arc::new(NeverSessionManager::default()),

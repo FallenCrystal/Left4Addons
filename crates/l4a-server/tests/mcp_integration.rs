@@ -34,6 +34,7 @@ struct Fixture {
     task: JoinHandle<()>,
     peers: Arc<Mutex<Vec<SocketAddr>>>,
     upstream: Arc<MockWorkshopUpstream>,
+    repo: Arc<ServerRepo>,
 }
 
 impl Drop for Fixture {
@@ -87,7 +88,7 @@ impl Fixture {
         let observed = Arc::clone(&peers);
         let router = build_router(ServerState::with_components(
             Arc::new(CatalogConfigStore::new(None, config)),
-            repo,
+            Arc::clone(&repo),
             upstream.clone(),
         ))
         .layer(middleware::from_fn(
@@ -120,6 +121,7 @@ impl Fixture {
             task,
             peers,
             upstream,
+            repo,
         }
     }
 
@@ -844,4 +846,217 @@ async fn malformed_token_form_returns_oauth_invalid_request_json() {
     assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["error"], "invalid_request");
+}
+
+#[tokio::test]
+async fn mcp_rejects_disallowed_loopback_hosts() {
+    let fixture = Fixture::start(true, true).await;
+    let public = fixture.grant("public").await;
+    let token = public["access_token"].as_str().unwrap();
+    for host in ["localhost", "127.0.0.1:8787", "[::1]:8787", "evil.example"] {
+        let response = fixture
+            .client
+            .post(format!("{}/mcp", fixture.base))
+            .header(header::HOST, host)
+            .header(header::ACCEPT, "application/json, text/event-stream")
+            .bearer_auth(token)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "Host {host} should be rejected"
+        );
+    }
+}
+
+#[tokio::test]
+async fn malformed_consent_post_returns_hardened_html_error() {
+    let fixture = Fixture::start(true, false).await;
+    let response = fixture
+        .client
+        .post(format!("{}/mcp/oauth/authorize", fixture.base))
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[("action", "token")])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
+    assert_eq!(response.headers()[header::REFERRER_POLICY], "no-referrer");
+    assert_eq!(
+        response.headers()[header::X_CONTENT_TYPE_OPTIONS],
+        "nosniff"
+    );
+    let csp = response.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("default-src 'none'"));
+    assert!(csp.contains("form-action 'none'"));
+    let body = response.text().await.unwrap();
+    assert!(body.contains("invalid_request"));
+    assert!(!body.contains("missing field"));
+}
+
+#[tokio::test]
+async fn failed_dedicated_token_attempts_are_rate_limited_per_source() {
+    let fixture = Fixture::start(true, false).await;
+    for _ in 0..4 {
+        let consent = fixture.consent(REDIRECT).await;
+        assert_eq!(consent.status(), StatusCode::OK);
+        let cookie = consent.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        let html = consent.text().await.unwrap();
+        let form_id = html
+            .split("name=\"form_id\" value=\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned();
+        for _ in 0..5 {
+            let response = fixture
+                .client
+                .post(format!("{}/mcp/oauth/authorize", fixture.base))
+                .header(header::COOKIE, &cookie)
+                .header(header::ORIGIN, ORIGIN)
+                .form(&[
+                    ("form_id", form_id.as_str()),
+                    ("action", "token"),
+                    ("token", "wrong-secret"),
+                ])
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    // After 20 failed guesses from the same source IP, even a fresh form is throttled.
+    let consent = fixture.consent(REDIRECT).await;
+    assert_eq!(consent.status(), StatusCode::OK);
+    let cookie = consent.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = consent.text().await.unwrap();
+    let form_id = html
+        .split("name=\"form_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+    let throttled = fixture
+        .client
+        .post(format!("{}/mcp/oauth/authorize", fixture.base))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("form_id", form_id.as_str()),
+            ("action", "token"),
+            ("token", SECRET),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(throttled.headers().contains_key(header::RETRY_AFTER));
+}
+
+#[tokio::test]
+async fn exact_id_search_works_with_steam_sorts_and_image_tool_reports_preview_counts() {
+    let fixture = Fixture::start(true, true).await;
+    let approved_preview = serde_json::from_value(json!({
+        "workshopId":"5123457","title":"Preview fixture","status":"active","source":"steam_kit",
+        "previewUrl":"https://images.steamusercontent.com/ugc/12345/ABC/",
+        "fileUrl":"https://invalid.example/file",
+        "fetchedAt":"2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    fixture
+        .repo
+        .upsert_item(&approved_preview, false, true)
+        .unwrap();
+
+    let public = fixture.grant("public").await;
+    let exact_trend = fixture
+        .tool(
+            &public,
+            "catalog_search",
+            json!({"query":"#5123456","sort":"trend"}),
+        )
+        .await;
+    assert_eq!(
+        exact_trend["result"]["structuredContent"]["items"][0]["workshopId"],
+        "5123456"
+    );
+    let public_detail = fixture
+        .tool(&public, "catalog_get_item", json!({"workshopId":"5123457"}))
+        .await;
+    assert!(public_detail["result"]["structuredContent"]
+        .get("previewCount")
+        .is_none());
+
+    let dedicated = fixture.grant("token").await;
+    let dedicated_detail = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_item",
+            json!({"workshopId":"5123457"}),
+        )
+        .await;
+    assert_eq!(
+        dedicated_detail["result"]["structuredContent"]["previewCount"],
+        1
+    );
+
+    // Invalid image arguments fail before consuming quota.
+    let fixture = Fixture::start(true, false).await;
+    let dedicated = fixture.grant("token").await;
+    let bad_index = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_image",
+            json!({"workshopId":"5123456","imageIndex":16}),
+        )
+        .await;
+    assert_eq!(
+        bad_index["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+    let no_approved = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_image",
+            json!({"workshopId":"5123456","imageIndex":0}),
+        )
+        .await;
+    assert_eq!(
+        no_approved["result"]["structuredContent"]["code"],
+        "image_not_found"
+    );
+
+    let fixture = Fixture::start(true, false).await;
+    let dedicated = fixture.grant("token").await;
+    let missing = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_image",
+            json!({"workshopId":"9999999","imageIndex":0}),
+        )
+        .await;
+    assert_eq!(missing["result"]["structuredContent"]["code"], "not_found");
 }

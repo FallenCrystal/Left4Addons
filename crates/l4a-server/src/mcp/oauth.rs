@@ -31,9 +31,13 @@ const MAX_AUTHORIZATION_QUERY_BYTES: usize = 4096;
 const MAX_PENDING_AUTHORIZATIONS: usize = 1024;
 const MAX_AUTHORIZATIONS_PER_SOURCE: usize = 16;
 const MAX_TOKEN_ATTEMPTS: u8 = 5;
+const MAX_FAILED_TOKEN_ATTEMPTS_PER_SOURCE: usize = 20;
+const FAILED_TOKEN_WINDOW: Duration = Duration::from_secs(300);
+const MAX_TRACKED_FAILED_SOURCES: usize = 4096;
 const MAX_PUBLIC_GRANTS: usize = 2048;
 const MAX_PUBLIC_GRANTS_PER_SOURCE: usize = 32;
 const MAX_DEDICATED_GRANTS: usize = 2048;
+const MAX_DEDICATED_GRANTS_PER_TOKEN: usize = 64;
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 const MAX_REFRESH_ROTATIONS: u16 = 256;
 const FORM_LIFETIME: Duration = Duration::from_secs(300);
@@ -109,6 +113,7 @@ struct Grant {
     last_used: Instant,
     touch_seq: u64,
     access_tokens: [Option<Hash>; 2],
+    refresh_tokens: Vec<Hash>,
     refresh_after: Instant,
     rotations: u16,
 }
@@ -121,6 +126,13 @@ enum RefreshLimit {
 impl Grant {
     fn is_public(&self) -> bool {
         matches!(self.principal.bucket, Bucket::Public(_))
+    }
+
+    fn dedicated_token_id(&self) -> Option<&str> {
+        match &self.principal.bucket {
+            Bucket::Dedicated(id) => Some(id.as_str()),
+            Bucket::Public(_) => None,
+        }
     }
 
     fn touch(&mut self, now: Instant, seq: u64) {
@@ -160,7 +172,10 @@ struct Runtime {
     access: HashMap<Hash, Access>,
     refresh: HashMap<Hash, Refresh>,
     calls: HashMap<Bucket, VecDeque<Instant>>,
+    failed_token_attempts: HashMap<IpAddr, VecDeque<Instant>>,
     next_cleanup: Option<Instant>,
+    next_auth_expiry: Option<Instant>,
+    next_grant_expiry: Option<Instant>,
     touch_seq: u64,
 }
 
@@ -168,6 +183,50 @@ impl Runtime {
     fn next_touch(&mut self) -> u64 {
         self.touch_seq = self.touch_seq.wrapping_add(1);
         self.touch_seq
+    }
+
+    fn note_auth_expiry(&mut self, expires: Instant) {
+        self.next_auth_expiry = Some(self.next_auth_expiry.map_or(expires, |t| t.min(expires)));
+    }
+
+    fn note_grant_expiry(&mut self, expires: Instant) {
+        self.next_grant_expiry = Some(self.next_grant_expiry.map_or(expires, |t| t.min(expires)));
+    }
+
+    fn prune_expired_authorizations(&mut self, now: Instant) {
+        if !self
+            .next_auth_expiry
+            .is_some_and(|earliest| earliest <= now)
+        {
+            return;
+        }
+        self.pending.retain(|_, record| record.expires > now);
+        self.codes.retain(|_, record| record.expires > now);
+        self.next_auth_expiry = self
+            .pending
+            .values()
+            .map(|record| record.expires)
+            .chain(self.codes.values().map(|record| record.expires))
+            .min();
+    }
+
+    fn prune_expired_grants(&mut self, now: Instant) {
+        if !self
+            .next_grant_expiry
+            .is_some_and(|earliest| earliest <= now)
+        {
+            return;
+        }
+        let expired: Vec<Hash> = self
+            .grants
+            .iter()
+            .filter(|(_, record)| record.expires <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired {
+            self.revoke_grant(id);
+        }
+        self.next_grant_expiry = self.grants.values().map(|record| record.expires).min();
     }
 
     fn clean(&mut self, now: Instant, tokens: &HashMap<String, (Hash, Arc<Policy>)>) {
@@ -181,17 +240,34 @@ impl Runtime {
         self.next_cleanup = Some(now + Duration::from_secs(30));
         self.pending.retain(|_, record| record.expires > now);
         self.codes.retain(|_, record| record.expires > now);
-        self.grants.retain(|_, record| record.expires > now);
+        self.next_auth_expiry = self
+            .pending
+            .values()
+            .map(|record| record.expires)
+            .chain(self.codes.values().map(|record| record.expires))
+            .min();
+        let expired_grants: Vec<Hash> = self
+            .grants
+            .iter()
+            .filter(|(_, record)| record.expires <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in expired_grants {
+            self.revoke_grant(id);
+        }
+        self.next_grant_expiry = self.grants.values().map(|record| record.expires).min();
         self.access
             .retain(|_, record| record.expires > now && self.grants.contains_key(&record.grant));
-        self.refresh
-            .retain(|_, record| self.grants.contains_key(&record.grant));
         self.calls.retain(|bucket, calls| match bucket {
             Bucket::Public(id) => self.grants.contains_key(id),
             Bucket::Dedicated(id) => tokens.get(id).is_some_and(|(_, policy)| {
                 prune(calls, &policy.quotas, now);
                 !calls.is_empty()
             }),
+        });
+        self.failed_token_attempts.retain(|_, attempts| {
+            prune_window(attempts, FAILED_TOKEN_WINDOW, now);
+            !attempts.is_empty()
         });
     }
 
@@ -200,11 +276,56 @@ impl Runtime {
             for token in grant.access_tokens.into_iter().flatten() {
                 self.access.remove(&token);
             }
-            self.refresh.retain(|_, record| record.grant != id);
+            for token in grant.refresh_tokens {
+                self.refresh.remove(&token);
+            }
             if matches!(grant.principal.bucket, Bucket::Public(_)) {
                 self.calls.remove(&grant.principal.bucket);
             }
         }
+    }
+
+    fn token_attempt_retry_after(&mut self, source: Option<IpAddr>, now: Instant) -> Option<u64> {
+        let ip = source?;
+        let attempts = self.failed_token_attempts.get_mut(&ip)?;
+        prune_window(attempts, FAILED_TOKEN_WINDOW, now);
+        if attempts.is_empty() {
+            self.failed_token_attempts.remove(&ip);
+            return None;
+        }
+        let oldest_in_limit = attempts
+            .iter()
+            .rev()
+            .nth(MAX_FAILED_TOKEN_ATTEMPTS_PER_SOURCE - 1)?;
+        let wait = FAILED_TOKEN_WINDOW.saturating_sub(now.duration_since(*oldest_in_limit));
+        (!wait.is_zero()).then_some(wait.as_secs() + u64::from(wait.subsec_nanos() != 0))
+    }
+
+    fn record_failed_token_attempt(&mut self, source: Option<IpAddr>, now: Instant) {
+        let Some(ip) = source else {
+            return;
+        };
+        if !self.failed_token_attempts.contains_key(&ip)
+            && self.failed_token_attempts.len() >= MAX_TRACKED_FAILED_SOURCES
+        {
+            self.failed_token_attempts.retain(|_, attempts| {
+                prune_window(attempts, FAILED_TOKEN_WINDOW, now);
+                !attempts.is_empty()
+            });
+            if self.failed_token_attempts.len() >= MAX_TRACKED_FAILED_SOURCES {
+                if let Some(victim) = self
+                    .failed_token_attempts
+                    .iter()
+                    .min_by_key(|(_, attempts)| attempts.back().copied())
+                    .map(|(addr, _)| *addr)
+                {
+                    self.failed_token_attempts.remove(&victim);
+                }
+            }
+        }
+        let attempts = self.failed_token_attempts.entry(ip).or_default();
+        prune_window(attempts, FAILED_TOKEN_WINDOW, now);
+        attempts.push_back(now);
     }
 
     fn public_grant_count(&self) -> usize {
@@ -222,13 +343,19 @@ impl Runtime {
         self.grants.values().filter(|g| !g.is_public()).count()
     }
 
-    fn evict_lru_grant(&mut self, public: bool, only_source: Option<Option<IpAddr>>) -> bool {
+    fn dedicated_token_grant_count(&self, token_id: &str) -> usize {
+        self.grants
+            .values()
+            .filter(|g| g.dedicated_token_id() == Some(token_id))
+            .count()
+    }
+
+    fn evict_lru_public_grant(&mut self, only_source: Option<Option<IpAddr>>) -> bool {
         let victim = self
             .grants
             .iter()
             .filter(|(_, grant)| {
-                grant.is_public() == public
-                    && only_source.is_none_or(|source| grant.source == source)
+                grant.is_public() && only_source.is_none_or(|source| grant.source == source)
             })
             .min_by_key(|(_, grant)| (grant.last_used, grant.touch_seq))
             .map(|(id, _)| *id);
@@ -240,21 +367,34 @@ impl Runtime {
         }
     }
 
-    fn admit_grant(
-        &mut self,
-        id: Hash,
-        grant: Grant,
-        now: Instant,
-        tokens: &HashMap<String, (Hash, Arc<Policy>)>,
-    ) {
+    fn evict_lru_dedicated_grant(&mut self, only_token: Option<&str>) -> bool {
+        let victim = self
+            .grants
+            .iter()
+            .filter(|(_, grant)| {
+                !grant.is_public()
+                    && only_token
+                        .is_none_or(|token_id| grant.dedicated_token_id() == Some(token_id))
+            })
+            .min_by_key(|(_, grant)| (grant.last_used, grant.touch_seq))
+            .map(|(id, _)| *id);
+        if let Some(id) = victim {
+            self.revoke_grant(id);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn admit_grant(&mut self, id: Hash, grant: Grant, now: Instant) {
         self.admit_grant_with_limits(
             id,
             grant,
             now,
-            tokens,
             MAX_PUBLIC_GRANTS,
             MAX_PUBLIC_GRANTS_PER_SOURCE,
             MAX_DEDICATED_GRANTS,
+            MAX_DEDICATED_GRANTS_PER_TOKEN,
         );
     }
 
@@ -264,40 +404,53 @@ impl Runtime {
         id: Hash,
         mut grant: Grant,
         now: Instant,
-        tokens: &HashMap<String, (Hash, Arc<Policy>)>,
         max_public: usize,
         max_public_per_source: usize,
         max_dedicated: usize,
+        max_dedicated_per_token: usize,
     ) {
         if grant.is_public() {
             let source = grant.source;
             if self.public_source_grant_count(source) >= max_public_per_source
                 || self.public_grant_count() >= max_public
             {
-                self.clean_now(now, tokens);
+                self.prune_expired_grants(now);
             }
             while self.public_source_grant_count(source) >= max_public_per_source {
-                if !self.evict_lru_grant(true, Some(source)) {
+                if !self.evict_lru_public_grant(Some(source)) {
                     break;
                 }
             }
             while self.public_grant_count() >= max_public {
-                if !self.evict_lru_grant(true, None) {
+                if !self.evict_lru_public_grant(None) {
                     break;
                 }
             }
         } else {
-            if self.dedicated_grant_count() >= max_dedicated {
-                self.clean_now(now, tokens);
+            let token_id = grant.dedicated_token_id().map(str::to_owned);
+            if token_id
+                .as_deref()
+                .is_some_and(|id| self.dedicated_token_grant_count(id) >= max_dedicated_per_token)
+                || self.dedicated_grant_count() >= max_dedicated
+            {
+                self.prune_expired_grants(now);
+            }
+            if let Some(token_id) = token_id.as_deref() {
+                while self.dedicated_token_grant_count(token_id) >= max_dedicated_per_token {
+                    if !self.evict_lru_dedicated_grant(Some(token_id)) {
+                        break;
+                    }
+                }
             }
             while self.dedicated_grant_count() >= max_dedicated {
-                if !self.evict_lru_grant(false, None) {
+                if !self.evict_lru_dedicated_grant(None) {
                     break;
                 }
             }
         }
         let seq = self.next_touch();
         grant.touch(now, seq);
+        self.note_grant_expiry(grant.expires);
         self.grants.insert(id, grant);
     }
 
@@ -329,15 +482,17 @@ impl Runtime {
         grant.touch(now, seq);
         let expires = grant.expires.min(now + ACCESS_LIFETIME);
         let access_hash = digest(&access);
+        let refresh_hash = digest(&refresh);
         let [current, previous] = grant.access_tokens;
         if let Some(previous) = previous {
             self.access.remove(&previous);
         }
         grant.access_tokens = [Some(access_hash), current];
+        grant.refresh_tokens.push(refresh_hash);
         self.access
             .insert(access_hash, Access { grant: id, expires });
         self.refresh.insert(
-            digest(&refresh),
+            refresh_hash,
             Refresh {
                 grant: id,
                 used: false,
@@ -448,18 +603,22 @@ impl OAuth {
     }
 }
 
+fn prune_window(entries: &mut VecDeque<Instant>, window: Duration, now: Instant) {
+    while entries
+        .front()
+        .is_some_and(|time| now.duration_since(*time) >= window)
+    {
+        entries.pop_front();
+    }
+}
+
 fn prune(calls: &mut VecDeque<Instant>, quotas: &[super::config::Quota], now: Instant) {
     let longest = quotas
         .iter()
         .map(|q| q.window_secs)
         .max()
         .unwrap_or_default();
-    while calls
-        .front()
-        .is_some_and(|time| now.duration_since(*time) >= Duration::from_secs(longest.into()))
-    {
-        calls.pop_front();
-    }
+    prune_window(calls, Duration::from_secs(longest.into()), now);
 }
 
 fn charge(calls: &mut VecDeque<Instant>, policy: &Policy, now: Instant) -> Result<(), u64> {
@@ -654,6 +813,7 @@ pub(super) async fn authorize(
     let now = Instant::now();
     runtime.clean(now, &oauth.tokens);
     if runtime.source_slots_full(source, now) {
+        drop(runtime);
         return page::error_response(
             StatusCode::TOO_MANY_REQUESTS,
             &ErrorView {
@@ -666,9 +826,10 @@ pub(super) async fn authorize(
         );
     }
     if runtime.authorization_slots_full() {
-        runtime.clean_now(now, &oauth.tokens);
+        runtime.prune_expired_authorizations(now);
     }
     if runtime.authorization_slots_full() {
+        drop(runtime);
         return page::error_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &ErrorView {
@@ -685,13 +846,15 @@ pub(super) async fn authorize(
     let scope = request.scope.clone().unwrap_or_else(|| SCOPE.to_owned());
     let browser = cookie(&headers).map(str::to_owned).unwrap_or_else(secret);
     let form_id = secret();
+    let expires = now + FORM_LIFETIME;
+    runtime.note_auth_expiry(expires);
     runtime.pending.insert(
         digest(&form_id),
         Pending {
             source,
             request,
             browser: digest(&browser),
-            expires: now + FORM_LIFETIME,
+            expires,
             failed_attempts: 0,
         },
     );
@@ -729,16 +892,45 @@ pub(super) struct Consent {
 pub(super) async fn approve(
     State(oauth): State<Arc<OAuth>>,
     headers: HeaderMap,
-    Form(form): Form<Consent>,
+    form: Result<Form<Consent>, FormRejection>,
 ) -> Response {
+    let Ok(Form(form)) = form else {
+        return page::error_response(
+            StatusCode::BAD_REQUEST,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "invalid_request",
+                title: "无效的授权提交",
+                message: "授权表单内容不完整或格式有误，请返回 MCP 客户端重新发起授权。",
+                retry_after_secs: None,
+            },
+        );
+    };
     let key = digest(&form.form_id);
     let now = Instant::now();
     let mut runtime = oauth.runtime.lock().unwrap();
     runtime.clean(now, &oauth.tokens);
-    let Some(pending) = runtime.pending.get_mut(&key).filter(|pending| {
-        pending.expires > now
-            && cookie(&headers).is_some_and(|browser| equal(&digest(browser), &pending.browser))
-    }) else {
+    let Some((source, client_id, redirect_uri, scope)) = runtime
+        .pending
+        .get(&key)
+        .filter(|pending| {
+            pending.expires > now
+                && cookie(&headers).is_some_and(|browser| equal(&digest(browser), &pending.browser))
+        })
+        .map(|pending| {
+            (
+                pending.source,
+                pending.request.client_id.clone(),
+                pending.request.redirect_uri.clone(),
+                pending
+                    .request
+                    .scope
+                    .clone()
+                    .unwrap_or_else(|| SCOPE.to_owned()),
+            )
+        })
+    else {
+        drop(runtime);
         return page::error_response(
             StatusCode::BAD_REQUEST,
             &ErrorView {
@@ -755,39 +947,21 @@ pub(super) async fn approve(
     let dedicated = match form.action.as_str() {
         "public" if oauth.config.public.enabled => None,
         "token" if !oauth.tokens.is_empty() => {
-            let Some(id) = form
-                .token
-                .as_deref()
-                .and_then(|token| oauth.dedicated(token))
-            else {
-                pending.failed_attempts = pending.failed_attempts.saturating_add(1);
-                if pending.failed_attempts >= MAX_TOKEN_ATTEMPTS {
-                    runtime.pending.remove(&key);
-                    drop(runtime);
-                    return page::error_response(
-                        StatusCode::FORBIDDEN,
-                        &ErrorView {
-                            origin: &oauth.origin,
-                            code: "access_denied",
-                            title: "专用 Token 尝试次数过多",
-                            message: "当前授权会话的专用 Token 校验连续失败次数已达上限，请返回 MCP 客户端重新发起授权。",
-                            retry_after_secs: None,
-                        },
-                    );
-                }
-                let client_id = pending.request.client_id.clone();
-                let redirect_uri = pending.request.redirect_uri.clone();
-                let scope = pending
-                    .request
-                    .scope
-                    .clone()
-                    .unwrap_or_else(|| SCOPE.to_owned());
+            if let Some(retry_after) = runtime.token_attempt_retry_after(source, now) {
                 drop(runtime);
-                let error_message = if form.token.as_deref().is_none_or(|t| t.trim().is_empty()) {
-                    "请输入专用 Token 后再继续授权。"
-                } else {
-                    "专用 Token 无效，请核对后重新输入。"
-                };
+                return page::error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    &ErrorView {
+                        origin: &oauth.origin,
+                        code: "temporarily_unavailable",
+                        title: "专用 Token 校验过于频繁",
+                        message: "当前来源短时间内连续校验失败次数过多，请稍候再试。",
+                        retry_after_secs: Some(retry_after),
+                    },
+                );
+            }
+            if form.token.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                drop(runtime);
                 return page::consent_response(
                     StatusCode::FORBIDDEN,
                     None,
@@ -804,16 +978,61 @@ pub(super) async fn approve(
                             .enabled
                             .then_some(oauth.public_policy.as_ref()),
                         allow_dedicated_token: true,
-                        error_message: Some(error_message),
+                        error_message: Some("请输入专用 Token 后再继续授权。"),
+                    },
+                );
+            }
+            let Some(id) = form
+                .token
+                .as_deref()
+                .and_then(|token| oauth.dedicated(token))
+            else {
+                runtime.record_failed_token_attempt(source, now);
+                let exhausted = {
+                    let pending = runtime.pending.get_mut(&key).unwrap();
+                    pending.failed_attempts = pending.failed_attempts.saturating_add(1);
+                    pending.failed_attempts >= MAX_TOKEN_ATTEMPTS
+                };
+                if exhausted {
+                    runtime.pending.remove(&key);
+                    drop(runtime);
+                    return page::error_response(
+                        StatusCode::FORBIDDEN,
+                        &ErrorView {
+                            origin: &oauth.origin,
+                            code: "access_denied",
+                            title: "专用 Token 尝试次数过多",
+                            message: "当前授权会话的专用 Token 校验连续失败次数已达上限，请返回 MCP 客户端重新发起授权。",
+                            retry_after_secs: None,
+                        },
+                    );
+                }
+                drop(runtime);
+                return page::consent_response(
+                    StatusCode::FORBIDDEN,
+                    None,
+                    &ConsentView {
+                        origin: &oauth.origin,
+                        client_id: &client_id,
+                        redirect_uri: &redirect_uri,
+                        scope: &scope,
+                        form_id: &form.form_id,
+                        authorize_action: AUTHORIZE,
+                        public_policy: oauth
+                            .config
+                            .public
+                            .enabled
+                            .then_some(oauth.public_policy.as_ref()),
+                        allow_dedicated_token: true,
+                        error_message: Some("专用 Token 无效，请核对后重新输入。"),
                     },
                 );
             };
             Some(id)
         }
         "deny" => {
+            let pending = runtime.pending.remove(&key).unwrap();
             let url = callback_url(&pending.request, &oauth.origin, ("error", "access_denied"));
-            let client_id = pending.request.client_id.clone();
-            runtime.pending.remove(&key);
             drop(runtime);
             return page::callback_response(&CallbackView {
                 origin: &oauth.origin,
@@ -823,6 +1042,7 @@ pub(super) async fn approve(
             });
         }
         _ => {
+            drop(runtime);
             return page::error_response(
                 StatusCode::FORBIDDEN,
                 &ErrorView {
@@ -836,7 +1056,6 @@ pub(super) async fn approve(
         }
     };
     let pending = runtime.pending.remove(&key).unwrap();
-    let client_id = pending.request.client_id.clone();
     let outcome = if dedicated.is_some() {
         CallbackOutcome::ApprovedDedicated
     } else {
@@ -844,13 +1063,15 @@ pub(super) async fn approve(
     };
     let code = secret();
     let url = callback_url(&pending.request, &oauth.origin, ("code", &code));
+    let code_expires = now + CODE_LIFETIME;
+    runtime.note_auth_expiry(code_expires);
     runtime.codes.insert(
         digest(&code),
         Code {
             source: pending.source,
             request: pending.request,
             dedicated,
-            expires: now + CODE_LIFETIME,
+            expires: code_expires,
         },
     );
     drop(runtime);
@@ -947,11 +1168,11 @@ pub(super) async fn exchange(
                     last_used: now,
                     touch_seq: 0,
                     access_tokens: [None; 2],
+                    refresh_tokens: Vec::new(),
                     refresh_after: now,
                     rotations: 0,
                 },
                 now,
-                &oauth.tokens,
             );
             id
         }
@@ -1019,6 +1240,7 @@ mod tests {
             last_used: start,
             touch_seq: 0,
             access_tokens: [None; 2],
+            refresh_tokens: Vec::new(),
             refresh_after: start,
             rotations: 0,
         }
@@ -1075,14 +1297,6 @@ mod tests {
     fn grant_pool_evicts_lru_public_grants_without_affecting_dedicated_grants() {
         let start = Instant::now();
         let mut runtime = Runtime::default();
-        let mut tokens = HashMap::new();
-        tokens.insert(
-            "reader".to_owned(),
-            (
-                digest("reader-secret"),
-                Arc::new(super::super::config::PublicConfig::default().policy()),
-            ),
-        );
         let src_a = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)));
         let src_b = Some(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 2)));
 
@@ -1091,9 +1305,9 @@ mod tests {
             ded_id,
             sample_grant(Bucket::Dedicated("reader".into()), src_a, start),
             start,
-            &tokens,
             3,
             2,
+            3,
             2,
         );
         let _ = runtime.issue(ded_id, start);
@@ -1102,6 +1316,18 @@ mod tests {
             .entry(Bucket::Dedicated("reader".into()))
             .or_default()
             .push_back(start);
+
+        let other_ded_id = digest("dedicated-other");
+        runtime.admit_grant_with_limits(
+            other_ded_id,
+            sample_grant(Bucket::Dedicated("other".into()), src_b, start),
+            start,
+            3,
+            2,
+            3,
+            2,
+        );
+        let _ = runtime.issue(other_ded_id, start);
 
         let pub_a1 = digest("pub-a1");
         let pub_a2 = digest("pub-a2");
@@ -1112,9 +1338,9 @@ mod tests {
                 id,
                 sample_grant(Bucket::Public(id), src_a, now),
                 now,
-                &tokens,
                 3,
                 2,
+                3,
                 2,
             );
             let _ = runtime.issue(id, now);
@@ -1138,9 +1364,9 @@ mod tests {
             pub_a3,
             sample_grant(Bucket::Public(pub_a3), src_a, t4),
             t4,
-            &tokens,
             3,
             2,
+            3,
             2,
         );
         let _ = runtime.issue(pub_a3, t4);
@@ -1151,7 +1377,7 @@ mod tests {
         assert!(runtime.access.values().all(|a| a.grant != pub_a2));
         assert!(runtime.refresh.values().all(|r| r.grant != pub_a2));
 
-        // Exceeding global Public limit (3) evicts oldest Public grant, never the Dedicated grant.
+        // Exceeding global Public limit (3) evicts oldest Public grant, never Dedicated grants.
         for (label, offset) in [("pub-b1", 5), ("pub-b2", 6)] {
             let id = digest(label);
             let now = start + Duration::from_secs(offset);
@@ -1159,18 +1385,20 @@ mod tests {
                 id,
                 sample_grant(Bucket::Public(id), src_b, now),
                 now,
-                &tokens,
                 3,
                 2,
+                3,
                 2,
             );
             let _ = runtime.issue(id, now);
         }
         assert_eq!(runtime.public_grant_count(), 3);
         assert!(runtime.grants.contains_key(&ded_id));
+        assert!(runtime.grants.contains_key(&other_ded_id));
         assert!(!runtime.grants.contains_key(&pub_a1));
 
-        // Evicting a Dedicated grant preserves its shared quota bucket.
+        // Exceeding per-token Dedicated limit (2) for "reader" evicts "reader"'s LRU grant
+        // without evicting "other"'s grant, and preserves "reader"'s shared quota bucket.
         for (label, offset) in [("dedicated-2", 7), ("dedicated-3", 8)] {
             let id = digest(label);
             let now = start + Duration::from_secs(offset);
@@ -1178,15 +1406,19 @@ mod tests {
                 id,
                 sample_grant(Bucket::Dedicated("reader".into()), src_b, now),
                 now,
-                &tokens,
                 3,
                 2,
+                3,
                 2,
             );
             let _ = runtime.issue(id, now);
         }
-        assert_eq!(runtime.dedicated_grant_count(), 2);
+        assert_eq!(runtime.dedicated_token_grant_count("reader"), 2);
+        assert_eq!(runtime.dedicated_token_grant_count("other"), 1);
+        assert_eq!(runtime.dedicated_grant_count(), 3);
         assert!(!runtime.grants.contains_key(&ded_id));
+        assert!(runtime.grants.contains_key(&other_ded_id));
+        assert!(runtime.refresh.values().all(|r| r.grant != ded_id));
         assert!(runtime
             .calls
             .contains_key(&Bucket::Dedicated("reader".into())));

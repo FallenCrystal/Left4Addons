@@ -1648,7 +1648,12 @@ impl CatalogFilterService {
     ) -> Result<Vec<u8>, FilterServiceError> {
         let fut = async {
             let bytes = self
-                .download_preview(initial_url, allow_loopback, MAX_IMAGE_BYTES)
+                .download_preview(
+                    initial_url,
+                    allow_loopback,
+                    MAX_IMAGE_BYTES,
+                    "filter.image.fetch",
+                )
                 .await?;
             prepare_fetched_image(bytes).await
         };
@@ -1665,7 +1670,7 @@ impl CatalogFilterService {
         let url = validate_allowed_image_url(url.as_str(), false)?;
         tokio::time::timeout(
             IMAGE_FETCH_TIMEOUT,
-            self.download_preview(&url, false, max_bytes),
+            self.download_preview(&url, false, max_bytes, "mcp.image.fetch"),
         )
         .await
         .map_err(|_| FilterServiceError::BadRequest("读取预览图超时 (8s)".to_string()))?
@@ -1676,6 +1681,7 @@ impl CatalogFilterService {
         initial_url: &Url,
         allow_loopback: bool,
         max_bytes: usize,
+        audit_label: &'static str,
     ) -> Result<Vec<u8>, FilterServiceError> {
         let mut current = initial_url.clone();
         for hop in 0..=MAX_REDIRECT_HOPS {
@@ -1687,7 +1693,7 @@ impl CatalogFilterService {
 
             let mut resp = client
                 .get(current.clone())
-                .send_audited_quiet("filter.image.fetch")
+                .send_audited_quiet(audit_label)
                 .await
                 .map_err(|e| {
                     FilterServiceError::BadRequest(format!("拉取预览图失败 ({current}): {e}"))
@@ -2810,7 +2816,7 @@ mod tests {
             assert_eq!(
                 state
                     .filter
-                    .download_preview(&preview, true, 64)
+                    .download_preview(&preview, true, 64, "mcp.image.fetch")
                     .await
                     .unwrap(),
                 minimal_png(1, 1)
@@ -2828,12 +2834,17 @@ mod tests {
             .is_err());
         assert!(state
             .filter
-            .download_preview(&base.join("/redirect").unwrap(), true, 64)
+            .download_preview(
+                &base.join("/redirect").unwrap(),
+                true,
+                64,
+                "mcp.image.fetch"
+            )
             .await
             .is_err());
         assert!(state
             .filter
-            .download_preview(&base.join("/stream").unwrap(), true, 12)
+            .download_preview(&base.join("/stream").unwrap(), true, 12, "mcp.image.fetch")
             .await
             .is_err());
         server.abort();

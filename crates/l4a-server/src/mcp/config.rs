@@ -258,3 +258,187 @@ pub(super) fn matches_redirect(registered: &str, requested: &str) -> bool {
     }
     matches!((without_port(registered), without_port(requested)), (Some(a), Some(b)) if a == b)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_config() -> McpConfig {
+        let mut clients = BTreeMap::new();
+        clients.insert(
+            "desktop".to_owned(),
+            ClientConfig {
+                redirect_uris: vec![
+                    "http://127.0.0.1/callback".to_owned(),
+                    "http://[::1]/callback?mode=mcp".to_owned(),
+                    "https://client.example.com/oauth/cb".to_owned(),
+                ],
+            },
+        );
+        let mut tokens = BTreeMap::new();
+        tokens.insert(
+            "reader".to_owned(),
+            TokenConfig {
+                token_sha256: "a".repeat(64),
+                allow_hybrid: false,
+                allow_images: true,
+                max_results: None,
+                max_page: None,
+                quotas: None,
+            },
+        );
+        McpConfig {
+            enabled: true,
+            origin: Some("https://catalog.example.com:8443/".to_owned()),
+            trusted_proxy_ips: Vec::new(),
+            public: PublicConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            clients,
+            tokens,
+            image_max_bytes: 2 * 1024 * 1024,
+        }
+    }
+
+    #[test]
+    fn validate_accepts_valid_config_and_normalizes_origin() {
+        let cfg = valid_config();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.origin().unwrap(), "https://catalog.example.com:8443");
+
+        let mut default_port = valid_config();
+        default_port.origin = Some("https://catalog.example.com:443".to_owned());
+        default_port.validate().unwrap();
+        assert_eq!(
+            default_port.origin().unwrap(),
+            "https://catalog.example.com"
+        );
+    }
+
+    #[test]
+    fn validate_rejects_invalid_origin_clients_tokens_and_quotas() {
+        let mut bad_origin = valid_config();
+        for origin in [
+            None,
+            Some("http://catalog.example.com".to_owned()),
+            Some("https://catalog.example.com/subpath".to_owned()),
+            Some("https://catalog.example.com?x=1".to_owned()),
+            Some("https://catalog.example.com#frag".to_owned()),
+            Some("https://user@catalog.example.com".to_owned()),
+        ] {
+            bad_origin.origin = origin;
+            assert!(bad_origin.validate().is_err());
+        }
+
+        let mut no_auth = valid_config();
+        no_auth.public.enabled = false;
+        no_auth.tokens.clear();
+        assert!(no_auth.validate().is_err());
+
+        let mut no_clients = valid_config();
+        no_clients.clients.clear();
+        assert!(no_clients.validate().is_err());
+
+        let mut empty_token_id = valid_config();
+        let tok = empty_token_id.tokens.remove("reader").unwrap();
+        empty_token_id.tokens.insert(String::new(), tok);
+        assert!(empty_token_id.validate().is_err());
+
+        let mut dup_hash = valid_config();
+        let tok = dup_hash.tokens["reader"].clone();
+        dup_hash.tokens.insert("reader2".to_owned(), tok);
+        assert!(dup_hash.validate().is_err());
+
+        let mut short_hash = valid_config();
+        short_hash.tokens.get_mut("reader").unwrap().token_sha256 = "abcd".to_owned();
+        assert!(short_hash.validate().is_err());
+
+        for bad_uri in [
+            "http://example.com/callback",
+            "http://localhost/callback",
+            "https://client.example.com/cb?code=1",
+            "https://client.example.com/cb?state=1",
+            "https://client.example.com/cb?iss=1",
+            "https://client.example.com/cb?error=1",
+            "https://client.example.com/cb#frag",
+            "https://user:pass@client.example.com/cb",
+            "https://client.example.com/cb\\evil",
+            "https://client.example.com/cb with space",
+        ] {
+            let mut bad_redirect = valid_config();
+            bad_redirect
+                .clients
+                .get_mut("desktop")
+                .unwrap()
+                .redirect_uris = vec![bad_uri.to_owned()];
+            assert!(
+                bad_redirect.validate().is_err(),
+                "expected {bad_uri} to fail validation"
+            );
+        }
+
+        let mut dup_quota_window = valid_config();
+        dup_quota_window.public.quotas = Some(vec![
+            Quota {
+                window_secs: 60,
+                limit: 5,
+            },
+            Quota {
+                window_secs: 60,
+                limit: 10,
+            },
+        ]);
+        assert!(dup_quota_window.validate().is_err());
+
+        let mut bad_image_limit = valid_config();
+        bad_image_limit.image_max_bytes = 0;
+        assert!(bad_image_limit.validate().is_err());
+        bad_image_limit.image_max_bytes = 16 * 1024 * 1024 + 1;
+        assert!(bad_image_limit.validate().is_err());
+    }
+
+    #[test]
+    fn matches_redirect_handles_exact_https_and_dynamic_loopback_ports() {
+        assert!(matches_redirect(
+            "https://client.example.com/cb",
+            "https://client.example.com/cb"
+        ));
+        assert!(!matches_redirect(
+            "https://client.example.com/cb",
+            "https://client.example.com:8443/cb"
+        ));
+        assert!(matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:51687/callback"
+        ));
+        assert!(matches_redirect(
+            "http://[::1]/callback?mode=mcp",
+            "http://[::1]:43210/callback?mode=mcp"
+        ));
+        assert!(!matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:51687/callback?extra=1"
+        ));
+        assert!(!matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:51687/callback#frag"
+        ));
+        assert!(!matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:abc/callback"
+        ));
+        assert!(!matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.1:51687/callback\\x"
+        ));
+        assert!(!matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://user@127.0.0.1:51687/callback"
+        ));
+        assert!(!matches_redirect(
+            "http://127.0.0.1/callback",
+            "http://127.0.0.2:51687/callback"
+        ));
+    }
+}

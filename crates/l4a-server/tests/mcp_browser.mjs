@@ -54,7 +54,8 @@ try {
     res.end('MCP client callback')
   }))}/callback`
   const reserve = createServer()
-  const backendPort = await listen(reserve)
+  await new Promise((ready, reject) => reserve.listen(0, '127.0.0.1', ready).once('error', reject))
+  const backendPort = reserve.address().port
   const backend = `http://127.0.0.1:${backendPort}`
   await new Promise(resolve => reserve.close(resolve))
   const proxy = createTlsServer({
@@ -150,11 +151,13 @@ token_sha256 = "${createHash('sha256').update(dedicated).digest('hex')}"
     })
     await command('Page.navigate', { url: authorize.href })
     await until(() => evaluate(`Boolean(document.querySelector('button[value="${action}"]'))`))
+    assert.equal(await evaluate('getComputedStyle(document.querySelector(".card")).borderRadius'), '18px')
     await evaluate(`(() => {
       document.querySelector('input[name="token"]').value = ${JSON.stringify(action === 'token' ? dedicated : '')};
       document.querySelector('button[value="${action}"]').click();
     })()`)
     assert.equal(await until(() => evaluate('document.querySelector("#callback") && location.origin')), origin)
+    assert.equal(await evaluate('getComputedStyle(document.querySelector(".card")).borderRadius'), '18px')
     await evaluate('document.querySelector("#callback").click()')
     const callback = new URL(await until(async () => callbacks.shift()), redirect)
     assert.equal(callback.origin, new URL(redirect).origin)
