@@ -673,9 +673,7 @@ impl HybridSearchService {
             Err(
                 err @ (SteamSearchError::Visibility(_) | SteamSearchError::VisibilityAborted(_)),
             ) => Err(err.into()),
-            Ok(SteamResults::Complete(pages))
-                if policy == SearchPolicy::SteamRanked && !pages.is_empty() =>
-            {
+            Ok(SteamResults::Complete(pages)) if policy == SearchPolicy::SteamRanked => {
                 let mut items = self
                     .apply_local_overlay(
                         &query,

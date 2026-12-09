@@ -599,6 +599,32 @@ async fn steam_ranking_sorts_do_not_return_local_subscription_order() {
 }
 
 #[tokio::test]
+async fn empty_steam_rankings_exclude_local_matches() {
+    for (sort, query_type) in [
+        ("trend", QUERY_TYPE_RANKED_BY_TREND),
+        ("toprated", QUERY_TYPE_RANKED_BY_VOTE),
+    ] {
+        let fixture = Fixture::start(true, false).await;
+        let dedicated = fixture.grant("token").await;
+        let ranked = fixture
+            .tool(
+                &dedicated,
+                "catalog_search",
+                json!({"query":"Catalog fixture","sort":sort}),
+            )
+            .await;
+        let result = &ranked["result"]["structuredContent"];
+        assert_eq!(result["items"], json!([]), "{sort}: {ranked}");
+        assert_eq!(result["total"], 0, "{sort}: {ranked}");
+        assert_eq!(result["hasMore"], false, "{sort}: {ranked}");
+        assert_eq!(result["mode"], "hybrid", "{sort}: {ranked}");
+        let requests = fixture.upstream.recorded_searches();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].query_type, query_type);
+    }
+}
+
+#[tokio::test]
 async fn steam_ranked_keyword_pages_exclude_local_only_matches() {
     for (sort, query_type, days) in [
         ("trend", QUERY_TYPE_RANKED_BY_TREND, Some(7)),
@@ -662,6 +688,74 @@ async fn steam_ranked_keyword_pages_exclude_local_only_matches() {
             .unwrap();
         assert_eq!(http["total"], 2, "{sort}: {http}");
         assert_eq!(http["items"][0]["workshopId"], "5123456", "{sort}: {http}");
+    }
+}
+
+#[tokio::test]
+async fn parallel_first_time_consent_forms_keep_independent_browser_bindings() {
+    let fixture = Fixture::start(true, true).await;
+    let (first, second) = tokio::join!(
+        fixture.consent_with_state(REDIRECT, "first", None),
+        fixture.consent_with_state(REDIRECT, "second", None),
+    );
+
+    let mut forms = Vec::new();
+    let mut cookies = std::collections::BTreeMap::new();
+    for (response, state) in [(first, "first"), (second, "second")] {
+        assert_eq!(response.status(), StatusCode::OK);
+        let pair = response.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap();
+        let (name, value) = pair.split_once('=').unwrap();
+        let name = name.to_owned();
+        cookies.insert(name.clone(), value.to_owned());
+        let html = response.text().await.unwrap();
+        let form_id = html
+            .split_once("name=\"form_id\" value=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0
+            .to_owned();
+        forms.push((form_id, state, name));
+    }
+
+    for (form_id, state, cookie_name) in forms {
+        let cookie_header = cookies
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let response = fixture
+            .client
+            .post(format!("{}/mcp/oauth/authorize", fixture.base))
+            .header(header::COOKIE, cookie_header)
+            .header(header::ORIGIN, ORIGIN)
+            .form(&[("form_id", form_id.as_str()), ("action", "public")])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{state}");
+        let deletion = response.headers()[header::SET_COOKIE].to_str().unwrap();
+        assert!(deletion.starts_with(&format!("{cookie_name}=;")));
+        assert!(deletion.contains("Max-Age=0"));
+        cookies.remove(&cookie_name);
+        let html = response.text().await.unwrap();
+        let href = html
+            .split_once("id=\"callback\" href=\"")
+            .unwrap()
+            .1
+            .split_once('"')
+            .unwrap()
+            .0;
+        let callback = Url::parse(&href.replace("&amp;", "&")).unwrap();
+        let params: std::collections::HashMap<_, _> = callback.query_pairs().into_owned().collect();
+        assert_eq!(params["state"], state);
+        assert!(!params["code"].is_empty());
     }
 }
 

@@ -450,6 +450,7 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
   const canUseActiveEndpoint = !hasPendingMutation && !statusUncertain;
   const activeEndpointUrl = canUseActiveEndpoint && mcp.active ? mcp.endpointUrl : null;
   const currentEditedToken = mcp.tokens.find((token) => token.id === editingToken?.id);
+  const editingTokenBusy = editingToken !== null && busyTokenIds.has(editingToken.id);
   const staleTokenDraft = editingToken !== null &&
     editingToken.policyRevision !== currentEditedToken?.policyRevision;
   const currentBrowserHttpsOrigin =
@@ -610,7 +611,7 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
   };
 
   const handleSaveTokenEdit = async () => {
-    if (!editingToken || staleTokenDraft) return;
+    if (!editingToken || staleTokenDraft || editingTokenBusy) return;
     beginMutation();
     const { id: targetId, policyRevision, ...policy } = editingToken;
     setTokenBusy(targetId, true);
@@ -1959,8 +1960,13 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
         )}
 
         {editingToken && (
-          <div className="cat-subcard">
-            <div style={{ fontWeight: 600 }}>
+          <fieldset
+            className="cat-subcard"
+            aria-labelledby="mcp-edit-token-heading"
+            disabled={editingTokenBusy}
+            style={{ margin: 0, minWidth: 0 }}
+          >
+            <div id="mcp-edit-token-heading" style={{ fontWeight: 600 }}>
               编辑专用 Token「<span className="cat-mono">{editingToken.id}</span>」策略（不影响现有密钥）
             </div>
             {staleTokenDraft && (
@@ -2052,7 +2058,7 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
               <button
                 type="button"
                 className="cat-btn cat-btn-primary cat-btn-sm"
-                disabled={staleTokenDraft || busyTokenIds.has(editingToken.id)}
+                disabled={staleTokenDraft}
                 onClick={() => void handleSaveTokenEdit()}
               >
                 <Save size={13} />
@@ -2066,7 +2072,7 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
                 取消
               </button>
             </div>
-          </div>
+          </fieldset>
         )}
       </section>
 

@@ -826,7 +826,7 @@ it('sends the draft revision and requires a fresh draft after a stale save', asy
   ]);
 });
 
-it('keeps the second token draft when the first token save completes', async () => {
+it('locks the token policy being saved while keeping other token drafts editable', async () => {
   const mcp: CatalogMcpStatus = {
     ...DEFAULT_MCP_STATUS,
     tokens: ['first-reader', 'second-reader'].map((id) => ({
@@ -852,8 +852,19 @@ it('keeps the second token draft when the first token save completes', async () 
   fireEvent.click(screen.getByRole('button', { name: '保存 Token 策略' }));
   expect(new Headers(fetchMock.mock.calls[0][1]?.headers).get('If-Match'))
     .toBe(mcp.tokens[0].policyRevision);
+  for (const control of [
+    screen.getByLabelText('允许 Steam 混合检索'),
+    screen.getByLabelText('允许读取预览图'),
+    screen.getByLabelText('允许静态 Bearer 直连'),
+    screen.getByLabelText('单页最多条数'),
+    screen.getByLabelText('最大页码'),
+    screen.getByRole('button', { name: '高配额 (60/分 · 240/5分)' }),
+  ]) {
+    expect(control.matches(':disabled')).toBe(true);
+  }
   fireEvent.click(screen.getByRole('button', { name: '编辑策略' }));
   const bearerPermission = screen.getByLabelText<HTMLInputElement>('允许静态 Bearer 直连');
+  expect(bearerPermission.matches(':disabled')).toBe(false);
   fireEvent.click(bearerPermission);
 
   await act(async () => {
@@ -861,7 +872,7 @@ it('keeps the second token draft when the first token save completes', async () 
   });
 
   expect(screen.getByLabelText<HTMLInputElement>('允许静态 Bearer 直连').checked).toBe(true);
-  expect(screen.getByRole('button', { name: '保存 Token 策略' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: '保存 Token 策略' }).matches(':disabled')).toBe(false);
 });
 
 

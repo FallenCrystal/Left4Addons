@@ -34,7 +34,7 @@ pub(super) const AUTHORIZE: &str = "/mcp/oauth/authorize";
 pub(super) const TOKEN: &str = "/mcp/oauth/token";
 pub(super) const REGISTER: &str = "/mcp/oauth/register";
 const SCOPE: &str = "catalog:read";
-const COOKIE: &str = "__Host-l4a_mcp_browser";
+const COOKIE_PREFIX: &str = "__Host-l4a_mcp_browser_";
 const SECRET_LEN: usize = 68;
 const MAX_AUTHORIZATION_QUERY_BYTES: usize = 4096;
 const MAX_PENDING_AUTHORIZATIONS: usize = 1024;
@@ -1510,7 +1510,24 @@ fn redirect(request: &AuthorizationRequest, issuer: &str, result: (&str, &str)) 
         .into_response()
 }
 
-fn cookie(headers: &HeaderMap) -> Option<&str> {
+fn consent_cookie_name(key: &Hash) -> String {
+    format!("{COOKIE_PREFIX}{}", URL_SAFE_NO_PAD.encode(key))
+}
+
+fn consent_cookie(name: &str, value: &str, max_age: u64) -> String {
+    format!("{name}={value}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}")
+}
+
+fn clear_consent_cookie(mut response: Response, name: &str) -> Response {
+    response.headers_mut().insert(
+        header::SET_COOKIE,
+        header::HeaderValue::from_str(&consent_cookie(name, "", 0))
+            .expect("valid consent cookie header"),
+    );
+    response
+}
+
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
@@ -1518,7 +1535,7 @@ fn cookie(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|value| value.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
         .find_map(|(key, value)| {
-            (key == COOKIE
+            (key == name
                 && value.len() == SECRET_LEN
                 && value
                     .bytes()
@@ -1714,8 +1731,9 @@ pub(super) fn authorize(
     let client_id = request.client_id.clone();
     let redirect_uri = request.redirect_uri.clone();
     let scope = request.scope.clone().unwrap_or_else(|| SCOPE.to_owned());
-    let browser = cookie(&headers).map(str::to_owned).unwrap_or_else(secret);
     let form_id = secret();
+    let key = digest(&form_id);
+    let browser = secret();
     let expires = now + FORM_LIFETIME;
     let display_name = resolved.display_name;
     let is_dynamic_client = resolved.is_dynamic;
@@ -1729,7 +1747,7 @@ pub(super) fn authorize(
     }
     runtime.note_auth_expiry(expires);
     runtime.pending.insert(
-        digest(&form_id),
+        key,
         Pending {
             source,
             request,
@@ -1741,8 +1759,11 @@ pub(super) fn authorize(
         },
     );
     drop(runtime);
-    let set_cookie =
-        format!("{COOKIE}={browser}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300");
+    let set_cookie = consent_cookie(
+        &consent_cookie_name(&key),
+        &browser,
+        FORM_LIFETIME.as_secs(),
+    );
     page::consent_response(
         StatusCode::OK,
         Some(set_cookie),
@@ -1793,6 +1814,7 @@ pub(super) fn approve(
         );
     };
     let key = digest(&form.form_id);
+    let cookie_name = consent_cookie_name(&key);
     let now = Instant::now();
     let mut runtime = oauth.runtime.lock().unwrap();
     runtime.clean(now, &oauth.tokens);
@@ -1802,7 +1824,7 @@ pub(super) fn approve(
             .get(&key)
             .filter(|pending| {
                 pending.expires > now
-                    && cookie(&headers)
+                    && cookie(&headers, &cookie_name)
                         .is_some_and(|browser| equal(&digest(browser), &pending.browser))
             })
             .map(|pending| {
@@ -1891,16 +1913,19 @@ pub(super) fn approve(
                 if exhausted {
                     runtime.pending.remove(&key);
                     drop(runtime);
-                    return page::error_response(
-                        StatusCode::FORBIDDEN,
-                        &ErrorView {
-                            origin: &oauth.origin,
-                            server_name: &oauth.server_name,
-                            code: "access_denied",
-                            title: "专用 Token 尝试次数过多",
-                            message: "当前授权会话的专用 Token 校验连续失败次数已达上限，请返回 MCP 客户端重新发起授权。",
-                            retry_after_secs: None,
-                        },
+                    return clear_consent_cookie(
+                        page::error_response(
+                            StatusCode::FORBIDDEN,
+                            &ErrorView {
+                                origin: &oauth.origin,
+                                server_name: &oauth.server_name,
+                                code: "access_denied",
+                                title: "专用 Token 尝试次数过多",
+                                message: "当前授权会话的专用 Token 校验连续失败次数已达上限，请返回 MCP 客户端重新发起授权。",
+                                retry_after_secs: None,
+                            },
+                        ),
+                        &cookie_name,
                     );
                 }
                 drop(runtime);
@@ -1933,7 +1958,7 @@ pub(super) fn approve(
             let pending = runtime.pending.remove(&key).unwrap();
             let url = callback_url(&pending.request, &oauth.origin, ("error", "access_denied"));
             drop(runtime);
-            return page::callback_response(&CallbackView {
+            let response = page::callback_response(&CallbackView {
                 origin: &oauth.origin,
                 server_name: &oauth.server_name,
                 client_id: &client_id,
@@ -1941,6 +1966,7 @@ pub(super) fn approve(
                 callback_url: &url,
                 outcome: CallbackOutcome::Denied,
             });
+            return clear_consent_cookie(response, &cookie_name);
         }
         _ => {
             drop(runtime);
@@ -1977,14 +2003,15 @@ pub(super) fn approve(
         },
     );
     drop(runtime);
-    page::callback_response(&CallbackView {
+    let response = page::callback_response(&CallbackView {
         origin: &oauth.origin,
         server_name: &oauth.server_name,
         client_id: &client_id,
         client_display_name: client_display_name.as_deref(),
         callback_url: &url,
         outcome,
-    })
+    });
+    clear_consent_cookie(response, &cookie_name)
 }
 
 #[derive(Deserialize)]
