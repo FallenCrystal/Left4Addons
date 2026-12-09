@@ -82,7 +82,7 @@ export interface NotifyOptions {
   onAction?: () => void;
 }
 
-export type NotifyFn = (message: string, options?: NotifyOptions) => void;
+export type NotifyFn = (message: string, options?: NotifyOptions) => number | void;
 
 export interface BatchDialogPayload {
   batch: AddonBatchReport;

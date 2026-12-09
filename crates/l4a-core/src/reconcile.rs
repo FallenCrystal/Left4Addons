@@ -337,14 +337,40 @@ pub fn auto_resolve_by_policy(
     image_cache_dir: &Path,
     issues: &[ReconcileIssue],
 ) -> Result<usize, CoreError> {
-    let mut resolved = 0usize;
-    for issue in issues {
-        if let Some(act) = select_auto_policy_action(config, issue) {
-            resolve_reconcile_issue(db, config, image_cache_dir, &issue.id, act)?;
-            resolved += 1;
-        }
+    let (resolved, first_err) =
+        auto_resolve_by_policy_checked(db, config, image_cache_dir, issues, |_| Ok(()))?;
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(resolved)
+}
+
+/// 逐项检查并自动处理可自动决策的对账问题，返回 `(已解决数量, 首个单项错误)`，
+/// 以便部分项已落盘变更时仍提交已完成条目的热插拔状态。
+pub(crate) fn auto_resolve_by_policy_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    issues: &[ReconcileIssue],
+    mut check: impl FnMut(&IssueId) -> Result<(), CoreError>,
+) -> Result<(usize, Option<CoreError>), CoreError> {
+    let mut resolved = 0usize;
+    let mut first_err: Option<CoreError> = None;
+    for issue in issues {
+        let Some(act) = select_auto_policy_action(config, issue) else {
+            continue;
+        };
+        if let Err(err) = check(&issue.id)
+            .and_then(|()| resolve_reconcile_issue(db, config, image_cache_dir, &issue.id, act))
+        {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            continue;
+        }
+        resolved += 1;
+    }
+    Ok((resolved, first_err))
 }
 
 /// 执行具体的对账修复动作。

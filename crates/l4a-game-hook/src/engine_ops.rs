@@ -12,8 +12,7 @@ use l4a_protocol::{
 use serde::{Deserialize, Serialize};
 
 pub const MAIN_MENU_SYNC_CMD: &str = "update_addon_paths; mission_reload";
-pub const MAIN_MENU_DEFERRED_HUD_SYNC_CMD: &str =
-    "update_addon_paths; mission_reload; hud_reloadscheme";
+pub const MAIN_MENU_DEFERRED_HUD_SYNC_CMD: &str = "update_addon_paths; mission_reload; cc_reload";
 // CRITICAL (`engine.dll!Host_Init` +0x1915E6..+0x191894 & `ShouldLoadAddons` +0x17B770):
 // `cl_soundemitter_reload` MUST NEVER execute at the Main Menu (`!is_connected`)! On cold boot,
 // `Host_Init` initializes `soundemittersystem.dll` (`SV_InitGameDLL` / `ClientDLL_Init`) BEFORE
@@ -22,7 +21,10 @@ pub const MAIN_MENU_DEFERRED_HUD_SYNC_CMD: &str =
 // ahead of `update/pak01_dir.vpk` (and only flushes audio via `snd_async_flush`). Calling
 // `cl_soundemitter_reload` at the Main Menu lets any dormant campaign shipping an outdated L4D1
 // `scripts/game_sounds_manifest.txt` (e.g. Vienna Calling 2) wipe all L4D2 survivor voice scripts!
-pub const MAIN_MENU_EXTRA_RELOAD_CMD: &str = "hud_reloadscheme; cc_reload; snd_async_flush";
+// Note: in retail `engine.dll`, `VEngineClient013[103]` (`ExecuteClientCmd`) runs `Cbuf_Execute`
+// synchronously and `ShouldLoadAddons` already executes `hud_reloadscheme`, `r_flushlod`,
+// `UncacheAllMaterials`, `VClient016[87]`, and `snd_async_flush`, so only `cc_reload` is needed.
+pub const MAIN_MENU_EXTRA_RELOAD_CMD: &str = "cc_reload";
 // CRITICAL (`client.dll+0x2C1B20` `CStatsCrawl::ApplySchemeSettings` `idiv [esi+0x210]`):
 // `hud_reloadscheme` MUST NEVER be executed while `is_connected == true`! In-game, `CStatsCrawl`
 // is instantiated on the viewport with `m_iTotalHeight == 0` and unconditionally crashes L4D2
@@ -304,6 +306,7 @@ impl<B: EngineBackend> Drop for FilesystemMutationScope<'_, B> {
 pub struct HookStateMachine<B: EngineBackend> {
     backend: B,
     insecure_verified: bool,
+    baseline_initialized: bool,
     dirty_in_game: bool,
     dirty_hud_in_game: bool,
     session_reordered: bool,
@@ -314,6 +317,7 @@ pub struct HookStateMachine<B: EngineBackend> {
     pending_in_game_soundemitter_reload: bool,
     reloaded_soundscripts_in_map: bool,
     was_connected: bool,
+    was_in_game: bool,
     last_restricted_in_game: bool,
     last_strict_purity: bool,
     last_level_name_short: String,
@@ -325,18 +329,19 @@ pub struct HookStateMachine<B: EngineBackend> {
 }
 
 impl<B: EngineBackend> HookStateMachine<B> {
-    pub fn new(mut backend: B, insecure_verified: bool) -> Self {
-        let initial = backend.observe_lightweight();
-        let last_restricted_in_game = initial.restricts_addons();
-        let last_strict_purity = initial.is_connected && initial.sv_pure_level >= 2;
-        let last_level_name_short = if initial.is_connected {
-            initial.level_name_short
-        } else {
-            String::new()
-        };
+    pub fn new(backend: B, insecure_verified: bool) -> Self {
+        let mut machine = Self::new_deferred(backend, insecure_verified);
+        machine.sync_initial_baseline();
+        machine
+    }
+
+    /// Creates the state machine without touching any live engine pointers (safe on worker threads);
+    /// initial session baseline is captured on L4D2's main thread on the first tick or RPC.
+    pub fn new_deferred(backend: B, insecure_verified: bool) -> Self {
         Self {
             backend,
             insecure_verified,
+            baseline_initialized: false,
             dirty_in_game: false,
             dirty_hud_in_game: false,
             session_reordered: false,
@@ -346,15 +351,33 @@ impl<B: EngineBackend> HookStateMachine<B> {
             pending_main_menu_unmounts: Vec::new(),
             pending_in_game_soundemitter_reload: false,
             reloaded_soundscripts_in_map: false,
-            was_connected: initial.is_connected,
-            last_restricted_in_game,
-            last_strict_purity,
-            last_level_name_short,
+            was_connected: false,
+            was_in_game: false,
+            last_restricted_in_game: false,
+            last_strict_purity: false,
+            last_level_name_short: String::new(),
             session_unmounted_vpks: Vec::new(),
             hotplug_override_vpks: Vec::new(),
             vpk_scopes: HashMap::new(),
             desired_enabled_addon_vpks: Vec::new(),
         }
+    }
+
+    pub fn sync_initial_baseline(&mut self) {
+        if self.baseline_initialized {
+            return;
+        }
+        let initial = self.backend.observe_lightweight();
+        self.was_connected = initial.is_connected;
+        self.was_in_game = initial.is_in_game;
+        self.last_restricted_in_game = initial.restricts_addons();
+        self.last_strict_purity = initial.is_connected && initial.sv_pure_level >= 2;
+        self.last_level_name_short = if initial.is_connected {
+            initial.level_name_short
+        } else {
+            String::new()
+        };
+        self.baseline_initialized = true;
     }
 
     pub fn backend(&self) -> &B {
@@ -471,11 +494,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
         self.desired_enabled_addon_vpks
             .iter()
             .filter(|path| {
-                self.vpk_scopes.get(&vpk_match_key(path)) == Some(&HotplugVpkScope::Global)
-                    && self
-                        .hotplug_override_vpks
-                        .iter()
-                        .any(|saved| vpk_paths_equivalent(saved, path))
+                matches!(
+                    self.vpk_scopes.get(&vpk_match_key(path)),
+                    Some(HotplugVpkScope::Global | HotplugVpkScope::Mode)
+                ) && self
+                    .hotplug_override_vpks
+                    .iter()
+                    .any(|saved| vpk_paths_equivalent(saved, path))
             })
             .cloned()
             .collect()
@@ -498,20 +523,23 @@ impl<B: EngineBackend> HookStateMachine<B> {
                             .hotplug_override_vpks
                             .iter()
                             .any(|saved| vpk_paths_equivalent(saved, path)));
-                if !disabled && !restricted_mount {
+                if disabled {
+                    return true;
+                }
+                if !restricted_mount {
                     return false;
                 }
                 match scope {
                     Some(HotplugVpkScope::Global) => true,
-                    Some(HotplugVpkScope::Mode) => disabled || obs.sv_pure_level >= 2,
+                    Some(HotplugVpkScope::Mode) => obs.sv_pure_level >= 2,
                     Some(HotplugVpkScope::Selective { maps }) => {
-                        obs.is_in_game
-                            && !obs.level_name_short.trim().is_empty()
+                        !obs.level_name_short.trim().is_empty()
+                            && (obs.is_in_game || !restricted)
                             && maps
                                 .iter()
                                 .all(|map| !map.eq_ignore_ascii_case(obs.level_name_short.trim()))
                     }
-                    _ => false,
+                    _ => true,
                 }
             })
             .cloned()
@@ -682,6 +710,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
     ///    - Under unrestricted sessions: re-applies `RemoveVPKFile` on `session_unmounted_vpks` and
     ///      reverse-order `ReorderOrAddVPKFile(..., 0)` on `desired_enabled_addon_vpks`.
     pub fn tick_reconcile(&mut self) {
+        self.sync_initial_baseline();
         let state = self.backend.observe_lightweight();
         let restricted = state.restricts_addons();
         let strict_purity = state.is_connected && state.sv_pure_level >= 2;
@@ -708,9 +737,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 self.pending_main_menu_post_sync_model_reload = false;
                 self.pending_main_menu_unmounts = std::mem::take(&mut self.session_unmounted_vpks);
                 self.was_connected = false;
+                self.was_in_game = false;
                 self.last_restricted_in_game = false;
                 self.last_strict_purity = false;
                 self.last_level_name_short.clear();
+                // Retail `ExecuteClientCmd` (`VEngineClient013[103]`) runs `Cbuf_Execute` synchronously,
+                // so run Main Menu cleanup immediately rather than leaving a reconnect race window.
+                self.reconcile_post_main_menu_cmd();
                 return;
             }
 
@@ -722,6 +755,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             let restriction_changed = map_ready
                 && (restricted != self.last_restricted_in_game
                     || strict_purity != self.last_strict_purity);
+            let entered_gameplay = state.is_in_game && (!self.was_in_game || !self.was_connected);
 
             if map_changed || restriction_changed {
                 let obs = self.backend.observe();
@@ -821,11 +855,63 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 }
                 self.last_restricted_in_game = restricted;
                 self.last_strict_purity = strict_purity;
+            } else if entered_gameplay {
+                // Same-map restart or quick reconnect (`c1m1_hotel -> c1m1_hotel`) still triggers
+                // `ShouldLoadAddons`, which resets `m_VPKFiles` to stale `g_AddonInfo` state.
+                let obs = self.backend.observe();
+                let to_unmount = self.unmounts_for_reconcile(&obs, restricted);
+                let session_mounts = if restricted {
+                    Vec::new()
+                } else {
+                    self.override_mounts_for_reconcile()
+                };
+                let head_now = head_mounted_vpks(&obs.mounted_vpks);
+                let head_order = if restricted {
+                    Vec::new()
+                } else {
+                    self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount)
+                };
+                let has_reordering =
+                    self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
+                let should_reorder_head = !restricted
+                    && (!session_mounts.is_empty() || has_reordering)
+                    && !head_order.is_empty()
+                    && (head_now.len() < head_order.len()
+                        || head_order
+                            .iter()
+                            .enumerate()
+                            .any(|(idx, exp)| !vpk_paths_equivalent(&head_now[idx], exp)));
+                if !to_unmount.is_empty() || should_reorder_head {
+                    let head_before = head_now;
+                    let mut scope = self.enter_mutation_scope(true);
+                    let unmounted =
+                        scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+                    let unmounted_from_head = unmounted
+                        .iter()
+                        .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
+                    if should_reorder_head {
+                        let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+                    }
+                    if unmounted_from_head || should_reorder_head {
+                        scope.reload_models_materials_and_textures();
+                    }
+                }
+                if !new_map.is_empty() {
+                    self.last_level_name_short = new_map.to_string();
+                }
+                self.last_restricted_in_game = restricted;
+                self.last_strict_purity = strict_purity;
             }
         } else if state.is_connected {
             self.pending_main_menu_post_sync = false;
             self.pending_main_menu_post_sync_model_reload = false;
-            self.pending_main_menu_unmounts.clear();
+            if !self.pending_main_menu_unmounts.is_empty() {
+                let stranded = std::mem::take(&mut self.pending_main_menu_unmounts);
+                for path in stranded {
+                    self.add_session_unmounted(&path);
+                }
+                self.dirty_in_game = true;
+            }
             let new_map = state.level_name_short.trim();
             if !new_map.is_empty() {
                 self.last_level_name_short = new_map.to_string();
@@ -856,6 +942,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
 
         self.was_connected = state.is_connected;
+        self.was_in_game = state.is_in_game;
     }
 
     /// Converges `m_VPKFiles` on the frame *after* `ExecuteClientCmd("update_addon_paths; ...")`
@@ -872,6 +959,12 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
         let obs = self.backend.observe();
         if obs.is_connected {
+            if !pending_unmounts.is_empty() {
+                for path in pending_unmounts {
+                    self.add_session_unmounted(&path);
+                }
+                self.dirty_in_game = true;
+            }
             return;
         }
 
@@ -893,7 +986,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 to_evict.push(u.clone());
             }
         }
-        if !desired_keys.is_empty() && !addons_dir.is_empty() {
+        if !addons_dir.is_empty() {
             for mounted in head_now {
                 let norm_m = normalize_win_path(mounted);
                 if strip_win_dir_prefix(&norm_m, &addons_dir).is_some()
@@ -922,7 +1015,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
             return;
         }
 
-        let mut scope = self.enter_mutation_scope(reload_models);
+        let should_reload_models = reload_models && head_order_drifted;
+        let mut scope = self.enter_mutation_scope(should_reload_models);
         if !to_evict.is_empty() {
             let _ = scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
         }
@@ -930,12 +1024,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
             let _ = scope.mount_ordered_at_head(&expected_head, &obs.mounted_vpks);
             scope.record_custom_directory_mounts(&obs.mod_dir, &expected_head);
         }
-        if reload_models {
+        if should_reload_models {
             scope.reload_models_materials_and_textures();
         }
     }
 
     pub fn handle_request(&mut self, request: HookRpcRequest) -> HookRpcResponse {
+        self.sync_initial_baseline();
         match request {
             HookRpcRequest::GetStatus => {
                 let obs = self.backend.observe();
@@ -1062,11 +1157,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 .executed_commands
                 .push(MAIN_MENU_SYNC_CMD.to_string());
 
-            if hints.has_scripts_or_hud
-                || hints.has_sounds
-                || hints.has_soundscripts
-                || hints.force_full_reload
-            {
+            if hints.has_scripts_or_hud || hints.force_full_reload {
                 self.backend.execute_client_cmd(MAIN_MENU_EXTRA_RELOAD_CMD);
                 report
                     .executed_commands
@@ -1082,14 +1173,35 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
             // 3. Ensure lingering unmounts stay unmounted, enforce exact reverse-order HEAD priority
             //    for desired/mounted VPKs, and run model/material reload if hinted.
-            let mount_keys: HashSet<String> =
-                norm_mounts.iter().map(|p| vpk_match_key(p)).collect();
-            let obs_mid = self.backend.observe();
-            let lingering_unmounts: Vec<String> = norm_unmounts
+            let desired_keys: HashSet<String> = self
+                .desired_enabled_addon_vpks
                 .iter()
-                .filter(|p| !mount_keys.contains(&vpk_match_key(p)))
+                .map(|p| vpk_match_key(p))
+                .collect();
+            let obs_mid = self.backend.observe();
+            let addons_dir_mid = if obs_mid.mod_dir.trim().is_empty() {
+                String::new()
+            } else {
+                format!("{}\\addons", normalize_win_path(&obs_mid.mod_dir))
+            };
+            let mut lingering_unmounts: Vec<String> = norm_unmounts
+                .iter()
+                .filter(|p| !desired_keys.contains(&vpk_match_key(p)))
                 .cloned()
                 .collect();
+            if !addons_dir_mid.is_empty() {
+                for mounted in head_mounted_vpks(&obs_mid.mounted_vpks) {
+                    let norm_m = normalize_win_path(mounted);
+                    if strip_win_dir_prefix(&norm_m, &addons_dir_mid).is_some()
+                        && !desired_keys.contains(&vpk_match_key(&norm_m))
+                        && !lingering_unmounts
+                            .iter()
+                            .any(|e| vpk_paths_equivalent(e, &norm_m))
+                    {
+                        lingering_unmounts.push(norm_m);
+                    }
+                }
+            }
             let head_order = self.build_target_head_order(&norm_mounts);
 
             let mut skipped_non_acp = false;
@@ -1118,12 +1230,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     .push(WARNING_NON_ACP_PATH_SKIPPED.to_string());
             }
 
-            // Because `ExecuteClientCmd("update_addon_paths; mission_reload")` queues into `Cbuf_AddText`
-            // and runs later inside `CEngine::Frame -> Cbuf_Execute()`, arm a post-frame reconciliation
-            // tick to evict any Dummy VPKs re-mounted by `ShouldLoadAddons` and re-enforce head priority.
-            self.pending_main_menu_post_sync =
-                !lingering_unmounts.is_empty() || !self.desired_enabled_addon_vpks.is_empty();
-            self.pending_main_menu_post_sync_model_reload = needs_model_or_mat_reload;
+            // Arm a one-shot post-sync reconciliation tick as a safeguard for deferred engine Cbuf
+            // items or Dummy VPKs even when no real addons remain enabled.
+            self.pending_main_menu_post_sync = true;
+            self.pending_main_menu_post_sync_model_reload = false;
             self.pending_main_menu_unmounts = lingering_unmounts;
 
             self.dirty_in_game = false;
@@ -1131,6 +1241,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             self.session_reordered = false;
             self.pending_transition_reload = false;
             self.was_connected = false;
+            self.was_in_game = false;
             self.last_restricted_in_game = false;
             self.last_strict_purity = false;
             self.last_level_name_short.clear();
@@ -1227,6 +1338,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
             self.pending_transition_reload = false;
             self.was_connected = true;
+            self.was_in_game = obs_before.is_in_game;
             self.last_restricted_in_game = restricted && obs_before.is_in_game;
             self.last_strict_purity = obs_before.is_in_game && obs_before.sv_pure_level >= 2;
             if !obs_before.level_name_short.trim().is_empty() {

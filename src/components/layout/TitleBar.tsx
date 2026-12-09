@@ -272,26 +272,51 @@ export function TitleBar({
       );
     }
 
-    const hasError = state === 'error' && Boolean(gameStatus.lastError);
+    if (state === 'elevation_required') {
+      const tooltip = gameStatus.lastError
+        ? translateBackendMessage(gameStatus.lastError, t)
+        : t('game.errors.elevationRequired');
+      return (
+        <div className="l4a-titlebar-game-group">
+          <button
+            type="button"
+            className="l4a-titlebar-game-pill"
+            data-tone="warning"
+            data-tooltip={tooltip}
+            onClick={onOpenGameSettings}
+          >
+            <ShieldAlert size={12} />
+            <span className="l4a-titlebar-game-label">{t('game.state.elevation_required')}</span>
+          </button>
+          {renderTrailingGameAction()}
+        </div>
+      );
+    }
+
+    const isErrorState = state === 'error';
     const tooltip = gameStatus.lastError
       ? translateBackendMessage(gameStatus.lastError, t)
-      : t('game.titlebarRunningTooltip');
+      : isErrorState
+        ? t('game.state.error')
+        : t('game.titlebarRunningTooltip');
 
     return (
       <div className="l4a-titlebar-game-group">
         <button
           type="button"
           className="l4a-titlebar-game-pill"
-          data-tone={hasError ? 'error' : 'secondary'}
+          data-tone={isErrorState ? 'error' : 'secondary'}
           data-tooltip={tooltip}
           onClick={onOpenGameSettings}
         >
-          {hasError ? (
+          {isErrorState ? (
             <AlertCircle size={12} />
           ) : (
             <span className="l4a-titlebar-game-dot" aria-hidden="true" />
           )}
-          <span>{t('game.titlebarRunning')}</span>
+          <span className="l4a-titlebar-game-label">
+            {isErrorState ? t('game.state.error') : t('game.titlebarRunning')}
+          </span>
         </button>
         {renderTrailingGameAction()}
       </div>

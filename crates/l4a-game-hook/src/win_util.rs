@@ -9,12 +9,14 @@ use std::ptr;
 use l4a_protocol::HookRpcResponse;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE,
-    ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_DATA, ERROR_OPERATION_ABORTED,
-    ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, FALSE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, TRUE,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_MORE_DATA,
+    ERROR_NO_DATA, ERROR_OPERATION_ABORTED, ERROR_PIPE_CONNECTED, ERROR_PIPE_LISTENING, FALSE,
+    HANDLE, HLOCAL, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
-use windows_sys::Win32::Globalization::{MultiByteToWideChar, WideCharToMultiByte, CP_ACP};
+use windows_sys::Win32::Globalization::{
+    GetACP, MultiByteToWideChar, WideCharToMultiByte, CP_ACP, CP_UTF8,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
@@ -24,7 +26,8 @@ use windows_sys::Win32::Security::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetFileAttributesW, GetLongPathNameW, GetShortPathNameW, ReadFile, WriteFile,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OVERLAPPED, INVALID_FILE_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
+    INVALID_FILE_ATTRIBUTES, PIPE_ACCESS_DUPLEX,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
@@ -124,6 +127,14 @@ fn try_short_path_wide(wide_with_nul: &[u16]) -> Option<Vec<u16>> {
 
 fn encode_wide_to_acp(wide_with_nul: &[u16]) -> Option<(Vec<u8>, bool)> {
     let mut used_default: BOOL = FALSE;
+    // Windows UTF-8 Beta (`GetACP() == CP_UTF8`) rejects non-NULL `lpUsedDefaultChar` with
+    // `ERROR_INVALID_PARAMETER`; UTF-8 represents all valid Unicode scalars losslessly.
+    let is_utf8_acp = unsafe { GetACP() } == CP_UTF8;
+    let used_default_ptr = if is_utf8_acp {
+        ptr::null_mut()
+    } else {
+        &mut used_default
+    };
     let needed = unsafe {
         WideCharToMultiByte(
             CP_ACP,
@@ -133,7 +144,7 @@ fn encode_wide_to_acp(wide_with_nul: &[u16]) -> Option<(Vec<u8>, bool)> {
             ptr::null_mut(),
             0,
             ptr::null(),
-            &mut used_default,
+            used_default_ptr,
         )
     };
     if needed <= 0 {
@@ -141,6 +152,11 @@ fn encode_wide_to_acp(wide_with_nul: &[u16]) -> Option<(Vec<u8>, bool)> {
     }
     let mut out = vec![0u8; needed as usize];
     used_default = FALSE;
+    let used_default_ptr = if is_utf8_acp {
+        ptr::null_mut()
+    } else {
+        &mut used_default
+    };
     let written = unsafe {
         WideCharToMultiByte(
             CP_ACP,
@@ -150,7 +166,7 @@ fn encode_wide_to_acp(wide_with_nul: &[u16]) -> Option<(Vec<u8>, bool)> {
             out.as_mut_ptr(),
             out.len() as i32,
             ptr::null(),
-            &mut used_default,
+            used_default_ptr,
         )
     };
     if written <= 0 {
@@ -209,7 +225,7 @@ pub fn utf8_vpk_path_to_acp_cstring(s: &str) -> Option<(Vec<u8>, bool)> {
     if s.bytes().any(|b| b == 0) {
         return None;
     }
-    if s.is_ascii() {
+    if s.is_ascii() && s.len() < 260 {
         let mut out = Vec::with_capacity(s.len() + 1);
         out.extend_from_slice(s.as_bytes());
         out.push(0);
@@ -218,17 +234,23 @@ pub fn utf8_vpk_path_to_acp_cstring(s: &str) -> Option<(Vec<u8>, bool)> {
 
     let wide = wide_null(s);
     let (acp, had_unmapped) = encode_wide_to_acp(&wide)?;
-    if !had_unmapped {
+    if !had_unmapped && acp.len() <= 260 {
         return Some((acp, false));
     }
 
-    let short_wide = try_short_path_wide(&wide)?;
-    let (mut short_acp, short_unmapped) = encode_wide_to_acp(&short_wide)?;
-    if short_unmapped {
-        return None;
+    if let Some(short_wide) = try_short_path_wide(&wide) {
+        if let Some((mut short_acp, short_unmapped)) = encode_wide_to_acp(&short_wide) {
+            if !short_unmapped && (!had_unmapped || short_acp.len() <= 260) {
+                lowercase_ascii_dir_prefix_in_place(&mut short_acp);
+                return Some((short_acp, true));
+            }
+        }
     }
-    lowercase_ascii_dir_prefix_in_place(&mut short_acp);
-    Some((short_acp, true))
+
+    if !had_unmapped {
+        return Some((acp, false));
+    }
+    None
 }
 
 /// Converts a UTF-8 path/command into a null-terminated `CP_ACP` byte buffer suitable for
@@ -396,8 +418,11 @@ pub fn current_process_appcontainer_sid_sddl() -> Option<String> {
     unsafe { sid_to_string_sddl(info.TokenAppContainer) }
 }
 
-/// Creates a manual-reset Win32 event (named or anonymous).
-pub fn create_manual_reset_event(initial_state: bool, name: Option<&str>) -> Option<HandleGuard> {
+/// Creates a manual-reset Win32 event and reports whether it already existed.
+pub fn create_manual_reset_event_status(
+    initial_state: bool,
+    name: Option<&str>,
+) -> Option<(HandleGuard, bool)> {
     let wide = name.map(wide_null);
     let name_ptr = wide.as_ref().map_or(ptr::null(), |w| w.as_ptr());
     let h = unsafe {
@@ -408,14 +433,24 @@ pub fn create_manual_reset_event(initial_state: bool, name: Option<&str>) -> Opt
             name_ptr,
         )
     };
-    HandleGuard::new(h)
+    let already_existed = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+    HandleGuard::new(h).map(|guard| (guard, already_existed))
 }
 
-/// Creates a single overlapped named-pipe server instance restricted to LocalSystem, Administrators,
-/// and the current user SID (falling back to `OW` and then default security descriptor if SDDL fails).
-pub fn create_hook_pipe_instance(pipe_name: &str) -> Result<HandleGuard, u32> {
+/// Creates a manual-reset Win32 event (named or anonymous).
+pub fn create_manual_reset_event(initial_state: bool, name: Option<&str>) -> Option<HandleGuard> {
+    create_manual_reset_event_status(initial_state, name).map(|(guard, _)| guard)
+}
+
+fn create_hook_pipe_instance_with_mode(
+    pipe_name: &str,
+    first_instance: bool,
+) -> Result<HandleGuard, u32> {
     let pipe_w = wide_null(pipe_name);
-    let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first_instance {
+        open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     let pipe_mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
 
     let mut candidate_sddls = Vec::with_capacity(2);
@@ -428,6 +463,7 @@ pub fn create_hook_pipe_instance(pipe_name: &str) -> Result<HandleGuard, u32> {
     }
     candidate_sddls.push("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)".to_string());
 
+    let mut last_err = ERROR_ACCESS_DENIED;
     for sddl in &candidate_sddls {
         let sddl_w = wide_null(sddl);
         let mut sd: PSECURITY_DESCRIPTOR = ptr::null_mut();
@@ -439,36 +475,48 @@ pub fn create_hook_pipe_instance(pipe_name: &str) -> Result<HandleGuard, u32> {
                 ptr::null_mut(),
             )
         };
-        if ok != FALSE && !sd.is_null() {
-            let sa = SECURITY_ATTRIBUTES {
-                nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
-                lpSecurityDescriptor: sd,
-                bInheritHandle: FALSE,
-            };
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    pipe_w.as_ptr(),
-                    open_mode,
-                    pipe_mode,
-                    PIPE_MAX_INSTANCES,
-                    PIPE_IO_BUFFER_SIZE,
-                    PIPE_IO_BUFFER_SIZE,
-                    0,
-                    &sa,
-                )
-            };
-            let err = unsafe { GetLastError() };
-            unsafe {
-                let _ = LocalFree(sd as HLOCAL);
-            }
-            if let Some(guard) = HandleGuard::new(handle) {
-                return Ok(guard);
-            }
-            let _ = err;
+        if ok == FALSE || sd.is_null() {
+            last_err = unsafe { GetLastError() };
+            continue;
         }
+        let sa = SECURITY_ATTRIBUTES {
+            nLength: core::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: FALSE,
+        };
+        let handle = unsafe {
+            CreateNamedPipeW(
+                pipe_w.as_ptr(),
+                open_mode,
+                pipe_mode,
+                PIPE_MAX_INSTANCES,
+                PIPE_IO_BUFFER_SIZE,
+                PIPE_IO_BUFFER_SIZE,
+                0,
+                &sa,
+            )
+        };
+        let err = unsafe { GetLastError() };
+        unsafe {
+            let _ = LocalFree(sd as HLOCAL);
+        }
+        if let Some(guard) = HandleGuard::new(handle) {
+            return Ok(guard);
+        }
+        // Fail fast if another process squatted the pipe name (`ERROR_ACCESS_DENIED`): never
+        // downgrade to a weaker DACL after a pipe creation denial.
+        if err == ERROR_ACCESS_DENIED {
+            return Err(err);
+        }
+        last_err = err;
     }
 
-    // Fallback to default token DACL if SDDL conversion/creation failed.
+    // Fail closed if SDDL conversion never produced a valid security descriptor on an untrusted
+    // pipe name; only use default token DACL when `current_process_user_sid_sddl` + OW failed
+    // due to SDDL API unavailability rather than pipe access denial.
+    if last_err == ERROR_ACCESS_DENIED {
+        return Err(last_err);
+    }
     let handle = unsafe {
         CreateNamedPipeW(
             pipe_w.as_ptr(),
@@ -482,6 +530,18 @@ pub fn create_hook_pipe_instance(pipe_name: &str) -> Result<HandleGuard, u32> {
         )
     };
     HandleGuard::new(handle).ok_or_else(|| unsafe { GetLastError() })
+}
+
+/// Creates a single overlapped named-pipe server instance restricted to LocalSystem, Administrators,
+/// and the current user SID (failing fast on access denial instead of weakening the DACL).
+pub fn create_hook_pipe_instance(pipe_name: &str) -> Result<HandleGuard, u32> {
+    create_hook_pipe_instance_with_mode(pipe_name, false)
+}
+
+/// Creates the initial overlapped named-pipe server instance enforcing `FILE_FLAG_FIRST_PIPE_INSTANCE`
+/// so no external process can pre-squat the pipe name.
+pub fn create_first_hook_pipe_instance(pipe_name: &str) -> Result<HandleGuard, u32> {
+    create_hook_pipe_instance_with_mode(pipe_name, true)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -526,9 +586,27 @@ where
                 return WaitIoOutcome::Completed(transferred);
             }
             let err = unsafe { GetLastError() };
+            if err == ERROR_IO_INCOMPLETE {
+                unsafe {
+                    let _ = ResetEvent(io_event);
+                }
+                let mut recheck = 0u32;
+                if unsafe { GetOverlappedResult(pipe, ov, &mut recheck, FALSE) } != FALSE {
+                    return WaitIoOutcome::Completed(recheck);
+                }
+                let recheck_err = unsafe { GetLastError() };
+                return match recheck_err {
+                    ERROR_MORE_DATA => WaitIoOutcome::Completed(recheck),
+                    ERROR_IO_INCOMPLETE => continue,
+                    ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_NO_DATA | ERROR_PIPE_LISTENING => {
+                        WaitIoOutcome::PeerClosed
+                    }
+                    ERROR_OPERATION_ABORTED => WaitIoOutcome::Interrupted,
+                    other => WaitIoOutcome::IoError(other),
+                };
+            }
             return match err {
                 ERROR_MORE_DATA => WaitIoOutcome::Completed(transferred),
-                ERROR_IO_INCOMPLETE => continue,
                 ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF | ERROR_NO_DATA | ERROR_PIPE_LISTENING => {
                     WaitIoOutcome::PeerClosed
                 }

@@ -101,6 +101,7 @@
   align-items: center;
   gap: 6px;
   height: 26px;
+  max-width: 280px;
   padding: 0 10px;
   border-radius: var(--md-sys-shape-corner-full);
   border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 75%, transparent);
@@ -110,6 +111,7 @@
   line-height: 16px;
   font-weight: 500;
   white-space: nowrap;
+  overflow: hidden;
   cursor: pointer;
   transition:
     background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
@@ -171,7 +173,17 @@
   flex-shrink: 0;
 }
 
+.l4a-titlebar-game-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .l4a-titlebar-game-meta {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   opacity: 0.78;
   font-size: 11px;
 }

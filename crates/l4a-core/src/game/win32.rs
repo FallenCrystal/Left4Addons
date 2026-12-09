@@ -20,12 +20,14 @@ use std::time::{Duration, Instant};
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, ERROR_BROKEN_PIPE,
-    ERROR_HANDLE_EOF, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_NO_MORE_FILES,
-    ERROR_PARTIAL_COPY, ERROR_PIPE_BUSY, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_HANDLE_EOF, ERROR_INVALID_PARAMETER, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING,
+    ERROR_MORE_DATA, ERROR_NO_MORE_FILES, ERROR_PARTIAL_COPY, ERROR_PIPE_BUSY, FILETIME,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
+    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, SECURITY_ANONYMOUS,
+    SECURITY_SQOS_PRESENT,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{ReadProcessMemory, WriteProcessMemory};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
@@ -36,7 +38,7 @@ use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress
 use windows_sys::Win32::System::Memory::{
     VirtualAllocEx, VirtualFreeEx, MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE,
 };
-use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateRemoteThread, GetExitCodeThread, GetProcessTimes, IsWow64Process,
     OpenEventW, OpenProcess, QueryFullProcessImageNameW, ResetEvent, SetEvent, WaitForSingleObject,
@@ -267,8 +269,19 @@ impl WindowsGameHookBridge {
 
         let mut fallback = DiscoveredGameProcess::NotRunning;
         for pid in enumerate_l4d2_pids() {
-            let Some((is_wow64, exe_path, creation_time)) = query_process_exe_and_wow64(pid) else {
-                continue;
+            let (is_wow64, exe_path, creation_time) = match query_process_exe_and_wow64_result(pid)
+            {
+                Ok(info) => info,
+                Err(true) => {
+                    if matches!(fallback, DiscoveredGameProcess::NotRunning) {
+                        fallback = DiscoveredGameProcess::ElevationRequired {
+                            pid,
+                            exe_path: None,
+                        };
+                    }
+                    continue;
+                }
+                Err(false) => continue,
             };
             if !is_wow64 {
                 continue;
@@ -385,13 +398,22 @@ fn wide_buf_to_string(buf: &[u16]) -> String {
 }
 
 fn query_process_exe_and_wow64(pid: u32) -> Option<(bool, Option<String>, u64)> {
+    query_process_exe_and_wow64_result(pid).ok()
+}
+
+fn query_process_exe_and_wow64_result(pid: u32) -> Result<(bool, Option<String>, u64), bool> {
     unsafe {
         let h_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h_proc.is_null() {
-            return None;
+            return Err(GetLastError() == ERROR_ACCESS_DENIED);
         }
         let _guard = HandleGuard(h_proc);
+        query_process_info_from_handle(h_proc).ok_or(false)
+    }
+}
 
+unsafe fn query_process_info_from_handle(h_proc: HANDLE) -> Option<(bool, Option<String>, u64)> {
+    unsafe {
         let mut wow64: BOOL = 0;
         if IsWow64Process(h_proc, &mut wow64) == 0 {
             return None;
@@ -430,6 +452,41 @@ fn query_process_exe_and_wow64(pid: u32) -> Option<(bool, Option<String>, u64)> 
 
         Some((wow64 != 0, exe_path, creation_time))
     }
+}
+
+unsafe fn verify_target_l4d2_process_handle(
+    h_proc: HANDLE,
+    expected_creation_time: Option<u64>,
+    require_insecure: bool,
+) -> bool {
+    let Some((is_wow64, exe_path, creation_time)) =
+        (unsafe { query_process_info_from_handle(h_proc) })
+    else {
+        return false;
+    };
+    if !is_wow64 {
+        return false;
+    }
+    let is_l4d2 = exe_path.as_deref().is_some_and(|p| {
+        Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("left4dead2.exe"))
+    });
+    if !is_l4d2 {
+        return false;
+    }
+    if let Some(expected_time) = expected_creation_time.filter(|&t| t != 0) {
+        if creation_time != expected_time {
+            return false;
+        }
+    }
+    if require_insecure {
+        return unsafe {
+            probe_wow64_insecure_flag_on_handle(h_proc) == InsecureProbe::ConfirmedInsecure
+        };
+    }
+    true
 }
 
 fn find_l4d2_via_valve_window() -> Option<(u32, Option<String>, u64)> {
@@ -487,7 +544,12 @@ fn probe_wow64_insecure_flag(pid: u32) -> InsecureProbe {
             };
         }
         let _guard = HandleGuard(h_proc);
+        probe_wow64_insecure_flag_on_handle(h_proc)
+    }
+}
 
+unsafe fn probe_wow64_insecure_flag_on_handle(h_proc: HANDLE) -> InsecureProbe {
+    unsafe {
         let ntdll = GetModuleHandleW(to_wide_nul("ntdll.dll").as_ptr());
         if ntdll.is_null() {
             return InsecureProbe::Unreadable;
@@ -550,10 +612,10 @@ fn probe_wow64_insecure_flag(pid: u32) -> InsecureProbe {
             unicode_str[7],
         ]) as usize;
         if byte_len == 0 || buf_addr == 0 {
-            return InsecureProbe::MissingFlag;
+            return InsecureProbe::Unreadable;
         }
 
-        let clamped_bytes = (byte_len & !1).min(32 * 1024);
+        let clamped_bytes = (byte_len & !1).min(65_536);
         let mut raw = vec![0u8; clamped_bytes];
         if ReadProcessMemory(
             h_proc,
@@ -808,11 +870,28 @@ fn send_pipe_rpc(
     io_timeout_ms: u32,
 ) -> Result<HookRpcResponse, CoreError> {
     let pipe_name = hook_pipe_name(pid);
-    send_pipe_rpc_to_name(&pipe_name, request, connect_timeout_ms, io_timeout_ms)
+    send_pipe_rpc_internal(
+        &pipe_name,
+        Some(pid),
+        request,
+        connect_timeout_ms,
+        io_timeout_ms,
+    )
 }
 
+#[cfg(test)]
 fn send_pipe_rpc_to_name(
     pipe_name: &str,
+    request: &HookRpcRequest,
+    connect_timeout_ms: u32,
+    io_timeout_ms: u32,
+) -> Result<HookRpcResponse, CoreError> {
+    send_pipe_rpc_internal(pipe_name, None, request, connect_timeout_ms, io_timeout_ms)
+}
+
+fn send_pipe_rpc_internal(
+    pipe_name: &str,
+    expected_server_pid: Option<u32>,
     request: &HookRpcRequest,
     connect_timeout_ms: u32,
     io_timeout_ms: u32,
@@ -829,15 +908,28 @@ fn send_pipe_rpc_to_name(
                 0,
                 null(),
                 OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
                 null_mut(),
             )
         };
         if handle != INVALID_HANDLE_VALUE && !handle.is_null() {
-            break HandleGuard(handle);
+            let guard = HandleGuard(handle);
+            if let Some(expected_pid) = expected_server_pid {
+                let mut server_pid: u32 = 0;
+                let ok = unsafe { GetNamedPipeServerProcessId(guard.0, &mut server_pid) };
+                if ok == 0 || server_pid != expected_pid {
+                    return Err(CoreError::Io(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "Hook pipe server PID mismatch (expected {expected_pid}, got {server_pid})"
+                        ),
+                    )));
+                }
+            }
+            break guard;
         }
         let err = unsafe { GetLastError() };
-        if Instant::now() >= connect_deadline {
+        if err == ERROR_ACCESS_DENIED || Instant::now() >= connect_deadline {
             return Err(CoreError::Io(io::Error::from_raw_os_error(err as i32)));
         }
         if err == ERROR_PIPE_BUSY {
@@ -945,6 +1037,13 @@ fn send_pipe_rpc_to_name(
         }
     }
 
+    if response_bytes.is_empty() {
+        return Err(CoreError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "Hook pipe closed before sending response",
+        )));
+    }
+
     let decoded: HookRpcResponse = serde_json::from_slice(&response_bytes)
         .map_err(|e| CoreError::InvalidInput(format!("Failed to parse hook RPC response: {e}")))?;
 
@@ -1001,6 +1100,17 @@ fn signal_named_event(name: &str) -> bool {
     }
 }
 
+fn reset_named_event(name: &str) {
+    let wide = to_wide_nul(name);
+    unsafe {
+        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
+        if !h.is_null() {
+            let _guard = HandleGuard(h);
+            let _ = ResetEvent(h);
+        }
+    }
+}
+
 impl GameHookBridge for WindowsGameHookBridge {
     fn is_hook_dll_staged(&self) -> bool {
         self.resolve_hook_dll_source_cached(false).is_some()
@@ -1054,13 +1164,18 @@ impl GameHookBridge for WindowsGameHookBridge {
             }
         }
 
+        let expected_creation_time = query_process_exe_and_wow64(pid).map(|(_, _, t)| t);
+
         if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
             pid,
             &HookRpcRequest::GetStatus,
             400,
             PIPE_STATUS_IO_TIMEOUT_MS,
         ) {
-            if snapshot.protocol_version == HOOK_PROTOCOL_VERSION && snapshot.insecure_verified {
+            if snapshot.pid == pid
+                && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
+                && snapshot.insecure_verified
+            {
                 return Ok(snapshot);
             }
             tracing::info!(
@@ -1100,7 +1215,7 @@ impl GameHookBridge for WindowsGameHookBridge {
         if matches!(presence, ModulePresence::Present { .. })
             && is_named_event_signaled(&unhook_name)
         {
-            let settle_deadline = Instant::now() + Duration::from_millis(1_200);
+            let settle_deadline = Instant::now() + Duration::from_millis(6_200);
             while Instant::now() < settle_deadline {
                 presence = query_any_hook_module(pid);
                 if !matches!(presence, ModulePresence::Present { .. }) {
@@ -1140,6 +1255,7 @@ impl GameHookBridge for WindowsGameHookBridge {
                         let _ = ResetEvent(rg.0);
                     }
                 }
+                reset_named_event(&unhook_name);
                 fs::copy(&source_dll, &runtime_dll).map_err(|err| {
                     tracing::error!(
                         pid,
@@ -1183,6 +1299,13 @@ impl GameHookBridge for WindowsGameHookBridge {
                         return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
                     }
                     let _proc_guard = HandleGuard(h_proc);
+                    if !verify_target_l4d2_process_handle(h_proc, expected_creation_time, true) {
+                        tracing::warn!(
+                            pid,
+                            "Target process identity or -insecure flag changed before remote thread injection; aborting attach"
+                        );
+                        return Err(CoreError::Conflict("game.errors.processNotReady".into()));
+                    }
 
                     let load_library_w = resolve_remote_module_export(
                         h_proc,
@@ -1301,7 +1424,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                     1_000,
                     PIPE_STATUS_IO_TIMEOUT_MS,
                 ) {
-                    return Ok(snapshot);
+                    if snapshot.pid == pid
+                        && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
+                        && snapshot.insecure_verified
+                    {
+                        return Ok(snapshot);
+                    }
                 }
             } else if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
                 pid,
@@ -1309,7 +1437,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                 100,
                 PIPE_STATUS_IO_TIMEOUT_MS,
             ) {
-                return Ok(snapshot);
+                if snapshot.pid == pid
+                    && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
+                    && snapshot.insecure_verified
+                {
+                    return Ok(snapshot);
+                }
             }
             if matches!(query_any_hook_module(pid), ModulePresence::Absent) {
                 if is_event_handle_signaled(failed_event_guard.as_ref())
@@ -1394,6 +1527,23 @@ impl GameHookBridge for WindowsGameHookBridge {
     }
 
     fn detach_hook(&self, pid: u32) -> Result<(), CoreError> {
+        // Fast path: if process already exited, remove staged DLL and return cleanly without waiting.
+        unsafe {
+            let h_check = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
+            if h_check.is_null() {
+                if GetLastError() == ERROR_INVALID_PARAMETER {
+                    let _ = fs::remove_file(self.runtime_dll_path(pid));
+                    return Ok(());
+                }
+            } else {
+                let _guard = HandleGuard(h_check);
+                if WaitForSingleObject(h_check, 0) == WAIT_OBJECT_0 {
+                    let _ = fs::remove_file(self.runtime_dll_path(pid));
+                    return Ok(());
+                }
+            }
+        }
+
         // Signal the manual-reset unhook event FIRST so any blocked RPC on the pipe thread wakes
         // immediately (<50ms) even if L4D2's main thread is synchronously loading a map.
         let mut signaled = signal_named_event(&hook_unhook_event_name(pid));
@@ -1419,26 +1569,28 @@ impl GameHookBridge for WindowsGameHookBridge {
                     );
                     if !h_proc.is_null() {
                         let _guard = HandleGuard(h_proc);
-                        if let Some(unhook_fn) = resolve_remote_module_export(
-                            h_proc,
-                            base,
-                            size,
-                            HOOK_UNHOOK_EXPORT_NAME,
-                        ) {
-                            let routine: unsafe extern "system" fn(*mut c_void) -> u32 =
-                                std::mem::transmute(unhook_fn);
-                            let h_thread = CreateRemoteThread(
+                        if verify_target_l4d2_process_handle(h_proc, None, false) {
+                            if let Some(unhook_fn) = resolve_remote_module_export(
                                 h_proc,
-                                null(),
-                                0,
-                                Some(routine),
-                                null_mut(),
-                                0,
-                                null_mut(),
-                            );
-                            if !h_thread.is_null() {
-                                let _t_guard = HandleGuard(h_thread);
-                                let _ = WaitForSingleObject(h_thread, 2_000);
+                                base,
+                                size,
+                                HOOK_UNHOOK_EXPORT_NAME,
+                            ) {
+                                let routine: unsafe extern "system" fn(*mut c_void) -> u32 =
+                                    std::mem::transmute(unhook_fn);
+                                let h_thread = CreateRemoteThread(
+                                    h_proc,
+                                    null(),
+                                    0,
+                                    Some(routine),
+                                    null_mut(),
+                                    0,
+                                    null_mut(),
+                                );
+                                if !h_thread.is_null() {
+                                    let _t_guard = HandleGuard(h_thread);
+                                    let _ = WaitForSingleObject(h_thread, 2_000);
+                                }
                             }
                         }
                     }
@@ -1564,5 +1716,61 @@ mod tests {
             elapsed < Duration::from_millis(1_500),
             "expected prompt overlapped cancel/timeout, took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn pipe_client_handles_empty_eof_and_rejects_mismatched_server_pid() {
+        let pid = unsafe { GetCurrentProcessId() };
+        let nonce = TEST_PIPE_NONCE.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\Left4AddonsHook_EofPidTest_{pid}_{nonce}");
+        let pipe_wide = to_wide_nul(&pipe_name);
+
+        let create_server = || unsafe {
+            CreateNamedPipeW(
+                pipe_wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                2,
+                65_536,
+                65_536,
+                0,
+                null(),
+            )
+        };
+
+        // Case 1: server accepts and disconnects immediately without writing -> UnexpectedEof.
+        let srv_eof = create_server();
+        assert!(srv_eof != INVALID_HANDLE_VALUE && !srv_eof.is_null());
+        let srv_eof_raw = srv_eof as usize;
+        let name_eof = pipe_name.clone();
+        let t = thread::spawn(move || {
+            let srv_eof = srv_eof_raw as HANDLE;
+            let _guard = HandleGuard(srv_eof);
+            let _ =
+                unsafe { windows_sys::Win32::System::Pipes::ConnectNamedPipe(srv_eof, null_mut()) };
+            thread::sleep(Duration::from_millis(30));
+        });
+        let eof_res = send_pipe_rpc_internal(&name_eof, None, &HookRpcRequest::GetStatus, 500, 500);
+        t.join().unwrap();
+        assert!(matches!(
+            eof_res,
+            Err(CoreError::Io(ref err)) if err.kind() == io::ErrorKind::UnexpectedEof
+        ));
+
+        // Case 2: server PID does not match expected_server_pid -> PermissionDenied.
+        let srv_pid = create_server();
+        assert!(srv_pid != INVALID_HANDLE_VALUE && !srv_pid.is_null());
+        let _guard = HandleGuard(srv_pid);
+        let mismatch_res = send_pipe_rpc_internal(
+            &pipe_name,
+            Some(pid.saturating_add(1)),
+            &HookRpcRequest::GetStatus,
+            500,
+            500,
+        );
+        assert!(matches!(
+            mismatch_res,
+            Err(CoreError::Io(ref err)) if err.kind() == io::ErrorKind::PermissionDenied
+        ));
     }
 }

@@ -55,8 +55,9 @@ pub fn head_mounted_vpks(mounted_vpks: &[String]) -> &[String] {
 
 /// 严格按 Source 引擎 `tier0.dll!CCommandLine::ParseCommandLine` 引号与空白边界切分命令行参数。
 ///
-/// 注意：Windows 路径参数常以反斜杠结尾（例如 `-game "G:\L4D2\left4dead2\"`），`tier0` 不会将 `\`
-/// 视作引号转义符（遇到 `"` 始终翻转引号状态）。若错误地将 `\"` 当作转义双引号，会反转后续整条命令行的引号奇偶性。
+/// 实测验证（`tier0\commandline.cpp`）：`tier0` 仅在参数起始位置遇到 `"` 时进入引号模式，
+/// 且不会将 `\` 视作引号转义符（例如 `-game "G:\L4D2\left4dead2\" -insecure` 中的 `\"`
+/// 依然闭合引号），从而与 32 位引擎内部命令行解析完全一致。
 fn split_command_line_tokens_with_quote_meta(command_line: &str) -> Vec<(String, bool)> {
     let mut tokens = Vec::new();
     let mut current = String::new();
@@ -65,23 +66,39 @@ fn split_command_line_tokens_with_quote_meta(command_line: &str) -> Vec<(String,
     let mut token_started = false;
 
     for ch in command_line.chars() {
-        match ch {
-            '"' => {
-                in_quotes = !in_quotes;
+        if in_quotes {
+            if ch == '"' {
+                tokens.push((std::mem::take(&mut current), true));
+                in_quotes = false;
+                was_quoted = false;
+                token_started = false;
+            } else {
+                current.push(ch);
+            }
+            continue;
+        }
+
+        if !token_started {
+            if ch == '"' {
+                in_quotes = true;
                 was_quoted = true;
                 token_started = true;
+                continue;
             }
-            c if c.is_whitespace() && !in_quotes => {
-                if token_started {
-                    tokens.push((std::mem::take(&mut current), was_quoted));
-                    was_quoted = false;
-                    token_started = false;
-                }
+            if ch.is_whitespace() {
+                continue;
             }
-            c => {
-                current.push(c);
-                token_started = true;
-            }
+            current.push(ch);
+            token_started = true;
+            continue;
+        }
+
+        if ch.is_whitespace() {
+            tokens.push((std::mem::take(&mut current), was_quoted));
+            was_quoted = false;
+            token_started = false;
+        } else {
+            current.push(ch);
         }
     }
 
@@ -250,6 +267,7 @@ impl GameSessionPhase {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct GameInstanceStatus {
+    #[serde(default)]
     pub state: GameInstanceState,
     #[serde(default)]
     pub phase: GameSessionPhase,
@@ -359,6 +377,7 @@ impl HotplugReloadHints {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HotplugSyncReport {
+    #[serde(default)]
     pub applied: bool,
     #[serde(default)]
     pub phase: GameSessionPhase,
@@ -377,13 +396,21 @@ pub struct HotplugSyncReport {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct HookRuntimeSnapshot {
+    #[serde(default)]
     pub pid: u32,
+    #[serde(default)]
     pub protocol_version: u32,
+    #[serde(default)]
     pub insecure_verified: bool,
+    #[serde(default)]
     pub is_connected: bool,
+    #[serde(default)]
     pub is_in_game: bool,
+    #[serde(default)]
     pub level_name: String,
+    #[serde(default)]
     pub level_name_short: String,
+    #[serde(default)]
     pub mod_dir: String,
     #[serde(default)]
     pub mounted_vpks: Vec<String>,
@@ -557,6 +584,10 @@ mod tests {
         ));
         assert!(!has_insecure_launch_flag(
             r#"left4dead2.exe -steam +sv_search_key "-insecure""#
+        ));
+        // Mid-token quotes do not enter quote mode in `tier0!CCommandLine::ParseCommandLine`:
+        assert!(has_insecure_launch_flag(
+            r#"left4dead2.exe +foo"bar -insecure"#
         ));
     }
 

@@ -188,11 +188,21 @@ export function SettingsView({
     { id: 'appearance', label: t('settings.sections.appearance'), icon: Palette },
   ];
 
+function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
+  return {
+    ...cfg,
+    gameExePath: cfg.gameExePath ?? null,
+  };
+}
+
   const updateDraft = (updater: (curr: AppConfig) => AppConfig) => {
     setDraft((prev) => updater(prev ?? config));
   };
 
-  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(config);
+  const dirty =
+    draft !== null &&
+    JSON.stringify(normalizeConfigForDirtyCheck(draft)) !==
+      JSON.stringify(normalizeConfigForDirtyCheck(config));
   const pathsChanged =
     effective.loadingDir !== config.loadingDir || effective.workshopDir !== config.workshopDir;
 
@@ -267,7 +277,10 @@ export function SettingsView({
       gameExePath: draft.gameExePath ?? null,
       gameLaunchArgs: draft.gameLaunchArgs,
     };
-    if (JSON.stringify(nextConfig) === JSON.stringify(config)) {
+    if (
+      JSON.stringify(normalizeConfigForDirtyCheck(nextConfig)) ===
+      JSON.stringify(normalizeConfigForDirtyCheck(config))
+    ) {
       return config;
     }
     if (busy || filterStatusBusy || gameBusy) return null;
@@ -283,7 +296,10 @@ export function SettingsView({
           gameExePath: saved.gameExePath,
           gameLaunchArgs: saved.gameLaunchArgs,
         };
-        return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
+        return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
+          JSON.stringify(normalizeConfigForDirtyCheck(saved))
+          ? null
+          : merged;
       });
     }
     return saved;

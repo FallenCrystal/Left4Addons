@@ -23,7 +23,7 @@ use crate::filter::evaluator::CatalogScoringState;
 use crate::filter::{LocalFilterManager, TokenVault};
 use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
-use crate::reconcile::{auto_resolve_by_policy, select_auto_policy_action};
+use crate::reconcile::{auto_resolve_by_policy_checked, select_auto_policy_action};
 use crate::scanner::scan_workspace;
 use crate::watcher::AddonWatcher;
 pub(crate) use filter::FilterCacheState;
@@ -86,7 +86,8 @@ pub struct L4aEngine {
     pub(crate) game_manager: Arc<GameInstanceManager>,
     game_monitor_started: AtomicBool,
     game_monitor_cancel: CancellationToken,
-    deferred_hotplug: Mutex<Option<game::DeferredHotplug>>,
+    game_monitor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    deferred_hotplug: Arc<Mutex<Option<game::DeferredHotplug>>>,
     token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
@@ -179,7 +180,8 @@ impl L4aEngine {
             game_manager,
             game_monitor_started: AtomicBool::new(false),
             game_monitor_cancel: CancellationToken::new(),
-            deferred_hotplug: Mutex::new(None),
+            game_monitor_task: Mutex::new(None),
+            deferred_hotplug: Arc::new(Mutex::new(None)),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -256,7 +258,8 @@ impl L4aEngine {
             game_manager,
             game_monitor_started: AtomicBool::new(false),
             game_monitor_cancel: CancellationToken::new(),
-            deferred_hotplug: Mutex::new(None),
+            game_monitor_task: Mutex::new(None),
+            deferred_hotplug: Arc::new(Mutex::new(None)),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -501,6 +504,7 @@ impl L4aEngine {
             {
                 tracing::warn!(error = %err, "Failed to detach game hook when disabling hotplug");
             }
+            self.clear_deferred_hotplug();
         } else if should_enable_hotplug {
             let _ = self
                 .game_manager
@@ -579,16 +583,46 @@ impl L4aEngine {
         let cfg = self.config();
         scan_workspace(&self.db, &cfg, &self.paths.image_cache_dir)?;
         let issues = self.db.list_open_reconcile_issues()?;
-        let auto_issue_ids: Vec<_> = issues
+        let auto_issue_actions: Vec<_> = issues
             .iter()
-            .filter(|issue| select_auto_policy_action(&cfg, issue).is_some())
-            .map(|issue| issue.id.clone())
+            .filter_map(|issue| {
+                select_auto_policy_action(&cfg, issue).map(|act| (issue.id.clone(), Some(act)))
+            })
             .collect();
-        if !auto_issue_ids.is_empty() {
-            let target = self.target_for_issues(&auto_issue_ids);
-            match self.run_with_vpk_hotplug(&cfg, target, || {
-                auto_resolve_by_policy(&self.db, &cfg, &self.paths.image_cache_dir, &issues)
-            }) {
+        if !auto_issue_actions.is_empty() {
+            self.suppress_watcher();
+            let target = self.target_for_issues_with_actions(&auto_issue_actions);
+            match self.run_with_vpk_hotplug_issues_if(
+                &cfg,
+                target,
+                |check| {
+                    auto_resolve_by_policy_checked(
+                        &self.db,
+                        &cfg,
+                        &self.paths.image_cache_dir,
+                        &issues,
+                        check,
+                    )
+                },
+                |(resolved, _)| *resolved > 0,
+            ) {
+                Ok((resolved, Some(err))) => {
+                    tracing::warn!(
+                        resolved,
+                        error = %err,
+                        "Partial failure during automatic reconcile policy"
+                    );
+                    if resolved == 0 {
+                        if let CoreError::Conflict(msg) = err {
+                            tracing::warn!(
+                                error = %msg,
+                                "Deferred automatic reconcile policy while VPK is actively in use in-game"
+                            );
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
                 Ok(_) => {}
                 Err(CoreError::Conflict(msg)) => {
                     tracing::warn!(
@@ -689,7 +723,7 @@ impl L4aEngine {
         }
         let engine = Arc::downgrade(self);
         let cancel = self.game_monitor_cancel.clone();
-        handle.spawn(async move {
+        let join_handle = handle.spawn(async move {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
@@ -713,10 +747,17 @@ impl L4aEngine {
                 }
             }
         });
+        *self.game_monitor_task.lock().unwrap() = Some(join_handle);
     }
 
     pub async fn shutdown(&self) {
         self.game_monitor_cancel.cancel();
+        let monitor_task = self.game_monitor_task.lock().unwrap().take();
+        if let Some(handle) = monitor_task {
+            let _ = handle.await;
+        }
+        self.watcher.lock().unwrap().stop();
+        *self.watcher_rescan_cb.lock().unwrap() = None;
         self.local_filter.shutdown().await;
         self.steam_bridge.shutdown().await;
     }
@@ -760,6 +801,12 @@ impl L4aEngine {
     fn suppress_watcher(&self) {
         if let Ok(guard) = self.watcher.lock() {
             guard.suppress_internal();
+        }
+    }
+
+    pub(super) fn suppress_watcher_for(&self, duration: Duration) {
+        if let Ok(guard) = self.watcher.lock() {
+            guard.suppress_for(duration);
         }
     }
 }

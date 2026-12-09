@@ -5,13 +5,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const WATCHER_DEBOUNCE: Duration = Duration::from_millis(350);
-const DEFAULT_SUPPRESS_WINDOW: Duration = Duration::from_millis(1500);
+const DEFAULT_SUPPRESS_WINDOW: Duration = Duration::from_millis(5000);
 
 pub type WatchCallback = Arc<dyn Fn(bool) + Send + Sync>;
 pub type WatchErrorCallback = Arc<dyn Fn(String) + Send + Sync>;
 
 pub struct AddonWatcher {
     watcher: Option<RecommendedWatcher>,
+    worker: Option<std::thread::JoinHandle<()>>,
     suppress_until: Arc<Mutex<Option<Instant>>>,
 }
 
@@ -19,8 +20,15 @@ impl Default for AddonWatcher {
     fn default() -> Self {
         Self {
             watcher: None,
+            worker: None,
             suppress_until: Arc::new(Mutex::new(None)),
         }
+    }
+}
+
+impl Drop for AddonWatcher {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -49,6 +57,13 @@ impl AddonWatcher {
         }
     }
 
+    pub fn stop(&mut self) {
+        self.watcher = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
     pub fn watch(
         &mut self,
         loading_dir: &Path,
@@ -56,7 +71,7 @@ impl AddonWatcher {
         on_change: WatchCallback,
         on_error: WatchErrorCallback,
     ) -> Result<(), String> {
-        self.watcher = None;
+        self.stop();
         let mut watched_paths = Vec::new();
         for path in [loading_dir, workshop_dir] {
             if !path.as_os_str().is_empty() {
@@ -70,7 +85,7 @@ impl AddonWatcher {
 
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
         let suppress = self.suppress_until.clone();
-        std::thread::spawn(move || loop {
+        let worker = std::thread::spawn(move || loop {
             match rx.recv() {
                 Ok(Err(msg)) => on_error(msg),
                 Ok(Ok(())) => {
@@ -95,7 +110,7 @@ impl AddonWatcher {
 
         let filter_paths = watched_paths.clone();
         let mut watcher =
-            notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
+            match notify::recommended_watcher(move |res: Result<Event, notify::Error>| match res {
                 Ok(event) => {
                     if is_relevant_event(&event, &filter_paths) {
                         let _ = tx.send(Ok(()));
@@ -104,18 +119,26 @@ impl AddonWatcher {
                 Err(err) => {
                     let _ = tx.send(Err(err.to_string()));
                 }
-            })
-            .map_err(|e| e.to_string())?;
+            }) {
+                Ok(watcher) => watcher,
+                Err(err) => {
+                    let _ = worker.join();
+                    return Err(err.to_string());
+                }
+            };
 
         for path in &watched_paths {
             if !path.as_os_str().is_empty() && path.exists() {
-                watcher
-                    .watch(path, RecursiveMode::NonRecursive)
-                    .map_err(|e| e.to_string())?;
+                if let Err(err) = watcher.watch(path, RecursiveMode::NonRecursive) {
+                    drop(watcher);
+                    let _ = worker.join();
+                    return Err(err.to_string());
+                }
             }
         }
 
         self.watcher = Some(watcher);
+        self.worker = Some(worker);
         Ok(())
     }
 }

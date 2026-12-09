@@ -139,25 +139,28 @@ mod tests {
         }
 
         fn begin_filesystem_mutation(&mut self, lock_render_thread: bool) {
-            self.mutation_depth += 1;
+            assert_eq!(
+                self.mutation_depth, 0,
+                "begin_filesystem_mutation is non-reentrant (AsyncSuspend/AsyncResume)"
+            );
+            self.mutation_depth = 1;
             self.mutation_begins += 1;
             if lock_render_thread {
-                self.render_lock_depth += 1;
+                assert_eq!(
+                    self.render_lock_depth, 0,
+                    "IMaterialSystem::Lock must not nest inside mutation scope"
+                );
+                self.render_lock_depth = 1;
             }
         }
 
         fn unlock_render_thread(&mut self) {
-            if self.render_lock_depth > 0 {
-                self.render_lock_depth -= 1;
-            }
+            self.render_lock_depth = 0;
         }
 
         fn end_filesystem_mutation(&mut self) {
-            assert!(
-                self.mutation_depth > 0,
-                "unbalanced end_filesystem_mutation"
-            );
-            self.mutation_depth -= 1;
+            assert_eq!(self.mutation_depth, 1, "unbalanced end_filesystem_mutation");
+            self.mutation_depth = 0;
             self.mutation_ends += 1;
             self.unlock_render_thread();
         }
@@ -195,7 +198,9 @@ mod tests {
                 "remove_vpk called outside filesystem mutation scope"
             );
             self.remove_calls.push(path.to_string());
-            self.mounted_vpks.retain(|m| !vpk_paths_equivalent(m, path));
+            let norm = normalize_win_path(path);
+            // Retail `filesystem_stdio.dll!RemoveVPKFile` uses case-sensitive `strcmp`.
+            self.mounted_vpks.retain(|m| normalize_win_path(m) != norm);
         }
 
         fn execute_client_cmd(&mut self, cmd: &str) {
@@ -1645,6 +1650,157 @@ mod tests {
             .iter()
             .all(|path| !vpk_paths_equivalent(path, &campaign)
                 && !vpk_paths_equivalent(path, &companion)));
+    }
+
+    #[test]
+    fn deferred_baseline_captures_restriction_state_on_first_main_thread_tick() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name_short = "c1m1_hotel".into();
+        backend.server_vanilla_mode = true;
+        let mut machine = HookStateMachine::new_deferred(backend, true);
+        machine.tick_reconcile();
+        let resp = machine.handle_request(HookRpcRequest::GetStatus);
+        let HookRpcResponse::Status { snapshot } = resp else {
+            panic!("expected status snapshot");
+        };
+        assert!(snapshot.addons_restricted_by_server());
+        assert_eq!(snapshot.level_name_short, "c1m1_hotel");
+    }
+
+    #[test]
+    fn main_menu_disabling_all_addons_still_evicts_dummy_vpks_on_reconcile() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        let dummy_ws =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\workshop\99999.vpk"
+                .to_string();
+        let pak01 =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+        backend.mounted_vpks = vec![pak01.clone()];
+        let mut machine = HookStateMachine::new(backend, true);
+
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![],
+            desired_enabled_addon_vpks: vec![],
+            hints: HotplugReloadHints::default(),
+            options: HotplugApplyOptions::default(),
+        });
+        machine.backend_mut().mounted_vpks = vec![dummy_ws.clone(), pak01.clone()];
+        machine.tick_reconcile();
+        // Post-sync reconcile evicts dummy VPKs even when zero real addons remain enabled.
+        let snapshot = machine.current_snapshot();
+        assert_eq!(snapshot.mounted_vpks, vec![pak01]);
+    }
+
+    #[test]
+    fn in_game_same_map_restart_and_disabled_unknown_or_selective_unmounts_converge() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        let old_unknown =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk"
+                .to_string();
+        let campaign =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\camp_a.vpk"
+                .to_string();
+        let new_skin =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
+                .to_string();
+        let pak01 =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+        backend.add_disk_file(&campaign);
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name = "maps/c1m1_hotel.bsp".into();
+        backend.level_name_short = "c1m1_hotel".into();
+        backend.mounted_vpks = vec![old_unknown.clone(), campaign.clone(), pak01.clone()];
+        let mut machine = HookStateMachine::new(backend, true);
+
+        let mut opts = global_vpk_scopes(&[&new_skin]);
+        opts.vpk_scopes.push(HotplugVpkScopeEntry {
+            path: old_unknown.clone(),
+            scope: HotplugVpkScope::Unknown,
+        });
+        opts.vpk_scopes.push(HotplugVpkScopeEntry {
+            path: campaign.clone(),
+            scope: HotplugVpkScope::Selective {
+                maps: vec!["c1m1_hotel".into()],
+            },
+        });
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![old_unknown.clone(), campaign.clone()],
+            mount_vpks: vec![new_skin.clone()],
+            desired_enabled_addon_vpks: vec![new_skin.clone()],
+            hints: HotplugReloadHints {
+                has_models: true,
+                ..Default::default()
+            },
+            options: opts,
+        });
+
+        // Simulate same-map restart (`c1m1_hotel -> LoadingMap -> c1m1_hotel`) resetting `m_VPKFiles`!
+        machine.backend_mut().is_in_game = false;
+        machine.tick_reconcile();
+        {
+            let b = machine.backend_mut();
+            b.is_in_game = true;
+            b.mounted_vpks = vec![old_unknown, campaign, pak01.clone()];
+        }
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks.len(), 2);
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &new_skin
+        ));
+        assert_eq!(machine.backend().mounted_vpks[1], pak01);
+
+        // Return to Main Menu then immediately reconnect on next tick: unmount happens synchronously!
+        machine.backend_mut().is_connected = false;
+        machine.backend_mut().is_in_game = false;
+        machine.tick_reconcile();
+        assert!(!machine
+            .backend()
+            .mounted_vpks
+            .iter()
+            .any(|p| p.contains("old_mod")));
+    }
+
+    #[test]
+    fn session_mode_override_restores_when_strict_purity_clears() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        let pak = backend.mounted_vpks.pop().unwrap();
+        let mode = r"G:\CustomAddons\coop_mode.vpk".to_string();
+        backend.add_disk_file(&mode);
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.level_name_short = "c1m1_hotel".into();
+        backend.mounted_vpks = vec![pak.clone()];
+        let mut machine = HookStateMachine::new(backend, true);
+
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![],
+            mount_vpks: vec![mode.clone()],
+            desired_enabled_addon_vpks: vec![mode.clone()],
+            hints: HotplugReloadHints::default(),
+            options: HotplugApplyOptions {
+                vpk_scopes: vec![HotplugVpkScopeEntry {
+                    path: mode.clone(),
+                    scope: HotplugVpkScope::Mode,
+                }],
+                ..Default::default()
+            },
+        });
+        machine.backend_mut().sv_pure_level = 2;
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks, vec![pak.clone()]);
+
+        machine.backend_mut().sv_pure_level = 0;
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks.len(), 2);
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &mode
+        ));
     }
 
     #[cfg(windows)]

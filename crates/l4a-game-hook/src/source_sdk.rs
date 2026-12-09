@@ -7,6 +7,11 @@ use std::ptr;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Memory::{
+    VirtualQuery, MEMORY_BASIC_INFORMATION, MEM_COMMIT, PAGE_EXECUTE_READ, PAGE_EXECUTE_READWRITE,
+    PAGE_EXECUTE_WRITECOPY, PAGE_GUARD, PAGE_NOACCESS, PAGE_READONLY, PAGE_READWRITE,
+    PAGE_WRITECOPY,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindow, GetWindowThreadProcessId, GW_OWNER,
 };
@@ -39,8 +44,8 @@ const PREREQUISITE_MODULES: &[&str] = &[
 // VFileSystem018 (`CFileSystem_Stdio` primary vtable in `filesystem_stdio.dll`)
 const FS_SLOT_GET_SEARCH_PATH: usize = 13; // +0x034
 const FS_SLOT_ASYNC_FINISH_ALL: usize = 42; // +0x0A8 (`void AsyncFinishAll(int)` -> pass 0)
-const FS_SLOT_BEGIN_MAP_ACCESS: usize = 45; // +0x0B4 (`void BeginMapAccess()`)
-const FS_SLOT_END_MAP_ACCESS: usize = 46; // +0x0B8 (`void EndMapAccess()`)
+const FS_SLOT_ASYNC_SUSPEND: usize = 45; // +0x0B4 (`void AsyncSuspend()`, retail `ResourceLocker`)
+const FS_SLOT_ASYNC_RESUME: usize = 46; // +0x0B8 (`void AsyncResume()`, retail `ResourceLocker`)
 const FS_SLOT_REGISTER_FILE_WHITELIST: usize = 92; // +0x170 (`filesystem_stdio.dll+0x49A0`, `mov edi, [esi+0x10]`)
 const FS_SLOT_ADD_VPK_FILE: usize = 107; // +0x1AC
 const FS_SLOT_REMOVE_VPK_FILE: usize = 108; // +0x1B0 (returns void in binary; do NOT type as bool!)
@@ -115,8 +120,8 @@ type CreateInterfaceFn = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c
 type FsGetSearchPathFn =
     unsafe extern "thiscall" fn(*mut c_void, *const c_char, bool, *mut c_char, i32) -> i32;
 type FsAsyncFinishAllFn = unsafe extern "thiscall" fn(*mut c_void, i32);
-type FsBeginMapAccessFn = unsafe extern "thiscall" fn(*mut c_void);
-type FsEndMapAccessFn = unsafe extern "thiscall" fn(*mut c_void);
+type FsAsyncSuspendFn = unsafe extern "thiscall" fn(*mut c_void);
+type FsAsyncResumeFn = unsafe extern "thiscall" fn(*mut c_void);
 type FsAddVpkFileFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char, i32) -> *mut c_void;
 type FsRemoveVpkFileFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char);
 type FsReorderOrAddVpkFileFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char, i32);
@@ -357,9 +362,58 @@ unsafe fn query_pe32_image_bounds(module_name: &str) -> Option<(usize, usize)> {
 }
 
 #[inline]
+fn is_readable_range(addr: usize, len: usize) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    if len == 0 {
+        return true;
+    }
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let mut cur = addr;
+    while cur < end {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { core::mem::zeroed() };
+        let queried = unsafe {
+            VirtualQuery(
+                cur as *const c_void,
+                &mut mbi,
+                core::mem::size_of::<MEMORY_BASIC_INFORMATION>(),
+            )
+        };
+        if queried == 0 || mbi.State != MEM_COMMIT {
+            return false;
+        }
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 {
+            return false;
+        }
+        let base_prot = mbi.Protect & 0xFF;
+        let readable = matches!(
+            base_prot,
+            PAGE_READONLY
+                | PAGE_READWRITE
+                | PAGE_WRITECOPY
+                | PAGE_EXECUTE_READ
+                | PAGE_EXECUTE_READWRITE
+                | PAGE_EXECUTE_WRITECOPY
+        );
+        if !readable {
+            return false;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
+        if region_end <= cur {
+            return false;
+        }
+        cur = region_end;
+    }
+    true
+}
+
+#[inline]
 fn addr_in_bounds(addr: usize, len: usize, bounds: (usize, usize)) -> bool {
     let (base, size) = bounds;
-    addr >= base && len <= size && (addr - base) <= size - len
+    addr >= base && len <= size && (addr - base) <= size - len && is_readable_range(addr, len)
 }
 
 #[inline]
@@ -581,7 +635,7 @@ unsafe fn find_rtti_type_descriptor(
 ) -> Option<usize> {
     let min_len = 8 + mangled_name_nul.len();
     for &(sec_base, sec_len) in data_sections {
-        if sec_len < min_len {
+        if sec_len < min_len || !is_readable_range(sec_base, sec_len) {
             continue;
         }
         let bytes = unsafe { core::slice::from_raw_parts(sec_base as *const u8, sec_len) };
@@ -609,7 +663,7 @@ unsafe fn find_primary_vtable_by_rtti(
 ) -> Option<*const *const c_void> {
     let mut col_addrs = Vec::new();
     for &(sec_base, sec_len) in data_sections {
-        if sec_len < 16 {
+        if sec_len < 16 || !is_readable_range(sec_base, sec_len) {
             continue;
         }
         let mut off = 0usize;
@@ -629,7 +683,7 @@ unsafe fn find_primary_vtable_by_rtti(
     for col_addr in col_addrs {
         for &(sec_base, sec_len) in data_sections {
             let need = 4 + min_slots * 4;
-            if sec_len < need {
+            if sec_len < need || !is_readable_range(sec_base, sec_len) {
                 continue;
             }
             let mut off = 0usize;
@@ -808,10 +862,10 @@ unsafe fn resolve_server_anim_introspection() -> Option<ServerAnimIntrospection>
     }?;
 
     let set_model_fn = unsafe { *anim_vtable.add(SERVER_ANIMATING_SLOT_SET_MODEL) } as usize;
-    if !addr_in_bounds(set_model_fn, 0x100, server_bounds) {
+    if !addr_in_bounds(set_model_fn, 0x120, server_bounds) {
         return None;
     }
-    let set_model_code = unsafe { core::slice::from_raw_parts(set_model_fn as *const u8, 0x100) };
+    let set_model_code = unsafe { core::slice::from_raw_parts(set_model_fn as *const u8, 0x120) };
     let bc = decode_set_model_bone_cache_destroy(set_model_fn as u32, set_model_code, bounds32)?;
 
     let upd_remove_fn =
@@ -894,8 +948,8 @@ pub struct SourceEngineBackend {
     engine_bounds: Option<(usize, usize)>,
     pure_whitelist: Option<PureWhitelistIntrospection>,
     fs_whitelist_ptr_verified: bool,
-    net_messages_offset: Option<Option<usize>>,
-    server_anim: Option<Option<ServerAnimIntrospection>>,
+    net_messages_offset: Option<usize>,
+    server_anim: Option<ServerAnimIntrospection>,
     acp_short_aliases_by_key: HashMap<String, Vec<Vec<u8>>>,
     long_path_by_short_lower: HashMap<String, String>,
     map_access_active: bool,
@@ -1145,10 +1199,13 @@ impl SourceEngineBackend {
 
     unsafe fn resolve_netchan_messages_offset(&mut self, net_chan: *mut c_void) -> Option<usize> {
         if let Some(cached) = self.net_messages_offset {
-            return cached;
+            return Some(cached);
         }
         let resolved = (|| {
             let bounds = self.engine_bounds?;
+            if !is_readable_range(net_chan as usize, 4) {
+                return None;
+            }
             let reg_fn = unsafe { vtable_fn(net_chan, NETCHAN_SLOT_REGISTER_MESSAGE) } as usize;
             if !addr_in_bounds(reg_fn, 0x60, bounds) {
                 return None;
@@ -1166,7 +1223,9 @@ impl SourceEngineBackend {
             }
             None
         })();
-        self.net_messages_offset = Some(resolved);
+        if let Some(val) = resolved {
+            self.net_messages_offset = Some(val);
+        }
         resolved
     }
 
@@ -1233,9 +1292,24 @@ impl SourceEngineBackend {
                 }
                 let get_name: NetMsgGetNameFn = core::mem::transmute(get_name_raw);
                 let name_ptr = get_name(msg).cast::<u8>();
-                if name_ptr.is_null()
-                    || core::slice::from_raw_parts(name_ptr, 15) != b"svc_ServerInfo\0"
-                {
+                let mut name_buf = [0u8; 32];
+                let mut name_len = 0usize;
+                if name_ptr.is_null() {
+                    continue;
+                }
+                while name_len < name_buf.len() {
+                    let addr = (name_ptr as usize).wrapping_add(name_len);
+                    if !is_readable_range(addr, 1) {
+                        break;
+                    }
+                    let b = *name_ptr.add(name_len);
+                    if b == 0 {
+                        break;
+                    }
+                    name_buf[name_len] = b;
+                    name_len += 1;
+                }
+                if &name_buf[..name_len] != b"svc_ServerInfo" {
                     continue;
                 }
 
@@ -1314,15 +1388,17 @@ impl SourceEngineBackend {
 
     unsafe fn ensure_server_anim_introspection(&mut self) -> Option<ServerAnimIntrospection> {
         if let Some(cached) = self.server_anim {
-            return cached;
+            return Some(cached);
         }
-        // Only cache `Some(None)` once `server.dll` is actually loaded in-process.
+        // Retry until `server.dll` finishes loading and RTTI introspection succeeds cleanly.
         let mod_w = wide_null("server.dll");
         if unsafe { GetModuleHandleW(mod_w.as_ptr()) }.is_null() {
             return None;
         }
         let resolved = unsafe { resolve_server_anim_introspection() };
-        self.server_anim = Some(resolved);
+        if let Some(val) = resolved {
+            self.server_anim = Some(val);
+        }
         resolved
     }
 
@@ -1447,8 +1523,8 @@ impl EngineBackend for SourceEngineBackend {
             finish_fn(self.file_system, 0);
 
             if !self.map_access_active {
-                let begin_raw = vtable_fn(self.file_system, FS_SLOT_BEGIN_MAP_ACCESS);
-                let begin_fn: FsBeginMapAccessFn = core::mem::transmute(begin_raw);
+                let begin_raw = vtable_fn(self.file_system, FS_SLOT_ASYNC_SUSPEND);
+                let begin_fn: FsAsyncSuspendFn = core::mem::transmute(begin_raw);
                 begin_fn(self.file_system);
                 self.map_access_active = true;
             }
@@ -1480,8 +1556,8 @@ impl EngineBackend for SourceEngineBackend {
         unsafe {
             if self.map_access_active {
                 self.map_access_active = false;
-                let end_raw = vtable_fn(self.file_system, FS_SLOT_END_MAP_ACCESS);
-                let end_fn: FsEndMapAccessFn = core::mem::transmute(end_raw);
+                let end_raw = vtable_fn(self.file_system, FS_SLOT_ASYNC_RESUME);
+                let end_fn: FsAsyncResumeFn = core::mem::transmute(end_raw);
                 end_fn(self.file_system);
             }
         }

@@ -35,17 +35,56 @@ const DEFAULT_RESTRICTED_MODES = new Set(['versus', 'scavenge', 'mutation12', 'm
 const DEFAULT_PREVIEW_STEAM_LAUNCH_ARGS = '-novid -console';
 const PREVIEW_HOOK_PROTOCOL_VERSION = 9;
 
+function splitCommandLineTokens(raw: string): string[] {
+  const tokens: string[] = [];
+  let current = '';
+  let inQuotes = false;
+  let tokenStarted = false;
+  for (const ch of raw) {
+    if (inQuotes) {
+      if (ch === '"') {
+        inQuotes = false;
+      } else {
+        current += ch;
+      }
+    } else if (!tokenStarted && ch === '"') {
+      inQuotes = true;
+      tokenStarted = true;
+    } else if (/\s/.test(ch)) {
+      if (tokenStarted) {
+        tokens.push(current);
+        current = '';
+        tokenStarted = false;
+      }
+    } else {
+      current += ch;
+      tokenStarted = true;
+    }
+  }
+  if (tokenStarted) {
+    tokens.push(current);
+  }
+  return tokens;
+}
+
 function hasInsecureLaunchFlag(argsText: string): boolean {
-  return /(?:^|\s)-insecure(?:\s|$)/i.test(argsText);
+  return splitCommandLineTokens(argsText).some((tok) => tok.toLowerCase() === '-insecure');
 }
 
 function parsePreviewServerFlags(argsText: string): { mode: string; svPure: number } {
-  const modeMatch = argsText.match(/\+mp_gamemode\s+([A-Za-z0-9_-]+)/i);
-  const pureMatch = argsText.match(/\+sv_pure\s+([012])/i);
-  return {
-    mode: modeMatch?.[1]?.toLowerCase() ?? 'coop',
-    svPure: pureMatch?.[1] ? Number(pureMatch[1]) : 0,
-  };
+  const tokens = splitCommandLineTokens(argsText);
+  let mode = 'coop';
+  let svPure = 0;
+  for (let i = 0; i < tokens.length; i += 1) {
+    const lower = tokens[i].toLowerCase();
+    const next = tokens[i + 1];
+    if (lower === '+mp_gamemode' && next) {
+      mode = next.toLowerCase();
+    } else if (lower === '+sv_pure' && next && /^[012]$/.test(next)) {
+      svPure = Number(next);
+    }
+  }
+  return { mode, svPure };
 }
 
 function buildRestrictedWarningKey(

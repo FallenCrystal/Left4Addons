@@ -16,5 +16,7 @@ pub use kv::{parse_key_values, KvValue};
 pub use metadata::{
     extract_addon_metadata, extract_mission_info_from_kv, find_vpk_image_key, AddonMetadata,
 };
-pub use reader::{parse_vpk, read_vpk_entry, VpkArchive, VpkEntry, VpkReadError};
+pub use reader::{
+    parse_vpk, read_vpk_entry, read_vpk_entry_from_path, VpkArchive, VpkEntry, VpkReadError,
+};
 pub use writer::{write_vpk, VpkFileToWrite};

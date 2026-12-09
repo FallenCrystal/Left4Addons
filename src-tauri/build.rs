@@ -7,6 +7,9 @@ use std::process::Command;
 fn main() {
     println!("cargo:rerun-if-env-changed=L4A_STAGE_STEAM_BRIDGE");
     println!("cargo:rerun-if-env-changed=L4A_STAGE_GAME_HOOK");
+    println!("cargo:rerun-if-env-changed=L4A_GAME_HOOK_TARGET");
+    println!("cargo:rerun-if-changed=../.cargo/config.toml");
+    println!("cargo:rerun-if-changed=../Cargo.lock");
     tauri_build::build();
 
     if env::var("L4A_STAGE_STEAM_BRIDGE").as_deref() == Ok("1") {
@@ -17,15 +20,19 @@ fn main() {
 
     let stage_hook_env = env::var("L4A_STAGE_GAME_HOOK").ok();
     let explicit_hook_required = stage_hook_env.as_deref() == Some("1");
+    let is_release_profile = env::var("PROFILE").as_deref() == Ok("release");
+    let target_is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
     let should_stage_hook = match stage_hook_env.as_deref() {
         Some("1") => true,
         Some("0") => false,
-        _ => cfg!(windows) && env::var("TARGET").is_ok_and(|t| t.contains("windows")),
+        _ => target_is_windows,
     };
     if should_stage_hook {
         if let Err(err) = stage_game_hook() {
-            if explicit_hook_required {
-                panic!("failed to stage 32-bit L4D2 game hook DLL (L4A_STAGE_GAME_HOOK=1): {err}");
+            if explicit_hook_required || is_release_profile {
+                panic!(
+                    "failed to stage 32-bit L4D2 game hook DLL (required for release / L4A_STAGE_GAME_HOOK=1): {err}"
+                );
             }
             println!("cargo:warning=failed to stage 32-bit L4D2 game hook DLL: {err}");
         }
@@ -33,15 +40,20 @@ fn main() {
 }
 
 fn stage_game_hook() -> Result<(), String> {
-    let target = env::var("TARGET").map_err(|e| e.to_string())?;
-    if !target.contains("windows") {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
-    let hook_target = if target.contains("gnu") {
-        "i686-pc-windows-gnu"
-    } else {
-        "i686-pc-windows-msvc"
-    };
+    let target = env::var("TARGET").map_err(|e| e.to_string())?;
+    let hook_target = env::var("L4A_GAME_HOOK_TARGET")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| {
+            if target.contains("gnu") {
+                "i686-pc-windows-gnu".to_string()
+            } else {
+                "i686-pc-windows-msvc".to_string()
+            }
+        });
 
     println!("cargo:rerun-if-changed=../crates/l4a-game-hook/Cargo.toml");
     println!("cargo:rerun-if-changed=../crates/l4a-game-hook/src");
@@ -82,7 +94,7 @@ fn stage_game_hook() -> Result<(), String> {
         .arg("--manifest-path")
         .arg(&hook_manifest)
         .arg("--target")
-        .arg(hook_target)
+        .arg(&hook_target)
         .args(profile_args)
         .arg("--target-dir")
         .arg(&hook_target_dir)

@@ -3160,3 +3160,247 @@ async fn hotplug_rolls_back_failed_batches_defers_campaigns_during_map_load_and_
         "companion VPK of active custom map must be protected: {companion_err:?}"
     );
 }
+
+#[test]
+fn resolve_issues_batch_unlocks_per_item_and_auto_resolve_keeps_partial_commits() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, mut cfg) = setup_fake_game_layout(dir.path());
+    cfg.enable_dummy_bypass = true;
+    cfg.game_update_dummy_policy = l4a_protocol::GameUpdateDummyPolicy::AutoAdoptKeepCustomizations;
+    let addons = std::path::PathBuf::from(&cfg.loading_dir);
+    let workshop = std::path::PathBuf::from(&cfg.workshop_dir);
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    // Two managed addons with Dummies: #1 is a free skin (`1001`), #2 is an active campaign (`2002`).
+    let skin_loading = addons.join("[1001] skin_free.vpk");
+    let skin_ws = workshop.join("1001.vpk");
+    write_custom_vpk(&skin_loading, "Free Skin", None, true, false, false);
+    generate_dummy_vpk(
+        &skin_loading,
+        &skin_ws,
+        &DummySpec {
+            workshop_id: WorkshopId(1001),
+            original_hash: "old_skin".into(),
+            original_size: 100,
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+
+    let camp_loading = addons.join("[2002] active_camp.vpk");
+    let camp_ws = workshop.join("2002.vpk");
+    write_custom_vpk(
+        &camp_loading,
+        "Active Campaign",
+        Some("ac_m1"),
+        false,
+        false,
+        false,
+    );
+    generate_dummy_vpk(
+        &camp_loading,
+        &camp_ws,
+        &DummySpec {
+            workshop_id: WorkshopId(2002),
+            original_hash: "old_camp".into(),
+            original_size: 100,
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 8181,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(true, true, "ac_m1");
+    hook.mount_and_lock_vpks(&[
+        skin_loading.to_string_lossy().into_owned(),
+        camp_loading.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events.clone());
+    // Clear active auto-policy first so batch test can exercise explicit `resolve_issues_batch`.
+    let mut manual_cfg = engine.config();
+    manual_cfg.game_update_dummy_policy = l4a_protocol::GameUpdateDummyPolicy::Ask;
+    engine.save_config(manual_cfg).unwrap();
+    engine.scan().unwrap();
+
+    // Simulate Steam overwriting BOTH Dummies while game is running.
+    write_custom_vpk(&skin_ws, "Free Skin Updated", None, true, false, false);
+    write_custom_vpk(
+        &camp_ws,
+        "Active Campaign Updated",
+        Some("ac_m1"),
+        false,
+        false,
+        false,
+    );
+    let snap = engine.scan().unwrap();
+    let free_issue = snap
+        .open_issues
+        .iter()
+        .find(|i| i.workshop_id == Some(WorkshopId(1001)))
+        .unwrap()
+        .id
+        .clone();
+    let camp_issue = snap
+        .open_issues
+        .iter()
+        .find(|i| i.workshop_id == Some(WorkshopId(2002)))
+        .unwrap()
+        .id
+        .clone();
+
+    // Batch resolve deletes `skin_loading` via `KeepWorkshopDeleteLoading` (unmounting it first),
+    // then hits active-map guard on `camp_loading` while keeping issue #1 committed!
+    let batch = engine
+        .resolve_issues_batch(&[
+            l4a_protocol::ReconcileBatchItem {
+                issue_id: free_issue,
+                action: ReconcileAction::KeepWorkshopDeleteLoading,
+            },
+            l4a_protocol::ReconcileBatchItem {
+                issue_id: camp_issue.clone(),
+                action: ReconcileAction::KeepWorkshopDeleteLoading,
+            },
+        ])
+        .unwrap();
+    assert!(
+        batch.items[0].ok,
+        "item 0 failed: {:?}; item 1: {:?}",
+        batch.items[0].error, batch.items[1].error
+    );
+    assert!(!batch.items[1].ok);
+    assert!(batch.items[1].error.is_some());
+    assert!(!skin_loading.exists());
+    assert!(
+        camp_loading.exists(),
+        "active campaign must remain untouched when blocked per-item"
+    );
+
+    // Re-create a Dummy-overwritten pair for #3 (`3003`) alongside #2 (`2002`), enable auto-policy,
+    // and confirm `scan()` keeps #3's partial auto-resolve commit when #2 fails mid-auto-resolve!
+    let free2_loading = addons.join("[3003] skin_free2.vpk");
+    let free2_ws = workshop.join("3003.vpk");
+    write_custom_vpk(&free2_loading, "Free Skin 2", None, true, false, false);
+    generate_dummy_vpk(
+        &free2_loading,
+        &free2_ws,
+        &DummySpec {
+            workshop_id: WorkshopId(3003),
+            original_hash: "old_skin2".into(),
+            original_size: 100,
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+    engine.scan().unwrap();
+    write_custom_vpk(&free2_ws, "Free Skin 2 Updated", None, true, false, false);
+
+    let mut auto_cfg = engine.config();
+    auto_cfg.game_update_dummy_policy =
+        l4a_protocol::GameUpdateDummyPolicy::AutoAdoptKeepCustomizations;
+    engine.save_config(auto_cfg).unwrap();
+    let after_auto = engine.scan().unwrap();
+    assert!(
+        !after_auto
+            .open_issues
+            .iter()
+            .any(|i| i.workshop_id == Some(WorkshopId(3003))),
+        "partial auto-resolve commit #3003 must persist even when #2002 fails"
+    );
+    assert!(
+        after_auto.open_issues.iter().any(|i| i.id == camp_issue),
+        "blocked #2002 issue must remain open after partial auto-resolve"
+    );
+}
+
+#[test]
+fn hotplug_includes_main_menu_head_scopes_and_expansion() {
+    let dir = tempdir().unwrap();
+    let (exe_path, mod_dir, cfg) = setup_fake_game_layout(dir.path());
+    let addons = std::path::PathBuf::from(&cfg.loading_dir);
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let menu_camp = addons.join("menu_camp.vpk");
+    let native_skin = addons.join("native_skin.vpk");
+    let toggle_skin = addons.join("toggle_skin.vpk.disabled");
+    write_custom_vpk(
+        &menu_camp,
+        "Menu Campaign",
+        Some("mc_m1"),
+        false,
+        false,
+        false,
+    );
+    write_custom_vpk(&native_skin, "Native Skin", None, true, false, false);
+    write_custom_vpk(&toggle_skin, "Toggle Skin", None, true, false, false);
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 8282,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.set_in_game_map(false, false, "");
+    hook.mount_and_lock_vpks(&[
+        menu_camp.to_string_lossy().into_owned(),
+        native_skin.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_engine_with_hook(dir.path(), cfg, hook.clone(), events);
+    let snap = engine.scan().unwrap();
+    let toggle_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Toggle Skin")
+        .unwrap()
+        .id
+        .clone();
+
+    hook.clear_calls();
+    engine.toggle_addons(&[toggle_id], true, false).unwrap();
+
+    let apply_options = hook
+        .calls()
+        .into_iter()
+        .find_map(|c| match c {
+            MockHookCall::ApplyHotplug { options, .. } => Some(options),
+            _ => None,
+        })
+        .expect("expected ApplyHotplug call");
+    assert!(
+        apply_options.vpk_scopes.iter().any(|s| {
+            s.path.ends_with("menu_camp.vpk")
+                && matches!(s.scope, HotplugVpkScope::Selective { ref maps } if maps.iter().any(|m| m.eq_ignore_ascii_case("mc_m1")))
+        }),
+        "Main Menu HEAD campaign scope must be supplied: {:?}",
+        apply_options.vpk_scopes
+    );
+    assert!(
+        apply_options
+            .vpk_scopes
+            .iter()
+            .any(|s| s.path.ends_with("native_skin.vpk")),
+        "Main Menu HEAD skin/global scope must be supplied: {:?}",
+        apply_options.vpk_scopes
+    );
+    assert!(
+        apply_options
+            .vpk_scopes
+            .iter()
+            .any(|s| s.path.ends_with("toggle_skin.vpk")),
+        "newly toggled addon scope must be supplied: {:?}",
+        apply_options.vpk_scopes
+    );
+}

@@ -1,8 +1,9 @@
 use super::{DiscoveredGameProcess, GameHookBridge};
 use crate::error::CoreError;
 use l4a_protocol::{
-    head_mounted_vpks, is_official_base_pak01_vpk, HookRuntimeSnapshot, HotplugApplyOptions,
-    HotplugMapState, HotplugReloadHints, HotplugSyncReport, HOOK_PROTOCOL_VERSION,
+    head_mounted_vpks, is_official_base_pak01_vpk, win_vpk_paths_eq, HookRuntimeSnapshot,
+    HotplugApplyOptions, HotplugMapState, HotplugReloadHints, HotplugSyncReport,
+    HOOK_PROTOCOL_VERSION,
 };
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -55,6 +56,7 @@ struct Inner {
     after_next_unmount: Option<Box<dyn FnOnce() + Send>>,
     before_next_apply: Option<Box<dyn FnOnce() + Send>>,
     unmount_error: Option<CoreError>,
+    detach_error: Option<String>,
 }
 
 /// 面向单测与无界面集成测试的确定性 `GameHookBridge` Mock。
@@ -106,8 +108,17 @@ impl MockGameHookBridge {
                 after_next_unmount: None,
                 before_next_apply: None,
                 unmount_error: None,
+                detach_error: None,
             }),
         }
+    }
+
+    pub fn set_hook_dll_staged(&self, staged: bool) {
+        self.inner.lock().unwrap().hook_dll_staged = staged;
+    }
+
+    pub fn set_detach_error(&self, err: Option<String>) {
+        self.inner.lock().unwrap().detach_error = err;
     }
 
     pub fn set_process(&self, process: DiscoveredGameProcess) {
@@ -256,8 +267,7 @@ impl MockGameHookBridge {
 }
 
 fn paths_eq(a: &str, b: &str) -> bool {
-    a.replace('/', "\\")
-        .eq_ignore_ascii_case(&b.replace('/', "\\"))
+    win_vpk_paths_eq(a, b)
 }
 
 fn open_without_share_delete(path: &Path) -> std::io::Result<File> {
@@ -295,6 +305,9 @@ impl GameHookBridge for MockGameHookBridge {
             } if *current_pid == pid => {
                 if !*engine_ready {
                     return Err(CoreError::Conflict("game.errors.engineNotReady".into()));
+                }
+                if !guard.hook_dll_staged {
+                    return Err(CoreError::NotFound("game.errors.hookDllMissing".into()));
                 }
                 guard.calls.push(MockHookCall::EnsureAttached { pid });
                 if let Some(ref err) = guard.attach_error {
@@ -575,6 +588,9 @@ impl GameHookBridge for MockGameHookBridge {
     fn detach_hook(&self, pid: u32) -> Result<(), CoreError> {
         let mut guard = self.inner.lock().unwrap();
         guard.calls.push(MockHookCall::DetachHook { pid });
+        if let Some(ref err) = guard.detach_error {
+            return Err(CoreError::Conflict(err.clone()));
+        }
         if guard.snapshot.pid == pid {
             guard.attached = false;
         }

@@ -160,8 +160,11 @@ pub fn run() {
             let async_handle = tauri::async_runtime::handle();
             engine.start_game_monitor_with_handle(async_handle.inner());
 
-            let watcher_engine = engine.clone();
+            let watcher_engine = Arc::downgrade(&engine);
             if let Err(err) = engine.start_watcher(Arc::new(move || {
+                let Some(watcher_engine) = watcher_engine.upgrade() else {
+                    return;
+                };
                 tracing::debug!("Addons directory change detected; rescanning");
                 if watcher_engine.scan_external().is_ok() {
                     spawn_workshop_hydration(&watcher_engine);

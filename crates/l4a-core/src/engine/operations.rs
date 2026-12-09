@@ -20,11 +20,10 @@ use l4a_protocol::{
 use std::collections::{BTreeSet, HashSet};
 
 fn batch_did_mutate(report: &AddonBatchReport) -> bool {
-    report.refresh_error.is_some()
-        || report
-            .items
-            .iter()
-            .any(|item| item.outcome == AddonOperationOutcome::Applied)
+    report
+        .items
+        .iter()
+        .any(|item| item.outcome == AddonOperationOutcome::Applied)
 }
 
 impl L4aEngine {
@@ -42,7 +41,7 @@ impl L4aEngine {
         ) {
             super::game::VpkMutationTarget::default()
         } else {
-            self.target_for_issues(std::slice::from_ref(issue_id))
+            self.target_for_issues_with_actions(&[(issue_id.clone(), Some(action))])
         };
         let result = self.run_with_vpk_hotplug(&cfg, target, || {
             resolve_reconcile_issue(
@@ -72,7 +71,7 @@ impl L4aEngine {
         let cfg = self.config();
         self.suppress_watcher();
 
-        let mutating_issue_ids: Vec<IssueId> = items
+        let mutating_items: Vec<(IssueId, Option<ReconcileAction>)> = items
             .iter()
             .filter(|i| {
                 !matches!(
@@ -80,28 +79,39 @@ impl L4aEngine {
                     ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
                 )
             })
-            .map(|i| i.issue_id.clone())
+            .map(|i| (i.issue_id.clone(), Some(i.action)))
             .collect();
-        let target = self.target_for_issues(&mutating_issue_ids);
-        let (results, any_ok) = self.run_with_vpk_hotplug_if(
+        let target = self.target_for_issues_with_actions(&mutating_items);
+        let (results, any_ok) = self.run_with_vpk_hotplug_issues_if(
             &cfg,
             target,
-            |_| {
+            |check| {
                 let mut results = Vec::with_capacity(items.len());
                 let mut any_ok = false;
                 for item in items {
-                    let error = resolve_reconcile_issue(
-                        &self.db,
-                        &cfg,
-                        &self.paths.image_cache_dir,
-                        &item.issue_id,
+                    let check_res = if matches!(
                         item.action,
-                    )
-                    .err()
-                    .map(|err| {
-                        self.refresh_after_error(&cfg);
-                        err.into()
-                    });
+                        ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+                    ) {
+                        Ok(())
+                    } else {
+                        check(&item.issue_id)
+                    };
+                    let error = check_res
+                        .and_then(|()| {
+                            resolve_reconcile_issue(
+                                &self.db,
+                                &cfg,
+                                &self.paths.image_cache_dir,
+                                &item.issue_id,
+                                item.action,
+                            )
+                        })
+                        .err()
+                        .map(|err| {
+                            self.refresh_after_error(&cfg);
+                            err.into()
+                        });
                     if error.is_none() {
                         any_ok = true;
                     }

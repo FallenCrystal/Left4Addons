@@ -7,12 +7,6 @@ pub fn detect_l4d2_addons_path() -> Option<String> {
     let mut candidate_libraries = Vec::new();
 
     for root in &steam_roots {
-        if root.exists() && root.is_dir() && !candidate_libraries.contains(root) {
-            candidate_libraries.push(root.clone());
-        }
-    }
-
-    for root in &steam_roots {
         let vdf_paths = [
             root.join("steamapps").join("libraryfolders.vdf"),
             root.join("config").join("libraryfolders.vdf"),
@@ -26,6 +20,12 @@ pub fn detect_l4d2_addons_path() -> Option<String> {
                     }
                 }
             }
+        }
+    }
+
+    for root in &steam_roots {
+        if root.exists() && root.is_dir() && !candidate_libraries.contains(root) {
+            candidate_libraries.push(root.clone());
         }
     }
 
@@ -136,11 +136,10 @@ pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
             let key = raw_key.to_ascii_lowercase();
             if key == "path" {
                 if let Some(prev_path) = current_path.take() {
-                    let cleaned = unescape_vdf_path(&prev_path);
                     if current_has_550 {
-                        prioritized_paths.push(PathBuf::from(cleaned));
+                        prioritized_paths.push(PathBuf::from(prev_path));
                     } else {
-                        regular_paths.push(PathBuf::from(cleaned));
+                        regular_paths.push(PathBuf::from(prev_path));
                     }
                 }
                 current_path = Some(val.clone());
@@ -148,27 +147,21 @@ pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
             } else if key == "550" {
                 current_has_550 = true;
             } else if key.parse::<u32>().is_ok() && (val.contains('/') || val.contains('\\')) {
-                let cleaned = unescape_vdf_path(val);
-                regular_paths.push(PathBuf::from(cleaned));
+                regular_paths.push(PathBuf::from(val));
             }
         }
     }
 
     if let Some(last_path) = current_path {
-        let cleaned = unescape_vdf_path(&last_path);
         if current_has_550 {
-            prioritized_paths.push(PathBuf::from(cleaned));
+            prioritized_paths.push(PathBuf::from(last_path));
         } else {
-            regular_paths.push(PathBuf::from(cleaned));
+            regular_paths.push(PathBuf::from(last_path));
         }
     }
 
     prioritized_paths.extend(regular_paths);
     prioritized_paths
-}
-
-fn unescape_vdf_path(path_str: &str) -> String {
-    path_str.replace("\\\\", "\\")
 }
 
 fn extract_vdf_tokens(line: &str) -> Vec<String> {
@@ -418,12 +411,18 @@ mod tests {
         "path" "D:\\Games\\SteamLibrary"
         "apps" { "550" "3420120150" }
     }
+    "2"
+    {
+        "path" "\\\\nas\\SteamLibrary"
+        "apps" { "730" "100" }
+    }
 }
 "#;
         let paths = parse_library_folders_vdf(vdf);
-        assert_eq!(paths.len(), 2);
+        assert_eq!(paths.len(), 3);
         assert_eq!(paths[0], PathBuf::from(r"D:\Games\SteamLibrary"));
         assert_eq!(paths[1], PathBuf::from(r"C:\Program Files (x86)\Steam"));
+        assert_eq!(paths[2], PathBuf::from(r"\\nas\SteamLibrary"));
     }
 
     #[test]

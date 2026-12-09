@@ -223,10 +223,19 @@ impl GameHookBridge for NullGameHookBridge {
 }
 
 const AUTO_ATTACH_RETRY_COOLDOWN: Duration = Duration::from_secs(3);
+const TERMINAL_AUTO_ATTACH_COOLDOWN: Duration = Duration::from_secs(3_600);
+const RESOLVED_EXE_MISS_TTL: Duration = Duration::from_secs(3);
 const LAUNCHING_GRACE_WINDOW: Duration = Duration::from_secs(30);
 const HOOK_MAP_LOADING_GRACE_TIMEOUT: Duration = Duration::from_secs(60);
 const HOOK_TRANSITION_GRACE_TIMEOUT: Duration = Duration::from_secs(45);
 const GAME_INSTALL_MISMATCH: &str = "game.errors.gameInstallMismatch";
+
+fn is_terminal_attach_error(msg: &str) -> bool {
+    msg.contains("hookVtableConflict")
+        || msg.contains("hookSelfCheckFailed")
+        || msg.contains("hookDllMissing")
+        || msg.contains("unsupportedOs")
+}
 
 struct ManagerState {
     cached_status: GameInstanceStatus,
@@ -235,7 +244,8 @@ struct ManagerState {
     auto_attach_backoff: Option<(u32, Instant, String)>,
     last_hooked_snapshot: Option<(u32, Instant, HookRuntimeSnapshot)>,
     startup_lock: Option<(Option<u32>, StartupLockedSet)>,
-    resolved_exe_cache: Option<(String, Option<String>, Option<String>)>,
+    startup_lock_loading_key: Option<String>,
+    resolved_exe_cache: Option<(String, Option<String>, Option<String>, Instant)>,
 }
 
 pub struct MutationRpcGuard<'a> {
@@ -274,6 +284,7 @@ impl GameInstanceManager {
                 auto_attach_backoff: None,
                 last_hooked_snapshot: None,
                 startup_lock: None,
+                startup_lock_loading_key: None,
                 resolved_exe_cache: None,
             }),
         }
@@ -300,28 +311,42 @@ impl GameInstanceManager {
             let st = self.state.lock().unwrap();
             st.resolved_exe_cache
                 .as_ref()
-                .filter(|(loading, override_path, _)| {
+                .filter(|(loading, override_path, _, _)| {
                     loading == &loading_key && override_path == &cfg.game_exe_path
                 })
-                .map(|(_, _, resolved)| resolved.clone())
+                .map(|(_, _, resolved, cached_at)| (resolved.clone(), *cached_at))
         };
         let configured_override = cfg
             .game_exe_path
             .as_deref()
             .map(str::trim)
             .filter(|p| !p.is_empty());
-        if let Some(resolved) = cached.flatten().filter(|path| {
-            Path::new(path).is_file()
-                && configured_override
-                    .is_none_or(|override_path| win_vpk_paths_eq(override_path, path))
-        }) {
-            return Some(resolved);
+        if let Some((resolved, cached_at)) = cached {
+            let override_is_live_file =
+                configured_override.is_some_and(|override_path| Path::new(override_path).is_file());
+            match resolved {
+                Some(path)
+                    if Path::new(&path).is_file()
+                        && configured_override
+                            .is_none_or(|override_path| win_vpk_paths_eq(override_path, &path)) =>
+                {
+                    return Some(path);
+                }
+                None if !override_is_live_file && cached_at.elapsed() < RESOLVED_EXE_MISS_TTL => {
+                    return None;
+                }
+                _ => {}
+            }
         }
         let resolved =
             resolve_l4d2_game_paths(Path::new(&cfg.loading_dir), cfg.game_exe_path.as_deref())
                 .map(|p| p.exe_path.to_string_lossy().into_owned());
-        self.state.lock().unwrap().resolved_exe_cache =
-            Some((loading_key, cfg.game_exe_path.clone(), resolved.clone()));
+        self.state.lock().unwrap().resolved_exe_cache = Some((
+            loading_key,
+            cfg.game_exe_path.clone(),
+            resolved.clone(),
+            Instant::now(),
+        ));
         resolved
     }
 
@@ -485,8 +510,13 @@ impl GameInstanceManager {
         F: FnOnce() -> StartupLockedSet,
     {
         let Some(pid) = process.pid() else { return };
+        let loading_key = loading_dir_cache_key(cfg);
         let pending_launch = {
-            let state = self.state.lock().unwrap();
+            let mut state = self.state.lock().unwrap();
+            if state.startup_lock_loading_key.as_deref() != Some(loading_key.as_str()) {
+                state.startup_lock = None;
+                state.startup_lock_loading_key = None;
+            }
             match &state.startup_lock {
                 Some((None, locked)) => Some(locked.clone()),
                 Some((Some(existing_pid), _)) if *existing_pid == pid => return,
@@ -506,6 +536,7 @@ impl GameInstanceManager {
             .is_some_and(|(existing_pid, _)| *existing_pid == Some(pid))
         {
             state.startup_lock = Some((Some(pid), captured));
+            state.startup_lock_loading_key = Some(loading_key);
         }
     }
 
@@ -630,27 +661,30 @@ impl GameInstanceManager {
     {
         let _guard = self.op_lock.lock().unwrap();
         let discovered = self.bridge.probe_process();
-        let mut detach_res = Ok(());
         if let DiscoveredGameProcess::InsecureInstance { pid, .. } = discovered {
             let locked_set = self
                 .process_uses_managed_addons(cfg, &discovered)
                 .then(|| self.scope_startup_locks(cfg, pid, discovered.exe_path(), capture_fn()));
-            detach_res = self.bridge.detach_hook(pid);
-            {
-                let mut st = self.state.lock().unwrap();
-                st.manually_detached_pid = Some(pid);
-                st.auto_attach_backoff = None;
-                if detach_res.is_ok() {
-                    st.last_hooked_snapshot = None;
+            if let Err(err) = self.bridge.detach_hook(pid) {
+                let mut status = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
+                if !matches!(status.state, GameInstanceState::Error) {
+                    status.state = GameInstanceState::Error;
+                    status.last_error = Some(err.to_string());
+                    self.publish_status(status);
                 }
-                if let Some(locked_set) = locked_set {
-                    st.startup_lock = Some((Some(pid), locked_set));
-                }
+                return Err(err);
+            }
+            let loading_key = loading_dir_cache_key(cfg);
+            let mut st = self.state.lock().unwrap();
+            st.manually_detached_pid = Some(pid);
+            st.auto_attach_backoff = None;
+            st.last_hooked_snapshot = None;
+            if let Some(locked_set) = locked_set {
+                st.startup_lock = Some((Some(pid), locked_set));
+                st.startup_lock_loading_key = Some(loading_key);
             }
         }
-        let status = self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None);
-        detach_res?;
-        Ok(status)
+        Ok(self.refresh_status_locked::<fn() -> StartupLockedSet>(cfg, None))
     }
 
     pub fn detach_manual(&self, cfg: &AppConfig) -> Result<GameInstanceStatus, CoreError> {
@@ -685,6 +719,9 @@ impl GameInstanceManager {
             return Err(CoreError::Conflict(format!(
                 r#"i18n:game.errors.alreadyRunning:{{"pid":{pid}}}"#
             )));
+        }
+        if self.is_launching() {
+            return Err(CoreError::Conflict("game.errors.alreadyLaunching".into()));
         }
 
         let resolved_paths =
@@ -726,16 +763,19 @@ impl GameInstanceManager {
             .as_ref()
             .map(|p| p.exe_path.to_string_lossy().into_owned());
         {
+            let loading_key = loading_dir_cache_key(cfg);
             let mut st = self.state.lock().unwrap();
             st.manually_detached_pid = None;
             st.launching_until = Some(Instant::now() + LAUNCHING_GRACE_WINDOW);
             st.auto_attach_backoff = None;
             st.last_hooked_snapshot = None;
             st.startup_lock = Some((spawned_pid, startup_set));
+            st.startup_lock_loading_key = Some(loading_key.clone());
             st.resolved_exe_cache = Some((
-                loading_dir_cache_key(cfg),
+                loading_key,
                 cfg.game_exe_path.clone(),
                 resolved_exe_str.clone(),
+                Instant::now(),
             ));
         }
 
@@ -889,6 +929,17 @@ impl GameInstanceManager {
         pid: u32,
         engine_ready: bool,
     ) -> Option<HookRuntimeSnapshot> {
+        if !self.bridge.hook_is_present(pid) {
+            let mut st = self.state.lock().unwrap();
+            if st
+                .last_hooked_snapshot
+                .as_ref()
+                .is_some_and(|(cached_pid, _, _)| *cached_pid == pid)
+            {
+                st.last_hooked_snapshot = None;
+            }
+            return None;
+        }
         let mut st = self.state.lock().unwrap();
         let (cached_pid, last_seen, mut loading_snap) = st.last_hooked_snapshot.clone()?;
         if cached_pid != pid {
@@ -931,8 +982,13 @@ impl GameInstanceManager {
     }
 
     fn record_auto_attach_failure(&self, pid: u32, message: String) {
+        let cooldown = if is_terminal_attach_error(&message) {
+            TERMINAL_AUTO_ATTACH_COOLDOWN
+        } else {
+            AUTO_ATTACH_RETRY_COOLDOWN
+        };
         let mut st = self.state.lock().unwrap();
-        st.auto_attach_backoff = Some((pid, Instant::now() + AUTO_ATTACH_RETRY_COOLDOWN, message));
+        st.auto_attach_backoff = Some((pid, Instant::now() + cooldown, message));
     }
 
     fn clear_auto_attach_backoff(&self, pid: u32) {
@@ -980,6 +1036,7 @@ impl GameInstanceManager {
                 st.auto_attach_backoff = None;
                 st.last_hooked_snapshot = None;
                 st.startup_lock = None;
+                st.startup_lock_loading_key = None;
                 GameInstanceStatus {
                     state: GameInstanceState::Stopped,
                     resolved_exe_path,
@@ -1054,7 +1111,27 @@ impl GameInstanceManager {
 
                 if !cfg.enable_hotplug {
                     if self.bridge.hook_is_present(pid) {
-                        let _ = self.bridge.detach_hook(pid);
+                        if let Err(err) = self.bridge.detach_hook(pid) {
+                            let still_present = self.bridge.hook_is_present(pid);
+                            if !still_present {
+                                self.state.lock().unwrap().last_hooked_snapshot = None;
+                            }
+                            let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
+                            let status = GameInstanceStatus {
+                                state: GameInstanceState::Error,
+                                pid: Some(pid),
+                                exe_path,
+                                resolved_exe_path,
+                                hook_dll_staged,
+                                insecure_mode: true,
+                                hook_attached: still_present,
+                                can_attach_hook: false,
+                                last_error: Some(err.to_string()),
+                                ..Default::default()
+                            };
+                            self.publish_status(status.clone());
+                            return status;
+                        }
                     }
                     self.state.lock().unwrap().last_hooked_snapshot = None;
                     let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
@@ -1427,5 +1504,55 @@ mod tests {
             GameSessionPhase::MainMenu,
             "background monitor refresh during an in-flight mutation RPC must not flicker to LoadingMap"
         );
+    }
+
+    #[test]
+    fn unexpected_hook_drop_and_failed_detach_do_not_hide_hook_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let exe = dir.path().join("left4dead2.exe");
+        std::fs::write(&exe, b"fake").unwrap();
+        let exe_str = exe.to_string_lossy().into_owned();
+        let hook = Arc::new(mock::MockGameHookBridge::new());
+        hook.set_process(DiscoveredGameProcess::InsecureInstance {
+            pid: 6601,
+            exe_path: Some(exe_str.clone()),
+            engine_ready: true,
+        });
+        let manager =
+            GameInstanceManager::new(hook.clone(), Arc::new(crate::engine::NullEventSink));
+        let cfg = AppConfig {
+            enable_hotplug: true,
+            enable_live_hotplug: true,
+            game_exe_path: Some(exe_str),
+            ..Default::default()
+        };
+
+        let attached = manager.refresh_status(&cfg);
+        assert_eq!(attached.state, GameInstanceState::HookReady);
+
+        // Simulate hook DLL disappearing from the process unexpectedly while connected/running.
+        hook.detach_hook(6601).unwrap();
+        let mut live_off_cfg = cfg.clone();
+        live_off_cfg.enable_live_hotplug = false;
+        let dropped = manager.refresh_status(&live_off_cfg);
+        assert_eq!(
+            dropped.state,
+            GameInstanceState::RunningInsecureUnattached,
+            "grace snapshot must not claim HookReady when hook_is_present is false"
+        );
+        assert!(!dropped.hook_attached);
+
+        // Reattach and simulate detach_hook failure -> state must surface Error instead of false clean detach.
+        let attached2 = manager.refresh_status(&cfg);
+        assert_eq!(attached2.state, GameInstanceState::HookReady);
+        hook.set_detach_error(Some("game.errors.hookDetachConflict".into()));
+        assert!(manager.detach_manual(&cfg).is_err());
+        assert_eq!(manager.cached_status().state, GameInstanceState::Error);
+
+        let mut disabled_cfg = cfg;
+        disabled_cfg.enable_hotplug = false;
+        let err_status = manager.refresh_status(&disabled_cfg);
+        assert_eq!(err_status.state, GameInstanceState::Error);
+        assert!(err_status.hook_attached);
     }
 }

@@ -218,20 +218,29 @@ export function GameHookSettingsSection({
               data-tone={
                 hookReady
                   ? 'primary'
-                  : gameStatus.state === 'stopped'
-                    ? 'surface'
-                    : gameStatus.state === 'launching'
-                      ? 'tertiary'
-                      : 'secondary'
+                  : gameStatus.state === 'error'
+                    ? 'error'
+                    : gameStatus.state === 'elevation_required'
+                      ? 'warning'
+                      : gameStatus.state === 'stopped'
+                        ? 'surface'
+                        : gameStatus.state === 'launching' ||
+                            gameStatus.state === 'waiting_for_engine' ||
+                            gameStatus.state === 'connecting_hook'
+                          ? 'tertiary'
+                          : 'secondary'
               }
             >
-              {gameStatus.state === 'stopped'
-                ? t('game.state.stopped')
-                : hookReady
-                  ? `${t('game.titlebarHotplug')} · ${hookedLocationLabel}`
-                  : gameStatus.state === 'launching'
-                    ? t('game.state.launching')
-                    : t('game.titlebarRunning')}
+              {hookReady
+                ? `${t('game.titlebarHotplug')} · ${hookedLocationLabel}`
+                : gameStatus.state === 'stopped' ||
+                    gameStatus.state === 'launching' ||
+                    gameStatus.state === 'waiting_for_engine' ||
+                    gameStatus.state === 'connecting_hook' ||
+                    gameStatus.state === 'elevation_required' ||
+                    gameStatus.state === 'error'
+                  ? t(`game.state.${gameStatus.state}`)
+                  : t('game.titlebarRunning')}
             </span>
           </div>
           <Button
@@ -441,24 +450,41 @@ export function GameHookSettingsSection({
               </div>
 
               {lastHotplugReport && (
-                <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                  <span
-                    className="md-body-small"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {t('game.settings.lastSyncSummary', {
-                      mounted: lastHotplugReport.mountedVpks.length,
-                      unmounted: lastHotplugReport.unmountedVpks.length,
-                    })}
-                  </span>
-                  {lastHotplugReport.deferredToMainMenu && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                  <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
                     <span
                       className="md-body-small"
-                      style={{ color: 'var(--md-sys-color-tertiary)' }}
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                     >
-                      {t('game.settings.lastSyncDeferred')}
+                      {t('game.settings.lastSyncSummary', {
+                        mounted: lastHotplugReport.mountedVpks.length,
+                        unmounted: lastHotplugReport.unmountedVpks.length,
+                      })}
                     </span>
-                  )}
+                    {lastHotplugReport.deferredToMainMenu && (
+                      <span
+                        className="md-body-small"
+                        style={{ color: 'var(--md-sys-color-tertiary)' }}
+                      >
+                        {t('game.settings.lastSyncDeferred')}
+                      </span>
+                    )}
+                  </div>
+                  {lastHotplugReport.warnings.map((warning, idx) => (
+                    <div
+                      key={`${idx}-${warning}`}
+                      className="l4a-path-chip"
+                      style={{ color: 'var(--md-sys-color-on-surface)' }}
+                    >
+                      <AlertTriangle
+                        size={14}
+                        style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0 }}
+                      />
+                      <span className="md-body-small selectable">
+                        {translateBackendMessage(warning, t)}
+                      </span>
+                    </div>
+                  ))}
                 </div>
               )}
             </div>
@@ -497,19 +523,20 @@ export function GameHookSettingsSection({
             )}
 
             <div className="l4a-row-wrap">
-              {(gameStatus.canAttachHook ||
-                (!gameStatus.hookAttached &&
-                  gameStatus.insecureMode &&
-                  gameStatus.state === 'running_insecure_unattached')) && (
-                <Button
-                  variant="filled"
-                  disabled={busy || gameBusy}
-                  icon={<Plug size={15} />}
-                  onClick={() => void handleAttach()}
-                >
-                  {t('game.settings.attachBtn')}
-                </Button>
-              )}
+              {gameStatus.hookDllStaged &&
+                (gameStatus.canAttachHook ||
+                  (!gameStatus.hookAttached &&
+                    gameStatus.insecureMode &&
+                    gameStatus.state === 'running_insecure_unattached')) && (
+                  <Button
+                    variant="filled"
+                    disabled={busy || gameBusy}
+                    icon={<Plug size={15} />}
+                    onClick={() => void handleAttach()}
+                  >
+                    {t('game.settings.attachBtn')}
+                  </Button>
+                )}
 
               {hookReady && (
                 <Button

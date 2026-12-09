@@ -8,7 +8,8 @@ export interface UseOrganizeActionsParams {
   client: DesktopClient;
   gameStatusRef: RefObject<GameInstanceStatus>;
   getHotplugNotifySeq: () => number;
-  getLatestSnackMessage?: () => string | null;
+  getLastHotplugSnackId?: () => number | null;
+  getLatestSnack?: () => { id: number; message: string } | null;
   tRef: RefObject<TranslateFn>;
   notify: NotifyFn;
   refresh: () => Promise<boolean>;
@@ -20,7 +21,8 @@ export function useOrganizeActions({
   client,
   gameStatusRef,
   getHotplugNotifySeq,
-  getLatestSnackMessage,
+  getLastHotplugSnackId,
+  getLatestSnack,
   tRef,
   notify,
   refresh,
@@ -237,7 +239,12 @@ export function useOrganizeActions({
 
           if (hotplugNotified) {
             if (extraNotes.length > 0) {
-              const hotplugMsg = getLatestSnackMessage?.();
+              const latestSnack = getLatestSnack?.();
+              const hotplugSnackId = getLastHotplugSnackId?.();
+              const hotplugMsg =
+                latestSnack && hotplugSnackId != null && latestSnack.id === hotplugSnackId
+                  ? latestSnack.message
+                  : undefined;
               notify([hotplugMsg, ...extraNotes].filter(Boolean).join(' · '));
             }
             return report;
@@ -277,7 +284,8 @@ export function useOrganizeActions({
       formatErr,
       gameStatusRef,
       getHotplugNotifySeq,
-      getLatestSnackMessage,
+      getLastHotplugSnackId,
+      getLatestSnack,
       notify,
       refresh,
       setBatchReport,

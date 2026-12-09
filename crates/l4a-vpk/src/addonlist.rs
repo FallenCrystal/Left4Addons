@@ -1,7 +1,7 @@
 use crate::dummy::{inspect_dummy_vpk, DummyInspection};
 use crate::kv::parse_key_values;
 use crate::metadata::{decode_vpk_text, extract_mission_info_from_kv};
-use crate::reader::{parse_vpk, read_vpk_entry, VpkReadError};
+use crate::reader::{parse_vpk, read_vpk_entry_from_path, VpkReadError};
 use l4a_protocol::{
     head_mounted_vpks, win_vpk_paths_eq, HotplugReloadHints, HotplugVpkScope, HotplugVpkScopeEntry,
 };
@@ -136,7 +136,7 @@ pub fn inspect_vpk_mount_scope(path: &Path) -> Result<VpkMountScope, VpkReadErro
 
     for key in &mission_keys {
         if let Some(entry) = archive.entries.get(key) {
-            if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+            if let Ok(bytes) = read_vpk_entry_from_path(path, &mut archive.file, entry) {
                 let kv = parse_key_values(&decode_vpk_text(&bytes));
                 let (parsed_maps, _) = extract_mission_info_from_kv(&kv);
                 for m in parsed_maps {
@@ -275,7 +275,9 @@ fn campaign_maps_by_companion_crc(
             }
             for key in &mission_keys {
                 if let Some(entry) = archive.entries.get(key) {
-                    if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+                    if let Ok(bytes) =
+                        read_vpk_entry_from_path(Path::new(enabled_path), &mut archive.file, entry)
+                    {
                         let kv = parse_key_values(&decode_vpk_text(&bytes));
                         let (parsed_maps, _) = extract_mission_info_from_kv(&kv);
                         for m in parsed_maps {
@@ -540,14 +542,11 @@ pub fn plan_in_game_vpk_mounts_with_policy(
                     plan.mount_vpks.push(path_str);
                 }
             } else {
-                if restricts_addons {
-                    if !matches_custom_map
-                        && (is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted))
-                    {
-                        plan.restricted_mounted_vpks.push(path_str.clone());
-                    }
-                } else if evict_stray_campaigns && is_head_mounted {
-                    plan.stray_mounted_campaign_vpks.push(path_str.clone());
+                if restricts_addons
+                    && !matches_custom_map
+                    && (is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted))
+                {
+                    plan.restricted_mounted_vpks.push(path_str.clone());
                 }
                 if is_candidate {
                     if restricts_addons {
@@ -680,46 +679,61 @@ impl AddonListFile {
 
     pub fn parse(content: &str) -> Self {
         let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+        let tokens = tokenize_addonlist_kv(content);
         let mut entries: Vec<(String, bool)> = Vec::new();
-        let mut in_body = false;
+        let mut depth: usize = 0;
+        let mut idx = 0usize;
 
-        for raw_line in content.lines() {
-            let line = raw_line.trim();
-            if line.is_empty() || line.starts_with("//") {
-                continue;
-            }
-            if line == "{" {
-                in_body = true;
-                continue;
-            }
-            if line == "}" {
-                if in_body {
-                    break;
+        while idx < tokens.len() {
+            match &tokens[idx] {
+                KvListToken::OpenBrace => {
+                    depth += 1;
+                    idx += 1;
                 }
-                continue;
-            }
-            let tokens = parse_quoted_tokens(line);
-            if !in_body {
-                if tokens
-                    .first()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("AddonList"))
-                    && line.contains('{')
-                {
-                    in_body = true;
+                KvListToken::CloseBrace => {
+                    if depth == 0 {
+                        idx += 1;
+                        continue;
+                    }
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    idx += 1;
                 }
-                continue;
-            }
-            if tokens.len() >= 2 {
-                let key = normalize_addonlist_key(&tokens[0]);
-                let enabled = tokens[1].trim() != "0";
-                if !key.is_empty() {
-                    if let Some(existing) = entries
-                        .iter_mut()
-                        .find(|(k, _)| k.eq_ignore_ascii_case(&key))
-                    {
-                        existing.1 = enabled;
-                    } else {
-                        entries.push((key, enabled));
+                KvListToken::Atom(raw_key) => {
+                    if depth == 0 {
+                        idx += 1;
+                        continue;
+                    }
+                    if depth > 1 {
+                        idx += 1;
+                        continue;
+                    }
+                    match tokens.get(idx + 1) {
+                        Some(KvListToken::OpenBrace) => {
+                            // Skip unexpected nested block under AddonList instead of flattening child pairs.
+                            depth += 1;
+                            idx += 2;
+                        }
+                        Some(KvListToken::Atom(raw_val)) => {
+                            let key = normalize_addonlist_key(raw_key);
+                            let enabled = raw_val.trim() != "0";
+                            if !key.is_empty() {
+                                if let Some(existing) = entries
+                                    .iter_mut()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&key))
+                                {
+                                    existing.1 = enabled;
+                                } else {
+                                    entries.push((key, enabled));
+                                }
+                            }
+                            idx += 2;
+                        }
+                        _ => {
+                            idx += 1;
+                        }
                     }
                 }
             }
@@ -935,29 +949,76 @@ pub fn normalize_addonlist_key(raw: &str) -> String {
     out
 }
 
-fn parse_quoted_tokens(line: &str) -> Vec<String> {
+enum KvListToken {
+    OpenBrace,
+    CloseBrace,
+    Atom(String),
+}
+
+fn tokenize_addonlist_kv(content: &str) -> Vec<KvListToken> {
     let mut tokens = Vec::new();
     let mut current = String::new();
     let mut in_quotes = false;
-    let mut chars = line.chars().peekable();
+    let mut in_unquoted = false;
+    let mut chars = content.chars().peekable();
 
     while let Some(ch) = chars.next() {
-        if !in_quotes && ch == '/' && chars.peek() == Some(&'/') {
-            break;
-        }
-        if ch == '"' {
-            if in_quotes {
-                tokens.push(std::mem::take(&mut current));
+        if in_quotes {
+            if ch == '"' {
+                // `engine.dll!LoadAddonListFile` uses `KeyValues("", 0, 0)` (`m_bHasEscapeSequences = 0`),
+                // so `\` is literal and `"` unconditionally closes the token.
+                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
                 in_quotes = false;
             } else {
-                in_quotes = true;
+                current.push(ch);
             }
-        } else if in_quotes {
-            // `engine.dll!LoadAddonListFile` uses `KeyValues("", 0, 0)` (`m_bHasEscapeSequences = 0`),
-            // so `\` is literal and `"` unconditionally closes the token (preventing trailing-backslash
-            // unpacked folder names like `"my_mod\"` from swallowing their closing quote).
-            current.push(ch);
+            continue;
         }
+
+        if ch == '/' && chars.peek() == Some(&'/') {
+            if in_unquoted {
+                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
+                in_unquoted = false;
+            }
+            for c in chars.by_ref() {
+                if c == '\n' {
+                    break;
+                }
+            }
+            continue;
+        }
+
+        if ch == '"' {
+            if in_unquoted {
+                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
+                in_unquoted = false;
+            }
+            in_quotes = true;
+        } else if ch == '{' {
+            if in_unquoted {
+                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
+                in_unquoted = false;
+            }
+            tokens.push(KvListToken::OpenBrace);
+        } else if ch == '}' {
+            if in_unquoted {
+                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
+                in_unquoted = false;
+            }
+            tokens.push(KvListToken::CloseBrace);
+        } else if ch.is_whitespace() {
+            if in_unquoted {
+                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
+                in_unquoted = false;
+            }
+        } else {
+            current.push(ch);
+            in_unquoted = true;
+        }
+    }
+
+    if in_quotes || in_unquoted {
+        tokens.push(KvListToken::Atom(current));
     }
 
     tokens
@@ -1118,6 +1179,14 @@ mod tests {
 
         let round_trip = AddonListFile::parse(&serialized);
         assert_eq!(round_trip, parsed);
+
+        let inline = AddonListFile::parse(
+            "\"AddonList\" { \"a.vpk\" \"1\" \"nested\" { \"sub\" \"0\" } \"b.vpk\" \"0\" }",
+        );
+        assert_eq!(
+            inline.entries,
+            vec![("a.vpk".to_string(), true), ("b.vpk".to_string(), false)]
+        );
     }
 
     #[test]

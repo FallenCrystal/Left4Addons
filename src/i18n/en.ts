@@ -858,6 +858,7 @@ export const en = {
       unsupportedOs: 'In-memory Hotplug is only supported on Windows.',
       elevationRequired:
         'The game process is running as Administrator. Restart Left4Addons as Administrator to attach Hotplug.',
+      alreadyLaunching: 'Left 4 Dead 2 is already launching.',
       alreadyRunning: 'Left 4 Dead 2 is already running (PID {{pid}}).',
       exeNotFound: 'Could not locate left4dead2.exe or Steam. Check your game directory settings.',
       processNotReady: 'Target game process is not ready or has exited.',

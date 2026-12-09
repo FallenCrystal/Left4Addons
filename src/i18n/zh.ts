@@ -849,6 +849,7 @@ export const zh = {
       mapChangedDuringHotplug: '游戏在热插拔期间切换了地图，请等地图加载完成后重试。',
       unsupportedOs: '当前操作系统不支持求生之路 2 内存 Hotplug（仅支持 Windows）。',
       elevationRequired: '游戏进程以管理员权限运行，请以管理员身份重启 Left4Addons 后再连接 Hotplug。',
+      alreadyLaunching: '求生之路 2 正在启动中，请稍候。',
       alreadyRunning: '求生之路 2 已在运行中 (PID {{pid}})。',
       exeNotFound: '未能定位求生之路 2 可执行文件或 Steam 客户端，请检查目录设置。',
       processNotReady: '目标游戏进程尚未就绪或已退出。',

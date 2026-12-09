@@ -3061,10 +3061,12 @@ describe('Left4Addons v2 Material 3 frontend', () => {
 
     fireEvent.click(screen.getByRole('button', { name: 'Force Reload / Sync In-Game' }));
     expect(
-      await screen.findByText(
-        /Server restricts third-party addons \(mode restriction \+ sv_pure 2\); disk changes will sync at the Main Menu\./,
-      ),
-    ).toBeTruthy();
+      (
+        await screen.findAllByText(
+          /Server restricts third-party addons \(mode restriction \+ sv_pure 2\); disk changes will sync at the Main Menu\./,
+        )
+      ).length,
+    ).toBeGreaterThanOrEqual(2);
   });
 
   it('keeps zh and en localization key trees strictly synchronized', () => {
@@ -3528,5 +3530,155 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       expect(callOrder).toEqual(['launch_game', 'save_config', 'attach_game_hook']);
     });
     expect(snapshot.config.gameExePath).toBe('E:/Games/Left 4 Dead 2/left4dead2.exe');
+  });
+
+  it('prevents synchronous double-clicks on Launch button via gameBusyRef guard', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const stoppedStatus: GameInstanceStatus = {
+      state: 'stopped',
+      phase: 'unknown',
+      pid: null,
+      exePath: null,
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: true,
+      insecureMode: false,
+      canAttachHook: false,
+      hookAttached: false,
+      hookProtocolVersion: null,
+      currentMap: null,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+
+    let launchCalls = 0;
+    let resolveLaunch: ((status: GameInstanceStatus) => void) | null = null;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') return stoppedStatus;
+      if (cmd === 'launch_game') {
+        launchCalls += 1;
+        return new Promise<GameInstanceStatus>((resolve) => {
+          resolveLaunch = resolve;
+        });
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+    const launchBtn = await screen.findByRole('button', { name: 'Launch Game' });
+    fireEvent.click(launchBtn);
+    fireEvent.click(launchBtn);
+    expect(launchCalls).toBe(1);
+
+    await act(async () => {
+      resolveLaunch?.({ ...stoppedStatus, state: 'launching' });
+    });
+  });
+
+  it('surfaces error/elevation states, hides attach fallback when hook DLL missing, shows all warnings, and normalizes gameExePath dirty check', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+    snapshot.config.enableLiveHotplug = true;
+    snapshot.config.gameExePath = undefined;
+
+    let currentStatus: GameInstanceStatus = {
+      state: 'error',
+      phase: 'unknown',
+      pid: 18880,
+      exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+      hookDllStaged: false,
+      insecureMode: true,
+      canAttachHook: false,
+      hookAttached: false,
+      hookProtocolVersion: null,
+      currentMap: null,
+      mountedVpkCount: 0,
+      mountedAddonVpks: [],
+      pendingMainMenuSync: false,
+      lastError: null,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_game_instance_status') return currentStatus;
+      if (cmd === 'sync_game_hotplug') {
+        return {
+          applied: true,
+          phase: 'in_game',
+          unmountedVpks: [],
+          mountedVpks: ['C:/addons/skin.vpk'],
+          executedCommands: [],
+          deferredToMainMenu: true,
+          warnings: ['i18n:game.warnings.mapsDeferred', 'i18n:game.warnings.nonAcpPathSkipped'],
+        };
+      }
+      return snapshot;
+    });
+
+    render(<App />);
+
+    // 1. `state === 'error'` with `lastError === null` renders an explicit Error pill in TitleBar.
+    const errorPill = await screen.findByRole('button', { name: 'Hotplug Error' });
+    expect(errorPill.getAttribute('data-tone')).toBe('error');
+    fireEvent.click(errorPill);
+    expect(await screen.findByText('Hotplug Runtime Status')).toBeTruthy();
+
+    // 2. Typing and clearing `gameExePath` back to empty/null when config had `undefined` clears the Save bar (`dirty === false`).
+    const exeInput = screen.getByLabelText(
+      'Game Executable Path (left4dead2.exe, Optional Override)',
+    );
+    fireEvent.change(exeInput, { target: { value: 'D:/L4D2/left4dead2.exe' } });
+    expect(
+      screen.getByRole('region', { name: 'Unsaved changes' }).getAttribute('data-state'),
+    ).toBe('open');
+    fireEvent.change(exeInput, { target: { value: '' } });
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: 'Unsaved changes' })).toBeNull();
+    });
+
+    // 3. Running `-insecure` unattached with `hookDllStaged: false` must NOT show Attach Hotplug fallback button.
+    currentStatus = {
+      ...currentStatus,
+      state: 'running_insecure_unattached',
+      hookDllStaged: false,
+      canAttachHook: false,
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh Status' }));
+    await waitFor(() => {
+      expect(screen.getByText('Hook DLL Missing')).toBeTruthy();
+    });
+    expect(screen.queryByRole('button', { name: 'Attach Hotplug' })).toBeNull();
+
+    // 4. `hook_ready` + manual sync with multiple warnings displays ALL warnings in snackbar AND settings panel.
+    currentStatus = {
+      ...currentStatus,
+      state: 'hook_ready',
+      phase: 'in_game',
+      currentMap: 'c2m1_highway',
+      hookDllStaged: true,
+      hookAttached: true,
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh Status' }));
+    const forceSyncBtn = await screen.findByRole('button', { name: 'Force Reload / Sync In-Game' });
+    fireEvent.click(forceSyncBtn);
+    expect(
+      await screen.findByText(
+        /Match in progress: map-bearing addons will complete full search-path sync upon returning to the Main Menu\..*8\.3 short path/,
+      ),
+    ).toBeTruthy();
+    expect(screen.getAllByText(/8\.3 short path/).length).toBeGreaterThanOrEqual(2);
+
+    // 5. `elevation_required` renders explicit Elevation Required warning pill in TitleBar.
+    currentStatus = {
+      ...currentStatus,
+      state: 'elevation_required',
+      hookAttached: false,
+    };
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh Status' }));
+    const elevPill = await screen.findByRole('button', { name: 'Elevation Required' });
+    expect(elevPill.getAttribute('data-tone')).toBe('warning');
   });
 });

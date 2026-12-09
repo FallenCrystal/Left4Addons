@@ -589,7 +589,7 @@ pub async fn rebuild_bundles(
         "rebuild_bundles",
         String::new(),
         |bundles: &Vec<BundleRecord>| format!("bundles={}", bundles.len()),
-        async { state.engine.rebuild_bundles() },
+        run_engine_blocking(&state, |engine| engine.rebuild_bundles()),
     )
     .await
 }
@@ -633,7 +633,7 @@ pub async fn delete_bundle(
         "delete_bundle",
         format!("bundle_id={bundle_id:?}"),
         no_summary,
-        async { state.engine.delete_bundle(&bundle_id) },
+        run_engine_blocking(&state, move |engine| engine.delete_bundle(&bundle_id)),
     )
     .await
 }
@@ -933,9 +933,13 @@ pub async fn launch_game(
     request: LaunchGameRequest,
     state: State<'_, TauriState>,
 ) -> Result<GameInstanceStatus, DesktopError> {
+    let redacted_args = request
+        .extra_args
+        .as_deref()
+        .map(l4a_logging::redact::redact_command_line_str);
     audited(
         "launch_game",
-        format!("map={:?} extra_args={:?}", request.map, request.extra_args),
+        format!("map={:?} extra_args={:?}", request.map, redacted_args),
         game_status_summary,
         state.engine.launch_game(request),
     )

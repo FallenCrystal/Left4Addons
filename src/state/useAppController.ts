@@ -56,7 +56,7 @@ export function useAppController(onOpenReconcile?: () => void) {
 
   const snackTimerRef = useRef<number | null>(null);
   const snackIdRef = useRef(0);
-  const latestSnackMsgRef = useRef<string | null>(null);
+  const latestSnackRef = useRef<{ id: number; message: string } | null>(null);
   const snapshotSeqRef = useRef(0);
   const lastCommittedSeqRef = useRef(0);
   const lastSavedConfigSeqRef = useRef(0);
@@ -141,14 +141,15 @@ export function useAppController(onOpenReconcile?: () => void) {
     [nextSnapshotSeq, publishSnapshot],
   );
 
-  const notify = useCallback((message: string, options?: NotifyOptions) => {
+  const notify = useCallback((message: string, options?: NotifyOptions): number => {
     if (snackTimerRef.current !== null) {
       window.clearTimeout(snackTimerRef.current);
     }
     snackIdRef.current += 1;
-    latestSnackMsgRef.current = message;
+    const id = snackIdRef.current;
+    latestSnackRef.current = { id, message };
     setSnackbar({
-      id: snackIdRef.current,
+      id,
       message,
       tone: options?.tone ?? 'default',
       actionLabel: options?.actionLabel,
@@ -157,9 +158,10 @@ export function useAppController(onOpenReconcile?: () => void) {
     snackTimerRef.current = window.setTimeout(() => {
       setSnackbar(null);
     }, 4500);
+    return id;
   }, []);
 
-  const getLatestSnackMessage = useCallback(() => latestSnackMsgRef.current, []);
+  const getLatestSnack = useCallback(() => latestSnackRef.current, []);
 
   const dismissSnackbar = useCallback(() => {
     if (snackTimerRef.current !== null) {
@@ -413,7 +415,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     client,
     gameStatusRef: gameInstance.gameStatusRef,
     getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
-    getLatestSnackMessage,
+    getLastHotplugSnackId: gameInstance.getLastHotplugSnackId,
+    getLatestSnack,
     tRef,
     notify,
     refresh,

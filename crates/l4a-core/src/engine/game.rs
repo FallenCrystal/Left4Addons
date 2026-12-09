@@ -10,6 +10,7 @@ use l4a_protocol::{
     win_vpk_paths_eq, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceState,
     GameInstanceStatus, HookRuntimeSnapshot, HotplugApplyOptions, HotplugMapState,
     HotplugReloadHints, HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
+    ReconcileAction,
 };
 use l4a_steam::resolve_l4d2_game_paths;
 use l4a_vpk::{
@@ -22,6 +23,8 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
 
 const WARNING_SELECTIVE_CAMPAIGN_DEFERRED: &str = "game.warnings.selectiveCampaignDeferred";
 const ADDONLIST_SYNC_FAILED: &str = "game.errors.addonlistSyncFailed";
@@ -36,34 +39,53 @@ fn has_active_map(snapshot: &HookRuntimeSnapshot) -> bool {
 }
 
 fn hotplug_apply_options(
+    cfg: &AppConfig,
     snapshot: &HookRuntimeSnapshot,
     unmounts: &[String],
     candidates: &[String],
     desired: &[String],
     on_disk: &[String],
 ) -> HotplugApplyOptions {
-    let mut targets = if snapshot.is_connected {
-        candidates.to_vec()
-    } else {
-        let native_addons = format!(r"{}\addons", normalize_win_vpk_path(&snapshot.mod_dir));
-        desired
-            .iter()
-            .filter(|path| {
-                strip_win_dir_prefix(&normalize_win_vpk_path(path), &native_addons).is_none()
-            })
-            .cloned()
-            .collect()
-    };
-    for path in unmounts {
-        push_unique_path(&mut targets, path.clone());
+    // Include desired/native menu entries and active HEAD mounts so `HookStateMachine::vpk_scopes`
+    // has full scope coverage across transitions and NTFS junction aliases.
+    let mut raw_targets = candidates.to_vec();
+    for path in desired {
+        push_unique_path(&mut raw_targets, path.clone());
     }
-    let mut scope_pool = on_disk.to_vec();
     for path in head_mounted_vpks(&snapshot.mounted_vpks) {
-        push_unique_path(&mut scope_pool, path.clone());
+        push_unique_path(&mut raw_targets, path.clone());
     }
+    for path in unmounts {
+        push_unique_path(&mut raw_targets, path.clone());
+    }
+    let targets = expand_engine_path_aliases(&raw_targets, cfg, &snapshot.mod_dir);
+
+    let mut raw_scope_pool = on_disk.to_vec();
+    for path in head_mounted_vpks(&snapshot.mounted_vpks) {
+        push_unique_path(&mut raw_scope_pool, path.clone());
+    }
+    let scope_pool = expand_engine_path_aliases(&raw_scope_pool, cfg, &snapshot.mod_dir);
+
+    let base_scopes = inspect_hotplug_vpk_scopes(&targets, &scope_pool);
+    let mut vpk_scopes = Vec::with_capacity(base_scopes.len() * 2);
+    let mut seen_keys = HashSet::new();
+    for entry in base_scopes {
+        let aliases =
+            expand_engine_path_aliases(std::slice::from_ref(&entry.path), cfg, &snapshot.mod_dir);
+        for alias in aliases {
+            let k = win_vpk_match_key(&alias);
+            if !k.is_empty() && seen_keys.insert(k) {
+                vpk_scopes.push(l4a_protocol::HotplugVpkScopeEntry {
+                    path: alias,
+                    scope: entry.scope.clone(),
+                });
+            }
+        }
+    }
+
     HotplugApplyOptions {
         expected_map: Some(HotplugMapState::from(snapshot)),
-        vpk_scopes: inspect_hotplug_vpk_scopes(&targets, &scope_pool),
+        vpk_scopes,
         ..Default::default()
     }
 }
@@ -105,6 +127,7 @@ fn format_server_restriction_warning(snap: &HookRuntimeSnapshot) -> String {
 #[derive(Default)]
 pub(super) struct VpkMutationTarget {
     pub addon_ids: Vec<AddonId>,
+    pub issue_targets: HashMap<IssueId, Vec<PathBuf>>,
     pub extra_paths: Vec<PathBuf>,
     pub include_workshop_dummies: bool,
     pub report_addon_conflicts: bool,
@@ -134,6 +157,7 @@ struct PreparedHotplugTx {
     pre_hints: HotplugReloadHints,
     addons: HashMap<AddonId, AddonSummary>,
     batch_unmounts: HashMap<AddonId, Result<VpkUnmountTargets, CoreError>>,
+    batch_issue_unmounts: HashMap<IssueId, Result<VpkUnmountTargets, CoreError>>,
     hook_unavailable: bool,
 }
 
@@ -161,6 +185,37 @@ pub(super) struct DeferredHotplug {
     // Some also requests persistence when the batch only disabled or removed files.
     activated: Option<Vec<String>>,
     live: Option<DeferredLiveHotplug>,
+    next_retry_at: Option<Instant>,
+    backoff_secs: u64,
+    paused_invalid_addonlist: Option<(PathBuf, u64, Option<SystemTime>)>,
+}
+
+const MAX_DEFERRED_HOTPLUG_BACKOFF_SECS: u64 = 30;
+
+fn file_len_and_mtime(path: &Path) -> Option<(u64, Option<SystemTime>)> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.len(), meta.modified().ok()))
+}
+
+fn is_transient_hotplug_error(err: &CoreError) -> bool {
+    match err {
+        CoreError::Io(io_err) => matches!(
+            io_err.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::BrokenPipe
+                | io::ErrorKind::UnexpectedEof
+                | io::ErrorKind::WouldBlock
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::ConnectionAborted
+        ),
+        CoreError::Conflict(key) => {
+            key == HOOK_TIMEOUT
+                || key == "game.errors.hookNotReady"
+                || key == HOTPLUG_MAP_CHANGED
+                || key.starts_with(ACTIVE_CUSTOM_MAP_UNLOAD)
+        }
+        _ => false,
+    }
 }
 
 struct DeferredLiveHotplug {
@@ -426,9 +481,41 @@ fn collect_startup_locked_set_from_db(
         }
     }
 
+    fn has_matching_enabled_dir_vpk(
+        rows: &[crate::db::repo::PhysicalFileRow],
+        chunk_path: &str,
+    ) -> bool {
+        let Some(parent) = Path::new(chunk_path).parent() else {
+            return false;
+        };
+        let Some(name) = Path::new(chunk_path).file_name().and_then(|s| s.to_str()) else {
+            return false;
+        };
+        let lower = name.to_ascii_lowercase();
+        let Some(without_ext) = lower.strip_suffix(".vpk") else {
+            return false;
+        };
+        let Some((stem_lower, digits)) = without_ext.rsplit_once('_') else {
+            return false;
+        };
+        if digits.len() != 3 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        let expected_dir = format!("{stem_lower}_dir.vpk");
+        rows.iter().any(|other| {
+            other.record.enabled
+                && other.record.role == FileRole::RealAddon
+                && Path::new(&other.record.path).parent() == Some(parent)
+                && other.record.file_name.to_ascii_lowercase() == expected_dir
+        })
+    }
+
     if let Ok(rows) = db.list_physical_files() {
-        for row in rows {
-            if row.record.enabled {
+        for row in &rows {
+            if row.record.enabled
+                && (row.record.role != FileRole::Corrupted
+                    || has_matching_enabled_dir_vpk(&rows, &row.record.path))
+            {
                 vpk_paths.insert(normalize_lock_vpk_path(&row.record.path));
             }
         }
@@ -463,6 +550,9 @@ impl L4aEngine {
             .as_mut()
             .filter(|pending| pending.directories == directories)
         {
+            pending.next_retry_at = None;
+            pending.backoff_secs = 0;
+            pending.paused_invalid_addonlist = None;
             if let Some(paths) = activated {
                 let queued = pending.activated.get_or_insert_with(Vec::new);
                 for path in paths {
@@ -491,13 +581,33 @@ impl L4aEngine {
                 directories,
                 activated,
                 live,
+                next_retry_at: None,
+                backoff_secs: 0,
+                paused_invalid_addonlist: None,
             });
         }
     }
 
+    pub(crate) fn clear_deferred_hotplug(&self) {
+        *self.deferred_hotplug.lock().unwrap() = None;
+    }
+
     pub(super) fn retry_deferred_hotplug(&self, status: &GameInstanceStatus) {
-        if self.deferred_hotplug.lock().unwrap().is_none() {
-            return;
+        {
+            let guard = self.deferred_hotplug.lock().unwrap();
+            let Some(pending) = guard.as_ref() else {
+                return;
+            };
+            if let Some(until) = pending.next_retry_at {
+                if Instant::now() < until {
+                    return;
+                }
+            }
+            if let Some((ref path, len, mtime)) = pending.paused_invalid_addonlist {
+                if file_len_and_mtime(path) == Some((len, mtime)) {
+                    return;
+                }
+            }
         }
         let Ok(_workspace) = self.lock_workspace() else {
             return;
@@ -509,6 +619,10 @@ impl L4aEngine {
         if !cfg.enable_hotplug || HotplugDirectories::from(&cfg) != pending.directories {
             return;
         }
+        pending.paused_invalid_addonlist = None;
+
+        let mut progress_made = false;
+        let mut backoff_needed = false;
 
         if let Some(activated) = &pending.activated {
             let result = self
@@ -523,13 +637,36 @@ impl L4aEngine {
                         .and_then(write_addonlist)
                         .map_err(CoreError::Io)
                 });
-            if result.is_ok() {
-                pending.activated = None;
+            match result {
+                Ok(()) => {
+                    pending.activated = None;
+                    progress_made = true;
+                }
+                Err(CoreError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidData => {
+                    tracing::warn!(error = %io_err, "Pausing deferred addonlist sync due to unreadable non-UTF8 addonlist.txt");
+                    if let Some((addonlist_path, _)) = resolve_addonlist_context(&cfg, true) {
+                        if let Some((len, mtime)) = file_len_and_mtime(&addonlist_path) {
+                            pending.paused_invalid_addonlist = Some((addonlist_path, len, mtime));
+                        }
+                    }
+                    self.events.emit(CoreEvent::AddonHotplugApplied {
+                        report: HotplugSyncReport {
+                            warnings: vec![ADDONLIST_SYNC_FAILED.into()],
+                            ..Default::default()
+                        },
+                    });
+                }
+                Err(_) => {
+                    backoff_needed = true;
+                }
             }
         }
 
         pending.live = pending.live.filter(|live| status.pid == Some(live.pid));
-        if pending.activated.is_none() && status.state == GameInstanceState::HookReady {
+        if pending.activated.is_none()
+            && pending.paused_invalid_addonlist.is_none()
+            && status.state == GameInstanceState::HookReady
+        {
             if let Some(live) = pending.live.as_mut() {
                 let pid = live.pid;
                 if let Some(snapshot) = self
@@ -548,14 +685,51 @@ impl L4aEngine {
                         Ok(())
                     };
                     match result {
-                        Err(CoreError::Conflict(key))
-                            if key == HOTPLUG_MAP_CHANGED
-                                || key == ADDONLIST_SYNC_FAILED
-                                || key.starts_with(ACTIVE_CUSTOM_MAP_UNLOAD) => {}
-                        result => {
-                            if let Err(err) = result {
-                                tracing::warn!(pid, error = %err, "Deferred Hotplug sync failed");
+                        Ok(()) => {
+                            if live.restores.pop_front().is_none() {
+                                live.sync_hints = None;
                             }
+                            progress_made = true;
+                        }
+                        Err(CoreError::Conflict(ref key)) if key == ADDONLIST_SYNC_FAILED => {
+                            let is_invalid_utf8 = resolve_addonlist_context(&cfg, true)
+                                .is_some_and(|(addonlist_path, _)| {
+                                    AddonListFile::read_source(&addonlist_path)
+                                        .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+                                });
+                            if is_invalid_utf8 {
+                                if let Some((addonlist_path, _)) =
+                                    resolve_addonlist_context(&cfg, true)
+                                {
+                                    if let Some((len, mtime)) = file_len_and_mtime(&addonlist_path)
+                                    {
+                                        pending.paused_invalid_addonlist =
+                                            Some((addonlist_path, len, mtime));
+                                    }
+                                }
+                                self.events.emit(CoreEvent::AddonHotplugApplied {
+                                    report: HotplugSyncReport {
+                                        phase: snapshot.session_phase(),
+                                        warnings: vec![ADDONLIST_SYNC_FAILED.into()],
+                                        ..Default::default()
+                                    },
+                                });
+                            } else {
+                                backoff_needed = true;
+                            }
+                        }
+                        Err(CoreError::Conflict(ref key))
+                            if key == HOTPLUG_MAP_CHANGED
+                                || key.starts_with(ACTIVE_CUSTOM_MAP_UNLOAD) =>
+                        {
+                            // Wait cleanly for map transition without escalating retry backoff.
+                        }
+                        Err(ref err) if is_transient_hotplug_error(err) => {
+                            tracing::warn!(pid, error = %err, "Transient error during deferred hotplug sync; keeping queued");
+                            backoff_needed = true;
+                        }
+                        Err(err) => {
+                            tracing::warn!(pid, error = %err, "Non-retryable deferred hotplug failure");
                             if live.restores.pop_front().is_none() {
                                 live.sync_hints = None;
                             }
@@ -563,6 +737,21 @@ impl L4aEngine {
                     }
                 }
             }
+        }
+
+        if progress_made {
+            pending.backoff_secs = 0;
+            pending.next_retry_at = None;
+        } else if backoff_needed {
+            pending.backoff_secs = if pending.backoff_secs == 0 {
+                2
+            } else {
+                (pending.backoff_secs * 2).min(MAX_DEFERRED_HOTPLUG_BACKOFF_SECS)
+            };
+            pending.next_retry_at =
+                Some(Instant::now() + Duration::from_secs(pending.backoff_secs));
+        } else {
+            pending.next_retry_at = None;
         }
 
         pending.live = pending
@@ -590,7 +779,10 @@ impl L4aEngine {
         // Release AppID 550 Steamworks session first so Steam does not complain L4D2 is already running.
         self.steam_bridge.shutdown().await;
         let cfg = self.config();
-        let startup_set = self.capture_startup_locked_set(&cfg);
+        let startup_set = {
+            let _workspace = self.lock_workspace()?;
+            self.capture_startup_locked_set(&cfg)
+        };
         let manager = self.game_manager.clone();
         tokio::task::spawn_blocking(move || manager.launch_game(&cfg, &request, startup_set))
             .await
@@ -607,16 +799,20 @@ impl L4aEngine {
 
     pub async fn detach_game_hook(&self) -> Result<GameInstanceStatus, CoreError> {
         let cfg = self.config();
+        let db_lock = self.db.clone();
         let db = self.db.clone();
         let manager = self.game_manager.clone();
-        tokio::task::spawn_blocking(move || {
+        let status = tokio::task::spawn_blocking(move || {
+            let _workspace = db_lock.lock_workspace()?;
             let cfg_cap = cfg.clone();
             manager.detach_manual_with_capture(&cfg, move || {
                 collect_startup_locked_set_from_db(&db, &cfg_cap)
             })
         })
         .await
-        .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
+        .map_err(|err| CoreError::Io(std::io::Error::other(err)))??;
+        self.clear_deferred_hotplug();
+        Ok(status)
     }
 
     pub async fn sync_game_hotplug(
@@ -632,6 +828,7 @@ impl L4aEngine {
     pub(super) fn target_for_addons(&self, addon_ids: &[AddonId]) -> VpkMutationTarget {
         VpkMutationTarget {
             addon_ids: addon_ids.to_vec(),
+            issue_targets: HashMap::new(),
             extra_paths: Vec::new(),
             include_workshop_dummies: true,
             report_addon_conflicts: addon_ids.len() > 1,
@@ -644,6 +841,7 @@ impl L4aEngine {
     ) -> VpkMutationTarget {
         VpkMutationTarget {
             addon_ids: addon_ids.to_vec(),
+            issue_targets: HashMap::new(),
             extra_paths: Vec::new(),
             include_workshop_dummies: false,
             report_addon_conflicts: addon_ids.len() > 1,
@@ -677,31 +875,70 @@ impl L4aEngine {
             .collect();
         VpkMutationTarget {
             addon_ids,
+            issue_targets: HashMap::new(),
             extra_paths: Vec::new(),
             include_workshop_dummies: false,
             report_addon_conflicts: true,
         }
     }
 
-    pub(super) fn target_for_issues(&self, issue_ids: &[IssueId]) -> VpkMutationTarget {
+    pub(super) fn target_for_issues_with_actions(
+        &self,
+        items: &[(IssueId, Option<ReconcileAction>)],
+    ) -> VpkMutationTarget {
         let mut target = VpkMutationTarget {
             include_workshop_dummies: true,
+            report_addon_conflicts: items.len() > 1,
             ..VpkMutationTarget::default()
         };
         let Ok(issues) = self.db.list_open_reconcile_issues() else {
             return target;
         };
         for issue in issues {
-            if issue_ids.iter().any(|id| id == &issue.id) {
-                if let Some(addon_id) = issue.addon_id {
-                    target.addon_ids.push(addon_id);
+            let Some((_, action)) = items.iter().find(|(id, _)| id == &issue.id) else {
+                continue;
+            };
+            let mut paths = Vec::new();
+            match action {
+                Some(ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop) => continue,
+                Some(ReconcileAction::KeepWorkshopDeleteLoading) => {
+                    if let Some(lp) = issue.loading_path {
+                        paths.push(PathBuf::from(lp));
+                    }
                 }
-                if let Some(lp) = issue.loading_path {
-                    target.extra_paths.push(PathBuf::from(lp));
+                Some(
+                    ReconcileAction::KeepLocalAndRegenerateDummy
+                    | ReconcileAction::RefreshDummy
+                    | ReconcileAction::EnableWorkshopFile,
+                ) => {
+                    if let Some(wp) = issue.workshop_path {
+                        paths.push(PathBuf::from(wp));
+                    }
                 }
-                if let Some(wp) = issue.workshop_path {
-                    target.extra_paths.push(PathBuf::from(wp));
+                Some(ReconcileAction::ImportToLoadingAndCreateDummy) => {
+                    if let Some(wp) = issue.workshop_path {
+                        paths.push(PathBuf::from(wp));
+                    }
                 }
+                Some(ReconcileAction::AdoptWorkshopUpdate | ReconcileAction::RemoveOrphanDummy)
+                | None => {
+                    if let Some(lp) = issue.loading_path {
+                        paths.push(PathBuf::from(lp));
+                    }
+                    if let Some(wp) = issue.workshop_path {
+                        paths.push(PathBuf::from(wp));
+                    }
+                    if items.len() == 1 {
+                        if let Some(addon_id) = issue.addon_id {
+                            target.addon_ids.push(addon_id);
+                        }
+                    }
+                }
+            }
+            if items.len() > 1 {
+                target.issue_targets.insert(issue.id, paths);
+            } else {
+                target.extra_paths.extend(paths);
             }
         }
         target
@@ -725,7 +962,14 @@ impl L4aEngine {
         ) -> Result<T, CoreError>,
         did_mutate: impl FnOnce(&T) -> bool,
     ) -> Result<T, CoreError> {
-        let mut prepared = self.prepare_vpk_hotplug(cfg, &target)?;
+        self.suppress_watcher_for(Duration::from_secs(65));
+        let mut prepared = match self.prepare_vpk_hotplug(cfg, &target) {
+            Ok(p) => p,
+            Err(err) => {
+                self.suppress_watcher();
+                return Err(err);
+            }
+        };
         let result = mutate_fn(&mut |id| {
             if let Some(targets) = prepared.batch_unmounts.remove(id) {
                 self.pre_unmount_vpks(cfg, &mut prepared, targets?)?;
@@ -740,10 +984,57 @@ impl L4aEngine {
                 } else {
                     self.rollback_vpk_hotplug(cfg, &prepared);
                 }
+                self.suppress_watcher();
                 Ok(value)
             }
             Err(err) => {
                 self.rollback_vpk_hotplug(cfg, &prepared);
+                self.suppress_watcher();
+                if prepared.unhooked_running && is_sharing_violation(&err) {
+                    return Err(CoreError::Conflict("game.errors.securedFileLocked".into()));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn run_with_vpk_hotplug_issues_if<T>(
+        &self,
+        cfg: &AppConfig,
+        target: VpkMutationTarget,
+        mutate_fn: impl FnOnce(
+            &mut dyn FnMut(&IssueId) -> Result<(), CoreError>,
+        ) -> Result<T, CoreError>,
+        did_mutate: impl FnOnce(&T) -> bool,
+    ) -> Result<T, CoreError> {
+        self.suppress_watcher_for(Duration::from_secs(65));
+        let mut prepared = match self.prepare_vpk_hotplug(cfg, &target) {
+            Ok(p) => p,
+            Err(err) => {
+                self.suppress_watcher();
+                return Err(err);
+            }
+        };
+        let result = mutate_fn(&mut |issue_id| {
+            if let Some(targets) = prepared.batch_issue_unmounts.remove(issue_id) {
+                self.pre_unmount_vpks(cfg, &mut prepared, targets?)?;
+            }
+            Ok(())
+        });
+
+        match result {
+            Ok(value) => {
+                if did_mutate(&value) {
+                    self.commit_vpk_hotplug(cfg, prepared);
+                } else {
+                    self.rollback_vpk_hotplug(cfg, &prepared);
+                }
+                self.suppress_watcher();
+                Ok(value)
+            }
+            Err(err) => {
+                self.rollback_vpk_hotplug(cfg, &prepared);
+                self.suppress_watcher();
                 if prepared.unhooked_running && is_sharing_violation(&err) {
                     return Err(CoreError::Conflict("game.errors.securedFileLocked".into()));
                 }
@@ -881,6 +1172,45 @@ impl L4aEngine {
             }
         }
 
+        let mut batch_issue_unmounts = HashMap::new();
+        for (issue_id, issue_paths) in &target.issue_targets {
+            let mut issue_candidates = Vec::new();
+            let mut touched_addons = Vec::new();
+            for extra in issue_paths {
+                if is_enabled_vpk_path(extra) {
+                    let extra_str = extra.to_string_lossy().into_owned();
+                    for addon in addons.values().filter(|addon| {
+                        addon
+                            .current_path
+                            .as_deref()
+                            .is_some_and(|cp| paths_eq(cp, &extra_str))
+                    }) {
+                        touched_addons.push((addon, vec![extra_str.clone()]));
+                    }
+                    push_unique_path(&mut issue_candidates, extra_str);
+                }
+            }
+            let addon_path_pairs: Vec<_> = touched_addons
+                .iter()
+                .map(|(addon, paths)| (addon.id.clone(), paths.clone()))
+                .collect();
+            let checked = check_startup_lock(&issue_candidates, &touched_addons).map(|()| {
+                VpkUnmountTargets {
+                    paths: issue_candidates,
+                    addon_paths: addon_path_pairs,
+                }
+            });
+            if target.report_addon_conflicts {
+                batch_issue_unmounts.insert(issue_id.clone(), checked);
+            } else {
+                let targets = checked?;
+                for path in targets.paths {
+                    push_unique_path(&mut immediate_unmounts.paths, path);
+                }
+                immediate_unmounts.addon_paths.extend(targets.addon_paths);
+            }
+        }
+
         let mut prepared = PreparedHotplugTx {
             original_session: active_session,
             unhooked_running,
@@ -891,6 +1221,7 @@ impl L4aEngine {
             pre_hints: HotplugReloadHints::default(),
             addons,
             batch_unmounts,
+            batch_issue_unmounts,
             hook_unavailable: false,
         };
         self.pre_unmount_vpks(cfg, &mut prepared, immediate_unmounts)?;
@@ -1098,6 +1429,13 @@ impl L4aEngine {
         }
 
         if prepared.hook_unavailable {
+            if let Some(pid) = active_pid {
+                self.defer_hotplug(
+                    cfg,
+                    Some(DeferredLiveHotplug::sync(pid, prepared.pre_hints)),
+                    None,
+                );
+            }
             self.events.emit(CoreEvent::AddonHotplugApplied {
                 report: HotplugSyncReport {
                     warnings: vec!["game.errors.hookNotReady".into()],
@@ -1119,10 +1457,15 @@ impl L4aEngine {
             let mut evicted_restricted_vpks = Vec::new();
 
             if snap.is_connected {
+                let scope_mounted = expand_engine_path_aliases(
+                    &mounts_for_scope(&prepared.pre_unmounted_head, cfg, snap),
+                    cfg,
+                    &snap.mod_dir,
+                );
                 let plan = plan_in_game_vpk_mounts_with_policy(
                     &mounted_vpks,
                     &post_enabled_vpks,
-                    &mounts_for_scope(&prepared.pre_unmounted_head, cfg, snap),
+                    &scope_mounted,
                     &snap.level_name_short,
                     false,
                     policy_from_snapshot(snap),
@@ -1152,6 +1495,7 @@ impl L4aEngine {
             let options = HotplugApplyOptions {
                 pre_unmount_applied: prepared.pre_hints != HotplugReloadHints::default(),
                 ..hotplug_apply_options(
+                    cfg,
                     snap,
                     &unmounted_vpks,
                     &mount_candidates,
@@ -1198,6 +1542,14 @@ impl L4aEngine {
                 }
                 Err(err) => {
                     tracing::warn!(pid, error = %err, "Failed to apply post-mutation VPK hotplug");
+                    if !matches!(err, CoreError::Unsupported(_) | CoreError::InvalidInput(_)) {
+                        self.defer_hotplug(
+                            cfg,
+                            Some(DeferredLiveHotplug::sync(pid, prepared.pre_hints)),
+                            None,
+                        );
+                        self.emit_hotplug_queued(snap);
+                    }
                     let _ = self
                         .game_manager
                         .refresh_status_with_capture(cfg, || self.capture_startup_locked_set(cfg));
@@ -1228,7 +1580,7 @@ impl L4aEngine {
             previous_enabled: prepared.pre_enabled_vpks.clone(),
         };
         match self.restore_vpks(cfg, *pid, snap, &restore) {
-            Err(CoreError::Conflict(key)) if key == HOTPLUG_MAP_CHANGED => {
+            Err(ref err) if is_transient_hotplug_error(err) => {
                 self.defer_hotplug(
                     cfg,
                     Some(DeferredLiveHotplug {
@@ -1284,10 +1636,15 @@ impl L4aEngine {
             .cloned()
             .collect();
         if snap.is_connected {
+            let scope_mounted = expand_engine_path_aliases(
+                &mounts_for_scope(&restore.previous_head, cfg, snap),
+                cfg,
+                &snap.mod_dir,
+            );
             still_on_disk = plan_in_game_vpk_mounts_with_policy(
                 &still_on_disk,
                 &on_disk,
-                &mounts_for_scope(&restore.previous_head, cfg, snap),
+                &scope_mounted,
                 &snap.level_name_short,
                 false,
                 policy_from_snapshot(snap),
@@ -1305,7 +1662,7 @@ impl L4aEngine {
         }
         let options = HotplugApplyOptions {
             temporary_restore: true,
-            ..hotplug_apply_options(snap, &[], &restore.paths, &desired, &on_disk)
+            ..hotplug_apply_options(cfg, snap, &[], &restore.paths, &desired, &on_disk)
         };
         let _mutation_guard = self.game_manager.enter_mutation_rpc();
         let (_, snap) = self.game_manager.bridge().apply_hotplug(
@@ -1343,7 +1700,7 @@ impl L4aEngine {
         let rows = self.db.list_physical_files()?;
         let mut paths: Vec<String> = rows
             .into_iter()
-            .filter(|r| r.record.enabled)
+            .filter(|r| r.record.enabled && r.record.role != FileRole::Corrupted)
             .map(|r| r.record.path)
             .collect();
         order_vpks_by_addonlist(cfg, &mut paths, fallback_head_order);
@@ -1356,6 +1713,7 @@ impl L4aEngine {
             config: self.config(),
             game_manager: self.game_manager.clone(),
             events: self.events.clone(),
+            deferred_hotplug: self.deferred_hotplug.clone(),
         }
     }
 }
@@ -1544,6 +1902,7 @@ struct GameSyncCtx {
     config: AppConfig,
     game_manager: std::sync::Arc<crate::game::GameInstanceManager>,
     events: std::sync::Arc<dyn super::EventSink>,
+    deferred_hotplug: Arc<Mutex<Option<DeferredHotplug>>>,
 }
 
 impl GameSyncCtx {
@@ -1564,12 +1923,14 @@ impl GameSyncCtx {
             .bridge()
             .query_attached(pid)
             .ok_or_else(|| CoreError::Conflict("game.errors.hookNotReady".into()))?;
-        self.sync_attached(
+        let report = self.sync_attached(
             pid,
             &snapshot,
             force_full_reload,
             &HotplugReloadHints::default(),
-        )
+        )?;
+        *self.deferred_hotplug.lock().unwrap() = None;
+        Ok(report)
     }
 
     fn sync_attached(
@@ -1588,7 +1949,7 @@ impl GameSyncCtx {
         let all_physical = self.db.list_physical_files()?;
         let mut all_enabled_disk_vpks: Vec<String> = all_physical
             .iter()
-            .filter(|r| r.record.enabled)
+            .filter(|r| r.record.enabled && r.record.role != FileRole::Corrupted)
             .map(|r| r.record.path.clone())
             .collect();
         order_vpks_by_addonlist(&self.config, &mut all_enabled_disk_vpks, active_mounted);
@@ -1657,10 +2018,12 @@ impl GameSyncCtx {
         let mut deferred_restricted_vpks = Vec::new();
         let mut evicted_restricted_vpks = Vec::new();
         let to_mount: Vec<String> = if snapshot.is_connected {
+            let scope_mounted =
+                expand_engine_path_aliases(&snapshot.mounted_vpks, &self.config, &snapshot.mod_dir);
             let plan = plan_in_game_vpk_mounts_with_policy(
                 &raw_to_mount,
                 &post_enabled_vpks,
-                &snapshot.mounted_vpks,
+                &scope_mounted,
                 &snapshot.level_name_short,
                 force_full_reload,
                 policy_from_snapshot(snapshot),
@@ -1728,7 +2091,9 @@ impl GameSyncCtx {
             }
         }
         for p in &to_unmount {
-            if snapshot.is_connected && !path_in_list(active_mounted, p) {
+            if snapshot.is_connected
+                && !path_in_list_with_junctions(active_mounted, p, &self.config, &snapshot.mod_dir)
+            {
                 continue;
             }
             let candidate = Path::new(p);
@@ -1746,6 +2111,7 @@ impl GameSyncCtx {
         let options = HotplugApplyOptions {
             pre_unmount_applied: *pre_unmount_hints != HotplugReloadHints::default(),
             ..hotplug_apply_options(
+                &self.config,
                 snapshot,
                 &to_unmount,
                 &raw_to_mount,
@@ -1821,5 +2187,355 @@ mod tests {
             AddonListFile::read(&addonlist).unwrap().entries,
             vec![("skin.vpk".into(), false)]
         );
+    }
+
+    #[derive(Default)]
+    struct TestEvents(Mutex<Vec<CoreEvent>>);
+
+    impl TestEvents {
+        fn drain(&self) -> Vec<CoreEvent> {
+            std::mem::take(&mut *self.0.lock().unwrap())
+        }
+    }
+
+    impl crate::EventSink for TestEvents {
+        fn emit(&self, event: CoreEvent) {
+            self.0.lock().unwrap().push(event);
+        }
+    }
+
+    struct FailingApplyBridge {
+        snapshot: Mutex<HookRuntimeSnapshot>,
+        apply_results: Mutex<VecDeque<Result<(), CoreError>>>,
+        apply_calls: Mutex<usize>,
+    }
+
+    impl FailingApplyBridge {
+        fn new(pid: u32, mod_dir: &Path) -> Self {
+            Self {
+                snapshot: Mutex::new(HookRuntimeSnapshot {
+                    pid,
+                    protocol_version: l4a_protocol::HOOK_PROTOCOL_VERSION,
+                    insecure_verified: true,
+                    mod_dir: mod_dir.to_string_lossy().into_owned(),
+                    mounted_vpks: vec![mod_dir
+                        .join("pak01_dir.vpk")
+                        .to_string_lossy()
+                        .into_owned()],
+                    ..Default::default()
+                }),
+                apply_results: Mutex::new(VecDeque::new()),
+                apply_calls: Mutex::new(0),
+            }
+        }
+
+        fn push_apply_result(&self, res: Result<(), CoreError>) {
+            self.apply_results.lock().unwrap().push_back(res);
+        }
+
+        fn take_apply_calls(&self) -> usize {
+            std::mem::replace(&mut *self.apply_calls.lock().unwrap(), 0)
+        }
+    }
+
+    impl crate::game::GameHookBridge for FailingApplyBridge {
+        fn is_hook_dll_staged(&self) -> bool {
+            true
+        }
+
+        fn probe_process(&self) -> DiscoveredGameProcess {
+            let snap = self.snapshot.lock().unwrap();
+            let exe = Path::new(&snap.mod_dir)
+                .parent()
+                .map(|root| root.join("left4dead2.exe").to_string_lossy().into_owned());
+            DiscoveredGameProcess::InsecureInstance {
+                pid: snap.pid,
+                exe_path: exe,
+                engine_ready: true,
+            }
+        }
+
+        fn ensure_attached(&self, _pid: u32) -> Result<HookRuntimeSnapshot, CoreError> {
+            Ok(self.snapshot.lock().unwrap().clone())
+        }
+
+        fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
+            let snap = self.snapshot.lock().unwrap();
+            (snap.pid == pid).then(|| snap.clone())
+        }
+
+        fn hook_is_present(&self, pid: u32) -> bool {
+            self.snapshot.lock().unwrap().pid == pid
+        }
+
+        fn unmount_vpks(
+            &self,
+            _pid: u32,
+            _paths: &[String],
+            _expected_map: &HotplugMapState,
+        ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
+            Ok((Vec::new(), self.snapshot.lock().unwrap().clone()))
+        }
+
+        fn apply_hotplug(
+            &self,
+            _pid: u32,
+            _unmount_vpks: &[String],
+            mount_vpks: &[String],
+            _desired_enabled_addon_vpks: &[String],
+            _hints: &HotplugReloadHints,
+            _options: &HotplugApplyOptions,
+        ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
+            *self.apply_calls.lock().unwrap() += 1;
+            if let Some(Err(err)) = self.apply_results.lock().unwrap().pop_front() {
+                return Err(err);
+            }
+            let mut snap = self.snapshot.lock().unwrap();
+            for m in mount_vpks {
+                if !snap.mounted_vpks.iter().any(|p| p == m) {
+                    snap.mounted_vpks.insert(0, m.clone());
+                }
+            }
+            let report = HotplugSyncReport {
+                applied: true,
+                phase: snap.session_phase(),
+                mounted_vpks: mount_vpks.to_vec(),
+                ..Default::default()
+            };
+            Ok((report, snap.clone()))
+        }
+
+        fn detach_hook(&self, _pid: u32) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        fn spawn_game(
+            &self,
+            _exe_path: &Path,
+            _game_root: &Path,
+            _args: &[String],
+        ) -> Result<u32, CoreError> {
+            Err(CoreError::Unsupported("not implemented".into()))
+        }
+
+        fn launch_via_steam(
+            &self,
+            _steam_exe: &Path,
+            _extra_args: &[String],
+        ) -> Result<(), CoreError> {
+            Err(CoreError::Unsupported("not implemented".into()))
+        }
+    }
+
+    fn make_unit_engine(
+        root: &Path,
+        cfg: AppConfig,
+        hook: Arc<dyn crate::game::GameHookBridge>,
+        events: Arc<TestEvents>,
+    ) -> L4aEngine {
+        let paths = crate::AppPaths::from_runtime_dir(root.join("runtime"));
+        let db = Arc::new(crate::db::LocalDb::open(&paths.db_path).unwrap());
+        let mirror = Arc::new(l4a_mirror::MirrorRouter::empty());
+        let steam = Arc::new(l4a_steam::MockSteamBridge::new(false));
+        let resolver = Arc::new(l4a_workshop::WorkshopResolver::new(
+            vec![Arc::new(l4a_workshop::SteamBridgeProvider::new(
+                steam.clone(),
+            ))],
+            l4a_workshop::SourceRoutingPolicy::default(),
+        ));
+        L4aEngine::with_dependencies_and_game_hook(
+            paths, db, cfg, mirror, steam, resolver, hook, events,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn c2_transient_apply_failure_queues_deferred_sync_and_recovers_on_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let game_root = dir.path().join("Left 4 Dead 2");
+        let mod_dir = game_root.join("left4dead2");
+        let addons = mod_dir.join("addons");
+        let workshop = addons.join("workshop");
+        std::fs::create_dir_all(&workshop).unwrap();
+        std::fs::write(game_root.join("left4dead2.exe"), b"MZ").unwrap();
+        std::fs::write(mod_dir.join("pak01_dir.vpk"), b"PAK01").unwrap();
+        std::fs::write(mod_dir.join("addonlist.txt"), "\"AddonList\"\n{\n}\n").unwrap();
+        l4a_vpk::write_vpk(
+            addons.join("skin.vpk.disabled"),
+            &[l4a_vpk::VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Deferred Skin" }"#.to_vec(),
+            }],
+        )
+        .unwrap();
+
+        let cfg = AppConfig {
+            loading_dir: addons.to_string_lossy().into_owned(),
+            workshop_dir: workshop.to_string_lossy().into_owned(),
+            enable_hotplug: true,
+            enable_live_hotplug: true,
+            ..Default::default()
+        };
+        let pid = 4242;
+        let bridge = Arc::new(FailingApplyBridge::new(pid, &mod_dir));
+        bridge.push_apply_result(Err(CoreError::Conflict(HOOK_TIMEOUT.into())));
+        let events = Arc::new(TestEvents::default());
+        let engine = make_unit_engine(dir.path(), cfg, bridge.clone(), events.clone());
+
+        let snap = engine.scan().unwrap();
+        let skin_id = snap
+            .addons
+            .iter()
+            .find(|a| a.title == "Deferred Skin")
+            .unwrap()
+            .id
+            .clone();
+
+        engine
+            .toggle_addons(std::slice::from_ref(&skin_id), true, false)
+            .unwrap();
+        assert!(engine.deferred_hotplug.lock().unwrap().is_some());
+        assert!(events.drain().iter().any(|ev| matches!(
+            ev,
+            CoreEvent::AddonHotplugApplied { report }
+                if report.warnings.iter().any(|w| w == HOTPLUG_SYNC_QUEUED)
+        )));
+
+        let ready_status = GameInstanceStatus {
+            state: GameInstanceState::HookReady,
+            pid: Some(pid),
+            ..Default::default()
+        };
+        engine.retry_deferred_hotplug(&ready_status);
+        assert!(engine.deferred_hotplug.lock().unwrap().is_none());
+        assert!(bridge.take_apply_calls() >= 2);
+    }
+
+    #[test]
+    fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_restore() {
+        let dir = tempfile::tempdir().unwrap();
+        let game_root = dir.path().join("Left 4 Dead 2");
+        let mod_dir = game_root.join("left4dead2");
+        let addons = mod_dir.join("addons");
+        let workshop = addons.join("workshop");
+        std::fs::create_dir_all(&workshop).unwrap();
+        std::fs::write(game_root.join("left4dead2.exe"), b"MZ").unwrap();
+        std::fs::write(mod_dir.join("pak01_dir.vpk"), b"PAK01").unwrap();
+        let addonlist_path = mod_dir.join("addonlist.txt");
+        std::fs::write(&addonlist_path, b"\xff\xfe").unwrap();
+
+        let skin_path = addons.join("skin.vpk");
+        l4a_vpk::write_vpk(
+            &skin_path,
+            &[l4a_vpk::VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Recoverable Skin" }"#.to_vec(),
+            }],
+        )
+        .unwrap();
+
+        let cfg = AppConfig {
+            loading_dir: addons.to_string_lossy().into_owned(),
+            workshop_dir: workshop.to_string_lossy().into_owned(),
+            enable_hotplug: true,
+            enable_live_hotplug: true,
+            ..Default::default()
+        };
+        let pid = 5151;
+        let bridge = Arc::new(FailingApplyBridge::new(pid, &mod_dir));
+        let events = Arc::new(TestEvents::default());
+        let engine = make_unit_engine(dir.path(), cfg.clone(), bridge.clone(), events.clone());
+
+        let skin_str = skin_path.to_string_lossy().into_owned();
+        // Part A: `sync_hints` hitting non-UTF8 `addonlist.txt` pauses on `(len, mtime)` with 0 apply calls.
+        engine.defer_hotplug(
+            &cfg,
+            Some(DeferredLiveHotplug::sync(
+                pid,
+                HotplugReloadHints {
+                    has_materials: true,
+                    ..Default::default()
+                },
+            )),
+            None,
+        );
+
+        let ready_status = GameInstanceStatus {
+            state: GameInstanceState::HookReady,
+            pid: Some(pid),
+            ..Default::default()
+        };
+
+        // 1st retry hits non-UTF8 `addonlist.txt`: pauses on `(len, mtime)` and emits 1 warning.
+        engine.retry_deferred_hotplug(&ready_status);
+        assert_eq!(bridge.take_apply_calls(), 0);
+        assert!(events.drain().iter().any(|ev| matches!(
+            ev,
+            CoreEvent::AddonHotplugApplied { report }
+                if report.warnings.iter().any(|w| w == ADDONLIST_SYNC_FAILED)
+        )));
+
+        // 2nd immediate retry sees unchanged invalid `addonlist.txt` and short-circuits cleanly.
+        engine.retry_deferred_hotplug(&ready_status);
+        assert!(events.drain().is_empty());
+
+        // Fix `addonlist.txt` with valid UTF-8 -> queued sync unpauses and converges.
+        std::fs::write(
+            &addonlist_path,
+            "\"AddonList\"\n{\n\t\"skin.vpk\" \"1\"\n}\n",
+        )
+        .unwrap();
+        engine.retry_deferred_hotplug(&ready_status);
+        assert_eq!(bridge.take_apply_calls(), 1);
+        assert!(engine.deferred_hotplug.lock().unwrap().is_none());
+
+        // Part B: transient `TimedOut` failure on `restore_vpks` retains `VpkRestore` with backoff.
+        let mut restores = VecDeque::new();
+        restores.push_back(VpkRestore {
+            paths: vec![skin_str.clone()],
+            previous_head: Vec::new(),
+            previous_desired: vec![skin_str.clone()],
+            previous_enabled: vec![skin_str],
+        });
+        engine.defer_hotplug(
+            &cfg,
+            Some(DeferredLiveHotplug {
+                pid,
+                sync_hints: None,
+                restores,
+            }),
+            None,
+        );
+        bridge.push_apply_result(Err(CoreError::Io(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "pipe timeout",
+        ))));
+        engine.retry_deferred_hotplug(&ready_status);
+        assert_eq!(bridge.take_apply_calls(), 1);
+        {
+            let guard = engine.deferred_hotplug.lock().unwrap();
+            let pending = guard
+                .as_ref()
+                .expect("restore must remain queued on TimedOut");
+            assert_eq!(pending.live.as_ref().unwrap().restores.len(), 1);
+            assert!(pending.next_retry_at.is_some());
+            assert_eq!(pending.backoff_secs, 2);
+        }
+
+        // Clear backoff deadline and confirm restore converges on the subsequent retry.
+        engine
+            .deferred_hotplug
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .next_retry_at = None;
+        engine.retry_deferred_hotplug(&ready_status);
+        assert_eq!(bridge.take_apply_calls(), 1);
+        assert!(engine.deferred_hotplug.lock().unwrap().is_none());
     }
 }

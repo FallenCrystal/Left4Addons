@@ -364,6 +364,7 @@ impl L4aEngine {
                     extra_paths: vec![dest.clone()],
                     include_workshop_dummies: true,
                     report_addon_conflicts: false,
+                    ..Default::default()
                 };
                 if publish_dummy {
                     transfer_target

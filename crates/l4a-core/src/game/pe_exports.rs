@@ -45,12 +45,19 @@ pub fn find_pe32_export_rva(
     }
     let signature = u32::from_le_bytes([nt[0], nt[1], nt[2], nt[3]]);
     let machine = u16::from_le_bytes([nt[4], nt[5]]);
+    let size_of_optional = u16::from_le_bytes([nt[20], nt[21]]) as u32;
     let opt_magic = u16::from_le_bytes([nt[24], nt[25]]);
     let header_size_of_image = u32::from_le_bytes([nt[80], nt[81], nt[82], nt[83]]);
+    let number_of_rva_and_sizes = u32::from_le_bytes([nt[116], nt[117], nt[118], nt[119]]);
     if signature != IMAGE_NT_SIGNATURE
         || machine != IMAGE_FILE_MACHINE_I386
         || opt_magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC
+        || size_of_optional < 104
+        || number_of_rva_and_sizes < 1
         || header_size_of_image < image_size
+        || nt_offset
+            .checked_add(24 + size_of_optional)
+            .is_none_or(|end| end > image_size)
     {
         return None;
     }
@@ -184,8 +191,10 @@ mod tests {
         let nt = 0x80usize;
         img[nt..nt + 4].copy_from_slice(&IMAGE_NT_SIGNATURE.to_le_bytes());
         img[nt + 4..nt + 6].copy_from_slice(&IMAGE_FILE_MACHINE_I386.to_le_bytes());
+        img[nt + 20..nt + 22].copy_from_slice(&224u16.to_le_bytes()); // SizeOfOptionalHeader
         img[nt + 24..nt + 26].copy_from_slice(&IMAGE_NT_OPTIONAL_HDR32_MAGIC.to_le_bytes());
         img[nt + 80..nt + 84].copy_from_slice(&0x2000u32.to_le_bytes()); // SizeOfImage
+        img[nt + 116..nt + 120].copy_from_slice(&16u32.to_le_bytes()); // NumberOfRvaAndSizes
 
         // Export directory at 0x400, size 0x100
         img[nt + 120..nt + 124].copy_from_slice(&0x400u32.to_le_bytes());
@@ -247,6 +256,28 @@ mod tests {
             find_pe32_export_rva(pe64.len() as u32, "LoadLibraryW", |rva, dst| {
                 let s = rva as usize;
                 dst.copy_from_slice(&pe64[s..s + dst.len()]);
+                true
+            }),
+            None
+        );
+
+        let mut tiny_opt = img.clone();
+        tiny_opt[0x80 + 20..0x80 + 22].copy_from_slice(&96u16.to_le_bytes());
+        assert_eq!(
+            find_pe32_export_rva(tiny_opt.len() as u32, "LoadLibraryW", |rva, dst| {
+                let s = rva as usize;
+                dst.copy_from_slice(&tiny_opt[s..s + dst.len()]);
+                true
+            }),
+            None
+        );
+
+        let mut zero_dirs = img;
+        zero_dirs[0x80 + 116..0x80 + 120].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            find_pe32_export_rva(zero_dirs.len() as u32, "LoadLibraryW", |rva, dst| {
+                let s = rva as usize;
+                dst.copy_from_slice(&zero_dirs[s..s + dst.len()]);
                 true
             }),
             None

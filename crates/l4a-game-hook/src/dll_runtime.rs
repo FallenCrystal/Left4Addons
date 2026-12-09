@@ -35,8 +35,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_NUL
 use crate::engine_ops::{dispatch_rpc_json_line, HookStateMachine};
 use crate::source_sdk::{SourceEngineBackend, INPUTSYS_SLOT_POLL_INPUT_STATE};
 use crate::win_util::{
-    create_hook_pipe_instance, create_manual_reset_event, run_overlapped_pipe_server, wide_null,
-    wide_ptr_to_string, HandleGuard,
+    create_first_hook_pipe_instance, create_manual_reset_event, create_manual_reset_event_status,
+    run_overlapped_pipe_server, wide_null, wide_ptr_to_string, HandleGuard,
 };
 
 const ENGINE_READY_POLL_MS: u32 = 50;
@@ -45,8 +45,9 @@ const STATUS_RPC_TIMEOUT_MS: u64 = 1_200;
 const MUTATION_RPC_TIMEOUT_MS: u64 = 45_000;
 const RECONCILE_INTERVAL_MS: u64 = 150;
 const DRAIN_IN_FLIGHT_TIMEOUT_MS: u64 = 5_500;
-const DRAIN_SETTLE_MS: u32 = 50;
+const DRAIN_SETTLE_MS: u32 = 100;
 
+#[cfg(not(target_arch = "x86"))]
 type PollInputStateFn = unsafe extern "thiscall" fn(*mut c_void);
 
 static DLL_MODULE: AtomicUsize = AtomicUsize::new(0);
@@ -167,38 +168,57 @@ fn drain_and_reconcile_main_thread(force_lock: bool) {
     }
 }
 
-/// Frame-boundary hook on `IInputSystem::PollInputState` (`InputSystemVersion001` slot 9, `+0x24`).
-/// Invoked by `engine.dll+0x1FFC8B` once per frame immediately after `PeekMessageA` completes —
-/// 100% outside `KiUserCallbackDispatcher` (eliminating `0xC000041D` callback exceptions) and
-/// before `CEngine::Frame` touches models, materials, VGUI, or DXVK command buffers.
-unsafe extern "thiscall" fn hooked_poll_input_state(this: *mut c_void) {
+unsafe extern "C" fn poll_input_state_hook_body() -> usize {
     let _in_flight = InFlightGuard::enter();
 
-    let orig_addr = ORIG_POLL_INPUT_STATE.load(Ordering::Acquire);
+    if !UNLOADING.load(Ordering::Acquire) && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if RPC_PENDING.load(Ordering::Acquire) {
+                drain_and_reconcile_main_thread(true);
+            } else {
+                let now = unsafe { GetTickCount64() };
+                let last = LAST_RECONCILE_MS.load(Ordering::Relaxed);
+                if now.wrapping_sub(last) >= RECONCILE_INTERVAL_MS
+                    && LAST_RECONCILE_MS
+                        .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+                        .is_ok()
+                {
+                    drain_and_reconcile_main_thread(false);
+                }
+            }
+        }));
+    }
+
+    ORIG_POLL_INPUT_STATE.load(Ordering::Acquire)
+}
+
+/// Frame-boundary hook on `IInputSystem::PollInputState` (`InputSystemVersion001` slot 9, `+0x24`).
+/// Runs our non-blocking frame-boundary hook logic first, drops `InFlightGuard`, and tail-jumps to
+/// the original `PollInputState` (`PeekMessageA`/`DispatchMessageA`) so modal drag/resize loops
+/// inside `DispatchMessageA` never keep `l4a_game_hook.dll` on the call stack.
+#[cfg(target_arch = "x86")]
+#[unsafe(naked)]
+unsafe extern "thiscall" fn hooked_poll_input_state(_this: *mut c_void) {
+    core::arch::naked_asm!(
+        "push ecx",
+        "call {body}",
+        "pop ecx",
+        "test eax, eax",
+        "jz 2f",
+        "jmp eax",
+        "2:",
+        "ret",
+        body = sym poll_input_state_hook_body,
+    );
+}
+
+#[cfg(not(target_arch = "x86"))]
+unsafe extern "thiscall" fn hooked_poll_input_state(this: *mut c_void) {
+    let orig_addr = unsafe { poll_input_state_hook_body() };
     if orig_addr != 0 {
         let orig_fn: PollInputStateFn = unsafe { core::mem::transmute(orig_addr) };
         unsafe { orig_fn(this) };
     }
-
-    if UNLOADING.load(Ordering::Acquire) || SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
-        return;
-    }
-
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if RPC_PENDING.load(Ordering::Acquire) {
-            drain_and_reconcile_main_thread(true);
-        } else {
-            let now = unsafe { GetTickCount64() };
-            let last = LAST_RECONCILE_MS.load(Ordering::Relaxed);
-            if now.wrapping_sub(last) >= RECONCILE_INTERVAL_MS
-                && LAST_RECONCILE_MS
-                    .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
-                    .is_ok()
-            {
-                drain_and_reconcile_main_thread(false);
-            }
-        }
-    }));
 }
 
 unsafe fn install_poll_input_state_hook(input_system: *mut c_void) -> bool {
@@ -412,10 +432,30 @@ fn clear_unhook_event_slot() {
     }
 }
 
-fn clear_main_thread_ctx() {
-    let old = match MAIN_THREAD_CTX.lock() {
-        Ok(mut g) => g.take(),
-        Err(mut poisoned) => poisoned.get_mut().take(),
+fn clear_main_thread_ctx(blocking: bool) {
+    let old = if blocking {
+        match MAIN_THREAD_CTX.lock() {
+            Ok(mut g) => g.take(),
+            Err(mut poisoned) => poisoned.get_mut().take(),
+        }
+    } else {
+        let start = Instant::now();
+        loop {
+            match MAIN_THREAD_CTX.try_lock() {
+                Ok(mut g) => break g.take(),
+                Err(std::sync::TryLockError::Poisoned(mut poisoned)) => {
+                    break poisoned.get_mut().take();
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if start.elapsed() >= Duration::from_millis(50) {
+                        break None;
+                    }
+                    unsafe {
+                        Sleep(2);
+                    }
+                }
+            }
+        }
     };
     RPC_PENDING.store(false, Ordering::Release);
     if let Some(mut ctx) = old {
@@ -453,10 +493,11 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     // 2. Named manual-reset lifecycle events (resetting any stale state from prior runs).
     let ready_event = create_manual_reset_event(false, Some(&hook_ready_event_name(pid)));
     let failed_event = create_manual_reset_event(false, Some(&hook_failed_event_name(pid)));
-    let unhook_event = create_manual_reset_event(false, Some(&hook_unhook_event_name(pid)));
+    let unhook_event_res =
+        create_manual_reset_event_status(false, Some(&hook_unhook_event_name(pid)));
 
-    let (Some(ready_event), Some(failed_event), Some(unhook_event)) =
-        (ready_event, failed_event, unhook_event)
+    let (Some(ready_event), Some(failed_event), Some((unhook_event, unhook_already_existed))) =
+        (ready_event, failed_event, unhook_event_res)
     else {
         unsafe {
             let _ = ReleaseMutex(instance_mutex.raw());
@@ -467,7 +508,9 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     unsafe {
         let _ = ResetEvent(ready_event.raw());
         let _ = ResetEvent(failed_event.raw());
-        let _ = ResetEvent(unhook_event.raw());
+        if !unhook_already_existed && !SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
+            let _ = ResetEvent(unhook_event.raw());
+        }
     }
 
     if let Ok(mut slot) = UNHOOK_EVENT_SLOT.lock() {
@@ -540,7 +583,9 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     DIRTY_IN_GAME_HINT.store(false, Ordering::Relaxed);
 
     {
-        let machine = HookStateMachine::new(captured.backend, true);
+        // Defer live engine observation to L4D2's main thread (PollInputState) so the worker
+        // never dereferences whitelist or CNetChan pointers concurrently with the engine loop.
+        let machine = HookStateMachine::new_deferred(captured.backend, true);
         let mut guard = match MAIN_THREAD_CTX.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
@@ -553,8 +598,8 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     }
 
     let pipe_name = hook_pipe_name(pid);
-    let Ok(initial_pipe) = create_hook_pipe_instance(&pipe_name) else {
-        clear_main_thread_ctx();
+    let Ok(initial_pipe) = create_first_hook_pipe_instance(&pipe_name) else {
+        clear_main_thread_ctx(true);
         unsafe {
             let _ = SetEvent(failed_event.raw());
         }
@@ -567,7 +612,7 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
 
     if !unsafe { install_poll_input_state_hook(input_system) } {
         drop(initial_pipe);
-        clear_main_thread_ctx();
+        clear_main_thread_ctx(true);
         unsafe {
             let _ = SetEvent(failed_event.raw());
         }
@@ -648,11 +693,19 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     // Intentionally keep `ORIG_POLL_INPUT_STATE` populated until `FreeLibraryAndExitThread` unmaps
     // the module so any thread stalled right before `InFlightGuard::enter()` still forwards cleanly.
 
-    clear_main_thread_ctx();
+    unsafe {
+        let _ = ResetEvent(ready_event.raw());
+    }
+    if !unhook_ok {
+        unsafe {
+            let _ = SetEvent(failed_event.raw());
+        }
+    }
+
+    clear_main_thread_ctx(unhook_ok);
     clear_unhook_event_slot();
 
     unsafe {
-        let _ = ResetEvent(ready_event.raw());
         if unhook_ok {
             let _ = ReleaseMutex(instance_mutex.raw());
         }
@@ -663,9 +716,6 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         drop(ready_event);
         drop(instance_mutex);
     } else {
-        unsafe {
-            let _ = SetEvent(failed_event.raw());
-        }
         // Retain both the signaled manual-reset failed_event handle and the single-instance mutex
         // while this DLL remains mapped in fail-closed pass-through mode (`L4Tweak` AbortedInert
         // discipline): host `ensure_attached` / `detach_hook` fail fast, and no differently-named
@@ -681,8 +731,34 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
 unsafe extern "system" fn hook_worker_thread(param: *mut c_void) -> u32 {
     let hmod = param as HMODULE;
     let can_free_library =
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker_lifecycle(hmod)))
-            .unwrap_or(false);
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_worker_lifecycle(hmod)))
+        {
+            Ok(ok) => ok,
+            Err(_) => {
+                SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+                UNLOADING.store(true, Ordering::SeqCst);
+                let _ = unsafe { uninstall_poll_input_state_hook() };
+                clear_main_thread_ctx(false);
+                clear_unhook_event_slot();
+                let pid = unsafe { GetCurrentProcessId() };
+                if let Some(ready) =
+                    create_manual_reset_event(false, Some(&hook_ready_event_name(pid)))
+                {
+                    unsafe {
+                        let _ = ResetEvent(ready.raw());
+                    }
+                }
+                if let Some(failed) =
+                    create_manual_reset_event(false, Some(&hook_failed_event_name(pid)))
+                {
+                    unsafe {
+                        let _ = SetEvent(failed.raw());
+                    }
+                    core::mem::forget(failed);
+                }
+                false
+            }
+        };
 
     if can_free_library && !hmod.is_null() {
         unsafe { FreeLibraryAndExitThread(hmod, 0) }
