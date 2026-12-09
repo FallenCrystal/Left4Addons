@@ -1,5 +1,6 @@
 mod config;
 mod oauth;
+mod page;
 mod tools;
 
 pub use config::McpConfig;

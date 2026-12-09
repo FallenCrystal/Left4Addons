@@ -1,8 +1,11 @@
-use super::config::{matches_redirect, McpConfig, Policy};
+use super::{
+    config::{matches_redirect, McpConfig, Policy},
+    page::{self, CallbackOutcome, CallbackView, ConsentView, ErrorView},
+};
 use axum::{
     extract::{ConnectInfo, Extension, Form, Query, State},
     http::{header, HeaderMap, StatusCode, Uri},
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     Json,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
@@ -377,23 +380,6 @@ fn redirect(request: &AuthorizationRequest, issuer: &str, result: (&str, &str)) 
         .into_response()
 }
 
-// Chrome applies the consent page's form-action policy to POST redirects.
-fn callback_page(url: Url) -> Response {
-    let href = url
-        .as_str()
-        .replace('&', "&amp;")
-        .replace('"', "&quot;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;");
-    (
-        [
-            (header::REFERRER_POLICY, "no-referrer"),
-            (header::CONTENT_SECURITY_POLICY, "default-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'"),
-        ],
-        Html(format!(r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>返回 MCP 客户端</title><main><h1>返回 MCP 客户端</h1><p><a id="callback" href="{href}">继续</a></p></main></html>"#)),
-    ).into_response()
-}
-
 fn cookie(headers: &HeaderMap) -> Option<&str> {
     headers
         .get_all(header::COOKIE)
@@ -450,10 +436,28 @@ pub(super) async fn authorize(
         .query()
         .is_some_and(|query| query.len() > MAX_AUTHORIZATION_QUERY_BYTES)
     {
-        return oauth_error(StatusCode::URI_TOO_LONG, "invalid_request");
+        return page::error_response(
+            StatusCode::URI_TOO_LONG,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "invalid_request",
+                title: "授权请求过长",
+                message: "当前授权链接超出了服务端允许的长度上限，请检查客户端配置后重试。",
+                retry_after_secs: None,
+            },
+        );
     }
     let Ok(Query(request)) = Query::<AuthorizationRequest>::try_from_uri(&uri) else {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+        return page::error_response(
+            StatusCode::BAD_REQUEST,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "invalid_request",
+                title: "无效的授权请求",
+                message: "授权链接缺少必需的 OAuth 参数或格式有误，请从 MCP 客户端重新发起连接。",
+                retry_after_secs: None,
+            },
+        );
     };
     if !oauth
         .config
@@ -466,7 +470,17 @@ pub(super) async fn authorize(
                 .any(|uri| matches_redirect(uri, &request.redirect_uri))
         })
     {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+        return page::error_response(
+            StatusCode::BAD_REQUEST,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "invalid_request",
+                title: "未登记的客户端或回调地址",
+                message:
+                    "请求的 client_id 或 redirect_uri 未在服务端配置的 [mcp.clients] 白名单中。",
+                retry_after_secs: None,
+            },
+        );
     }
     if request.response_type != "code" {
         return redirect(
@@ -496,19 +510,32 @@ pub(super) async fn authorize(
     let now = Instant::now();
     runtime.clean(now, &oauth.tokens);
     if runtime.source_slots_full(source, now) {
-        return (
-            [(header::RETRY_AFTER, "30")],
-            oauth_error(StatusCode::TOO_MANY_REQUESTS, "temporarily_unavailable"),
-        )
-            .into_response();
+        return page::error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "temporarily_unavailable",
+                title: "授权请求过于频繁",
+                message: "当前来源已有过多待确认的授权会话，请稍候片刻后再试。",
+                retry_after_secs: Some(30),
+            },
+        );
     }
     if runtime.authorization_slots_full() {
-        return (
-            [(header::RETRY_AFTER, "30")],
-            oauth_error(StatusCode::SERVICE_UNAVAILABLE, "temporarily_unavailable"),
-        )
-            .into_response();
+        return page::error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "temporarily_unavailable",
+                title: "授权服务暂时繁忙",
+                message: "服务端待处理的授权会话已达上限，请稍后再试。",
+                retry_after_secs: Some(30),
+            },
+        );
     }
+    let client_id = request.client_id.clone();
+    let redirect_uri = request.redirect_uri.clone();
+    let scope = request.scope.clone().unwrap_or_else(|| SCOPE.to_owned());
     let browser = cookie(&headers).map(str::to_owned).unwrap_or_else(secret);
     let form_id = secret();
     runtime.pending.insert(
@@ -521,36 +548,27 @@ pub(super) async fn authorize(
         },
     );
     drop(runtime);
-    let token = if oauth.tokens.is_empty() {
-        ""
-    } else {
-        r#"<p><label>专用 token <input name="token" type="password" autocomplete="off"></label> <button name="action" value="token">使用专用 token 授权</button></p>"#
-    };
-    let public = if oauth.config.public.enabled {
-        r#"<p><button name="action" value="public">以 Public 身份授权</button></p>"#
-    } else {
-        ""
-    };
-    let body = format!(
-        r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Catalog MCP 授权</title><main><h1>Catalog MCP 授权</h1><p>允许当前客户端读取工坊目录。</p><form method="post" action="{AUTHORIZE}"><input type="hidden" name="form_id" value="{form_id}">{token}{public}<p><button name="action" value="deny">取消</button></p></form></main></html>"#
-    );
-    (
-        [
-            (
-                header::SET_COOKIE,
-                format!("{COOKIE}={browser}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300"),
-            ),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'"
-                    .to_owned(),
-            ),
-            // Preserve the browser's Origin on a same-origin consent POST.
-            (header::REFERRER_POLICY, "same-origin".to_owned()),
-        ],
-        Html(body),
+    let set_cookie =
+        format!("{COOKIE}={browser}; Secure; HttpOnly; SameSite=Lax; Path=/; Max-Age=300");
+    page::consent_response(
+        StatusCode::OK,
+        Some(set_cookie),
+        &ConsentView {
+            origin: &oauth.origin,
+            client_id: &client_id,
+            redirect_uri: &redirect_uri,
+            scope: &scope,
+            form_id: &form_id,
+            authorize_action: AUTHORIZE,
+            public_policy: oauth
+                .config
+                .public
+                .enabled
+                .then_some(oauth.public_policy.as_ref()),
+            allow_dedicated_token: !oauth.tokens.is_empty(),
+            error_message: None,
+        },
     )
-        .into_response()
 }
 
 #[derive(Deserialize)]
@@ -573,29 +591,94 @@ pub(super) async fn approve(
         pending.expires > now
             && cookie(&headers).is_some_and(|browser| equal(&digest(browser), &pending.browser))
     }) else {
-        return oauth_error(StatusCode::BAD_REQUEST, "invalid_request");
+        return page::error_response(
+            StatusCode::BAD_REQUEST,
+            &ErrorView {
+                origin: &oauth.origin,
+                code: "invalid_request",
+                title: "授权会话已失效",
+                message:
+                    "当前授权表单已过期、已提交，或浏览器会话校验未通过。请返回 MCP 客户端重新发起授权。",
+                retry_after_secs: None,
+            },
+        );
     };
 
     let dedicated = match form.action.as_str() {
         "public" if oauth.config.public.enabled => None,
-        "token" => {
+        "token" if !oauth.tokens.is_empty() => {
             let Some(id) = form
                 .token
                 .as_deref()
                 .and_then(|token| oauth.dedicated(token))
             else {
-                return oauth_error(StatusCode::FORBIDDEN, "access_denied");
+                let client_id = pending.request.client_id.clone();
+                let redirect_uri = pending.request.redirect_uri.clone();
+                let scope = pending
+                    .request
+                    .scope
+                    .clone()
+                    .unwrap_or_else(|| SCOPE.to_owned());
+                drop(runtime);
+                let error_message = if form.token.as_deref().is_none_or(|t| t.trim().is_empty()) {
+                    "请输入专用 Token 后再继续授权。"
+                } else {
+                    "专用 Token 无效，请核对后重新输入。"
+                };
+                return page::consent_response(
+                    StatusCode::FORBIDDEN,
+                    None,
+                    &ConsentView {
+                        origin: &oauth.origin,
+                        client_id: &client_id,
+                        redirect_uri: &redirect_uri,
+                        scope: &scope,
+                        form_id: &form.form_id,
+                        authorize_action: AUTHORIZE,
+                        public_policy: oauth
+                            .config
+                            .public
+                            .enabled
+                            .then_some(oauth.public_policy.as_ref()),
+                        allow_dedicated_token: true,
+                        error_message: Some(error_message),
+                    },
+                );
             };
             Some(id)
         }
         "deny" => {
             let url = callback_url(&pending.request, &oauth.origin, ("error", "access_denied"));
+            let client_id = pending.request.client_id.clone();
             runtime.pending.remove(&key);
-            return callback_page(url);
+            drop(runtime);
+            return page::callback_response(&CallbackView {
+                origin: &oauth.origin,
+                client_id: &client_id,
+                callback_url: &url,
+                outcome: CallbackOutcome::Denied,
+            });
         }
-        _ => return oauth_error(StatusCode::FORBIDDEN, "access_denied"),
+        _ => {
+            return page::error_response(
+                StatusCode::FORBIDDEN,
+                &ErrorView {
+                    origin: &oauth.origin,
+                    code: "access_denied",
+                    title: "不支持的授权方式",
+                    message: "当前服务端未启用所选的授权方式，请联系管理员或改用其他可用方式。",
+                    retry_after_secs: None,
+                },
+            );
+        }
     };
     let pending = runtime.pending.remove(&key).unwrap();
+    let client_id = pending.request.client_id.clone();
+    let outcome = if dedicated.is_some() {
+        CallbackOutcome::ApprovedDedicated
+    } else {
+        CallbackOutcome::ApprovedPublic
+    };
     let code = secret();
     let url = callback_url(&pending.request, &oauth.origin, ("code", &code));
     runtime.codes.insert(
@@ -608,7 +691,12 @@ pub(super) async fn approve(
         },
     );
     drop(runtime);
-    callback_page(url)
+    page::callback_response(&CallbackView {
+        origin: &oauth.origin,
+        client_id: &client_id,
+        callback_url: &url,
+        outcome,
+    })
 }
 
 #[derive(Deserialize)]

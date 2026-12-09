@@ -673,3 +673,97 @@ async fn rapid_refresh_retries_do_not_issue_tokens_or_consume_the_current_refres
         );
     }
 }
+
+#[tokio::test]
+async fn invalid_dedicated_token_renders_retryable_consent_page_with_strict_csp() {
+    let fixture = Fixture::start(true, true).await;
+    let consent = fixture.consent(REDIRECT).await;
+    assert_eq!(consent.status(), StatusCode::OK);
+    let consent_csp = consent.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(consent_csp.contains("default-src 'none'"));
+    assert!(consent_csp.contains("style-src 'sha256-"));
+    assert!(consent_csp.contains("form-action 'self'"));
+    let cookie = consent.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    let html = consent.text().await.unwrap();
+    let form_id = html
+        .split("name=\"form_id\" value=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap()
+        .to_owned();
+
+    let wrong = fixture
+        .client
+        .post(format!("{}/mcp/oauth/authorize", fixture.base))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("form_id", form_id.as_str()),
+            ("action", "token"),
+            ("token", "wrong-secret"),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        wrong.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap(),
+        consent_csp
+    );
+    let retry_html = wrong.text().await.unwrap();
+    assert!(retry_html.contains("role=\"alert\""));
+    assert!(!retry_html.contains("wrong-secret"));
+    assert!(retry_html.contains(&format!("name=\"form_id\" value=\"{form_id}\"")));
+
+    let retry = fixture
+        .client
+        .post(format!("{}/mcp/oauth/authorize", fixture.base))
+        .header(header::COOKIE, &cookie)
+        .header(header::ORIGIN, ORIGIN)
+        .form(&[
+            ("form_id", form_id.as_str()),
+            ("action", "token"),
+            ("token", SECRET),
+        ])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    let callback_csp = retry.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(callback_csp.contains("default-src 'none'"));
+    assert!(callback_csp.contains("style-src 'sha256-"));
+    assert!(callback_csp.contains("form-action 'none'"));
+    let callback_html = retry.text().await.unwrap();
+    let href = callback_html
+        .split("id=\"callback\" href=\"")
+        .nth(1)
+        .unwrap()
+        .split('"')
+        .next()
+        .unwrap();
+    let callback = Url::parse(&href.replace("&amp;", "&")).unwrap();
+    let code = callback
+        .query_pairs()
+        .find_map(|(k, v)| (k == "code").then(|| v.into_owned()))
+        .unwrap();
+    assert_eq!(
+        fixture.exchange(&code, VERIFIER).await.status(),
+        StatusCode::OK
+    );
+}
