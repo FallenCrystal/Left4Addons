@@ -21,6 +21,7 @@ import os
 import re
 import sys
 import threading
+import traceback
 from collections import OrderedDict
 from hashlib import sha256
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -580,14 +581,34 @@ class RunnerEngine:
 
 
 def start_stdin_watchdog() -> None:
+    stdin = sys.stdin
+    if stdin is None:
+        os._exit(0)
+    try:
+        # Duplicate the OS fd so watching stdin never holds sys.stdin.buffer's
+        # BufferedReader lock or fd 0's CRT lock during Python shutdown.
+        watch_fd = os.dup(stdin.fileno())
+    except (AttributeError, io.UnsupportedOperation, ValueError):
+        return
+    except OSError:
+        os._exit(0)
+
     def _watch() -> None:
         try:
             while True:
-                chunk = sys.stdin.buffer.read(64)
+                try:
+                    chunk = os.read(watch_fd, 64)
+                except InterruptedError:
+                    continue
                 if not chunk:
                     break
         except Exception:
             pass
+        finally:
+            try:
+                os.close(watch_fd)
+            except OSError:
+                pass
         os._exit(0)
 
     t = threading.Thread(target=_watch, name="l4a-stdin-watchdog", daemon=True)
@@ -633,19 +654,16 @@ def read_chunked_body(rfile: Any, max_bytes: int) -> bytes:
     return bytes(out)
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description="Left4Addons managed Left4Filters HTTP runner")
-    ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--port", type=int, default=0)
-    ap.add_argument("--deploy-dir", required=True)
-    ap.add_argument("--params-json", default="{}")
-    ap.add_argument("--max-concurrency", type=int, default=4)
-    ap.add_argument("--watch-stdin", action="store_true")
-    args = ap.parse_args()
+def _flush_std_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if stream is not None:
+            try:
+                stream.flush()
+            except Exception:
+                pass
 
-    if args.watch_stdin:
-        start_stdin_watchdog()
 
+def _run_server(args: argparse.Namespace) -> None:
     admin_token = os.environ.get("L4A_RUNNER_TOKEN", "").strip()
     expected_auth = f"Bearer {admin_token}".encode("utf-8") if admin_token else None
     deploy_dir = resolve_deploy_dir(args.deploy_dir)
@@ -780,6 +798,44 @@ def main() -> None:
     ready_payload["port"] = bound_port
     print(f"L4A_FILTER_READY {json.dumps(ready_payload, ensure_ascii=False)}", flush=True)
     srv.serve_forever()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Left4Addons managed Left4Filters HTTP runner")
+    ap.add_argument("--host", default="127.0.0.1")
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--deploy-dir", required=True)
+    ap.add_argument("--params-json", default="{}")
+    ap.add_argument("--max-concurrency", type=int, default=4)
+    ap.add_argument("--watch-stdin", action="store_true")
+    args = ap.parse_args()
+
+    if not args.watch_stdin:
+        _run_server(args)
+        return
+
+    start_stdin_watchdog()
+    try:
+        _run_server(args)
+    except SystemExit as exc:
+        code = exc.code
+        if code is None:
+            exit_code = 0
+        elif isinstance(code, int):
+            exit_code = code
+        else:
+            if sys.stderr is not None:
+                print(code, file=sys.stderr)
+            exit_code = 1
+        _flush_std_streams()
+        os._exit(exit_code)
+    except KeyboardInterrupt:
+        _flush_std_streams()
+        os._exit(130)
+    except BaseException:
+        traceback.print_exc()
+        _flush_std_streams()
+        os._exit(1)
 
 
 if __name__ == "__main__":
