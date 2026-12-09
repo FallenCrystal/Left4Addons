@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { DEFAULT_MCP_STATUS, type CatalogMcpStatus } from '../api';
 import { McpPanel } from './McpPanel';
@@ -118,13 +118,14 @@ it('saves MCP configuration and issues a one-time plaintext dedicated token', as
 
   rerender(<McpPanel mcp={latestMcp} onMcpUpdated={onMcpUpdated} onNotify={onNotify} />);
 
+  const tokens = within(screen.getByRole('region', { name: '专用 Token 管理' }));
   // Default console toggles issue a local-only reader token without images or direct Bearer.
-  fireEvent.click(screen.getByRole('button', { name: '新建专用 Token' }));
-  fireEvent.change(screen.getByLabelText('Token 标识名（如 self、gemini-me、team）'), {
+  fireEvent.click(tokens.getByRole('button', { name: '新建专用 Token' }));
+  fireEvent.change(tokens.getByLabelText('Token 标识名（如 self、gemini-me、team）'), {
     target: { value: 'basic-reader' },
   });
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: '生成并保存 Token' }));
+    fireEvent.click(tokens.getByRole('button', { name: '生成并保存 Token' }));
   });
   expect(createdTokenBody).toMatchObject({
     id: 'basic-reader',
@@ -136,16 +137,16 @@ it('saves MCP configuration and issues a one-time plaintext dedicated token', as
   rerender(<McpPanel mcp={latestMcp} onMcpUpdated={onMcpUpdated} onNotify={onNotify} />);
 
   // Explicit opt-in enables hybrid search, image access, and direct Bearer.
-  fireEvent.click(screen.getByRole('button', { name: '新建专用 Token' }));
-  fireEvent.change(screen.getByLabelText('Token 标识名（如 self、gemini-me、team）'), {
+  fireEvent.click(tokens.getByRole('button', { name: '新建专用 Token' }));
+  fireEvent.change(tokens.getByLabelText('Token 标识名（如 self、gemini-me、team）'), {
     target: { value: 'gemini-self' },
   });
-  fireEvent.click(screen.getByLabelText('允许 Steam 混合检索'));
-  fireEvent.click(screen.getByLabelText('允许读取预览图'));
-  fireEvent.click(screen.getByLabelText('允许静态 Bearer 直连（无需 OAuth 弹窗）'));
+  fireEvent.click(tokens.getByLabelText('允许 Steam 混合检索'));
+  fireEvent.click(tokens.getByLabelText('允许读取预览图'));
+  fireEvent.click(tokens.getByLabelText('允许静态 Bearer 直连（无需 OAuth 弹窗）'));
 
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: '生成并保存 Token' }));
+    fireEvent.click(tokens.getByRole('button', { name: '生成并保存 Token' }));
   });
 
   expect(createdTokenBody).toMatchObject({
@@ -154,17 +155,15 @@ it('saves MCP configuration and issues a one-time plaintext dedicated token', as
     allowImages: true,
     allowDirectBearer: true,
   });
-  const tokenBanners = screen.getAllByTestId('issued-mcp-token');
+  const tokenBanners = tokens.getAllByTestId('issued-mcp-token');
   expect(tokenBanners.map((el) => el.textContent)).toEqual([
     'l4amcp_fixture_secret_basic-reader',
     'l4amcp_fixture_secret_gemini-self',
   ]);
-  const tokenSection = screen.getByRole('region', { name: '专用 Token 管理' });
-  expect(tokenSection.contains(tokenBanners[1])).toBe(true);
 
   rerender(<McpPanel mcp={latestMcp} onMcpUpdated={onMcpUpdated} onNotify={onNotify} />);
-  expect(screen.getByText('gemini-self')).toBeTruthy();
-  expect(screen.getByText('Bearer 直连')).toBeTruthy();
+  expect(tokens.getByText('gemini-self')).toBeTruthy();
+  expect(tokens.getByText('Bearer 直连')).toBeTruthy();
 });
 
 it('hides direct-Bearer JSON when allowDirectBearer is false, guards stale refresh races, and confirms token deletion', async () => {
