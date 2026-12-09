@@ -13,6 +13,9 @@ import type {
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
   FilterTokenStatus,
+  GameInstanceStatus,
+  HotplugSyncReport,
+  LaunchGameRequest,
   LoadoutProfile,
   LocalFilterDeploymentStatus,
   ProfileApplyReport,
@@ -39,6 +42,7 @@ import {
   upsertPreviewFilterExclusion,
 } from './preview/filter';
 import { createInitialSnapshot } from './preview/fixtures';
+import { PreviewGameRuntime, type PreviewSimulatedGameOptions } from './preview/game';
 import {
   applyPreviewProfile,
   applyPreviewRenames,
@@ -67,11 +71,13 @@ class PreviewEngine {
   private listeners = new Set<(event: CoreEvent) => void>();
   private activeDownloads = new Map<string, PreviewDownloadToken>();
   private filterRuntime = new PreviewFilterRuntime();
+  private gameRuntime = new PreviewGameRuntime();
 
   reset(): void {
     this.state = createInitialSnapshot();
     this.activeDownloads.clear();
     this.filterRuntime.reset();
+    this.gameRuntime.reset();
   }
 
   private cloneSnapshot(): DashboardSnapshot {
@@ -109,7 +115,16 @@ class PreviewEngine {
 
   async saveConfig(config: AppConfig): Promise<AppConfig> {
     this.state.config = structuredClone(config);
+    this.gameRuntime.onConfigUpdated(this.state, this.emit);
     return structuredClone(this.state.config);
+  }
+
+  simulateGameProcess(options: PreviewSimulatedGameOptions | null): GameInstanceStatus {
+    return this.gameRuntime.simulateProcess(this.state, options, this.emit);
+  }
+
+  setSteamLaunchOptions(args: string | null): void {
+    this.gameRuntime.setSteamLaunchOptions(args);
   }
 
   async detectGameAddonsPath(): Promise<string | null> {
@@ -148,7 +163,7 @@ class PreviewEngine {
   }
 
   async downloadWorkshopItem(workshopId: string, titleHint?: string): Promise<AddonSummary> {
-    return runPreviewTransfer(
+    const summary = await runPreviewTransfer(
       this.state,
       this.activeDownloads,
       this.emit,
@@ -156,10 +171,16 @@ class PreviewEngine {
       'install',
       titleHint,
     );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return summary;
   }
 
   async updateWorkshopItem(workshopId: string, titleHint?: string): Promise<AddonSummary> {
-    return runPreviewTransfer(
+    const existing = this.state.addons.find((a) => a.workshopId === workshopId);
+    if (existing?.installState === 'installed') {
+      this.gameRuntime.assertUnhookedMutationAllowed([existing.id]);
+    }
+    const summary = await runPreviewTransfer(
       this.state,
       this.activeDownloads,
       this.emit,
@@ -167,6 +188,8 @@ class PreviewEngine {
       'update',
       titleHint,
     );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return summary;
   }
 
   async cancelDownload(workshopId: string): Promise<boolean> {
@@ -208,18 +231,44 @@ class PreviewEngine {
     issueId: string,
     action: ReconcileAction,
   ): Promise<DashboardSnapshot> {
-    return resolvePreviewReconcileIssue(this.state, this.emit, issueId, action);
+    if (action !== 'ignore' && action !== 'leave_in_workshop') {
+      const issue = this.state.openIssues.find((i) => i.id === issueId);
+      if (issue?.addonId) {
+        this.gameRuntime.assertUnhookedMutationAllowed([issue.addonId]);
+      }
+    }
+    const snapshot = resolvePreviewReconcileIssue(this.state, this.emit, issueId, action);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return snapshot;
   }
 
   async resolveReconcileIssuesBatch(items: ReconcileBatchItem[]): Promise<ReconcileBatchReport> {
-    return resolvePreviewReconcileIssuesBatch(this.state, this.emit, items);
+    const mutatingAddonIds: string[] = [];
+    for (const item of items) {
+      if (item.action === 'ignore' || item.action === 'leave_in_workshop') {
+        continue;
+      }
+      const issue = this.state.openIssues.find((i) => i.id === item.issueId);
+      if (issue?.addonId) {
+        mutatingAddonIds.push(issue.addonId);
+      }
+    }
+    if (mutatingAddonIds.length > 0) {
+      this.gameRuntime.assertUnhookedMutationAllowed(mutatingAddonIds);
+    }
+    const report = resolvePreviewReconcileIssuesBatch(this.state, this.emit, items);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async moveAddons(
     addonIds: string[],
     targetDirType: AddonDirType,
   ): Promise<AddonBatchReport> {
-    return movePreviewAddons(this.state, this.emit, addonIds, targetDirType);
+    this.gameRuntime.assertUnhookedMutationAllowed(addonIds);
+    const report = movePreviewAddons(this.state, this.emit, addonIds, targetDirType);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async toggleAddons(
@@ -227,7 +276,15 @@ class PreviewEngine {
     enabled: boolean,
     allowWorkshopDir = false,
   ): Promise<AddonBatchReport> {
-    return togglePreviewAddons(this.state, this.emit, addonIds, enabled, allowWorkshopDir);
+    if (!enabled) {
+      const toDisable = addonIds.filter(
+        (id) => this.state.addons.find((a) => a.id === id)?.enabled,
+      );
+      this.gameRuntime.assertUnhookedMutationAllowed(toDisable, { includeDummyBypass: false });
+    }
+    const report = togglePreviewAddons(this.state, this.emit, addonIds, enabled, allowWorkshopDir);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async previewRename(
@@ -240,7 +297,13 @@ class PreviewEngine {
   async applyRenames(
     renames: [addonId: string, fileName: string][],
   ): Promise<AddonBatchReport> {
-    return applyPreviewRenames(this.state, this.emit, renames);
+    this.gameRuntime.assertUnhookedMutationAllowed(
+      renames.map(([addonId]) => addonId),
+      { includeDummyBypass: false },
+    );
+    const report = applyPreviewRenames(this.state, this.emit, renames);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async deleteAddons(
@@ -248,7 +311,18 @@ class PreviewEngine {
     deleteDiskFile: boolean,
     purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    return deletePreviewAddons(this.state, this.emit, addonIds, deleteDiskFile, purgeKnownRecord);
+    if (deleteDiskFile || purgeKnownRecord) {
+      this.gameRuntime.assertUnhookedMutationAllowed(addonIds);
+    }
+    const report = deletePreviewAddons(
+      this.state,
+      this.emit,
+      addonIds,
+      deleteDiskFile,
+      purgeKnownRecord,
+    );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async safeDeleteObsoleteDependency(
@@ -256,13 +330,19 @@ class PreviewEngine {
     deleteDiskFile: boolean,
     purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    return safeDeletePreviewObsoleteDependency(
+    const dep = this.state.addons.find((a) => a.workshopId === workshopId);
+    if (dep && (deleteDiskFile || purgeKnownRecord)) {
+      this.gameRuntime.assertUnhookedMutationAllowed([dep.id]);
+    }
+    const report = safeDeletePreviewObsoleteDependency(
       this.state,
       this.emit,
       workshopId,
       deleteDiskFile,
       purgeKnownRecord,
     );
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async rebuildBundles(): Promise<BundleRecord[]> {
@@ -320,7 +400,23 @@ class PreviewEngine {
   }
 
   async applyProfile(profileId: string): Promise<ProfileApplyReport> {
-    return applyPreviewProfile(this.state, this.emit, profileId);
+    const profile = this.state.profiles.find((p) => p.id === profileId);
+    if (profile) {
+      const desired = new Set(profile.enabledAddonIds);
+      const toDisable = this.state.addons
+        .filter(
+          (a) =>
+            a.installState === 'installed' &&
+            a.primaryDir === 'loading' &&
+            a.enabled &&
+            !desired.has(a.id),
+        )
+        .map((a) => a.id);
+      this.gameRuntime.assertUnhookedMutationAllowed(toDisable, { includeDummyBypass: false });
+    }
+    const report = applyPreviewProfile(this.state, this.emit, profileId);
+    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
+    return report;
   }
 
   async searchByMapCode(query: string): Promise<AddonSummary[]> {
@@ -414,6 +510,26 @@ class PreviewEngine {
 
   async deleteFilterExclusion(addonId: AddonId): Promise<DashboardSnapshot> {
     return deletePreviewFilterExclusion(this.state, this.emit, addonId);
+  }
+
+  async getGameInstanceStatus(): Promise<GameInstanceStatus> {
+    return this.gameRuntime.getStatus(this.state);
+  }
+
+  async launchGame(request: LaunchGameRequest = {}): Promise<GameInstanceStatus> {
+    return this.gameRuntime.launch(this.state, request, this.emit);
+  }
+
+  async attachGameHook(): Promise<GameInstanceStatus> {
+    return this.gameRuntime.attachHook(this.state, this.emit);
+  }
+
+  async detachGameHook(): Promise<GameInstanceStatus> {
+    return this.gameRuntime.detachHook(this.state, this.emit);
+  }
+
+  async syncGameHotplug(forceFullReload = false): Promise<HotplugSyncReport> {
+    return this.gameRuntime.syncHotplug(this.state, forceFullReload, this.emit);
   }
 }
 

@@ -5,6 +5,7 @@ import type { AddonNamePreference, AddonSummary } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import type { BatchDialogPayload } from '../../state/useAppController';
 import { formatFilteredAddonTitle } from '../../utils/contentFilter';
+import { translateBackendMessage } from '../../utils/format';
 import { Button, Dialog } from '../m3/primitives';
 
 export interface BatchReportDialogProps {
@@ -95,7 +96,7 @@ export function BatchReportDialog({
         >
           <AlertCircle size={16} />
           <span>
-            {t('dialogs.refreshError')}: {batch.refreshError.message}
+            {t('dialogs.refreshError')}: {translateBackendMessage(batch.refreshError.message, t)}
           </span>
         </div>
       )}
@@ -150,7 +151,7 @@ export function BatchReportDialog({
               </div>
               {item.status === 'failed' && (
                 <span className="md-body-small selectable" style={{ color: 'var(--md-sys-color-error)' }}>
-                  [{item.error.code}] {item.error.message}
+                  [{item.error.code}] {translateBackendMessage(item.error.message, t)}
                 </span>
               )}
             </div>

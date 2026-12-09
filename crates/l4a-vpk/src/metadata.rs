@@ -1,5 +1,5 @@
 use crate::kv::{flatten_kv_strings, parse_key_values};
-use crate::reader::{parse_vpk, read_vpk_entry, VpkEntry};
+use crate::reader::{parse_vpk, read_vpk_entry_from_path, VpkEntry};
 use l4a_protocol::MapEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -99,7 +99,8 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
 
     if let Some(key) = addoninfo_key {
         if let Some(entry) = archive.entries.get(&key) {
-            if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+            if let Ok(bytes) = read_vpk_entry_from_path(vpk_path.as_ref(), &mut archive.file, entry)
+            {
                 let text = decode_vpk_text(&bytes);
                 let kv = parse_key_values(&text);
                 result.addon_info = flatten_kv_strings(&kv);
@@ -148,6 +149,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     let mut image_saved = false;
     if let Some(key) = addonimage_raw_key {
         if save_archive_image(
+            vpk_path.as_ref(),
             &mut archive.file,
             &archive.entries,
             &key,
@@ -162,6 +164,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     if !image_saved {
         if let Some(key) = addonimage_vtf_key {
             if save_archive_image(
+                vpk_path.as_ref(),
                 &mut archive.file,
                 &archive.entries,
                 &key,
@@ -200,7 +203,8 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
 
     for key in &mission_keys {
         if let Some(entry) = archive.entries.get(key) {
-            if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+            if let Ok(bytes) = read_vpk_entry_from_path(vpk_path.as_ref(), &mut archive.file, entry)
+            {
                 let text = decode_vpk_text(&bytes);
                 let kv = parse_key_values(&text);
                 extract_map_names_from_kv(&kv, &mut map_names);
@@ -224,6 +228,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
         if let Some(ref hint) = cover_hint {
             if let Some(image_key) = find_vpk_image_key(hint, &files_lower, &archive.entries) {
                 if save_archive_image(
+                    vpk_path.as_ref(),
                     &mut archive.file,
                     &archive.entries,
                     &image_key,
@@ -254,6 +259,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
             ));
             let cache_name = format!("{}_map.jpg", &map_hash[..16]);
             save_archive_image(
+                vpk_path.as_ref(),
                 &mut archive.file,
                 &archive.entries,
                 &key,
@@ -305,6 +311,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
                 ));
                 let cache_name = format!("{}_map.jpg", &map_hash[..16]);
                 save_archive_image(
+                    vpk_path.as_ref(),
                     &mut archive.file,
                     &archive.entries,
                     &img_key,
@@ -355,6 +362,7 @@ fn normalize_vpk_cache_stem(path: &Path) -> String {
 }
 
 fn save_archive_image(
+    archive_path: &Path,
     file: &mut File,
     entries: &BTreeMap<String, VpkEntry>,
     entry_key: &str,
@@ -364,7 +372,7 @@ fn save_archive_image(
     let Some(entry) = entries.get(entry_key) else {
         return false;
     };
-    let Ok(bytes) = read_vpk_entry(file, entry) else {
+    let Ok(bytes) = read_vpk_entry_from_path(archive_path, file, entry) else {
         return false;
     };
 

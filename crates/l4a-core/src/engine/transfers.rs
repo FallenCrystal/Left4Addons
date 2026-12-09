@@ -359,98 +359,113 @@ impl L4aEngine {
                 completed.progress_percent = 100;
                 completed.message = Some("下载完成".into());
                 completed.updated_at = chrono::Utc::now();
-                FileChanges::run(|changes| {
-                    if cancel.is_cancelled() {
-                        return Err(WorkshopError::Cancelled.into());
-                    }
-                    if let Some(addon) = &installed {
-                        take_addon_file(changes, addon, &dest)?;
-                    }
-                    changes.publish_copy(&staged_path, &dest)?;
-                    if publish_dummy {
-                        let dummy = Path::new(&cfg.workshop_dir).join(format!("{workshop_id}.vpk"));
-                        take_matching_dummy(changes, &dummy, workshop_id)?;
-                        changes.publish_dummy(
-                            &dest,
-                            &dummy,
-                            &DummySpec {
-                                workshop_id,
-                                original_hash: seed.content_hash.clone().unwrap_or_default(),
-                                original_size: seed.file_size,
-                                original_time_updated: item.time_updated,
+                let mut transfer_target = super::game::VpkMutationTarget {
+                    addon_ids: installed.iter().map(|a| a.id.clone()).collect(),
+                    extra_paths: vec![dest.clone()],
+                    include_workshop_dummies: true,
+                    report_addon_conflicts: false,
+                    ..Default::default()
+                };
+                if publish_dummy {
+                    transfer_target
+                        .extra_paths
+                        .push(Path::new(&cfg.workshop_dir).join(format!("{workshop_id}.vpk")));
+                }
+                self.run_with_vpk_hotplug(&current, transfer_target, || {
+                    FileChanges::run(|changes| {
+                        if cancel.is_cancelled() {
+                            return Err(WorkshopError::Cancelled.into());
+                        }
+                        if let Some(addon) = &installed {
+                            take_addon_file(changes, addon, &dest)?;
+                        }
+                        changes.publish_copy(&staged_path, &dest)?;
+                        if publish_dummy {
+                            let dummy =
+                                Path::new(&cfg.workshop_dir).join(format!("{workshop_id}.vpk"));
+                            take_matching_dummy(changes, &dummy, workshop_id)?;
+                            changes.publish_dummy(
+                                &dest,
+                                &dummy,
+                                &DummySpec {
+                                    workshop_id,
+                                    original_hash: seed.content_hash.clone().unwrap_or_default(),
+                                    original_size: seed.file_size,
+                                    original_time_updated: item.time_updated,
+                                },
+                            )?;
+                        }
+                        let expected = seed.clone();
+                        let (_, addon) = scan_and_commit(
+                            &self.db,
+                            &cfg,
+                            &self.paths.image_cache_dir,
+                            Some(seed),
+                            |tx, addons| {
+                                changes.verify()?;
+                                if installed.is_none()
+                                    && occupied(&append_os_suffix(&dest, ".disabled"))?
+                                {
+                                    return Err(CoreError::Conflict(
+                                        "下载期间禁用文件路径已被占用".into(),
+                                    ));
+                                }
+                                if cancel.is_cancelled() {
+                                    return Err(WorkshopError::Cancelled.into());
+                                }
+                                let mut addon = addons
+                                    .get(&expected.id)
+                                    .filter(|addon| {
+                                        addon.current_path == expected.current_path
+                                            && addon.content_hash == expected.content_hash
+                                            && addon.current_file_name == expected.current_file_name
+                                            && addon.primary_dir == expected.primary_dir
+                                            && addon.enabled == expected.enabled
+                                    })
+                                    .cloned()
+                                    .ok_or_else(|| {
+                                        CoreError::Conflict("下载文件发布后已变化".into())
+                                    })?;
+                                let authoritative_deps = deps_authoritative
+                                    || !item.dependencies.is_empty()
+                                    || source_provides_dependencies(item.source);
+                                let workshop_cover = item
+                                    .preview_url
+                                    .as_deref()
+                                    .and_then(crate::db::repo::normalize_valid_remote_cover_url);
+                                addon.cover_image =
+                                    workshop_cover.or_else(|| addon.local_cover_image.clone());
+                                if update {
+                                    LocalDb::save_workshop_update_tx(
+                                        tx,
+                                        &addon,
+                                        &item,
+                                        authoritative_deps,
+                                    )?;
+                                } else {
+                                    LocalDb::upsert_workshop_snapshot_tx(
+                                        tx,
+                                        &item,
+                                        authoritative_deps,
+                                    )?;
+                                }
+                                LocalDb::save_task_tx(tx, &completed)?;
+                                addon.dependencies =
+                                    LocalDb::list_active_dependencies_resolved_tx(tx, workshop_id)?;
+                                addon.categories = crate::db::repo::merge_categories(
+                                    &addon.categories,
+                                    &addon.addon_info,
+                                    &addon.maps,
+                                    &item.tags,
+                                );
+                                addon.remote_status = item.status;
+                                addon.remote_time_updated = item.time_updated;
+                                addon.update_available = false;
+                                Ok(addon)
                             },
                         )?;
-                    }
-                    let expected = seed.clone();
-                    let (_, addon) = scan_and_commit(
-                        &self.db,
-                        &cfg,
-                        &self.paths.image_cache_dir,
-                        Some(seed),
-                        |tx, addons| {
-                            changes.verify()?;
-                            if installed.is_none()
-                                && occupied(&append_os_suffix(&dest, ".disabled"))?
-                            {
-                                return Err(CoreError::Conflict(
-                                    "下载期间禁用文件路径已被占用".into(),
-                                ));
-                            }
-                            if cancel.is_cancelled() {
-                                return Err(WorkshopError::Cancelled.into());
-                            }
-                            let mut addon = addons
-                                .get(&expected.id)
-                                .filter(|addon| {
-                                    addon.current_path == expected.current_path
-                                        && addon.content_hash == expected.content_hash
-                                        && addon.current_file_name == expected.current_file_name
-                                        && addon.primary_dir == expected.primary_dir
-                                        && addon.enabled == expected.enabled
-                                })
-                                .cloned()
-                                .ok_or_else(|| {
-                                    CoreError::Conflict("下载文件发布后已变化".into())
-                                })?;
-                            let authoritative_deps = deps_authoritative
-                                || !item.dependencies.is_empty()
-                                || source_provides_dependencies(item.source);
-                            let workshop_cover = item
-                                .preview_url
-                                .as_deref()
-                                .and_then(crate::db::repo::normalize_valid_remote_cover_url);
-                            addon.cover_image =
-                                workshop_cover.or_else(|| addon.local_cover_image.clone());
-                            if update {
-                                LocalDb::save_workshop_update_tx(
-                                    tx,
-                                    &addon,
-                                    &item,
-                                    authoritative_deps,
-                                )?;
-                            } else {
-                                LocalDb::upsert_workshop_snapshot_tx(
-                                    tx,
-                                    &item,
-                                    authoritative_deps,
-                                )?;
-                            }
-                            LocalDb::save_task_tx(tx, &completed)?;
-                            addon.dependencies =
-                                LocalDb::list_active_dependencies_resolved_tx(tx, workshop_id)?;
-                            addon.categories = crate::db::repo::merge_categories(
-                                &addon.categories,
-                                &addon.addon_info,
-                                &addon.maps,
-                                &item.tags,
-                            );
-                            addon.remote_status = item.status;
-                            addon.remote_time_updated = item.time_updated;
-                            addon.update_available = false;
-                            Ok(addon)
-                        },
-                    )?;
-                    Ok(addon)
+                        Ok(addon)
+                    })
                 })?
             };
             if let Ok(_workspace) = self.lock_workspace() {

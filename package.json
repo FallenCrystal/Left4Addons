@@ -10,6 +10,7 @@
     "build": "vite build",
     "catalog:dev": "vite --config vite.catalog.config.ts",
     "catalog:build": "vite build --config vite.catalog.config.ts",
+    "typecheck": "tsc --noEmit",
     "lint": "oxlint",
     "preview": "vite preview",
     "test": "vitest run",

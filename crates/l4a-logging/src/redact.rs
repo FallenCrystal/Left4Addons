@@ -87,8 +87,10 @@ pub fn truncate(text: &str, max_chars: usize) -> String {
 pub fn redact_arg(arg: &str) -> String {
     let lower = arg.to_ascii_lowercase();
     if let Some((flag, _)) = arg.split_once('=') {
-        let flag_key = flag.trim_start_matches('-');
-        if flag.starts_with('-') && is_sensitive_key(&flag_key.replace('-', "_")) {
+        let flag_key = flag.trim_start_matches(['-', '+']);
+        if (flag.starts_with('-') || flag.starts_with('+'))
+            && is_sensitive_key(&flag_key.replace('-', "_"))
+        {
             return format!("{flag}=***");
         }
     }
@@ -100,8 +102,8 @@ pub fn redact_arg(arg: &str) -> String {
 
 /// Formats a program and its arguments as a single shell-like line for logs.
 ///
-/// Values following sensitive flags such as `--token` are masked, URLs are redacted and long
-/// arguments (inline scripts, JSON blobs) are truncated.
+/// Values following sensitive flags such as `--token` or Source `+rcon_password` are masked,
+/// URLs are redacted, and long arguments (inline scripts, JSON blobs) are truncated.
 pub fn format_command_line<I, S>(program: &str, args: I) -> String
 where
     I: IntoIterator<Item = S>,
@@ -117,13 +119,60 @@ where
             mask_next = false;
             continue;
         }
-        if arg.starts_with('-') && !arg.contains('=') {
-            let key = arg.trim_start_matches('-').replace('-', "_");
+        if (arg.starts_with('-') || arg.starts_with('+')) && !arg.contains('=') {
+            let key = arg.trim_start_matches(['-', '+']).replace('-', "_");
             mask_next = !key.is_empty() && is_sensitive_key(&key);
         }
         out.push_str(&quote(&redact_arg(arg)));
     }
     out
+}
+
+/// Redacts a raw command-line argument string (such as game `+rcon_password` / `-token` options).
+pub fn redact_command_line_str(raw: &str) -> String {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut token_started = false;
+    for ch in raw.chars() {
+        if in_quotes {
+            if ch == '"' {
+                in_quotes = false;
+            } else {
+                current.push(ch);
+            }
+        } else if !token_started && ch == '"' {
+            in_quotes = true;
+            token_started = true;
+        } else if ch.is_whitespace() {
+            if token_started {
+                tokens.push(std::mem::take(&mut current));
+                token_started = false;
+            }
+        } else {
+            current.push(ch);
+            token_started = true;
+        }
+    }
+    if token_started {
+        tokens.push(current);
+    }
+
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut mask_next = false;
+    for tok in tokens {
+        if mask_next {
+            out.push("***".to_string());
+            mask_next = false;
+            continue;
+        }
+        if (tok.starts_with('-') || tok.starts_with('+')) && !tok.contains('=') {
+            let key = tok.trim_start_matches(['-', '+']).replace('-', "_");
+            mask_next = !key.is_empty() && is_sensitive_key(&key);
+        }
+        out.push(quote(&redact_arg(&tok)));
+    }
+    out.join(" ")
 }
 
 fn quote(arg: &str) -> String {
@@ -216,5 +265,31 @@ mod tests {
         }
         let err = Wrapper(std::io::Error::other("disk full"));
         assert_eq!(error_chain(&err), "request failed: disk full");
+    }
+
+    #[test]
+    fn masks_plus_cvar_and_command_line_strings() {
+        let formatted = format_command_line(
+            "left4dead2.exe",
+            [
+                "-insecure",
+                "+rcon_password",
+                "top_secret",
+                "+sv_password=pass123",
+                "+map",
+                "c1m1_hotel",
+            ],
+        );
+        assert!(formatted.contains("+rcon_password ***"));
+        assert!(formatted.contains("+sv_password=***"));
+        assert!(formatted.contains("+map c1m1_hotel"));
+        assert!(!formatted.contains("top_secret"));
+        assert!(!formatted.contains("pass123"));
+
+        let str_redacted =
+            redact_command_line_str("-novid +rcon_password \"my secret\" +map c2m1_highway");
+        assert!(str_redacted.contains("+rcon_password ***"));
+        assert!(str_redacted.contains("+map c2m1_highway"));
+        assert!(!str_redacted.contains("my secret"));
     }
 }

@@ -15,6 +15,4 @@ crc32fast.workspace = true
 chrono.workspace = true
 image.workspace = true
 vtf.workspace = true
-
-[dev-dependencies]
 tempfile.workspace = true

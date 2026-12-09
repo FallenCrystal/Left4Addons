@@ -388,3 +388,39 @@ export function matchesAddonSearch(
   }
   return false;
 }
+
+export type BackendTranslateFn = (key: string, options?: Record<string, unknown>) => string;
+
+export function translateBackendMessage(raw: string, t: BackendTranslateFn): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return raw;
+  if (trimmed.startsWith('i18n:')) {
+    const rest = trimmed.slice('i18n:'.length);
+    const colonIdx = rest.indexOf(':');
+    if (colonIdx > 0) {
+      const key = rest.slice(0, colonIdx);
+      const jsonPart = rest.slice(colonIdx + 1);
+      try {
+        const parsed: unknown = JSON.parse(jsonPart);
+        const options =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : undefined;
+        const translated = t(key, options);
+        return translated && translated !== key ? translated : trimmed;
+      } catch {
+        const translated = t(key);
+        return translated && translated !== key ? translated : trimmed;
+      }
+    }
+    const translated = t(rest);
+    return translated && translated !== rest ? translated : trimmed;
+  }
+  if (/^(?:game|toast|dialogs|settings|filter)\.[A-Za-z0-9_.]+$/.test(trimmed)) {
+    const translated = t(trimmed);
+    if (translated && translated !== trimmed) {
+      return translated;
+    }
+  }
+  return raw;
+}

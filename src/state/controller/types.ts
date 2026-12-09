@@ -14,6 +14,9 @@ import type {
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
   FilterTokenStatus,
+  GameInstanceStatus,
+  HotplugSyncReport,
+  LaunchGameRequest,
   LoadoutProfile,
   LocalFilterDeploymentStatus,
   ProfileApplyReport,
@@ -79,7 +82,7 @@ export interface NotifyOptions {
   onAction?: () => void;
 }
 
-export type NotifyFn = (message: string, options?: NotifyOptions) => void;
+export type NotifyFn = (message: string, options?: NotifyOptions) => number | void;
 
 export interface BatchDialogPayload {
   batch: AddonBatchReport;
@@ -160,6 +163,11 @@ export interface DesktopClient {
   clearFilterCache: () => Promise<ipc.FilterCacheClearResult>;
   upsertFilterExclusion: (request: UpsertFilterExclusionRequest) => Promise<DashboardSnapshot>;
   deleteFilterExclusion: (addonId: AddonId) => Promise<DashboardSnapshot>;
+  getGameInstanceStatus: () => Promise<GameInstanceStatus>;
+  launchGame: (request?: LaunchGameRequest) => Promise<GameInstanceStatus>;
+  attachGameHook: () => Promise<GameInstanceStatus>;
+  detachGameHook: () => Promise<GameInstanceStatus>;
+  syncGameHotplug: (forceFullReload?: boolean) => Promise<HotplugSyncReport>;
   subscribeCoreEvents: (handler: (ev: CoreEvent) => void) => Promise<() => void>;
 }
 
@@ -214,6 +222,11 @@ export function getClient(tauri: boolean): DesktopClient {
       clearFilterCache: ipc.clearFilterCache,
       upsertFilterExclusion: ipc.upsertFilterExclusion,
       deleteFilterExclusion: ipc.deleteFilterExclusion,
+      getGameInstanceStatus: ipc.getGameInstanceStatus,
+      launchGame: ipc.launchGame,
+      attachGameHook: ipc.attachGameHook,
+      detachGameHook: ipc.detachGameHook,
+      syncGameHotplug: ipc.syncGameHotplug,
       subscribeCoreEvents: ipc.subscribeCoreEvents,
     };
   }
@@ -267,6 +280,11 @@ export function getClient(tauri: boolean): DesktopClient {
     clearFilterCache: () => previewEngine.clearFilterCache(),
     upsertFilterExclusion: (req) => previewEngine.upsertFilterExclusion(req),
     deleteFilterExclusion: (id) => previewEngine.deleteFilterExclusion(id),
+    getGameInstanceStatus: () => previewEngine.getGameInstanceStatus(),
+    launchGame: (req) => previewEngine.launchGame(req),
+    attachGameHook: () => previewEngine.attachGameHook(),
+    detachGameHook: () => previewEngine.detachGameHook(),
+    syncGameHotplug: (force) => previewEngine.syncGameHotplug(force),
     subscribeCoreEvents: async (h) => previewEngine.subscribe(h),
   };
 }

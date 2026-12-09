@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   applyProfile,
   applyRenames,
+  attachGameHook,
   cancelDownload,
   checkLocalFilterUpdates,
   checkWorkshopDependencies,
@@ -15,17 +16,20 @@ import {
   deleteProfile,
   deleteUserGroup,
   deployLocalFilter,
+  detachGameHook,
   detectGameAddonsPath,
   downloadWorkshopItem,
   evaluateFilterItems,
   fetchWorkshopItem,
   getDashboardSnapshot,
   getFilterTokenStatus,
+  getGameInstanceStatus,
   getLocalFilterStatus,
   getSteamCapabilities,
   getSubscribedWorkshopIds,
   IpcError,
   isTauriRuntime,
+  launchGame,
   moveAddons,
   openExternalUrl,
   openInFileManager,
@@ -46,6 +50,7 @@ import {
   startLocalFilterService,
   stopLocalFilterService,
   subscribeCoreEvents,
+  syncGameHotplug,
   syncWorkshop,
   toggleAddons,
   trackCollection,
@@ -54,6 +59,7 @@ import {
   upsertFilterExclusion,
   type CoreEvent,
 } from './ipc';
+import { previewEngine } from './previewStore';
 import { createDefaultFilterConfig } from '../utils/contentFilter';
 
 const invokeMock = vi.fn();
@@ -253,6 +259,11 @@ describe('v2 IPC client wrapper', () => {
     const config = {
       loadingDir: '/addons',
       workshopDir: '/addons/workshop',
+      gameExePath: null,
+      gameLaunchArgs: '',
+      inheritSteamLaunchArgs: true,
+      enableHotplug: false,
+      enableLiveHotplug: true,
       downloadConcurrency: 2,
       maxDownloadRetries: 3,
       enableDummyBypass: true,
@@ -267,6 +278,43 @@ describe('v2 IPC client wrapper', () => {
     };
     await saveConfig(config);
     expect(invokeMock).toHaveBeenCalledWith('save_config', { config });
+  });
+
+  it('forwards all 5 game instance and hotplug IPC commands with exact payload shapes', async () => {
+    invokeMock.mockResolvedValue({});
+
+    await getGameInstanceStatus();
+    expect(invokeMock).toHaveBeenCalledWith('get_game_instance_status');
+
+    await launchGame();
+    expect(invokeMock).toHaveBeenCalledWith('launch_game', { request: {} });
+
+    await launchGame({
+      extraArgs: '-dev +sv_lan 1',
+      map: 'c1m1_hotel',
+    });
+    expect(invokeMock).toHaveBeenCalledWith('launch_game', {
+      request: {
+        extraArgs: '-dev +sv_lan 1',
+        map: 'c1m1_hotel',
+      },
+    });
+
+    await attachGameHook();
+    expect(invokeMock).toHaveBeenCalledWith('attach_game_hook');
+
+    await detachGameHook();
+    expect(invokeMock).toHaveBeenCalledWith('detach_game_hook');
+
+    await syncGameHotplug();
+    expect(invokeMock).toHaveBeenCalledWith('sync_game_hotplug', {
+      forceFullReload: false,
+    });
+
+    await syncGameHotplug(true);
+    expect(invokeMock).toHaveBeenCalledWith('sync_game_hotplug', {
+      forceFullReload: true,
+    });
   });
 
   it('forwards all 11 content filter, deployment, token, evaluation, and exclusion IPC commands', async () => {
@@ -504,7 +552,139 @@ describe('v2 IPC client wrapper', () => {
         { workshopId: '2814105200', title: 'Chernobyl Music Pack', required: true },
       ],
     });
+    listenCallback?.({
+      payload: {
+        type: 'game_instance_status_changed',
+        status: {
+          state: 'hook_ready',
+          phase: 'main_menu',
+          pid: 14550,
+          exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+          resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
+          hookDllStaged: true,
+          insecureMode: true,
+          canAttachHook: false,
+          hookAttached: true,
+          hookProtocolVersion: 1,
+          currentMap: null,
+          mountedVpkCount: 2,
+          mountedAddonVpks: ['a.vpk', 'workshop/123.vpk'],
+          pendingMainMenuSync: false,
+          lastError: null,
+        },
+      },
+    });
+    listenCallback?.({
+      payload: {
+        type: 'addon_hotplug_applied',
+        report: {
+          applied: true,
+          phase: 'main_menu',
+          unmountedVpks: ['old.vpk'],
+          mountedVpks: ['new.vpk'],
+          executedCommands: ['update_addon_paths'],
+          deferredToMainMenu: false,
+          warnings: [],
+        },
+      },
+    });
+    expect(received).toHaveLength(7);
+    expect(received[5]).toMatchObject({
+      type: 'game_instance_status_changed',
+      status: { state: 'hook_ready', hookAttached: true, mountedVpkCount: 2 },
+    });
+    expect(received[6]).toMatchObject({
+      type: 'addon_hotplug_applied',
+      report: { applied: true, mountedVpks: ['new.vpk'], unmountedVpks: ['old.vpk'] },
+    });
     unlisten();
+  });
+
+  it('simulates decoupled launch, unhooked startup VPK protection, and live hotplug in PreviewEngine', async () => {
+    previewEngine.reset();
+    const events: CoreEvent[] = [];
+    const unsubscribe = previewEngine.subscribe((ev) => events.push(ev));
+
+    const initial = await previewEngine.getGameInstanceStatus();
+    expect(initial.state).toBe('stopped');
+    expect(initial.hookDllStaged).toBe(true);
+
+    // 1. Default master switch is OFF: launch runs unhooked and locks startup-enabled VPKs
+    const unhookedLaunch = await previewEngine.launchGame();
+    expect(unhookedLaunch.state).toBe('running_secured');
+    expect(unhookedLaunch.hookAttached).toBe(false);
+    expect(unhookedLaunch.canAttachHook).toBe(false);
+
+    await expect(previewEngine.toggleAddons(['ws:2814104912'], false)).rejects.toMatchObject({
+      code: 'conflict',
+      message: 'game.errors.unhookedStartupVpkLocked',
+    });
+    // Newly enabled VPKs after startup can still be toggled while unhooked
+    await previewEngine.toggleAddons(['ws:3120481120'], true);
+    await previewEngine.toggleAddons(['ws:3120481120'], false);
+
+    // 2. Enable Hotplug master switch + -insecure Steam launch options -> auto-attaches on launch
+    previewEngine.reset();
+    previewEngine.setSteamLaunchOptions('-insecure -novid -console');
+    const snap = await previewEngine.getDashboardSnapshot();
+    await previewEngine.saveConfig({ ...snap.config, enableHotplug: true });
+
+    const launched = await previewEngine.launchGame({ map: 'c1m1_hotel' });
+    expect(launched.state).toBe('hook_ready');
+    expect(launched.phase).toBe('in_game');
+    expect(launched.currentMap).toBe('c1m1_hotel');
+    expect(launched.insecureMode).toBe(true);
+    expect(launched.mountedVpkCount).toBe(6);
+
+    await previewEngine.toggleAddons(['ws:3120481120'], true);
+    const afterEnable = await previewEngine.getGameInstanceStatus();
+    expect(afterEnable.mountedVpkCount).toBe(7);
+    expect(afterEnable.pendingMainMenuSync).toBe(true);
+
+    const hotplugEvents = events.filter((e) => e.type === 'addon_hotplug_applied');
+    expect(hotplugEvents.length).toBeGreaterThan(0);
+    expect(
+      hotplugEvents[hotplugEvents.length - 1].type === 'addon_hotplug_applied' &&
+        hotplugEvents[hotplugEvents.length - 1].report.deferredToMainMenu,
+    ).toBe(true);
+
+    const detached = await previewEngine.detachGameHook();
+    expect(detached.state).toBe('running_insecure_unattached');
+    expect(detached.hookAttached).toBe(false);
+    expect(detached.canAttachHook).toBe(true);
+
+    const reattached = await previewEngine.attachGameHook();
+    expect(reattached.state).toBe('hook_ready');
+    expect(reattached.hookAttached).toBe(true);
+    expect(reattached.canAttachHook).toBe(false);
+    expect(reattached.mountedVpkCount).toBe(7);
+    const simulated = previewEngine.simulateGameProcess({ insecureMode: true });
+    expect(simulated.state).toBe('hook_ready');
+    expect(launched.hookProtocolVersion).toBe(9);
+    expect(reattached.hookProtocolVersion).toBe(launched.hookProtocolVersion);
+    expect(simulated.hookProtocolVersion).toBe(launched.hookProtocolVersion);
+
+    // Launching into a default Versus match enforces RestrictAddons and blocks mounting third-party addons
+    previewEngine.reset();
+    previewEngine.setSteamLaunchOptions('-insecure');
+    const snapVersus = await previewEngine.getDashboardSnapshot();
+    await previewEngine.saveConfig({ ...snapVersus.config, enableHotplug: true });
+    const versusLaunched = await previewEngine.launchGame({
+      map: 'c1m1_hotel',
+      extraArgs: '+mp_gamemode versus +sv_pure 1',
+    });
+    expect(versusLaunched.currentGameMode).toBe('versus');
+    expect(versusLaunched.serverVanillaMode).toBe(true);
+    expect(versusLaunched.svPureLevel).toBe(1);
+    expect(versusLaunched.addonsRestrictedByServer).toBe(true);
+    expect(versusLaunched.mountedVpkCount).toBe(0);
+
+    await previewEngine.toggleAddons(['ws:3120481120'], true);
+    const afterVersusToggle = await previewEngine.getGameInstanceStatus();
+    expect(afterVersusToggle.mountedVpkCount).toBe(0);
+    expect(afterVersusToggle.pendingMainMenuSync).toBe(true);
+
+    unsubscribe();
   });
 
   it('preserves results from a partially completed batch', async () => {

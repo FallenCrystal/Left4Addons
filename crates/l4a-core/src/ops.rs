@@ -282,6 +282,16 @@ pub fn apply_renames(
     image_cache_dir: &Path,
     renames: &[(AddonId, String)],
 ) -> Result<AddonBatchReport, CoreError> {
+    apply_renames_checked(db, config, image_cache_dir, renames, |_| Ok(()))
+}
+
+pub(crate) fn apply_renames_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    renames: &[(AddonId, String)],
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<AddonBatchReport, CoreError> {
     let mut ids = HashSet::new();
     if renames.iter().any(|(id, _)| !ids.insert(id)) {
         return Err(CoreError::InvalidInput("批量重命名包含重复模组 ID".into()));
@@ -319,12 +329,39 @@ pub fn apply_renames(
     }
 
     let mut renamed = Vec::new();
-    let items = run_batch(plans, |_, plan| {
+    let items = run_batch(plans, |id, plan| {
         let Some(plan) = plan else { return Ok(false) };
+        check(id)?;
+        let companions = companion_dir_chunks(plan.source)?;
+        let companion_pairs = if !companions.is_empty() {
+            let target_dir = plan
+                .target
+                .parent()
+                .ok_or_else(|| CoreError::InvalidInput("无效目标目录".into()))?;
+            let stem = dir_vpk_chunk_stem(&plan.target).ok_or_else(|| {
+                CoreError::InvalidInput("多卷目录包仅支持重命名为 *_dir.vpk".into())
+            })?;
+            companions
+                .into_iter()
+                .map(|(idx_suffix, chunk_src)| {
+                    let chunk_dst = target_dir.join(format!("{stem}_{idx_suffix}.vpk"));
+                    (chunk_src, chunk_dst)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut updated = plan.addon.clone();
         updated.current_file_name = Some(plan.vpk_name);
         updated.current_path = Some(plan.target.to_string_lossy().into_owned());
-        publish_addon_path(db, &updated, plan.source, &plan.target, Some(&plan.sibling))?;
+        publish_addon_path_with_chunks(
+            db,
+            &updated,
+            plan.source,
+            &plan.target,
+            Some(&plan.sibling),
+            &companion_pairs,
+        )?;
         renamed.push(updated);
         Ok(true)
     });
@@ -339,6 +376,24 @@ pub fn move_addons(
     image_cache_dir: &Path,
     addon_ids: &[AddonId],
     target_dir_type: AddonDirType,
+) -> Result<AddonBatchReport, CoreError> {
+    move_addons_checked(
+        db,
+        config,
+        image_cache_dir,
+        addon_ids,
+        target_dir_type,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn move_addons_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    addon_ids: &[AddonId],
+    target_dir_type: AddonDirType,
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
 ) -> Result<AddonBatchReport, CoreError> {
     if addon_ids.is_empty() {
         return Ok(AddonBatchReport {
@@ -402,7 +457,31 @@ pub fn move_addons(
             return Err(CoreError::Conflict("源目录与目标目录冲突或已变化".into()));
         }
 
+        check(id)?;
         let updated = FileChanges::run(|changes| {
+            let chunk_pairs = if target_dir_type == AddonDirType::Loading
+                || target_dir_type == AddonDirType::Workshop
+            {
+                let chunks = companion_dir_chunks(src)?;
+                if !chunks.is_empty() {
+                    let dst_stem = dir_vpk_chunk_stem(&dst);
+                    if let Some(stem) = dst_stem {
+                        let mut out = Vec::with_capacity(chunks.len());
+                        for (idx_suffix, chunk_src) in chunks {
+                            let chunk_dst = target_dir.join(format!("{stem}_{idx_suffix}.vpk"));
+                            require_free(&chunk_dst)?;
+                            out.push((changes.take(&chunk_src)?, chunk_dst));
+                        }
+                        out
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
             if occupied(&dst)? {
                 let wid = addon
                     .workshop_id
@@ -414,6 +493,9 @@ pub fn move_addons(
             }
             let (backup, content_hash) = take_addon_file(changes, addon, src)?;
             changes.publish_copy(&backup, &dst)?;
+            for (chunk_backup, chunk_dst) in chunk_pairs {
+                changes.publish_copy(&chunk_backup, &chunk_dst)?;
+            }
 
             let mut has_dummy = false;
             if let Some(wid) = addon
@@ -477,6 +559,24 @@ pub fn toggle_addons<'a>(
     toggles: impl IntoIterator<Item = (&'a AddonId, bool)>,
     allow_workshop_dir: bool,
 ) -> Result<AddonBatchReport, CoreError> {
+    toggle_addons_checked(
+        db,
+        config,
+        image_cache_dir,
+        toggles,
+        allow_workshop_dir,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn toggle_addons_checked<'a>(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    toggles: impl IntoIterator<Item = (&'a AddonId, bool)>,
+    allow_workshop_dir: bool,
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<AddonBatchReport, CoreError> {
     let addons = addons_by_id(db)?;
     let mut changed = Vec::new();
     let items = run_batch(toggles, |id, enabled| {
@@ -502,6 +602,7 @@ pub fn toggle_addons<'a>(
             append_os_suffix(src, ".disabled")
         };
         require_free(&dst)?;
+        check(id)?;
         let mut updated = addon.clone();
         updated.enabled = enabled;
         updated.current_path = Some(dst.to_string_lossy().into_owned());
@@ -523,6 +624,26 @@ pub fn delete_addons(
     delete_disk_file: bool,
     purge_known_record: bool,
 ) -> Result<AddonBatchReport, CoreError> {
+    delete_addons_checked(
+        db,
+        config,
+        image_cache_dir,
+        addon_ids,
+        delete_disk_file,
+        purge_known_record,
+        |_| Ok(()),
+    )
+}
+
+pub(crate) fn delete_addons_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    addon_ids: &[AddonId],
+    delete_disk_file: bool,
+    purge_known_record: bool,
+    mut check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<AddonBatchReport, CoreError> {
     let addons = addons_by_id(db)?;
     let items = run_batch(addon_ids.iter().map(|id| (id, ())), |id, ()| {
         let Some(addon) = addons.get(id) else {
@@ -532,6 +653,9 @@ pub fn delete_addons(
         {
             return Err(CoreError::Conflict(format!("模组 {id} 仍处于安装状态")));
         }
+        if delete_disk_file {
+            check(id)?;
+        }
         FileChanges::run(|changes| {
             let mut removed_file = false;
             if delete_disk_file {
@@ -540,6 +664,12 @@ pub fn delete_addons(
                     if occupied(path)? {
                         take_addon_file(changes, addon, path)?;
                         removed_file = true;
+                    }
+                    for (_, chunk_path) in companion_dir_chunks(path)? {
+                        if occupied(&chunk_path)? {
+                            changes.take(&chunk_path)?;
+                            removed_file = true;
+                        }
                     }
                 }
                 if let Some(wid) = addon
@@ -636,15 +766,76 @@ fn publish_addon_path(
     target: &Path,
     sibling: Option<&Path>,
 ) -> Result<(), CoreError> {
+    publish_addon_path_with_chunks(db, addon, source, target, sibling, &[])
+}
+
+fn publish_addon_path_with_chunks(
+    db: &LocalDb,
+    addon: &AddonSummary,
+    source: &Path,
+    target: &Path,
+    sibling: Option<&Path>,
+    companion_targets: &[(PathBuf, PathBuf)],
+) -> Result<(), CoreError> {
     FileChanges::run(|changes| {
         let (backup, _) = take_addon_file(changes, addon, source)?;
+        let mut taken_chunks = Vec::with_capacity(companion_targets.len());
+        for (chunk_src, chunk_dst) in companion_targets {
+            taken_chunks.push((changes.take(chunk_src)?, chunk_dst));
+        }
         changes.publish_copy(&backup, target)?;
+        for (chunk_backup, chunk_dst) in taken_chunks {
+            require_free(chunk_dst)?;
+            changes.publish_copy(&chunk_backup, chunk_dst)?;
+        }
         changes.verify()?;
         if let Some(sibling) = sibling {
             require_free(sibling)?;
         }
         db.update_addon_file_state(addon)
     })
+}
+
+fn dir_vpk_chunk_stem(path: &Path) -> Option<String> {
+    let name = path.file_name()?.to_str()?;
+    let base = strip_suffix_ascii_case(name, ".disabled").unwrap_or(name);
+    strip_suffix_ascii_case(base, "_dir.vpk").map(str::to_string)
+}
+
+fn companion_dir_chunks(dir_vpk_path: &Path) -> Result<Vec<(String, PathBuf)>, CoreError> {
+    let Some(stem) = dir_vpk_chunk_stem(dir_vpk_path) else {
+        return Ok(Vec::new());
+    };
+    let Some(parent) = dir_vpk_path.parent() else {
+        return Ok(Vec::new());
+    };
+    if !parent.is_dir() {
+        return Ok(Vec::new());
+    }
+    let stem_lower = format!("{}_", stem.to_ascii_lowercase());
+    let mut chunks = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let lower = name.to_ascii_lowercase();
+        let Some(rest) = lower.strip_prefix(&stem_lower) else {
+            continue;
+        };
+        let Some(digits) = rest.strip_suffix(".vpk") else {
+            continue;
+        };
+        if digits.len() == 3 && digits.bytes().all(|b| b.is_ascii_digit()) {
+            chunks.push((digits.to_string(), path));
+        }
+    }
+    chunks.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(chunks)
 }
 
 fn require_free(path: &Path) -> Result<(), CoreError> {
@@ -744,5 +935,96 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn rename_move_and_delete_preserve_and_cleanup_companion_dir_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let loading = dir.path().join("loading");
+        let workshop = dir.path().join("workshop");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&loading).unwrap();
+        fs::create_dir_all(&workshop).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let dir_vpk = loading.join("multi_dir.vpk");
+        l4a_vpk::write_vpk(
+            &dir_vpk,
+            &[l4a_vpk::VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Multi Volume" }"#.to_vec(),
+            }],
+        )
+        .unwrap();
+        fs::write(loading.join("multi_000.vpk"), b"CHUNK0").unwrap();
+        fs::write(loading.join("multi_001.vpk"), b"CHUNK1").unwrap();
+
+        let db = LocalDb::open(&dir.path().join("ops.db")).unwrap();
+        let cfg = AppConfig {
+            loading_dir: loading.to_string_lossy().into_owned(),
+            workshop_dir: workshop.to_string_lossy().into_owned(),
+            enable_dummy_bypass: false,
+            ..Default::default()
+        };
+
+        scan_workspace(&db, &cfg, &cache).unwrap();
+        let addon_id = db
+            .list_addons()
+            .unwrap()
+            .into_iter()
+            .find(|a| a.title == "Multi Volume")
+            .unwrap()
+            .id;
+
+        let rename_report = apply_renames(
+            &db,
+            &cfg,
+            &cache,
+            &[(addon_id.clone(), "renamed_dir.vpk".into())],
+        )
+        .unwrap();
+        assert_eq!(rename_report.items.len(), 1);
+        assert_eq!(
+            rename_report.items[0].outcome,
+            AddonOperationOutcome::Applied
+        );
+        assert!(loading.join("renamed_dir.vpk").is_file());
+        assert!(loading.join("renamed_000.vpk").is_file());
+        assert!(loading.join("renamed_001.vpk").is_file());
+        assert!(!loading.join("multi_dir.vpk").exists());
+        assert!(!loading.join("multi_000.vpk").exists());
+        assert!(!loading.join("multi_001.vpk").exists());
+
+        let move_report = move_addons(
+            &db,
+            &cfg,
+            &cache,
+            std::slice::from_ref(&addon_id),
+            AddonDirType::Workshop,
+        )
+        .unwrap();
+        assert_eq!(move_report.items[0].outcome, AddonOperationOutcome::Applied);
+        assert!(workshop.join("renamed_dir.vpk").is_file());
+        assert!(workshop.join("renamed_000.vpk").is_file());
+        assert!(workshop.join("renamed_001.vpk").is_file());
+        assert!(!loading.join("renamed_dir.vpk").exists());
+        assert!(!loading.join("renamed_000.vpk").exists());
+        assert!(!loading.join("renamed_001.vpk").exists());
+
+        let del_report = delete_addons(
+            &db,
+            &cfg,
+            &cache,
+            std::slice::from_ref(&addon_id),
+            true,
+            true,
+        )
+        .unwrap();
+        assert_eq!(del_report.items[0].outcome, AddonOperationOutcome::Applied);
+        assert!(!workshop.join("renamed_dir.vpk").exists());
+        assert!(!workshop.join("renamed_000.vpk").exists());
+        assert!(!workshop.join("renamed_001.vpk").exists());
     }
 }

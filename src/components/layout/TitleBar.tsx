@@ -1,13 +1,31 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { getCurrentWindow } from '@tauri-apps/api/window';
-import { Minus, X } from 'lucide-react';
-import { isTauriRuntime } from '../../api/ipc';
+import {
+  AlertCircle,
+  Gamepad2,
+  Minus,
+  Play,
+  Plug,
+  ShieldAlert,
+  X,
+} from 'lucide-react';
+import {
+  formatServerRestrictionReason,
+  isTauriRuntime,
+  type GameInstanceStatus,
+} from '../../api/ipc';
+import { translateBackendMessage } from '../../utils/format';
 import { LoadingIndicator } from '../m3/primitives';
 
 export interface TitleBarProps {
   activityLabel?: string | null;
   isPreview: boolean;
+  gameStatus?: GameInstanceStatus;
+  gameBusy?: boolean;
+  onLaunchGame?: () => void;
+  onAttachGameHook?: () => void;
+  onOpenGameSettings?: () => void;
 }
 
 function BrandMark() {
@@ -59,7 +77,15 @@ function RestoreIcon() {
   );
 }
 
-export function TitleBar({ activityLabel, isPreview }: TitleBarProps) {
+export function TitleBar({
+  activityLabel,
+  isPreview,
+  gameStatus,
+  gameBusy = false,
+  onLaunchGame,
+  onAttachGameHook,
+  onOpenGameSettings,
+}: TitleBarProps) {
   const { t } = useTranslation();
   const desktop = isTauriRuntime();
   const [maximized, setMaximized] = useState(false);
@@ -124,9 +150,183 @@ export function TitleBar({ activityLabel, isPreview }: TitleBarProps) {
     void getCurrentWindow().startDragging().catch(() => {});
   };
 
+  const renderTrailingGameAction = () => {
+    if (!gameStatus) return null;
+    if (gameStatus.canAttachHook && !gameStatus.hookAttached) {
+      return (
+        <button
+          type="button"
+          className="l4a-titlebar-game-gear"
+          data-tone="plug"
+          disabled={gameBusy}
+          aria-label={t('game.titlebarAttachHook')}
+          data-tooltip={t('game.titlebarAttachHook')}
+          onClick={() => (onAttachGameHook ? onAttachGameHook() : onOpenGameSettings?.())}
+        >
+          <Plug size={14} />
+        </button>
+      );
+    }
+    if (!onOpenGameSettings) return null;
+    return (
+      <button
+        type="button"
+        className="l4a-titlebar-game-gear"
+        aria-label={t('game.titlebarOpenSettings')}
+        data-tooltip={t('game.titlebarOpenSettings')}
+        onClick={onOpenGameSettings}
+      >
+        <Gamepad2 size={14} />
+      </button>
+    );
+  };
+
+  const renderGameControl = () => {
+    if (!gameStatus) return null;
+    const state = gameStatus.state;
+    const phaseLabel =
+      gameStatus.phase !== 'loading_map' && gameStatus.currentMap
+        ? gameStatus.currentMap
+        : t(`game.phase.${gameStatus.phase}`);
+
+    if (state === 'stopped') {
+      return (
+        <div className="l4a-titlebar-game-group">
+          <button
+            type="button"
+            className="l4a-titlebar-game-pill"
+            data-tone="surface"
+            disabled={gameBusy}
+            onClick={() => (onLaunchGame ? onLaunchGame() : onOpenGameSettings?.())}
+          >
+            <Play size={12} />
+            <span>{t('game.titlebarLaunch')}</span>
+          </button>
+          {renderTrailingGameAction()}
+        </div>
+      );
+    }
+
+    if (state === 'hook_ready' || (gameStatus.hookAttached && state !== 'error')) {
+      const restricted = Boolean(gameStatus.addonsRestrictedByServer);
+      const restrictionReason = formatServerRestrictionReason(gameStatus);
+      const tooltip = restricted
+        ? t('game.titlebarHookRestrictedTooltip', {
+            reason: restrictionReason,
+            count: gameStatus.mountedVpkCount,
+            phase: phaseLabel,
+          })
+        : t('game.titlebarHookTooltip', {
+            count: gameStatus.mountedVpkCount,
+            phase: phaseLabel,
+          });
+      const pillLabel = `${t('game.titlebarHotplug')} · ${phaseLabel}${
+        restricted ? ` · ${t('game.titlebarRestrictedTag')}` : ''
+      }`;
+      return (
+        <div className="l4a-titlebar-game-group">
+          <button
+            type="button"
+            className="l4a-titlebar-game-pill"
+            data-tone={restricted ? 'warning' : 'ready'}
+            aria-label={pillLabel}
+            data-tooltip={tooltip}
+            onClick={onOpenGameSettings}
+          >
+            {restricted ? (
+              <ShieldAlert size={12} />
+            ) : (
+              <span className="l4a-titlebar-game-dot" aria-hidden="true" />
+            )}
+            <span>{t('game.titlebarHotplug')}</span>
+            <span className="l4a-titlebar-game-meta">
+              · {phaseLabel}
+              {restricted ? ` · ${t('game.titlebarRestrictedTag')}` : ''}
+            </span>
+          </button>
+          {renderTrailingGameAction()}
+        </div>
+      );
+    }
+
+    if (state === 'launching' || state === 'waiting_for_engine' || state === 'connecting_hook') {
+      const label =
+        state === 'launching'
+          ? t('game.titlebarLaunching')
+          : state === 'waiting_for_engine'
+            ? t('game.state.waiting_for_engine')
+            : t('game.titlebarConnecting');
+      return (
+        <div className="l4a-titlebar-game-group">
+          <button
+            type="button"
+            className="l4a-titlebar-game-pill"
+            data-tone="tertiary"
+            onClick={onOpenGameSettings}
+          >
+            <LoadingIndicator size="sm" label={label} />
+            <span>{label}</span>
+          </button>
+          {renderTrailingGameAction()}
+        </div>
+      );
+    }
+
+    if (state === 'elevation_required') {
+      const tooltip = gameStatus.lastError
+        ? translateBackendMessage(gameStatus.lastError, t)
+        : t('game.errors.elevationRequired');
+      return (
+        <div className="l4a-titlebar-game-group">
+          <button
+            type="button"
+            className="l4a-titlebar-game-pill"
+            data-tone="warning"
+            data-tooltip={tooltip}
+            onClick={onOpenGameSettings}
+          >
+            <ShieldAlert size={12} />
+            <span className="l4a-titlebar-game-label">{t('game.state.elevation_required')}</span>
+          </button>
+          {renderTrailingGameAction()}
+        </div>
+      );
+    }
+
+    const isErrorState = state === 'error';
+    const tooltip = gameStatus.lastError
+      ? translateBackendMessage(gameStatus.lastError, t)
+      : isErrorState
+        ? t('game.state.error')
+        : t('game.titlebarRunningTooltip');
+
+    return (
+      <div className="l4a-titlebar-game-group">
+        <button
+          type="button"
+          className="l4a-titlebar-game-pill"
+          data-tone={isErrorState ? 'error' : 'secondary'}
+          data-tooltip={tooltip}
+          onClick={onOpenGameSettings}
+        >
+          {isErrorState ? (
+            <AlertCircle size={12} />
+          ) : (
+            <span className="l4a-titlebar-game-dot" aria-hidden="true" />
+          )}
+          <span className="l4a-titlebar-game-label">
+            {isErrorState ? t('game.state.error') : t('game.titlebarRunning')}
+          </span>
+        </button>
+        {renderTrailingGameAction()}
+      </div>
+    );
+  };
+
   return (
     <header
       className="l4a-titlebar"
+      data-desktop={desktop ? 'true' : 'false'}
       data-maximized={maximized ? 'true' : 'false'}
       onMouseDown={handleDragMouseDown}
       onDoubleClick={(e) => {
@@ -160,37 +360,41 @@ export function TitleBar({ activityLabel, isPreview }: TitleBarProps) {
         </div>
       </div>
 
-      {desktop && (
-        <div className="l4a-window-controls" role="group" aria-label="Window controls">
-          <button
-            type="button"
-            className="l4a-window-btn"
-            aria-label={t('window.minimize')}
-            data-tooltip={t('window.minimize')}
-            onClick={handleMinimize}
-          >
-            <Minus size={14} strokeWidth={1.9} />
-          </button>
-          <button
-            type="button"
-            className="l4a-window-btn"
-            aria-label={maximized ? t('window.restore') : t('window.maximize')}
-            data-tooltip={maximized ? t('window.restore') : t('window.maximize')}
-            onClick={handleToggleMaximize}
-          >
-            {maximized ? <RestoreIcon /> : <MaximizeIcon />}
-          </button>
-          <button
-            type="button"
-            className="l4a-window-btn l4a-window-btn-close"
-            aria-label={t('window.close')}
-            data-tooltip={t('window.close')}
-            onClick={handleClose}
-          >
-            <X size={15} strokeWidth={1.9} />
-          </button>
-        </div>
-      )}
+      <div className="l4a-titlebar-right">
+        {renderGameControl()}
+
+        {desktop && (
+          <div className="l4a-window-controls" role="group" aria-label="Window controls">
+            <button
+              type="button"
+              className="l4a-window-btn"
+              aria-label={t('window.minimize')}
+              data-tooltip={t('window.minimize')}
+              onClick={handleMinimize}
+            >
+              <Minus size={14} strokeWidth={1.9} />
+            </button>
+            <button
+              type="button"
+              className="l4a-window-btn"
+              aria-label={maximized ? t('window.restore') : t('window.maximize')}
+              data-tooltip={maximized ? t('window.restore') : t('window.maximize')}
+              onClick={handleToggleMaximize}
+            >
+              {maximized ? <RestoreIcon /> : <MaximizeIcon />}
+            </button>
+            <button
+              type="button"
+              className="l4a-window-btn l4a-window-btn-close"
+              aria-label={t('window.close')}
+              data-tooltip={t('window.close')}
+              onClick={handleClose}
+            >
+              <X size={15} strokeWidth={1.9} />
+            </button>
+          </div>
+        )}
+      </div>
     </header>
   );
 }

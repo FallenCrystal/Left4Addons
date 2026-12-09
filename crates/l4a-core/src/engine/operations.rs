@@ -1,22 +1,30 @@
 use super::L4aEngine;
 use crate::error::CoreError;
 use crate::grouping::{
-    apply_profile, create_manual_bundle, delete_bundle, delete_profile, delete_user_group,
+    apply_profile_checked, create_manual_bundle, delete_bundle, delete_profile, delete_user_group,
     rebuild_auto_bundles, save_profile, save_user_group, set_bundle_locked,
     track_workshop_collection, untrack_workshop_collection,
 };
 use crate::ops::{
-    apply_renames, delete_addons, move_addons, preview_batch_rename, search_by_map_code,
-    toggle_addons,
+    apply_renames_checked, delete_addons_checked, move_addons_checked, preview_batch_rename,
+    search_by_map_code, toggle_addons_checked,
 };
 use crate::reconcile::resolve_reconcile_issue;
 use l4a_protocol::{
-    AddonBatchReport, AddonDirType, AddonId, AddonSummary, BundleId, BundleRecord,
-    DashboardSnapshot, GroupId, InstallState, IssueId, LoadoutProfile, ProfileApplyReport,
-    ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, ReconcileItemResult,
-    RenamePreviewItem, RenameRuleConfig, TaskId, TrackedCollectionRecord, UserGroup, WorkshopId,
+    AddonBatchReport, AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, BundleId,
+    BundleRecord, DashboardSnapshot, GroupId, InstallState, IssueId, LoadoutProfile,
+    ProfileApplyReport, ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport,
+    ReconcileItemResult, RenamePreviewItem, RenameRuleConfig, TaskId, TrackedCollectionRecord,
+    UserGroup, WorkshopId,
 };
 use std::collections::{BTreeSet, HashSet};
+
+fn batch_did_mutate(report: &AddonBatchReport) -> bool {
+    report
+        .items
+        .iter()
+        .any(|item| item.outcome == AddonOperationOutcome::Applied)
+}
 
 impl L4aEngine {
     pub fn resolve_issue(
@@ -27,13 +35,23 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let result = resolve_reconcile_issue(
-            &self.db,
-            &cfg,
-            &self.paths.image_cache_dir,
-            issue_id,
+        let target = if matches!(
             action,
-        );
+            ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+        ) {
+            super::game::VpkMutationTarget::default()
+        } else {
+            self.target_for_issues_with_actions(&[(issue_id.clone(), Some(action))])
+        };
+        let result = self.run_with_vpk_hotplug(&cfg, target, || {
+            resolve_reconcile_issue(
+                &self.db,
+                &cfg,
+                &self.paths.image_cache_dir,
+                issue_id,
+                action,
+            )
+        });
         if result.is_err() {
             self.refresh_after_error(&cfg);
         } else {
@@ -53,31 +71,61 @@ impl L4aEngine {
         let cfg = self.config();
         self.suppress_watcher();
 
-        let mut results = Vec::with_capacity(items.len());
-        let mut any_ok = false;
-        for item in items {
-            let error = resolve_reconcile_issue(
-                &self.db,
-                &cfg,
-                &self.paths.image_cache_dir,
-                &item.issue_id,
-                item.action,
-            )
-            .err()
-            .map(|err| {
-                self.refresh_after_error(&cfg);
-                err.into()
-            });
-            if error.is_none() {
-                any_ok = true;
-            }
-            results.push(ReconcileItemResult {
-                issue_id: item.issue_id.clone(),
-                action: item.action,
-                ok: error.is_none(),
-                error,
-            });
-        }
+        let mutating_items: Vec<(IssueId, Option<ReconcileAction>)> = items
+            .iter()
+            .filter(|i| {
+                !matches!(
+                    i.action,
+                    ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+                )
+            })
+            .map(|i| (i.issue_id.clone(), Some(i.action)))
+            .collect();
+        let target = self.target_for_issues_with_actions(&mutating_items);
+        let (results, any_ok) = self.run_with_vpk_hotplug_issues_if(
+            &cfg,
+            target,
+            |check| {
+                let mut results = Vec::with_capacity(items.len());
+                let mut any_ok = false;
+                for item in items {
+                    let check_res = if matches!(
+                        item.action,
+                        ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+                    ) {
+                        Ok(())
+                    } else {
+                        check(&item.issue_id)
+                    };
+                    let error = check_res
+                        .and_then(|()| {
+                            resolve_reconcile_issue(
+                                &self.db,
+                                &cfg,
+                                &self.paths.image_cache_dir,
+                                &item.issue_id,
+                                item.action,
+                            )
+                        })
+                        .err()
+                        .map(|err| {
+                            self.refresh_after_error(&cfg);
+                            err.into()
+                        });
+                    if error.is_none() {
+                        any_ok = true;
+                    }
+                    results.push(ReconcileItemResult {
+                        issue_id: item.issue_id.clone(),
+                        action: item.action,
+                        ok: error.is_none(),
+                        error,
+                    });
+                }
+                Ok((results, any_ok))
+            },
+            |(_, any_ok)| *any_ok,
+        )?;
         if any_ok {
             self.refresh_bundles_logged();
         }
@@ -99,13 +147,23 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let report = move_addons(
-            &self.db,
+        let target = self.target_for_addons(addon_ids);
+        let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
-            &self.paths.image_cache_dir,
-            addon_ids,
-            target_dir_type,
+            target,
+            |check| {
+                move_addons_checked(
+                    &self.db,
+                    &cfg,
+                    &self.paths.image_cache_dir,
+                    addon_ids,
+                    target_dir_type,
+                    check,
+                )
+            },
+            batch_did_mutate,
         )?;
+        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
         if report.refresh_error.is_none() {
             self.refresh_bundles_logged();
         }
@@ -123,13 +181,27 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let report = toggle_addons(
-            &self.db,
+        let target = if enabled {
+            super::game::VpkMutationTarget::default()
+        } else {
+            self.target_for_addons_primary_only(addon_ids)
+        };
+        let mut report = self.run_with_vpk_hotplug_if(
             &cfg,
-            &self.paths.image_cache_dir,
-            addon_ids.iter().map(|id| (id, enabled)),
-            allow_workshop_dir,
+            target,
+            |check| {
+                toggle_addons_checked(
+                    &self.db,
+                    &cfg,
+                    &self.paths.image_cache_dir,
+                    addon_ids.iter().map(|id| (id, enabled)),
+                    allow_workshop_dir,
+                    check,
+                )
+            },
+            batch_did_mutate,
         )?;
+        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
         drop(workspace);
         self.emit_workspace_update();
         Ok(report)
@@ -151,7 +223,17 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let report = apply_renames(&self.db, &cfg, &self.paths.image_cache_dir, renames)?;
+        let rename_ids: Vec<AddonId> = renames.iter().map(|(id, _)| id.clone()).collect();
+        let target = self.target_for_addons_primary_only(&rename_ids);
+        let mut report = self.run_with_vpk_hotplug_if(
+            &cfg,
+            target,
+            |check| {
+                apply_renames_checked(&self.db, &cfg, &self.paths.image_cache_dir, renames, check)
+            },
+            batch_did_mutate,
+        )?;
+        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
         if report.refresh_error.is_none() {
             self.refresh_bundles_logged();
         }
@@ -221,15 +303,30 @@ impl L4aEngine {
         delete_disk_file: bool,
         purge_known_record: bool,
     ) -> Result<AddonBatchReport, CoreError> {
+        let cfg = self.config();
         self.suppress_watcher();
-        let report = delete_addons(
-            &self.db,
-            &self.config(),
-            &self.paths.image_cache_dir,
-            addon_ids,
-            delete_disk_file,
-            purge_known_record,
+        let target = if delete_disk_file {
+            self.target_for_addons(addon_ids)
+        } else {
+            super::game::VpkMutationTarget::default()
+        };
+        let mut report = self.run_with_vpk_hotplug_if(
+            &cfg,
+            target,
+            |check| {
+                delete_addons_checked(
+                    &self.db,
+                    &cfg,
+                    &self.paths.image_cache_dir,
+                    addon_ids,
+                    delete_disk_file,
+                    purge_known_record,
+                    check,
+                )
+            },
+            batch_did_mutate,
         )?;
+        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
         if report.refresh_error.is_none() {
             self.refresh_bundles_logged();
         }
@@ -297,7 +394,14 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let report = apply_profile(&self.db, id, &self.paths.image_cache_dir, &cfg)?;
+        let target = self.target_for_profile(id);
+        let mut report = self.run_with_vpk_hotplug_if(
+            &cfg,
+            target,
+            |check| apply_profile_checked(&self.db, id, &self.paths.image_cache_dir, &cfg, check),
+            |r| batch_did_mutate(&r.batch),
+        )?;
+        super::game::enrich_secured_batch_report(&self.game_manager, &mut report.batch);
         drop(workspace);
         self.emit_workspace_update();
         Ok(report)

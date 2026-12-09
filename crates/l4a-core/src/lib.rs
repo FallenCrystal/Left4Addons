@@ -6,6 +6,7 @@ pub mod error;
 mod external_url;
 mod file_changes;
 pub mod filter;
+pub mod game;
 pub mod grouping;
 pub mod lifecycle;
 pub mod ops;

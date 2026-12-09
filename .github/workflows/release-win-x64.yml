@@ -31,7 +31,7 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -39,19 +39,24 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci --no-audit --no-fund
 
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
+      - name: Check Rust formatting and clippy
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --exclude l4a-tauri --all-targets --locked -- -D warnings
 
       - name: Run frontend lint, tests, and build
         run: |
           npm run lint
+          npm run typecheck
           npm test
           npm run build
 
       - name: Run Rust workspace tests
         run: |
           cargo test --locked
+          cargo test -p l4a-game-hook --locked
           cargo check -p l4a-steam-bridge --locked
+          cargo check -p l4a-game-hook --locked
 
   release:
     name: Build & Release Windows x64
@@ -75,7 +80,8 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-pc-windows-msvc
+          components: clippy
+          targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -92,9 +98,34 @@ jobs:
             throw "cargo fetch failed with exit code $LASTEXITCODE"
           }
 
+      - name: Verify Windows clippy, core tests, and 32-bit hook target
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) {
+            throw "workspace clippy failed with exit code $LASTEXITCODE"
+          }
+          cargo clippy -p l4a-game-hook --target i686-pc-windows-msvc --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE -ne 0) {
+            throw "32-bit l4a-game-hook clippy failed with exit code $LASTEXITCODE"
+          }
+          cargo test -p l4a-core -p l4a-protocol -p l4a-vpk -p l4a-steam -p l4a-logging -p l4a-mirror -p l4a-workshop --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "Windows core crate tests failed with exit code $LASTEXITCODE"
+          }
+          cargo test -p l4a-game-hook --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "l4a-game-hook tests failed with exit code $LASTEXITCODE"
+          }
+          cargo test -p l4a-game-hook --target i686-pc-windows-msvc --locked
+          if ($LASTEXITCODE -ne 0) {
+            throw "32-bit l4a-game-hook test failed with exit code $LASTEXITCODE"
+          }
+
       - name: Build Windows x64 application
         env:
           L4A_STAGE_STEAM_BRIDGE: '1'
+          L4A_STAGE_GAME_HOOK: '1'
         run: |
           $ErrorActionPreference = 'Stop'
           if (Test-Path -LiteralPath 'target/x86_64-pc-windows-msvc/release') {
@@ -103,9 +134,18 @@ jobs:
               throw "cargo clean failed with exit code $LASTEXITCODE"
             }
           }
-          npm run tauri:build:win-msvc
+          npm run tauri:build:win-msvc -- -- --locked
           if ($LASTEXITCODE -ne 0) {
             throw "tauri build failed with exit code $LASTEXITCODE"
+          }
+
+          $releaseDir = 'target/x86_64-pc-windows-msvc/release'
+          foreach ($dll in @((Join-Path $releaseDir 'hook/l4a-game-hook.dll'), (Join-Path $releaseDir 'steam/l4a-steam-bridge.dll'))) {
+            $bytes = [System.IO.File]::ReadAllBytes($dll)
+            $ascii = [System.Text.Encoding]::ASCII.GetString($bytes).ToLowerInvariant()
+            if ($ascii.Contains('vcruntime140') -or $ascii.Contains('msvcp140')) {
+              throw "Dynamic CRT runtime import found in $dll"
+            }
           }
 
       - name: Package portable ZIP
@@ -136,8 +176,9 @@ jobs:
           $exePath = Join-Path $releaseDir 'l4a-tauri.exe'
           $bridgeDll = Join-Path $releaseDir 'steam/l4a-steam-bridge.dll'
           $steamApiDll = Join-Path $releaseDir 'steam/steam_api64.dll'
+          $gameHookDll = Join-Path $releaseDir 'hook/l4a-game-hook.dll'
 
-          foreach ($required in @($exePath, $bridgeDll, $steamApiDll)) {
+          foreach ($required in @($exePath, $bridgeDll, $steamApiDll, $gameHookDll)) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
               throw "Missing required build artifact: $required"
             }
@@ -148,10 +189,12 @@ jobs:
             Remove-Item -LiteralPath $stageDir -Recurse -Force
           }
           New-Item -ItemType Directory -Path (Join-Path $stageDir 'steam') -Force | Out-Null
+          New-Item -ItemType Directory -Path (Join-Path $stageDir 'hook') -Force | Out-Null
 
           Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'l4a-tauri.exe')
           Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $stageDir 'steam/l4a-steam-bridge.dll')
           Copy-Item -LiteralPath $steamApiDll -Destination (Join-Path $stageDir 'steam/steam_api64.dll')
+          Copy-Item -LiteralPath $gameHookDll -Destination (Join-Path $stageDir 'hook/l4a-game-hook.dll')
           if (Test-Path -LiteralPath 'LICENSE' -PathType Leaf) {
             Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE')
           }
@@ -205,6 +248,7 @@ jobs:
             '- `l4a-tauri.exe`'
             '- `steam/l4a-steam-bridge.dll`'
             '- `steam/steam_api64.dll`'
+            '- `hook/l4a-game-hook.dll`'
             ''
             '> Requires Microsoft Edge WebView2 Runtime on Windows.'
           ) -join "`n"

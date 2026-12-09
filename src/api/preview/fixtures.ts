@@ -174,6 +174,11 @@ export function createInitialSnapshot(): DashboardSnapshot {
     config: {
       loadingDir: '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons',
       workshopDir: '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/workshop',
+      gameExePath: null,
+      gameLaunchArgs: '',
+      inheritSteamLaunchArgs: true,
+      enableHotplug: false,
+      enableLiveHotplug: true,
       downloadConcurrency: 2,
       maxDownloadRetries: 3,
       enableDummyBypass: true,

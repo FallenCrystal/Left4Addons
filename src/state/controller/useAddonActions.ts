@@ -6,6 +6,7 @@ import type {
   AppConfig,
   DashboardSnapshot,
   DependencyCheckResult,
+  GameInstanceStatus,
   ReconcileAction,
   ReconcileBatchItem,
   RenameRuleConfig,
@@ -13,13 +14,15 @@ import type {
   SteamCapabilities,
   SyncReport,
 } from '../../api/ipc';
-import { summarizeBatchReport } from '../../utils/format';
+import { summarizeBatchReport, translateBackendMessage } from '../../utils/format';
 import type { BatchDialogPayload, DesktopClient, NotifyFn, TranslateFn } from './types';
 
 export interface UseAddonActionsParams {
   client: DesktopClient;
   isTauri: boolean;
   snapshotRef: RefObject<DashboardSnapshot | null>;
+  gameStatusRef: RefObject<GameInstanceStatus>;
+  getHotplugNotifySeq: () => number;
   tRef: RefObject<TranslateFn>;
   commitSnapshot: (seq: number, next: DashboardSnapshot) => boolean;
   commitSavedConfig: (config: AppConfig) => void;
@@ -33,12 +36,15 @@ export interface UseAddonActionsParams {
   setSteamCaps: Dispatch<SetStateAction<SteamCapabilities | null>>;
   setBatchReport: Dispatch<SetStateAction<BatchDialogPayload | null>>;
   onClearFailedFilterEvaluations?: () => void;
+  onAfterSaveConfig?: () => void;
 }
 
 export function useAddonActions({
   client,
   isTauri,
   snapshotRef,
+  gameStatusRef,
+  getHotplugNotifySeq,
   tRef,
   commitSnapshot,
   commitSavedConfig,
@@ -52,25 +58,48 @@ export function useAddonActions({
   setSteamCaps,
   setBatchReport,
   onClearFailedFilterEvaluations,
+  onAfterSaveConfig,
 }: UseAddonActionsParams) {
+  const formatErr = useCallback(
+    (err: unknown): string =>
+      translateBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
+    [tRef],
+  );
+
   const handleBatchReport = useCallback(
-    (report: AddonBatchReport, refreshOk: boolean) => {
+    (
+      report: AddonBatchReport,
+      refreshOk: boolean,
+      options?: { skipSuccessToast?: boolean; enabledAction?: boolean },
+    ) => {
       const counts = summarizeBatchReport(report);
       if (counts.hasIssue) {
         setBatchReport({ batch: report });
         return false;
       }
-      if (!refreshOk) {
+      if (!refreshOk || options?.skipSuccessToast) {
         return true;
       }
       if (counts.applied > 0) {
-        notify(tRef.current('toast.appliedCount', { count: counts.applied }));
+        const gs = gameStatusRef.current;
+        if (options?.enabledAction && gs.state !== 'stopped' && gs.state !== 'hook_ready') {
+          notify(
+            tRef.current(
+              gs.canAttachHook
+                ? 'game.toastEnabledWhileUnhookedCanHook'
+                : 'game.toastEnabledWhileUnhooked',
+              { count: counts.applied },
+            ),
+          );
+        } else {
+          notify(tRef.current('toast.appliedCount', { count: counts.applied }));
+        }
       } else {
         notify(tRef.current('toast.unchangedAll'));
       }
       return true;
     },
-    [notify, setBatchReport, tRef],
+    [gameStatusRef, notify, setBatchReport, tRef],
   );
 
   const scan = useCallback(async (): Promise<boolean> => {
@@ -83,7 +112,7 @@ export function useAddonActions({
       notify(tRef.current('toast.scanDone', { count: next.addons.length }));
       return true;
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
       return false;
     } finally {
       setScanning(false);
@@ -91,6 +120,7 @@ export function useAddonActions({
   }, [
     client,
     commitSnapshot,
+    formatErr,
     nextSnapshotSeq,
     notify,
     onClearFailedFilterEvaluations,
@@ -107,12 +137,12 @@ export function useAddonActions({
       return report;
     } catch (err) {
       await refresh();
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
       return null;
     } finally {
       setSyncing(false);
     }
-  }, [client, notify, refresh, setSyncReport, setSyncing]);
+  }, [client, formatErr, notify, refresh, setSyncReport, setSyncing]);
 
   const saveConfig = useCallback(
     async (config: AppConfig, forceRescan = false, silent = false): Promise<AppConfig | null> => {
@@ -129,6 +159,7 @@ export function useAddonActions({
       try {
         const saved = await client.saveConfig(config);
         commitSavedConfig(saved);
+        onAfterSaveConfig?.();
         if (sdkFlagChanged) {
           setSteamCaps(null);
         }
@@ -141,14 +172,11 @@ export function useAddonActions({
             commitSnapshot(scanSeq, next);
             notify(tRef.current('toast.scanDone', { count: next.addons.length }));
           } catch (scanErr) {
-            notify(
-              `${tRef.current('settings.savedScanFailed')}: ${scanErr instanceof Error ? scanErr.message : String(scanErr)}`,
-              {
-                tone: 'error',
-                actionLabel: tRef.current('common.retry'),
-                onAction: () => void scan(),
-              },
-            );
+            notify(`${tRef.current('settings.savedScanFailed')}: ${formatErr(scanErr)}`, {
+              tone: 'error',
+              actionLabel: tRef.current('common.retry'),
+              onAction: () => void scan(),
+            });
           } finally {
             setScanning(false);
           }
@@ -157,7 +185,7 @@ export function useAddonActions({
         }
         return saved;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
@@ -167,8 +195,10 @@ export function useAddonActions({
       client,
       commitSavedConfig,
       commitSnapshot,
+      formatErr,
       nextSnapshotSeq,
       notify,
+      onAfterSaveConfig,
       scan,
       setBusy,
       setScanning,
@@ -182,45 +212,52 @@ export function useAddonActions({
     try {
       return await client.detectGameAddonsPath();
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
       return null;
     }
-  }, [client, notify]);
+  }, [client, formatErr, notify]);
 
   const toggleAddons = useCallback(
     async (addonIds: string[], enabled: boolean, allowWorkshopDir = false) => {
       setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.toggleAddons(addonIds, enabled, allowWorkshopDir);
         const refreshed = await refresh();
-        handleBatchReport(report, refreshed);
+        handleBatchReport(report, refreshed, {
+          skipSuccessToast: getHotplugNotifySeq() !== seqBefore,
+          enabledAction: enabled,
+        });
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, handleBatchReport, notify, refresh, setBusy],
+    [client, formatErr, getHotplugNotifySeq, handleBatchReport, notify, refresh, setBusy],
   );
 
   const moveAddons = useCallback(
     async (addonIds: string[], targetDirType: AddonDirType) => {
       setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.moveAddons(addonIds, targetDirType);
         const refreshed = await refresh();
-        handleBatchReport(report, refreshed);
+        handleBatchReport(report, refreshed, {
+          skipSuccessToast: getHotplugNotifySeq() !== seqBefore,
+        });
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, handleBatchReport, notify, refresh, setBusy],
+    [client, formatErr, getHotplugNotifySeq, handleBatchReport, notify, refresh, setBusy],
   );
 
   const previewRename = useCallback(
@@ -233,42 +270,49 @@ export function useAddonActions({
   const applyRenames = useCallback(
     async (renames: [string, string][]) => {
       setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.applyRenames(renames);
         const refreshed = await refresh();
-        handleBatchReport(report, refreshed);
+        handleBatchReport(report, refreshed, {
+          skipSuccessToast: getHotplugNotifySeq() !== seqBefore,
+        });
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, handleBatchReport, notify, refresh, setBusy],
+    [client, formatErr, getHotplugNotifySeq, handleBatchReport, notify, refresh, setBusy],
   );
 
   const deleteAddons = useCallback(
     async (addonIds: string[], deleteDiskFile: boolean, purgeKnownRecord: boolean) => {
       setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.deleteAddons(addonIds, deleteDiskFile, purgeKnownRecord);
         const refreshed = await refresh();
-        handleBatchReport(report, refreshed);
+        handleBatchReport(report, refreshed, {
+          skipSuccessToast: getHotplugNotifySeq() !== seqBefore,
+        });
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, handleBatchReport, notify, refresh, setBusy],
+    [client, formatErr, getHotplugNotifySeq, handleBatchReport, notify, refresh, setBusy],
   );
 
   const safeDeleteObsoleteDependency = useCallback(
     async (workshopId: string, deleteDiskFile: boolean, purgeKnownRecord: boolean) => {
       setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.safeDeleteObsoleteDependency(
           workshopId,
@@ -276,33 +320,41 @@ export function useAddonActions({
           purgeKnownRecord,
         );
         const refreshed = await refresh();
-        handleBatchReport(report, refreshed);
+        handleBatchReport(report, refreshed, {
+          skipSuccessToast: getHotplugNotifySeq() !== seqBefore,
+        });
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, handleBatchReport, notify, refresh, setBusy],
+    [client, formatErr, getHotplugNotifySeq, handleBatchReport, notify, refresh, setBusy],
   );
 
   const resolveIssue = useCallback(
     async (issueId: string, action: ReconcileAction) => {
       setBusy(true);
       const seq = nextSnapshotSeq();
+      const seqBefore = getHotplugNotifySeq();
       try {
         const next = await client.resolveReconcileIssue(issueId, action);
         commitSnapshot(seq, next);
-        notify(tRef.current('common.done'));
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 0);
+        });
+        if (getHotplugNotifySeq() === seqBefore) {
+          notify(tRef.current('common.done'));
+        }
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
       } finally {
         setBusy(false);
       }
     },
-    [client, commitSnapshot, nextSnapshotSeq, notify, setBusy, tRef],
+    [client, commitSnapshot, formatErr, getHotplugNotifySeq, nextSnapshotSeq, notify, setBusy, tRef],
   );
 
   const resolveIssuesBatch = useCallback(
@@ -310,9 +362,13 @@ export function useAddonActions({
       if (items.length === 0) return null;
       setBusy(true);
       const seq = nextSnapshotSeq();
+      const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.resolveReconcileIssuesBatch(items);
         commitSnapshot(seq, report.snapshot);
+        await new Promise<void>((resolve) => {
+          window.setTimeout(resolve, 0);
+        });
         const okCount = report.items.filter((item) => item.ok).length;
         const failedCount = report.items.length - okCount;
         if (failedCount > 0) {
@@ -321,19 +377,24 @@ export function useAddonActions({
             ok: okCount,
             failed: failedCount,
           });
-          notify(firstErr ? `${summary} · ${firstErr}` : summary, { tone: 'error' });
-        } else {
+          const translatedFirstErr = firstErr
+            ? translateBackendMessage(firstErr, tRef.current)
+            : null;
+          notify(translatedFirstErr ? `${summary} · ${translatedFirstErr}` : summary, {
+            tone: 'error',
+          });
+        } else if (getHotplugNotifySeq() === seqBefore) {
           notify(tRef.current('reconcile.batchDone', { ok: okCount }));
         }
         return report;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return null;
       } finally {
         setBusy(false);
       }
     },
-    [client, commitSnapshot, nextSnapshotSeq, notify, setBusy, tRef],
+    [client, commitSnapshot, formatErr, getHotplugNotifySeq, nextSnapshotSeq, notify, setBusy, tRef],
   );
 
   const searchWorkshop = useCallback(
@@ -370,22 +431,22 @@ export function useAddonActions({
         };
       } catch (err) {
         if (!options?.silent) {
-          notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+          notify(formatErr(err), { tone: 'error' });
         }
         return null;
       }
     },
-    [client, notify],
+    [client, formatErr, notify],
   );
 
   const getSubscribedWorkshopIds = useCallback(async () => {
     try {
       return await client.getSubscribedWorkshopIds();
     } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+      notify(formatErr(err), { tone: 'error' });
       return null;
     }
-  }, [client, notify]);
+  }, [client, formatErr, notify]);
 
   const openExternalUrl = useCallback(
     async (url: string): Promise<boolean> => {
@@ -393,11 +454,11 @@ export function useAddonActions({
         await client.openExternalUrl(url);
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return false;
       }
     },
-    [client, notify],
+    [client, formatErr, notify],
   );
 
   const openInFileManager = useCallback(
@@ -409,11 +470,11 @@ export function useAddonActions({
         }
         return true;
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+        notify(formatErr(err), { tone: 'error' });
         return false;
       }
     },
-    [client, isTauri, notify, tRef],
+    [client, formatErr, isTauri, notify, tRef],
   );
 
   return {

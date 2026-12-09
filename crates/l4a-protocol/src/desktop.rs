@@ -1,6 +1,7 @@
 use crate::filter::{
     ClientFilterConfig, FilterExclusionRecord, FilterItemVerdict, LocalFilterDeploymentStatus,
 };
+use crate::game::{GameInstanceStatus, HotplugSyncReport};
 use crate::ids::{AddonId, BundleId, GroupId, IssueId, ProfileId, TaskId, WorkshopId};
 use crate::workshop::{MetadataSource, WorkshopDependency, WorkshopItemStatus};
 use chrono::{DateTime, Utc};
@@ -492,6 +493,20 @@ pub struct AppConfig {
     pub rename_rules: RenameRuleConfig,
     #[serde(default)]
     pub filter: ClientFilterConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub game_exe_path: Option<String>,
+    #[serde(default = "default_game_launch_args")]
+    pub game_launch_args: String,
+    #[serde(default = "default_true_flag")]
+    pub inherit_steam_launch_args: bool,
+    #[serde(default)]
+    pub enable_hotplug: bool,
+    #[serde(default = "default_true_flag")]
+    pub enable_live_hotplug: bool,
+}
+
+fn default_game_launch_args() -> String {
+    String::new()
 }
 
 fn default_concurrency() -> usize {
@@ -529,6 +544,11 @@ impl Default for AppConfig {
             collapse_campaign_bundles: true,
             rename_rules: RenameRuleConfig::default(),
             filter: ClientFilterConfig::default(),
+            game_exe_path: None,
+            game_launch_args: default_game_launch_args(),
+            inherit_steam_launch_args: true,
+            enable_hotplug: false,
+            enable_live_hotplug: true,
         }
     }
 }
@@ -643,5 +663,11 @@ pub enum CoreEvent {
     },
     LocalFilterStatusChanged {
         status: LocalFilterDeploymentStatus,
+    },
+    GameInstanceStatusChanged {
+        status: GameInstanceStatus,
+    },
+    AddonHotplugApplied {
+        report: HotplugSyncReport,
     },
 }

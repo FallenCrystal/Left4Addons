@@ -1,6 +1,6 @@
 use crate::db::LocalDb;
 use crate::error::CoreError;
-use crate::ops::toggle_addons;
+use crate::ops::toggle_addons_checked;
 use chrono::Utc;
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, GroupId, InstallState,
@@ -80,6 +80,16 @@ pub fn apply_profile(
     image_cache_dir: &Path,
     config: &l4a_protocol::AppConfig,
 ) -> Result<ProfileApplyReport, CoreError> {
+    apply_profile_checked(db, profile_id, image_cache_dir, config, |_| Ok(()))
+}
+
+pub(crate) fn apply_profile_checked(
+    db: &LocalDb,
+    profile_id: &ProfileId,
+    image_cache_dir: &Path,
+    config: &l4a_protocol::AppConfig,
+    check: impl FnMut(&AddonId) -> Result<(), CoreError>,
+) -> Result<ProfileApplyReport, CoreError> {
     let profiles = db.list_profiles()?;
     let profile = profiles
         .into_iter()
@@ -132,7 +142,7 @@ pub fn apply_profile(
         .iter()
         .map(|id| (id, true))
         .chain(to_disable.iter().map(|id| (id, false)));
-    let batch = toggle_addons(db, config, image_cache_dir, toggles, false)?;
+    let batch = toggle_addons_checked(db, config, image_cache_dir, toggles, false, check)?;
     let mut enabled_count = 0;
     let mut disabled_count = 0;
     for item in &batch.items {

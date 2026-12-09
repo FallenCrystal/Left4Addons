@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import type { AddonDirType, AddonSummary, LoadoutProfile, UserGroup } from './api/ipc';
@@ -82,6 +82,24 @@ export function App() {
 
   const openReconcile = useCallback(() => setDestination('reconcile'), []);
   const ctrl = useAppController(openReconcile);
+  const flushGameDraftRef = useRef<(() => Promise<boolean>) | null>(null);
+  const registerFlushGameDraft = useCallback((fn: (() => Promise<boolean>) | null) => {
+    flushGameDraftRef.current = fn;
+  }, []);
+  const handleTitleBarLaunch = useCallback(async () => {
+    if (flushGameDraftRef.current) {
+      const ok = await flushGameDraftRef.current();
+      if (!ok) return;
+    }
+    await ctrl.launchGame();
+  }, [ctrl]);
+  const handleTitleBarAttach = useCallback(async () => {
+    if (flushGameDraftRef.current) {
+      const ok = await flushGameDraftRef.current();
+      if (!ok) return;
+    }
+    await ctrl.attachGameHook();
+  }, [ctrl]);
 
   const handleChangeTheme = useCallback((next: ThemePreference) => {
     setThemePref(next);
@@ -224,6 +242,11 @@ export function App() {
     setDestination('settings');
   }, []);
 
+  const openGameSettings = useCallback(() => {
+    setSettingsSection('game');
+    setDestination('settings');
+  }, []);
+
   const filterContextValue = useMemo(
     () => ({
       filterConfig: ctrl.filterConfig,
@@ -302,7 +325,15 @@ export function App() {
   return (
     <ContentFilterContext.Provider value={filterContextValue}>
       <div className="l4a-shell">
-      <TitleBar activityLabel={activityLabel} isPreview={!ctrl.isTauri} />
+      <TitleBar
+        activityLabel={activityLabel}
+        isPreview={!ctrl.isTauri}
+        gameStatus={ctrl.gameStatus}
+        gameBusy={ctrl.gameBusy}
+        onLaunchGame={() => void handleTitleBarLaunch()}
+        onAttachGameHook={() => void handleTitleBarAttach()}
+        onOpenGameSettings={openGameSettings}
+      />
 
       <NavigationRail
         active={destination}
@@ -499,6 +530,15 @@ export function App() {
             onUpsertFilterExclusion={ctrl.upsertFilterExclusion}
             onDeleteFilterExclusion={ctrl.deleteFilterExclusion}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
+            gameStatus={ctrl.gameStatus}
+            gameBusy={ctrl.gameBusy}
+            lastHotplugReport={ctrl.lastHotplugReport}
+            onRefreshGameStatus={ctrl.refreshGameStatus}
+            onLaunchGame={ctrl.launchGame}
+            onAttachGameHook={ctrl.attachGameHook}
+            onDetachGameHook={ctrl.detachGameHook}
+            onSyncGameHotplug={ctrl.syncGameHotplug}
+            onRegisterFlushGameDraft={registerFlushGameDraft}
           />
         )}
       </main>

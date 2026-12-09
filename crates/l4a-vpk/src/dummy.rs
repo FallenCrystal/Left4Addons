@@ -1,6 +1,6 @@
 use crate::kv::{flatten_kv_strings, parse_key_values};
 use crate::metadata::compute_content_fingerprint;
-use crate::reader::{parse_vpk, read_vpk_entry};
+use crate::reader::{parse_vpk, read_vpk_entry_from_path};
 use crate::writer::{write_vpk, VpkFileToWrite};
 use chrono::Utc;
 use l4a_protocol::WorkshopId;
@@ -70,7 +70,9 @@ pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
         .cloned()
     {
         if let Some(entry) = archive.entries.get(&key) {
-            if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+            if let Ok(bytes) =
+                read_vpk_entry_from_path(original_vpk_path.as_ref(), &mut archive.file, entry)
+            {
                 let text = String::from_utf8_lossy(&bytes);
                 let map = flatten_kv_strings(&parse_key_values(&text));
                 if let Some(v) = map.get("addonsteamappid").filter(|s| !s.trim().is_empty()) {
@@ -100,7 +102,9 @@ pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
             .cloned();
         if let Some(key) = found {
             if let Some(entry) = archive.entries.get(&key) {
-                if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+                if let Ok(bytes) =
+                    read_vpk_entry_from_path(original_vpk_path.as_ref(), &mut archive.file, entry)
+                {
                     files_to_write.push(VpkFileToWrite {
                         ext: ext.to_string(),
                         path: String::new(),
@@ -179,7 +183,7 @@ pub fn inspect_dummy_vpk<P: AsRef<Path>>(path: P) -> DummyInspection {
         .cloned()
     {
         if let Some(entry) = archive.entries.get(&key) {
-            if let Ok(bytes) = read_vpk_entry(&mut archive.file, entry) {
+            if let Ok(bytes) = read_vpk_entry_from_path(path.as_ref(), &mut archive.file, entry) {
                 addoninfo_text = String::from_utf8_lossy(&bytes).into_owned();
                 info_map = flatten_kv_strings(&parse_key_values(&addoninfo_text));
             }

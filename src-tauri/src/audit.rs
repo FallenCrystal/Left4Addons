@@ -5,8 +5,8 @@
 
 use l4a_protocol::{
     AddonBatchReport, AddonOperationOutcome, DesktopError, FilterEvaluationBatchResponse,
-    FilterTargetOutcome, LocalFilterDeploymentStatus, ProfileApplyReport, ReconcileBatchReport,
-    SearchResponse, SyncReport,
+    FilterTargetOutcome, GameInstanceStatus, HotplugSyncReport, LocalFilterDeploymentStatus,
+    ProfileApplyReport, ReconcileBatchReport, SearchResponse, SyncReport,
 };
 use std::future::Future;
 use std::time::Instant;
@@ -155,5 +155,30 @@ pub(crate) fn filter_batch_summary(response: &FilterEvaluationBatchResponse) -> 
         "items={} flagged={flagged} safe={safe} incomplete={incomplete} failed={failed} cache_generation={}",
         response.items.len(),
         response.cache_generation
+    )
+}
+
+pub(crate) fn game_status_summary(status: &GameInstanceStatus) -> String {
+    format!(
+        "state={:?} phase={:?} pid={:?} insecure={} hook={} map={:?} mounted_vpks={}",
+        status.state,
+        status.phase,
+        status.pid,
+        status.insecure_mode,
+        status.hook_attached,
+        status.current_map,
+        status.mounted_vpk_count
+    )
+}
+
+pub(crate) fn hotplug_summary(report: &HotplugSyncReport) -> String {
+    format!(
+        "applied={} phase={:?} mounted={} unmounted={} deferred={} warnings={}",
+        report.applied,
+        report.phase,
+        report.mounted_vpks.len(),
+        report.unmounted_vpks.len(),
+        report.deferred_to_main_menu,
+        report.warnings.len()
     )
 }

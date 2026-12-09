@@ -17,6 +17,7 @@ mod tests;
 pub use auto_bundles::{
     create_manual_bundle, delete_bundle, rebuild_auto_bundles, set_bundle_locked,
 };
+pub(crate) use manage::apply_profile_checked;
 pub use manage::{
     apply_profile, delete_profile, delete_user_group, save_profile, save_user_group,
     track_workshop_collection, untrack_workshop_collection,

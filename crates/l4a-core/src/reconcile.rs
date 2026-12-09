@@ -305,6 +305,31 @@ pub(crate) fn collect_issues(
     detected
 }
 
+pub fn select_auto_policy_action(
+    config: &AppConfig,
+    issue: &ReconcileIssue,
+) -> Option<ReconcileAction> {
+    match issue.kind {
+        ReconcileIssueKind::DummyOverwrittenByGameUpdate if config.enable_dummy_bypass => {
+            match config.game_update_dummy_policy {
+                GameUpdateDummyPolicy::AutoAdoptKeepCustomizations => {
+                    Some(ReconcileAction::AdoptWorkshopUpdate)
+                }
+                GameUpdateDummyPolicy::AutoKeepLocalRegenerateDummy => {
+                    Some(ReconcileAction::KeepLocalAndRegenerateDummy)
+                }
+                GameUpdateDummyPolicy::Ask => None,
+            }
+        }
+        ReconcileIssueKind::NewWorkshopAutoDownload
+            if config.enable_dummy_bypass && config.auto_adopt_new_workshop_downloads =>
+        {
+            Some(ReconcileAction::ImportToLoadingAndCreateDummy)
+        }
+        _ => None,
+    }
+}
+
 /// 根据配置自动处理可自动决策的对账问题（仅在用户显式配置了自动策略时触发）。
 pub fn auto_resolve_by_policy(
     db: &LocalDb,
@@ -312,33 +337,40 @@ pub fn auto_resolve_by_policy(
     image_cache_dir: &Path,
     issues: &[ReconcileIssue],
 ) -> Result<usize, CoreError> {
-    let mut resolved = 0usize;
-    for issue in issues {
-        let action = match issue.kind {
-            ReconcileIssueKind::DummyOverwrittenByGameUpdate if config.enable_dummy_bypass => {
-                match config.game_update_dummy_policy {
-                    GameUpdateDummyPolicy::AutoAdoptKeepCustomizations => {
-                        Some(ReconcileAction::AdoptWorkshopUpdate)
-                    }
-                    GameUpdateDummyPolicy::AutoKeepLocalRegenerateDummy => {
-                        Some(ReconcileAction::KeepLocalAndRegenerateDummy)
-                    }
-                    GameUpdateDummyPolicy::Ask => None,
-                }
-            }
-            ReconcileIssueKind::NewWorkshopAutoDownload
-                if config.enable_dummy_bypass && config.auto_adopt_new_workshop_downloads =>
-            {
-                Some(ReconcileAction::ImportToLoadingAndCreateDummy)
-            }
-            _ => None,
-        };
-        if let Some(act) = action {
-            resolve_reconcile_issue(db, config, image_cache_dir, &issue.id, act)?;
-            resolved += 1;
-        }
+    let (resolved, first_err) =
+        auto_resolve_by_policy_checked(db, config, image_cache_dir, issues, |_| Ok(()))?;
+    if let Some(err) = first_err {
+        return Err(err);
     }
     Ok(resolved)
+}
+
+/// 逐项检查并自动处理可自动决策的对账问题，返回 `(已解决数量, 首个单项错误)`，
+/// 以便部分项已落盘变更时仍提交已完成条目的热插拔状态。
+pub(crate) fn auto_resolve_by_policy_checked(
+    db: &LocalDb,
+    config: &AppConfig,
+    image_cache_dir: &Path,
+    issues: &[ReconcileIssue],
+    mut check: impl FnMut(&IssueId) -> Result<(), CoreError>,
+) -> Result<(usize, Option<CoreError>), CoreError> {
+    let mut resolved = 0usize;
+    let mut first_err: Option<CoreError> = None;
+    for issue in issues {
+        let Some(act) = select_auto_policy_action(config, issue) else {
+            continue;
+        };
+        if let Err(err) = check(&issue.id)
+            .and_then(|()| resolve_reconcile_issue(db, config, image_cache_dir, &issue.id, act))
+        {
+            if first_err.is_none() {
+                first_err = Some(err);
+            }
+            continue;
+        }
+        resolved += 1;
+    }
+    Ok((resolved, first_err))
 }
 
 /// 执行具体的对账修复动作。

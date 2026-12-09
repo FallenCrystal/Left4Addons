@@ -10,25 +10,30 @@ import {
   Filter,
   FolderOpen,
   FolderSearch,
+  Gamepad2,
   Palette,
   RefreshCw,
   Shield,
   TextCursorInput,
 } from 'lucide-react';
-import type {
-  AddonId,
-  AddonSummary,
-  AppConfig,
-  DeployLocalFilterRequest,
-  FilterEvaluationTarget,
-  FilterExclusionRecord,
-  FilterItemVerdict,
-  FilterTokenStatus,
-  GameUpdateDummyPolicy,
-  InvalidCharReplace,
-  LocalFilterDeploymentStatus,
-  SteamCapabilities,
-  UpsertFilterExclusionRequest,
+import {
+  createDefaultGameInstanceStatus,
+  type AddonId,
+  type AddonSummary,
+  type AppConfig,
+  type DeployLocalFilterRequest,
+  type FilterEvaluationTarget,
+  type FilterExclusionRecord,
+  type FilterItemVerdict,
+  type FilterTokenStatus,
+  type GameInstanceStatus,
+  type GameUpdateDummyPolicy,
+  type HotplugSyncReport,
+  type InvalidCharReplace,
+  type LaunchGameRequest,
+  type LocalFilterDeploymentStatus,
+  type SteamCapabilities,
+  type UpsertFilterExclusionRequest,
 } from '../../api/ipc';
 import type { FilterEvaluationLogEntry } from '../../state/controller/useContentFilter';
 import { previewFilenameByRules } from '../../utils/format';
@@ -41,9 +46,11 @@ import {
   TextField,
 } from '../m3/primitives';
 import { FilterSettingsSection } from './settings/FilterSettingsSection';
+import { GameHookSettingsSection } from './settings/GameHookSettingsSection';
 
 export type SettingsSection =
   | 'paths'
+  | 'game'
   | 'bypass'
   | 'downloads'
   | 'sources'
@@ -90,7 +97,18 @@ export interface SettingsViewProps {
   onUpsertFilterExclusion?: (request: UpsertFilterExclusionRequest) => Promise<boolean>;
   onDeleteFilterExclusion?: (addonId: AddonId) => Promise<boolean>;
   onSelectAddon?: (addon: AddonSummary) => void;
+  gameStatus?: GameInstanceStatus;
+  gameBusy?: boolean;
+  lastHotplugReport?: HotplugSyncReport | null;
+  onRefreshGameStatus?: (options?: { silent?: boolean }) => Promise<GameInstanceStatus | null>;
+  onLaunchGame?: (request?: LaunchGameRequest) => Promise<GameInstanceStatus | null>;
+  onAttachGameHook?: () => Promise<GameInstanceStatus | null>;
+  onDetachGameHook?: () => Promise<GameInstanceStatus | null>;
+  onSyncGameHotplug?: (forceFullReload?: boolean) => Promise<HotplugSyncReport | null>;
+  onRegisterFlushGameDraft?: (fn: (() => Promise<boolean>) | null) => void;
 }
+
+const DEFAULT_GAME_STATUS = createDefaultGameInstanceStatus();
 
 const NOOP_ASYNC_NULL = async () => null;
 const NOOP_ASYNC_FALSE = async () => false;
@@ -131,6 +149,15 @@ export function SettingsView({
   onUpsertFilterExclusion = NOOP_ASYNC_FALSE,
   onDeleteFilterExclusion = NOOP_ASYNC_FALSE,
   onSelectAddon,
+  gameStatus = DEFAULT_GAME_STATUS,
+  gameBusy = false,
+  lastHotplugReport = null,
+  onRefreshGameStatus = NOOP_ASYNC_NULL,
+  onLaunchGame = NOOP_ASYNC_NULL,
+  onAttachGameHook = NOOP_ASYNC_NULL,
+  onDetachGameHook = NOOP_ASYNC_NULL,
+  onSyncGameHotplug = NOOP_ASYNC_NULL,
+  onRegisterFlushGameDraft,
 }: SettingsViewProps) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<AppConfig | null>(null);
@@ -144,8 +171,15 @@ export function SettingsView({
     }
   }, [section, steamCaps, checkingSteamCaps, onRefreshSteamCaps]);
 
+  useEffect(() => {
+    if (section === 'game') {
+      void onRefreshGameStatus({ silent: true });
+    }
+  }, [section, onRefreshGameStatus]);
+
   const sections: { id: SettingsSection; label: string; icon: typeof FolderSearch }[] = [
     { id: 'paths', label: t('settings.sections.paths'), icon: FolderSearch },
+    { id: 'game', label: t('settings.sections.game'), icon: Gamepad2 },
     { id: 'bypass', label: t('settings.sections.bypass'), icon: Shield },
     { id: 'downloads', label: t('settings.sections.downloads'), icon: Download },
     { id: 'sources', label: t('settings.sections.sources'), icon: Cpu },
@@ -154,11 +188,21 @@ export function SettingsView({
     { id: 'appearance', label: t('settings.sections.appearance'), icon: Palette },
   ];
 
+function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
+  return {
+    ...cfg,
+    gameExePath: cfg.gameExePath ?? null,
+  };
+}
+
   const updateDraft = (updater: (curr: AppConfig) => AppConfig) => {
     setDraft((prev) => updater(prev ?? config));
   };
 
-  const dirty = draft !== null && JSON.stringify(draft) !== JSON.stringify(config);
+  const dirty =
+    draft !== null &&
+    JSON.stringify(normalizeConfigForDirtyCheck(draft)) !==
+      JSON.stringify(normalizeConfigForDirtyCheck(config));
   const pathsChanged =
     effective.loadingDir !== config.loadingDir || effective.workshopDir !== config.workshopDir;
 
@@ -222,6 +266,57 @@ export function SettingsView({
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  const flushGameDraft = useCallback(async (): Promise<AppConfig | null> => {
+    if (!draft) return config;
+    const nextConfig: AppConfig = {
+      ...config,
+      enableHotplug: draft.enableHotplug,
+      enableLiveHotplug: draft.enableLiveHotplug,
+      inheritSteamLaunchArgs: draft.inheritSteamLaunchArgs,
+      gameExePath: draft.gameExePath ?? null,
+      gameLaunchArgs: draft.gameLaunchArgs,
+    };
+    if (
+      JSON.stringify(normalizeConfigForDirtyCheck(nextConfig)) ===
+      JSON.stringify(normalizeConfigForDirtyCheck(config))
+    ) {
+      return config;
+    }
+    if (busy || filterStatusBusy || gameBusy) return null;
+    const saved = await onSaveConfig(nextConfig, false);
+    if (saved) {
+      setDraft((curr) => {
+        if (!curr) return null;
+        const merged: AppConfig = {
+          ...curr,
+          enableHotplug: saved.enableHotplug,
+          enableLiveHotplug: saved.enableLiveHotplug,
+          inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
+          gameExePath: saved.gameExePath,
+          gameLaunchArgs: saved.gameLaunchArgs,
+        };
+        return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
+          JSON.stringify(normalizeConfigForDirtyCheck(saved))
+          ? null
+          : merged;
+      });
+    }
+    return saved;
+  }, [busy, config, draft, filterStatusBusy, gameBusy, onSaveConfig]);
+
+  const flushGameDraftRef = useRef(flushGameDraft);
+  useEffect(() => {
+    flushGameDraftRef.current = flushGameDraft;
+  }, [flushGameDraft]);
+
+  useEffect(() => {
+    onRegisterFlushGameDraft?.(async () => {
+      const saved = await flushGameDraftRef.current();
+      return saved !== null;
+    });
+    return () => onRegisterFlushGameDraft?.(null);
+  }, [onRegisterFlushGameDraft]);
 
   const handleDetect = async () => {
     setDetecting(true);
@@ -332,6 +427,61 @@ export function SettingsView({
                 }
               />
             </section>
+          )}
+
+          {section === 'game' && (
+            <GameHookSettingsSection
+              effectiveConfig={effective}
+              dirty={
+                draft !== null &&
+                (draft.enableHotplug !== config.enableHotplug ||
+                  draft.enableLiveHotplug !== config.enableLiveHotplug ||
+                  draft.inheritSteamLaunchArgs !== config.inheritSteamLaunchArgs ||
+                  (draft.gameExePath ?? null) !== (config.gameExePath ?? null) ||
+                  draft.gameLaunchArgs !== config.gameLaunchArgs)
+              }
+              busy={busy || filterStatusBusy}
+              gameStatus={gameStatus}
+              gameBusy={gameBusy}
+              lastHotplugReport={lastHotplugReport}
+              onUpdateConfig={updateDraft}
+              onSetHotplugEnabled={async (enabled) => {
+                if (busy || filterStatusBusy || gameBusy) return false;
+                const saved = await onSaveConfig(
+                  {
+                    ...config,
+                    enableHotplug: enabled,
+                    enableLiveHotplug: effective.enableLiveHotplug,
+                    inheritSteamLaunchArgs: effective.inheritSteamLaunchArgs,
+                    gameExePath: effective.gameExePath ?? null,
+                    gameLaunchArgs: effective.gameLaunchArgs,
+                  },
+                  false,
+                );
+                if (!saved) {
+                  return false;
+                }
+                setDraft((curr) => {
+                  if (!curr) return null;
+                  const merged: AppConfig = {
+                    ...curr,
+                    enableHotplug: saved.enableHotplug,
+                    enableLiveHotplug: saved.enableLiveHotplug,
+                    inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
+                    gameExePath: saved.gameExePath,
+                    gameLaunchArgs: saved.gameLaunchArgs,
+                  };
+                  return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
+                });
+                return true;
+              }}
+              onSaveDraftFirst={flushGameDraft}
+              onRefreshGameStatus={onRefreshGameStatus}
+              onLaunchGame={onLaunchGame}
+              onAttachGameHook={onAttachGameHook}
+              onDetachGameHook={onDetachGameHook}
+              onSyncGameHotplug={onSyncGameHotplug}
+            />
           )}
 
           {section === 'bypass' && (

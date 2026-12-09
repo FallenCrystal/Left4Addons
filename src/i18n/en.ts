@@ -391,6 +391,7 @@ export const en = {
     navLabel: 'Settings sections',
     sections: {
       paths: 'Paths',
+      game: 'Game & Hotplug',
       bypass: 'Dummy Bypass',
       downloads: 'Downloads',
       sources: 'Sources & SDK',
@@ -739,5 +740,157 @@ export const en = {
     toastCacheCleared: 'Cleared {{count}} cached verdicts',
     toastExclusionSaved: 'Filter exclusion saved',
     toastExclusionRemoved: 'Filter exclusion removed',
+  },
+  game: {
+    titlebarLaunch: 'Launch Game',
+    titlebarLaunching: 'Launching game…',
+    titlebarConnecting: 'Connecting Hotplug…',
+    titlebarRunning: 'Game Running',
+    titlebarHotplug: 'Hotplug',
+    titlebarAttachHook: 'Attach Hotplug',
+    titlebarOpenSettings: 'Game & Hotplug Settings',
+    titlebarRestrictedTag: 'Addons Restricted',
+    titlebarRunningTooltip: 'Game is running (Hotplug not attached · click to open settings)',
+    titlebarHookTooltip: 'Hotplug · {{count}} addon VPKs mounted · {{phase}} (click to open settings)',
+    titlebarHookRestrictedTooltip:
+      'Server restricts third-party addons ({{reason}}) · {{count}} VPKs mounted · {{phase}} (click for details)',
+    state: {
+      stopped: 'Stopped',
+      launching: 'Launching',
+      waiting_for_engine: 'Waiting for Engine',
+      running_secured: 'Running (Unattached)',
+      elevation_required: 'Elevation Required',
+      running_insecure_unattached: '-insecure Running (Unattached)',
+      connecting_hook: 'Connecting Hotplug',
+      hook_ready: 'Hotplug Ready',
+      error: 'Hotplug Error',
+    },
+    phase: {
+      unknown: 'Unknown',
+      main_menu: 'Main Menu',
+      loading_map: 'Loading Map',
+      in_game: 'In-Game',
+    },
+    notice: {
+      title: 'Before You Enable Hotplug',
+      p1: 'This feature is experimental, modifies game memory, and is very likely to cause game crashes.',
+      p2: 'When Hotplug unmounts or loads addons, the game window will freeze for several to tens of seconds. If the game crashes to desktop, please open a new Issue on GitHub with as much information as possible: such as the latest .mdmp file in your game directory, the map you were playing, the addons you changed, and Left4Addons latest.log.',
+      p3: 'This feature only supports the latest unmodified Left 4 Dead 2 client and DXVK. We try to remain compatible with third-party hooks (such as L4N, Skeeto, etc.), but we do not accept crash reports when those hooks are installed; otherwise we may close your Issue directly without further explanation.',
+      backBtn: 'Back',
+      enableCountdownBtn: 'Enable ({{seconds}}s)',
+      enableBtn: 'Enable',
+    },
+    settings: {
+      launchCardTitle: 'Game Launch',
+      launchMapLabel: 'Startup Map (Optional)',
+      launchMapPlaceholder: 'e.g. c1m1_hotel (leave blank for Main Menu)',
+      launchBtn: 'Launch Game',
+      inheritSteamArgs: 'Inherit Steam Launch Options by Default',
+      inheritSteamArgsHint:
+        'Launches Left 4 Dead 2 through Steam so your Steam Launch Options are automatically inherited. Turn off to start the game executable directly with only the arguments below.',
+      launchArgsLabel: 'Additional Launch Arguments (Optional)',
+      launchArgsPlaceholder: 'e.g. -novid -console',
+      exePathLabel: 'Game Executable Path (left4dead2.exe, Optional Override)',
+      exePathPlaceholder: 'Leave empty to launch via Steam or auto-detect from addons directory',
+      resolvedExeHint: 'Resolved executable: {{path}}',
+      hotplugCardTitle: 'Hotplug (Experimental)',
+      enableHotplug: 'Enable Hotplug Master Switch',
+      enableHotplugHint:
+        'Allows attaching to Left 4 Dead 2 instances running with -insecure to live-mount and unmount VPK addons while the game is running. You can still launch the game via Steam when turned off.',
+      runtimeTitle: 'Hotplug Runtime Status',
+      refreshStatusBtn: 'Refresh Status',
+      stateLabel: 'Instance State',
+      phaseLabel: 'Current Location',
+      pidLabel: 'Process PID',
+      mountedVpksLabel: 'Mounted Addon VPKs',
+      mountedVpksCount: '{{count}} mounted',
+      exeResolvedLabel: 'Game Executable',
+      hookDllReady: 'Hook DLL Staged',
+      hookDllMissing: 'Hook DLL Missing',
+      insecureBadge: '-insecure Instance',
+      protocolBadge: 'Protocol v{{version}}',
+      pendingMainMenuBadge: 'Pending Main Menu Sync',
+      svPureBadge: 'sv_pure {{level}}',
+      serverVanillaBadge: 'Mode Addons Restricted',
+      serverRestrictedNote:
+        'The current server restricts third-party addons ({{reason}}, such as default Versus addonconfig.cfg RestrictAddons or sv_pure). Hotplug will not live-mount restricted replacement addons during this match; disk changes are saved and will sync automatically upon returning to the Main Menu or joining an unrestricted mode.',
+      securedSafetyNote:
+        'The running game instance was started without -insecure. Hotplug requires a game instance launched with -insecure; Left4Addons never injects into non-insecure processes.',
+      elevationNote:
+        'Left 4 Dead 2 is running with elevated privileges. Restart Left4Addons as Administrator to attach Hotplug.',
+      attachBtn: 'Attach Hotplug',
+      forceReloadBtn: 'Force Reload / Sync In-Game',
+      detachBtn: 'Detach Hotplug',
+      mountedListSummary: 'View Mounted Addon VPKs ({{count}})',
+      lastSyncSummary: 'Last Sync: +{{mounted}} mounted · -{{unmounted}} unmounted',
+      lastSyncDeferred: 'Full search-path refresh queued until return to Main Menu',
+      enableLiveHotplug: 'Auto-Attach & Live Sync Hotplug',
+      enableLiveHotplugHint:
+        'Automatically attaches to eligible -insecure game instances and live-syncs VPKs whenever you toggle addons, switch profiles, install, update, rename, or delete. When off, you can click the plug icon in the title bar to attach manually.',
+    },
+    warnings: {
+      hotplugSyncQueued: 'Hotplug will sync automatically when the map is ready.',
+      selectiveCampaignDeferred:
+        'Deferred mounting other third-party campaign VPKs during an active match; they will sync upon returning to the Main Menu.',
+      mapsDeferred:
+        'Match in progress: map-bearing addons will complete full search-path sync upon returning to the Main Menu.',
+      nonAcpPathSkipped:
+        'Skipped live-mounting VPK(s) whose filenames contain characters unsupported by the active Windows code page without an 8.3 short path.',
+      serverRestrictedBoth:
+        'Server restricts third-party addons (mode restriction + sv_pure {{level}}); disk changes will sync at the Main Menu.',
+      serverRestrictedModeNamed:
+        'Current mode ({{mode}}) restricts third-party addons; disk changes will sync at the Main Menu.',
+      serverRestrictedMode:
+        'Current mode restricts third-party addons; disk changes will sync at the Main Menu.',
+      serverRestrictedPure:
+        'Server enforces sv_pure {{level}}; disk changes will sync at the Main Menu.',
+    },
+    errors: {
+      hotplugDisabled:
+        'Hotplug is disabled. Enable the Hotplug master switch in Settings → Game & Hotplug first.',
+      notRunning: 'No running Left 4 Dead 2 instance detected.',
+      hookNotReady: 'Hotplug hook is not attached or ready.',
+      engineNotReady: 'Game engine is still initializing. Please try again shortly.',
+      insecureRequired: 'Hotplug requires a game instance launched with -insecure.',
+      gameInstallMismatch: 'Could not verify that the running game matches the configured installation.',
+      addonlistSyncFailed: 'Hotplug could not sync addonlist.txt. See the log for details.',
+      mapChangedDuringHotplug: 'The game changed maps during Hotplug. Try again once the map is ready.',
+      unsupportedOs: 'In-memory Hotplug is only supported on Windows.',
+      elevationRequired:
+        'The game process is running as Administrator. Restart Left4Addons as Administrator to attach Hotplug.',
+      alreadyLaunching: 'Left 4 Dead 2 is already launching.',
+      alreadyRunning: 'Left 4 Dead 2 is already running (PID {{pid}}).',
+      exeNotFound: 'Could not locate left4dead2.exe or Steam. Check your game directory settings.',
+      processNotReady: 'Target game process is not ready or has exited.',
+      hookDllMissing:
+        'l4a_game_hook.dll is missing. Rebuild the hook DLL or verify your installation.',
+      hookAttachFailed: 'Failed to attach Hotplug hook. Check latest.log for diagnostic details.',
+      hookVtableConflict:
+        'Incompatible engine vtable hook detected; aborted Hotplug attach to prevent a crash.',
+      hookSelfCheckFailed:
+        'Hotplug engine interface self-check failed; this game build may not be supported.',
+      hookTimeout:
+        'Timed out waiting for the game main thread to respond to Hotplug (retry after map loading finishes).',
+      hookDetachConflict:
+        'Another module chained onto the hooked interface; cannot safely detach Hotplug while the game is running.',
+      hookDetachTimeout: 'Timed out waiting for the game main thread to detach Hotplug.',
+      launchFailed: 'Failed to launch Left 4 Dead 2. Check your Steam installation or executable path.',
+      securedFileLocked:
+        'The VPK file is locked by the running game while Hotplug is not attached. Close the game or attach Hotplug first.',
+      unhookedStartupVpkLocked:
+        'Cannot disable or modify VPK addons that were already enabled when the game started while Hotplug is not attached. Attach Hotplug or close the game first.',
+      activeMapUnload:
+        'Cannot disable or unload active map VPK "{{title}}" while playing {{map}}. Return to the Main Menu or change maps first.',
+    },
+    toastLaunched: 'Launching Left 4 Dead 2…',
+    toastLaunchedReady: 'Game launched · Hotplug Ready',
+    toastHookAttached: 'Hotplug attached · {{count}} VPKs active',
+    toastHookDetached: 'Safely detached Hotplug',
+    toastHotplugSynced: 'Hotplug synced · +{{mounted}} / -{{unmounted}}',
+    toastHotplugDeferred: 'Hotplug: match in progress, full search-path sync queued for Main Menu',
+    toastEnabledWhileUnhooked:
+      'Enabled {{count}} addon(s). The changes will take effect after restarting the game.',
+    toastEnabledWhileUnhookedCanHook:
+      'Enabled {{count}} addon(s) (Hotplug is unattached — click the plug icon in the title bar to apply live, or restart the game)',
   },
 };

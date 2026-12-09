@@ -7,10 +7,12 @@ import {
   isLinkedWorkshopTitleRedacted,
   type FilterLookupSource,
 } from '../utils/contentFilter';
+import { translateBackendMessage } from '../utils/format';
 import type { BatchDialogPayload, NotifyOptions, SnackbarItem } from './controller/types';
 import { getClient } from './controller/types';
 import { useAddonActions } from './controller/useAddonActions';
 import { useContentFilter } from './controller/useContentFilter';
+import { useGameInstance } from './controller/useGameInstance';
 import { useLiveDownloads } from './controller/useLiveDownloads';
 import { useOrganizeActions } from './controller/useOrganizeActions';
 
@@ -54,6 +56,7 @@ export function useAppController(onOpenReconcile?: () => void) {
 
   const snackTimerRef = useRef<number | null>(null);
   const snackIdRef = useRef(0);
+  const latestSnackRef = useRef<{ id: number; message: string } | null>(null);
   const snapshotSeqRef = useRef(0);
   const lastCommittedSeqRef = useRef(0);
   const lastSavedConfigSeqRef = useRef(0);
@@ -138,13 +141,15 @@ export function useAppController(onOpenReconcile?: () => void) {
     [nextSnapshotSeq, publishSnapshot],
   );
 
-  const notify = useCallback((message: string, options?: NotifyOptions) => {
+  const notify = useCallback((message: string, options?: NotifyOptions): number => {
     if (snackTimerRef.current !== null) {
       window.clearTimeout(snackTimerRef.current);
     }
     snackIdRef.current += 1;
+    const id = snackIdRef.current;
+    latestSnackRef.current = { id, message };
     setSnackbar({
-      id: snackIdRef.current,
+      id,
       message,
       tone: options?.tone ?? 'default',
       actionLabel: options?.actionLabel,
@@ -153,7 +158,10 @@ export function useAppController(onOpenReconcile?: () => void) {
     snackTimerRef.current = window.setTimeout(() => {
       setSnackbar(null);
     }, 4500);
+    return id;
   }, []);
+
+  const getLatestSnack = useCallback(() => latestSnackRef.current, []);
 
   const dismissSnackbar = useCallback(() => {
     if (snackTimerRef.current !== null) {
@@ -179,7 +187,13 @@ export function useAppController(onOpenReconcile?: () => void) {
             commitSnapshot(seq, next);
           } catch (err) {
             ok = false;
-            notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+            notify(
+              translateBackendMessage(
+                err instanceof Error ? err.message : String(err),
+                tRef.current,
+              ),
+              { tone: 'error' },
+            );
           }
         } while (refreshQueuedRef.current);
       } finally {
@@ -234,7 +248,13 @@ export function useAppController(onOpenReconcile?: () => void) {
             if (active) commitSnapshot(scanSeq, scanned);
           } catch (err) {
             if (active) {
-              notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
+              notify(
+                translateBackendMessage(
+                  err instanceof Error ? err.message : String(err),
+                  tRef.current,
+                ),
+                { tone: 'error' },
+              );
             }
           } finally {
             if (active) setScanning(false);
@@ -243,7 +263,10 @@ export function useAppController(onOpenReconcile?: () => void) {
       })
       .catch((err) => {
         if (!active) return;
-        const msg = err instanceof Error ? err.message : String(err);
+        const msg = translateBackendMessage(
+          err instanceof Error ? err.message : String(err),
+          tRef.current,
+        );
         setInitError(msg);
         setLoading(false);
         notify(msg, { tone: 'error' });
@@ -301,10 +324,24 @@ export function useAppController(onOpenReconcile?: () => void) {
     ],
   );
 
+  const gameInstance = useGameInstance({
+    client,
+    tRef,
+    notify,
+  });
+
+  const refreshGameStatusOnSubscribe = gameInstance.refreshGameStatus;
+  const handleCoreEventsSubscribed = useCallback(() => {
+    void refreshGameStatusOnSubscribe({ silent: true });
+  }, [refreshGameStatusOnSubscribe]);
+
   const liveDownloadController = useLiveDownloads({
     client,
     snapshot,
     snapshotRef,
+    gameStatusRef: gameInstance.gameStatusRef,
+    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
+    hasHotplugNotifiedForAddon: gameInstance.hasHotplugNotifiedForAddon,
     tRef,
     onOpenReconcileRef,
     notify,
@@ -312,6 +349,9 @@ export function useAppController(onOpenReconcile?: () => void) {
     isWorkshopTitleRedacted,
     onFilterVerdictsUpdated: contentFilter.handleFilterVerdictsUpdated,
     onLocalFilterStatusChanged: contentFilter.handleLocalFilterStatusChanged,
+    onGameInstanceStatusChanged: gameInstance.handleGameInstanceStatusChanged,
+    onAddonHotplugApplied: gameInstance.handleAddonHotplugApplied,
+    onCoreEventsSubscribed: handleCoreEventsSubscribed,
   });
 
   const { registerWorkshopItems } = contentFilter;
@@ -351,6 +391,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     client,
     isTauri,
     snapshotRef,
+    gameStatusRef: gameInstance.gameStatusRef,
+    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
     tRef,
     commitSnapshot,
     commitSavedConfig,
@@ -364,10 +406,17 @@ export function useAppController(onOpenReconcile?: () => void) {
     setSteamCaps,
     setBatchReport,
     onClearFailedFilterEvaluations: contentFilter.retryFailedEvaluations,
+    onAfterSaveConfig: () => {
+      void gameInstance.refreshGameStatus({ silent: true });
+    },
   });
 
   const organizeActions = useOrganizeActions({
     client,
+    gameStatusRef: gameInstance.gameStatusRef,
+    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
+    getLastHotplugSnackId: gameInstance.getLastHotplugSnackId,
+    getLatestSnack,
     tRef,
     notify,
     refresh,
@@ -458,6 +507,14 @@ export function useAppController(onOpenReconcile?: () => void) {
     evaluateSandboxTarget: contentFilter.evaluateSandboxTarget,
     upsertFilterExclusion: contentFilter.upsertFilterExclusion,
     deleteFilterExclusion: contentFilter.deleteFilterExclusion,
+    gameStatus: gameInstance.gameStatus,
+    gameBusy: gameInstance.gameBusy,
+    lastHotplugReport: gameInstance.lastHotplugReport,
+    refreshGameStatus: gameInstance.refreshGameStatus,
+    launchGame: gameInstance.launchGame,
+    attachGameHook: gameInstance.attachGameHook,
+    detachGameHook: gameInstance.detachGameHook,
+    syncGameHotplug: gameInstance.syncGameHotplug,
   };
 }
 

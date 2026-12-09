@@ -1,5 +1,6 @@
 mod covers;
 mod filter;
+mod game;
 mod hydration;
 mod operations;
 mod transfers;
@@ -20,8 +21,9 @@ use crate::download_gate::DownloadGate;
 use crate::error::CoreError;
 use crate::filter::evaluator::CatalogScoringState;
 use crate::filter::{LocalFilterManager, TokenVault};
+use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
-use crate::reconcile::auto_resolve_by_policy;
+use crate::reconcile::{auto_resolve_by_policy_checked, select_auto_policy_action};
 use crate::scanner::scan_workspace;
 use crate::watcher::AddonWatcher;
 pub(crate) use filter::FilterCacheState;
@@ -81,6 +83,11 @@ pub struct L4aEngine {
     hydration_pending: AtomicBool,
     hydration_backoff: Mutex<HashMap<WorkshopId, (u32, Instant)>>,
     local_filter: Arc<LocalFilterManager>,
+    pub(crate) game_manager: Arc<GameInstanceManager>,
+    game_monitor_started: AtomicBool,
+    game_monitor_cancel: CancellationToken,
+    game_monitor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    deferred_hotplug: Arc<Mutex<Option<game::DeferredHotplug>>>,
     token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
@@ -126,6 +133,14 @@ impl L4aEngine {
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf))
             .unwrap_or_else(|| paths.runtime_dir.clone());
+        #[cfg(windows)]
+        let game_bridge: Arc<dyn GameHookBridge> =
+            Arc::new(crate::game::win32::WindowsGameHookBridge::new(
+                exe_dir.clone(),
+                paths.hook_cache_dir.clone(),
+            ));
+        #[cfg(not(windows))]
+        let game_bridge: Arc<dyn GameHookBridge> = Arc::new(NullGameHookBridge);
         let dynamic_bridge = Arc::new(DynamicSteamBridge::new(
             exe_dir,
             !config.disable_steamworks_sdk,
@@ -138,6 +153,7 @@ impl L4aEngine {
         }
         let resolver = build_resolver_from_config(&config, mirror.clone(), steam_bridge.clone());
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
+        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
         let token_vault = TokenVault::default_for_paths(&paths);
         let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
@@ -161,6 +177,11 @@ impl L4aEngine {
             hydration_pending: AtomicBool::new(false),
             hydration_backoff: Mutex::new(HashMap::new()),
             local_filter,
+            game_manager,
+            game_monitor_started: AtomicBool::new(false),
+            game_monitor_cancel: CancellationToken::new(),
+            game_monitor_task: Mutex::new(None),
+            deferred_hotplug: Arc::new(Mutex::new(None)),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -174,10 +195,33 @@ impl L4aEngine {
     pub fn with_dependencies(
         paths: AppPaths,
         db: Arc<LocalDb>,
+        config: AppConfig,
+        mirror: Arc<MirrorRouter>,
+        steam_bridge: Arc<dyn SteamBridge>,
+        resolver: Arc<WorkshopResolver>,
+        events: Arc<dyn EventSink>,
+    ) -> Result<Self, CoreError> {
+        Self::with_dependencies_and_game_hook(
+            paths,
+            db,
+            config,
+            mirror,
+            steam_bridge,
+            resolver,
+            Arc::new(NullGameHookBridge),
+            events,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_dependencies_and_game_hook(
+        paths: AppPaths,
+        db: Arc<LocalDb>,
         mut config: AppConfig,
         mirror: Arc<MirrorRouter>,
         steam_bridge: Arc<dyn SteamBridge>,
         resolver: Arc<WorkshopResolver>,
+        game_bridge: Arc<dyn GameHookBridge>,
         events: Arc<dyn EventSink>,
     ) -> Result<Self, CoreError> {
         paths.ensure_dirs()?;
@@ -188,6 +232,7 @@ impl L4aEngine {
         sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
         mirror.set_https_only(config.https_only);
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
+        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
         let token_vault = TokenVault::default_for_paths(&paths);
         let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
@@ -210,6 +255,11 @@ impl L4aEngine {
             hydration_pending: AtomicBool::new(false),
             hydration_backoff: Mutex::new(HashMap::new()),
             local_filter,
+            game_manager,
+            game_monitor_started: AtomicBool::new(false),
+            game_monitor_cancel: CancellationToken::new(),
+            game_monitor_task: Mutex::new(None),
+            deferred_hotplug: Arc::new(Mutex::new(None)),
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
@@ -337,7 +387,7 @@ impl L4aEngine {
 
     pub fn resolve_managed_path(&self, raw_path: &str) -> Result<PathBuf, CoreError> {
         if raw_path.trim().is_empty() || raw_path.contains('\0') {
-            return Err(CoreError::InvalidInput("文件路径无效".into()));
+            return Err(CoreError::InvalidInput("Invalid file path".into()));
         }
 
         let cfg = self.config();
@@ -353,7 +403,7 @@ impl L4aEngine {
             }
         }
         if roots.is_empty() {
-            return Err(CoreError::NotFound("未找到受管理的目录".into()));
+            return Err(CoreError::NotFound("No managed directories found".into()));
         }
 
         let target = fs::canonicalize(raw_path).map_err(|err| {
@@ -367,7 +417,9 @@ impl L4aEngine {
             }
         })?;
         if !roots.iter().any(|root| target.starts_with(root)) {
-            return Err(CoreError::InvalidInput("路径位于受管理的目录之外".into()));
+            return Err(CoreError::InvalidInput(
+                "Path is outside managed addon directories".into(),
+            ));
         }
         Ok(target)
     }
@@ -388,14 +440,37 @@ impl L4aEngine {
         sanitize_filter_config(&mut next.filter, next.https_only)?;
         save_config(&self.paths.settings_path, &next)?;
         let filter_cache = self.filter_cache.lock().unwrap();
-        let (dirs_changed, filter_params_changed) = {
+        let (
+            dirs_changed,
+            filter_params_changed,
+            game_cfg_changed,
+            should_detach_hook,
+            should_enable_hotplug,
+        ) = {
             let mut guard = self.config.write().unwrap();
             self.mirror.set_https_only(next.https_only);
             let changed =
                 guard.loading_dir != next.loading_dir || guard.workshop_dir != next.workshop_dir;
             let params_changed = guard.filter.local_params != next.filter.local_params;
+            let detach_hook = (guard.enable_hotplug && !next.enable_hotplug)
+                || (next.enable_hotplug && guard.enable_live_hotplug && !next.enable_live_hotplug);
+            let enable_hotplug = next.enable_hotplug
+                && (!guard.enable_hotplug
+                    || (!guard.enable_live_hotplug && next.enable_live_hotplug));
+            let game_changed = changed
+                || guard.game_exe_path != next.game_exe_path
+                || guard.game_launch_args != next.game_launch_args
+                || guard.inherit_steam_launch_args != next.inherit_steam_launch_args
+                || guard.enable_hotplug != next.enable_hotplug
+                || guard.enable_live_hotplug != next.enable_live_hotplug;
             *guard = next.clone();
-            (changed, params_changed)
+            (
+                changed,
+                params_changed,
+                game_changed,
+                detach_hook,
+                enable_hotplug,
+            )
         };
         self.local_filter
             .set_desired_params(&next.filter.local_params);
@@ -422,9 +497,26 @@ impl L4aEngine {
             None
         };
         drop(workspace);
+        if should_detach_hook {
+            if let Err(err) = self
+                .game_manager
+                .detach_manual_with_capture(&next, || self.capture_startup_locked_set(&next))
+            {
+                tracing::warn!(error = %err, "Failed to detach game hook when disabling hotplug");
+            }
+            self.clear_deferred_hotplug();
+        } else if should_enable_hotplug {
+            let _ = self
+                .game_manager
+                .on_hotplug_settings_enabled(&next, || self.capture_startup_locked_set(&next));
+        } else if game_cfg_changed {
+            let _ = self
+                .game_manager
+                .refresh_status_with_capture(&next, || self.capture_startup_locked_set(&next));
+        }
         if let Some(err) = watch_error {
             self.events.emit(CoreEvent::WatchError {
-                message: format!("重新绑定目录监听失败: {err}"),
+                message: format!("Failed to rebind addon directory watcher: {err}"),
             });
         }
         Ok((next, filter_params_changed))
@@ -455,6 +547,23 @@ impl L4aEngine {
         Ok(saved)
     }
 
+    pub async fn save_config_nonblocking(
+        self: &Arc<Self>,
+        next: AppConfig,
+    ) -> Result<AppConfig, CoreError> {
+        let engine = Arc::clone(self);
+        let (saved, filter_params_changed) =
+            tokio::task::spawn_blocking(move || engine.apply_saved_config(next))
+                .await
+                .map_err(|err| CoreError::Io(io::Error::other(err)))??;
+        if filter_params_changed {
+            if let Err(err) = self.local_filter.reconfigure_to_desired().await {
+                tracing::warn!(error = %err, "Failed to hot-reload local filter runtime parameters");
+            }
+        }
+        Ok(saved)
+    }
+
     pub fn scan(&self) -> Result<DashboardSnapshot, CoreError> {
         self.scan_internal(false)
     }
@@ -474,7 +583,56 @@ impl L4aEngine {
         let cfg = self.config();
         scan_workspace(&self.db, &cfg, &self.paths.image_cache_dir)?;
         let issues = self.db.list_open_reconcile_issues()?;
-        auto_resolve_by_policy(&self.db, &cfg, &self.paths.image_cache_dir, &issues)?;
+        let auto_issue_actions: Vec<_> = issues
+            .iter()
+            .filter_map(|issue| {
+                select_auto_policy_action(&cfg, issue).map(|act| (issue.id.clone(), Some(act)))
+            })
+            .collect();
+        if !auto_issue_actions.is_empty() {
+            self.suppress_watcher();
+            let target = self.target_for_issues_with_actions(&auto_issue_actions);
+            match self.run_with_vpk_hotplug_issues_if(
+                &cfg,
+                target,
+                |check| {
+                    auto_resolve_by_policy_checked(
+                        &self.db,
+                        &cfg,
+                        &self.paths.image_cache_dir,
+                        &issues,
+                        check,
+                    )
+                },
+                |(resolved, _)| *resolved > 0,
+            ) {
+                Ok((resolved, Some(err))) => {
+                    tracing::warn!(
+                        resolved,
+                        error = %err,
+                        "Partial failure during automatic reconcile policy"
+                    );
+                    if resolved == 0 {
+                        if let CoreError::Conflict(msg) = err {
+                            tracing::warn!(
+                                error = %msg,
+                                "Deferred automatic reconcile policy while VPK is actively in use in-game"
+                            );
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(CoreError::Conflict(msg)) => {
+                    tracing::warn!(
+                        error = %msg,
+                        "Deferred automatic reconcile policy while VPK is actively in use in-game"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
         self.refresh_bundles_logged();
         let snapshot = self.snapshot_locked()?;
         drop(workspace);
@@ -548,7 +706,58 @@ impl L4aEngine {
         self.steam_bridge.capabilities().await
     }
 
+    pub fn start_game_monitor(self: &Arc<Self>) {
+        match tokio::runtime::Handle::try_current() {
+            Ok(handle) => self.start_game_monitor_with_handle(&handle),
+            Err(_) => {
+                tracing::warn!(
+                    "start_game_monitor called without an active Tokio runtime on the current thread; use start_game_monitor_with_handle"
+                );
+            }
+        }
+    }
+
+    pub fn start_game_monitor_with_handle(self: &Arc<Self>, handle: &tokio::runtime::Handle) {
+        if self.game_monitor_started.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let engine = Arc::downgrade(self);
+        let cancel = self.game_monitor_cancel.clone();
+        let join_handle = handle.spawn(async move {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+            loop {
+                let Some(strong) = engine.upgrade() else {
+                    break;
+                };
+
+                let _ = tokio::task::spawn_blocking(move || {
+                    let status = strong.get_game_instance_status();
+                    strong.retry_deferred_hotplug(&status);
+                })
+                .await;
+
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(750)) => {}
+                }
+            }
+        });
+        *self.game_monitor_task.lock().unwrap() = Some(join_handle);
+    }
+
     pub async fn shutdown(&self) {
+        self.game_monitor_cancel.cancel();
+        let monitor_task = self.game_monitor_task.lock().unwrap().take();
+        if let Some(handle) = monitor_task {
+            let _ = handle.await;
+        }
+        self.watcher.lock().unwrap().stop();
+        *self.watcher_rescan_cb.lock().unwrap() = None;
         self.local_filter.shutdown().await;
         self.steam_bridge.shutdown().await;
     }
@@ -592,6 +801,12 @@ impl L4aEngine {
     fn suppress_watcher(&self) {
         if let Ok(guard) = self.watcher.lock() {
             guard.suppress_internal();
+        }
+    }
+
+    pub(super) fn suppress_watcher_for(&self, duration: Duration) {
+        if let Ok(guard) = self.watcher.lock() {
+            guard.suppress_for(duration);
         }
     }
 }

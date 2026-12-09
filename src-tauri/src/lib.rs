@@ -151,21 +151,26 @@ pub fn run() {
             let engine = Arc::new(
                 L4aEngine::open_default(&runtime_dir, sink.clone()).map_err(|e| {
                     tracing::error!(runtime_dir = %runtime_dir.display(), error = %e, "Failed to initialize L4A v2 engine");
-                    format!("初始化 L4A v2 引擎失败: {e}")
+                    format!("Failed to initialize L4A v2 engine: {e}")
                 })?,
             );
             tracing::info!(runtime_dir = %runtime_dir.display(), "L4A v2 engine initialized");
 
             spawn_workshop_hydration(&engine);
+            let async_handle = tauri::async_runtime::handle();
+            engine.start_game_monitor_with_handle(async_handle.inner());
 
-            let watcher_engine = engine.clone();
+            let watcher_engine = Arc::downgrade(&engine);
             if let Err(err) = engine.start_watcher(Arc::new(move || {
+                let Some(watcher_engine) = watcher_engine.upgrade() else {
+                    return;
+                };
                 tracing::debug!("Addons directory change detected; rescanning");
                 if watcher_engine.scan_external().is_ok() {
                     spawn_workshop_hydration(&watcher_engine);
                 }
             })) {
-                let message = format!("启动模组目录监听失败: {err}");
+                let message = format!("Failed to start addon directory watcher: {err}");
                 tracing::error!("{message}");
                 sink.emit(CoreEvent::WatchError { message });
             }
@@ -223,6 +228,11 @@ pub fn run() {
             commands::clear_filter_cache,
             commands::upsert_filter_exclusion,
             commands::delete_filter_exclusion,
+            commands::get_game_instance_status,
+            commands::launch_game,
+            commands::attach_game_hook,
+            commands::detach_game_hook,
+            commands::sync_game_hotplug,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application");

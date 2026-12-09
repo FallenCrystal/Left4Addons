@@ -2,10 +2,12 @@ use super::{EventSink, L4aEngine, NullEventSink};
 use crate::config::AppPaths;
 use crate::db::LocalDb;
 use crate::error::CoreError;
+use crate::game::mock::{MockGameHookBridge, MockHookCall};
+use crate::game::{DiscoveredGameProcess, GameInstanceManager};
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, AppConfig, BundleRecord, CoreEvent,
-    GroupId, LoadoutProfile, ProfileId, TaskId, TaskKind, TaskRecord, TaskStatus, UserGroup,
-    WorkshopId,
+    GameInstanceState, GroupId, LoadoutProfile, ProfileId, TaskId, TaskKind, TaskRecord,
+    TaskStatus, UserGroup, WorkshopId,
 };
 use l4a_steam::MockSteamBridge;
 use l4a_vpk::{inspect_dummy_vpk, DummyInspection};
@@ -617,6 +619,82 @@ async fn workshop_update_detects_a_rename_during_transfer() {
     );
     assert!(engine.db().get_workshop_snapshot(wid).unwrap().is_none());
     assert_eq!(download_status(&engine, wid), Some(TaskStatus::Failed));
+}
+
+#[tokio::test]
+async fn a_completed_workshop_download_uses_the_installation_selected_during_transfer() {
+    let root = tempdir().unwrap();
+    let original_game = root.path().join("original-game");
+    let selected_game = root.path().join("selected-game");
+    for game in [&original_game, &selected_game] {
+        fs::create_dir_all(game.join("left4dead2")).unwrap();
+        fs::write(game.join("left4dead2.exe"), b"fake executable").unwrap();
+    }
+    let loading = root.path().join("addons");
+    let workshop = loading.join("workshop");
+    fs::create_dir_all(&workshop).unwrap();
+    let wid = WorkshopId(890006);
+    let vpk = root.path().join("fixture.vpk");
+    create_test_vpk(&vpk, "Downloaded Skin", "Author", false, None, b"skin");
+    let (fixture, mut requests) = GatedVpk::new(fs::read(vpk).unwrap());
+    let steam = Arc::new(MockSteamBridge::new(true));
+    let mut item = item_record(wid.0, "Downloaded Skin", 1700000000, vec![]);
+    item.file_url = Some(format!("https://example.invalid/{wid}.vpk"));
+    steam.insert_item(item);
+    let mut cfg = AppConfig {
+        loading_dir: loading.to_string_lossy().into_owned(),
+        workshop_dir: workshop.to_string_lossy().into_owned(),
+        game_exe_path: Some(
+            original_game
+                .join("left4dead2.exe")
+                .to_string_lossy()
+                .into_owned(),
+        ),
+        enable_hotplug: true,
+        enable_live_hotplug: true,
+        ..Default::default()
+    };
+    let hook = Arc::new(MockGameHookBridge::new());
+    let mut engine = make_engine(root.path(), cfg.clone(), steam);
+    engine.game_manager = Arc::new(GameInstanceManager::new(
+        hook.clone(),
+        Arc::new(NullEventSink),
+    ));
+    let engine = Arc::new(engine);
+    let download = tokio::spawn({
+        let engine = engine.clone();
+        async move { fixture.transfer(&engine, wid, false).await }
+    });
+    let release = expect_vpk_request(&mut requests, wid).await;
+
+    let exe = selected_game
+        .join("left4dead2.exe")
+        .to_string_lossy()
+        .into_owned();
+    cfg.game_exe_path = Some(exe.clone());
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 5512,
+        exe_path: Some(exe),
+        engine_ready: true,
+    });
+    engine.save_config(cfg).unwrap();
+    assert_eq!(
+        engine.attach_game_hook().await.unwrap().state,
+        GameInstanceState::HookReady
+    );
+    hook.clear_calls();
+    release.send(()).unwrap();
+
+    let addon = timeout(Duration::from_secs(5), download)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let path = addon.current_path.unwrap();
+    assert!(hook.calls().iter().any(
+        |call| matches!(call, MockHookCall::ApplyHotplug { pid: 5512, mount_vpks, .. }
+        if mount_vpks.contains(&path))
+    ));
 }
 
 #[tokio::test]
