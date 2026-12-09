@@ -377,6 +377,51 @@ async fn mcp_requires_oauth_and_discovers_both_protocols_on_one_connection() {
 }
 
 #[tokio::test]
+async fn oauth_client_can_initialize_and_list_tools_with_mcp_2025_06_18() {
+    let fixture = Fixture::start(true, true).await;
+    let grant = fixture.grant("public").await;
+    let access = grant["access_token"].as_str().unwrap();
+    let version = "2025-06-18";
+    let initialized = fixture
+        .rpc(
+            Some(access),
+            "initialize",
+            json!({
+                "protocolVersion": version,
+                "capabilities": {},
+                "clientInfo": {"name": "fixture", "version": "1"}
+            }),
+            false,
+        )
+        .await;
+    assert_eq!(initialized.status(), StatusCode::OK);
+    assert_eq!(
+        initialized.json::<Value>().await.unwrap()["result"]["protocolVersion"],
+        version
+    );
+
+    let tools = fixture
+        .client
+        .post(format!("{}/mcp", fixture.base))
+        .header(header::HOST, "catalog.example.test:8443")
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .header("MCP-Protocol-Version", version)
+        .bearer_auth(access)
+        .json(&json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tools.status(), StatusCode::OK);
+    assert_eq!(
+        tools.json::<Value>().await.unwrap()["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
 async fn public_quota_follows_grant_across_refresh_and_keeps_search_local() {
     let fixture = Fixture::start(true, true).await;
     let public = fixture.grant("public").await;

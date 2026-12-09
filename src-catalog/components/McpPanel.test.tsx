@@ -5,6 +5,7 @@ import { McpPanel } from './McpPanel';
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -771,6 +772,109 @@ it.each(['fails', 'changes the origin'])('reconciles token creation when a concu
 });
 
 
+it.each(['lost rotation response', 'origin save timeout'])('verifies credentials after a %s', async (failure) => {
+  const origin = 'https://catalog.example.com';
+  const nextOrigin = 'https://new-catalog.example.com';
+  const before: CatalogMcpStatus = {
+    ...DEFAULT_MCP_STATUS,
+    active: true,
+    endpointUrl: `${origin}/mcp`,
+    config: { ...DEFAULT_MCP_STATUS.config, enabled: true, origin },
+    tokens: [{
+      id: 'reader',
+      tokenSha256Prefix: '111111111111',
+      policyRevision: '"original"',
+      allowHybrid: false,
+      allowImages: false,
+      allowDirectBearer: true,
+      maxResults: 20,
+      maxPage: 20,
+      quotas: [],
+      activeGrants: 0,
+    }],
+  };
+  const rotating = failure === 'lost rotation response';
+  const after: CatalogMcpStatus = rotating
+    ? { ...before, tokens: [{ ...before.tokens[0], tokenSha256Prefix: '222222222222' }] }
+    : { ...before, endpointUrl: `${nextOrigin}/mcp`, config: { ...before.config, origin: nextOrigin } };
+  const plaintextToken = 'l4amcp_original_reader';
+  let refreshes = 0;
+  vi.stubGlobal('fetch', vi.fn(async (path: string) => {
+    switch (path) {
+      case '/api/v1/admin/mcp/tokens':
+        return Response.json({ tokenId: 'reader', plaintextToken, status: before });
+      case '/api/v1/admin/mcp/token/rotate?id=reader':
+        throw new TypeError('Connection lost after rotation');
+      case '/api/v1/admin/config/mcp':
+        return new Response(null, { status: 504 });
+      case '/api/v1/admin/mcp/status':
+        refreshes += 1;
+        return refreshes === 1 ? new Response(null, { status: 503 }) : Response.json(after);
+      default:
+        throw new Error(`Unexpected request ${path}`);
+    }
+  }));
+  const onMcpUpdated = vi.fn();
+  const onNotify = vi.fn();
+  const writeText = vi.fn(async (_content: string) => {});
+  vi.stubGlobal('navigator', { clipboard: { writeText } });
+  const panel = (mcp: CatalogMcpStatus) => (
+    <McpPanel mcp={mcp} onMcpUpdated={onMcpUpdated} onNotify={onNotify} />
+  );
+  const { rerender } = render(panel({ ...before, tokens: [] }));
+
+  fireEvent.click(screen.getByRole('button', { name: '新建专用 Token' }));
+  fireEvent.change(screen.getByLabelText('Token 标识名（如 self、gemini-me、team）'), {
+    target: { value: 'reader' },
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '生成并保存 Token' }));
+  });
+  rerender(panel(before));
+  expect(screen.getByRole('button', { name: '复制 Bearer 直连 JSON' })).toBeTruthy();
+  onMcpUpdated.mockClear();
+  fireEvent.click(screen.getByRole('tab', { name: '静态 Bearer 直连' }));
+
+  if (rotating) {
+    fireEvent.click(screen.getByRole('button', { name: '轮换密钥' }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '确认轮换' }));
+    });
+  } else {
+    fireEvent.change(screen.getByLabelText('公开 HTTPS 源地址（必填，不含路径）'), {
+      target: { value: nextOrigin },
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '保存并热生效' }));
+    });
+  }
+
+  const plaintextCopy = screen.getByRole<HTMLButtonElement>('button', { name: '复制明文 Token' });
+  const guideCopy = screen.getByRole('button', { name: '复制 JSON' });
+  expect(refreshes).toBe(1);
+  expect(onMcpUpdated).not.toHaveBeenCalled();
+  expect(plaintextCopy.disabled).toBe(true);
+  expect(screen.queryByRole('button', { name: '复制 Bearer 直连 JSON' })).toBeNull();
+  await act(async () => { fireEvent.click(guideCopy); });
+  expect(writeText.mock.calls.at(-1)?.[0]).not.toContain(plaintextToken);
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '刷新状态' }));
+  });
+  expect(onMcpUpdated).toHaveBeenCalledExactlyOnceWith(after);
+  rerender(panel(after));
+  expect(plaintextCopy.disabled).toBe(rotating);
+  if (rotating) {
+    expect(screen.queryByRole('button', { name: '复制 Bearer 直连 JSON' })).toBeNull();
+  } else {
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: '复制 Bearer 直连 JSON' }));
+    });
+    expect(JSON.parse(writeText.mock.calls.at(-1)![0]).mcpServers['left4addons-catalog'])
+      .toMatchObject({ url: after.endpointUrl, headers: { Authorization: `Bearer ${plaintextToken}` } });
+  }
+});
+
 it('sends the draft revision and requires a fresh draft after a stale save', async () => {
   const before: CatalogMcpStatus = {
     ...DEFAULT_MCP_STATUS,
@@ -931,6 +1035,51 @@ it('loads and paginates dynamic client details only while the MCP panel is visib
   ]);
 });
 
+
+it('times out a stalled dynamic client poll and recovers on the next request', async () => {
+  vi.useFakeTimers();
+  const mcp: CatalogMcpStatus = { ...DEFAULT_MCP_STATUS, dynamicClientCount: 1 };
+  const fetchMock = vi.fn((_path: string, init?: RequestInit) => {
+    if (fetchMock.mock.calls.length === 2) {
+      return Promise.resolve(Response.json({
+        clients: [{
+          clientId: 'dcr_client',
+          clientName: 'Recovered client',
+          redirectUris: ['https://client.example/callback'],
+          activeGrants: 0,
+        }],
+        page: 1,
+        pageSize: 25,
+        total: 1,
+      }));
+    }
+    return new Promise<Response>((_resolve, reject) => {
+      const signal = init?.signal;
+      signal?.addEventListener('abort', () => reject(signal.reason), { once: true });
+    });
+  });
+  vi.stubGlobal('fetch', fetchMock);
+  const panel = (hidden = false) => (
+    <McpPanel mcp={mcp} hidden={hidden} onMcpUpdated={vi.fn()} onNotify={vi.fn()} />
+  );
+  const { rerender } = render(panel());
+  expect(screen.getByText('正在加载动态客户端…')).toBeTruthy();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(20_000); });
+  expect(fetchMock.mock.calls[0][1]?.signal?.aborted).toBe(true);
+  expect(screen.getByRole('alert').textContent).toBe('读取动态客户端超时');
+  await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+  expect(fetchMock.mock.calls[1][1]?.signal?.aborted).toBe(false);
+  expect(screen.getByText('Recovered client')).toBeTruthy();
+  expect(screen.queryByRole('alert')).toBeNull();
+
+  await act(async () => { await vi.advanceTimersByTimeAsync(8_000); });
+  const pendingSignal = fetchMock.mock.calls[2][1]?.signal;
+  rerender(panel(true));
+  expect(pendingSignal?.aborted).toBe(true);
+  await act(async () => { await vi.advanceTimersByTimeAsync(28_000); });
+  expect(fetchMock).toHaveBeenCalledTimes(3);
+});
 
 it.each([
   { open: '轮换密钥', confirm: '确认轮换', path: '/api/v1/admin/mcp/token/rotate?id=reader', method: 'POST' },

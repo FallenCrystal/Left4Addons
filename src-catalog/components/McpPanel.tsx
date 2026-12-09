@@ -270,22 +270,30 @@ function DynamicClientsTable({ refreshKey }: { refreshKey: number }) {
   const [dynamicClientsError, setDynamicClientsError] = useState<string | null>(null);
 
   useEffect(() => {
-    const controller = new AbortController();
+    let stopped = false;
+    let activeRequest: AbortController | undefined;
     let timer: number | undefined;
     const loadPage = async () => {
+      const controller = new AbortController();
+      activeRequest = controller;
+      const deadline = window.setTimeout(() => {
+        controller.abort(new Error('读取动态客户端超时'));
+      }, 20_000);
       try {
         const result = await getMcpDynamicClients(page, controller.signal);
-        if (!controller.signal.aborted) {
+        if (!stopped) {
           setDynamicClients(result);
           setDynamicClientsError(null);
           setPage(result.page);
         }
       } catch (err) {
-        if (!controller.signal.aborted) {
+        if (!stopped) {
           setDynamicClientsError(err instanceof Error ? err.message : String(err));
         }
       } finally {
-        if (!controller.signal.aborted) {
+        window.clearTimeout(deadline);
+        activeRequest = undefined;
+        if (!stopped) {
           timer = window.setTimeout(() => void loadPage(), 8_000);
         }
       }
@@ -293,7 +301,8 @@ function DynamicClientsTable({ refreshKey }: { refreshKey: number }) {
 
     void loadPage();
     return () => {
-      controller.abort();
+      stopped = true;
+      activeRequest?.abort();
       window.clearTimeout(timer);
     };
   }, [page, refreshKey]);
@@ -530,7 +539,8 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
   };
 
   const reportMutationError = (err: unknown) => {
-    if (err instanceof ApiError && err.status === 412) {
+    // A lost response or a server error can occur after the write has committed.
+    if (!(err instanceof ApiError) || err.status === 408 || err.status === 412 || err.status >= 500) {
       needsStatusRefreshRef.current = true;
       setStatusUncertain(true);
     }
@@ -603,7 +613,7 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
       setShowCreateToken(false);
       onNotify(`已生成专用 Token「${res.tokenId}」并热生效`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      reportMutationError(err);
     } finally {
       endMutation();
       setCreatingToken(false);
@@ -682,7 +692,7 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
           : '已吊销全部活跃 MCP 会话',
       );
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      reportMutationError(err);
     } finally {
       endMutation();
       setRevoking(false);
@@ -1616,7 +1626,7 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
                 <div className="cat-row" style={{ justifyContent: 'space-between' }}>
                   <strong>
                     专用 Token「{issued.tokenId}」已{issued.rotated ? '轮换' : '生成'}
-                    （明文仅展示这一次，请立即复制保存）
+                    （明文仅展示这一次）
                   </strong>
                   <button
                     type="button"
@@ -1637,6 +1647,7 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
                   <button
                     type="button"
                     className="cat-btn cat-btn-sm cat-btn-primary"
+                    disabled={!canUseActiveEndpoint || !currentToken}
                     onClick={() =>
                       void copyText(plainCopyKey, issued.plaintextToken, '明文 Token')
                     }
@@ -1664,7 +1675,7 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
                       <span style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
                         {canUseActiveEndpoint
                           ? '请先复制保存明文 Token，待启用 MCP 服务并保存源地址后再生成直连 JSON。'
-                          : '可先复制明文 Token，确认当前服务地址后即可复制直连 JSON。'}
+                          : '正在确认当前连接设置。'}
                       </span>
                     )
                   ) : (
