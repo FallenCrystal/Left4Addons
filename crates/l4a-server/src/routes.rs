@@ -398,11 +398,13 @@ pub fn router(state: ServerState) -> Router {
             guard_admin_api,
         ));
 
+    let mcp = crate::mcp::router(&state.server);
     Router::new()
         .merge(search_route)
         .merge(public_routes)
         .merge(admin_routes)
         .with_state(state)
+        .merge(mcp)
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(access_log_span)

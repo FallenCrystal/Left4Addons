@@ -64,6 +64,7 @@ impl SearchExecutionMode {
 pub struct HybridSearchOutput {
     pub response: SearchResponse,
     pub mode: SearchExecutionMode,
+    pub(crate) steam_ranked: bool,
 }
 
 struct SharedSteamPage {
@@ -170,6 +171,7 @@ impl Pagination {
                 source: MetadataSource::CatalogServer,
             },
             mode,
+            steam_ranked: false,
         }
     }
 }
@@ -495,6 +497,15 @@ impl HybridSearchService {
         query: &SearchQuery,
         accept_language: Option<&str>,
     ) -> anyhow::Result<HybridSearchOutput> {
+        self.search_with_policy(query, accept_language, true).await
+    }
+
+    pub(crate) async fn search_with_policy(
+        self: &Arc<Self>,
+        query: &SearchQuery,
+        accept_language: Option<&str>,
+        allow_hybrid: bool,
+    ) -> anyhow::Result<HybridSearchOutput> {
         let pagination = Pagination::new(query);
         let cfg = self.config_store.get();
         let search_cfg = &cfg.search;
@@ -532,7 +543,7 @@ impl HybridSearchService {
             query.file_type = Some(WorkshopFileType::Item);
         }
 
-        if !search_cfg.enable_hybrid_search || should_use_local_only(&query) {
+        if !allow_hybrid || !search_cfg.enable_hybrid_search || should_use_local_only(&query) {
             return self
                 .run_local_only(&query, exact_untyped_id, SearchExecutionMode::LocalOnly)
                 .await;
@@ -695,6 +706,7 @@ impl HybridSearchService {
                         },
                     )
                     .await?;
+                let steam_ranked = !overlay.items.is_empty();
                 let hits = merge_matches(
                     &local,
                     &overlay.items,
@@ -714,6 +726,10 @@ impl HybridSearchService {
                     SearchExecutionMode::Hybrid,
                 )
                 .await
+                .map(|mut output| {
+                    output.steam_ranked = steam_ranked;
+                    output
+                })
             }
             Ok(SteamResults::NativePage { page, total }) => {
                 let exact_collection = if exact_untyped_id.is_some() {
@@ -752,7 +768,9 @@ impl HybridSearchService {
                     let mut seen = HashSet::new();
                     items.retain(|item| seen.insert(item.workshop_id));
                     // Keep the native page boundaries and ranking.
-                    Ok(pagination.output(items, total, SearchExecutionMode::Hybrid))
+                    let mut output = pagination.output(items, total, SearchExecutionMode::Hybrid);
+                    output.steam_ranked = true;
+                    Ok(output)
                 }
             }
             remaining => {
@@ -1037,6 +1055,7 @@ impl HybridSearchService {
         Ok(HybridSearchOutput {
             response: normalize_response(resp),
             mode,
+            steam_ranked: false,
         })
     }
 

@@ -155,6 +155,32 @@ catalog.example.com {
 }
 ```
 
+### Catalog MCP（可选）
+
+1. 参考 [配置示例](../../crates/l4a-server/catalog.example.toml) 设置 `[mcp].origin` 为用户实际访问的 HTTPS 源，例如 `https://catalog.example.com`。反向代理需将 `/mcp`、`/mcp/oauth/*` 和 OAuth 的 `/.well-known/*` 请求转发到 Catalog，并保留配置中的公开 `Host`，透传 `Authorization`、`MCP-Protocol-Version`、`Mcp-Method` 和 `Mcp-Name`。关闭这些路径的代理缓存及授权请求、响应内容日志。同机 Caddy 可设 `[mcp].trusted_proxy_ips = ["127.0.0.1"]`。只填写直连且会正确补写 `X-Forwarded-For` 的代理地址，Catalog 从代理链右侧识别客户端 IP。默认按 TCP 对端 IP 计数。每个来源最多占用 16 个待确认或待兑换授权位。
+2. 给支持手工设置 OAuth 客户端 ID 的 MCP 客户端预置 ID 和回调 URI。客户端连接 `https://catalog.example.com/mcp`，使用 Authorization Code + PKCE S256。HTTPS 回调要求完整匹配。原生客户端使用回环 IP 的 HTTP 回调时，允许客户端选择端口，主机、路径和查询仍需匹配。仅支持动态登记的客户端无法用此配置接入。
+3. 如需专用访问，在运维机生成一个高熵随机 token，通过安全渠道交给用户，将摘要写入 `[mcp.tokens.<id>].token_sha256`。以下示例使用 Bash、OpenSSL 和 `sha256sum`。客户端进入 OAuth 页面时，由用户输入专用 token。确认或取消授权后，点击页面上的「继续」返回客户端。
+
+   ```bash
+   openssl rand -hex 32
+   read -rs -p '专用 token: ' catalog_token; printf '\n'
+   printf '%s' "$catalog_token" | sha256sum
+   unset catalog_token
+   ```
+
+4. 设定 `[mcp].enabled = true` 并重启。可选的 `[mcp.public].enabled = true` 允许访问者在授权页点击确认，自行取得 Public 授权。Public 默认关闭。使用专用 token 时，删除或更换摘要并重启可撤销旧授权。
+
+| 默认限制 | Public | 每个专用 token |
+| --- | --- | --- |
+| 每 60 秒 / 每 300 秒 | 10 / 30 次 | 30 / 100 次 |
+| 每页 / 最大页码 | 10 条 / 20 页 | 20 条 / 20 页 |
+| Steam Hybrid | 关闭 | 关闭 |
+| 下载图片 | 关闭 | 关闭，可单独启用 |
+
+`quotas` 可替换为多个滚动窗口，所有窗口同时有余额才会运行工具。三种工具共享额度，超额会提供 `retryAfterSeconds`。Public 每次重新授权拥有独立额度。专用 token 的所有授权共用同一额度。Access token 可复用 1 小时，轮换 refresh token 可在 7 天内续期。每份授权最多轮换 256 次，两次轮换至少间隔 60 秒。间隔内提前请求会收到 `429` 和 `Retry-After`。重连和续期沿用原额度。授权和计数存于单实例内存，重启后需要重新授权。
+
+`catalog_search` 和 `catalog_get_item` 默认查询本地公开目录。搜索排序 `trend` 和 `toprated` 需要 Steam 排名，无法取得排名时返回 `sort_unavailable`。显式打开 `allow_hybrid` 后，Steam 访问仍受 `search.enable_hybrid_search` 和 `sync.enable_read_through` 的对应设置约束。`catalog_get_image` 通过 `workshopId` 和可选的 `imageIndex` 读取已收录条目的封面或画廊图，序号从 0 开始。仅启用图片权限的专用 token 能调用该工具。详情工具会为这些 token 返回 `previewCount`。单图默认限 2 MiB，服务端以 MCP 图片内容返回。
+
 ---
 
 ## 四、Web 管理控制台 (`GET /admin/`)

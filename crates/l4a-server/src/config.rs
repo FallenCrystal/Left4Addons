@@ -22,6 +22,7 @@ pub struct CatalogConfig {
     pub sync: SyncSection,
     pub search: SearchSection,
     pub filter: FilterSection,
+    pub mcp: crate::mcp::McpConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,6 +339,7 @@ impl CatalogConfig {
                 parsed.sync.listing_recheck_ttl_secs = parsed.sync.item_ttl_secs;
             }
             parsed.normalize();
+            parsed.mcp.validate()?;
             let admin = document
                 .entry("admin")
                 .or_insert_with(|| toml::Value::Table(toml::Table::new()));
@@ -425,6 +427,7 @@ impl CatalogConfigStore {
         let mut next = self.get();
         f(&mut next);
         next.normalize();
+        next.mcp.validate()?;
         if let Some(ref path) = self.path {
             next.save_to(path)?;
         }
