@@ -1647,87 +1647,118 @@ impl CatalogFilterService {
         allow_loopback: bool,
     ) -> Result<Vec<u8>, FilterServiceError> {
         let fut = async {
-            let mut current = initial_url.clone();
-            for hop in 0..=MAX_REDIRECT_HOPS {
-                let client = if is_loopback_url(&current) {
-                    &self.loopback_image_client
-                } else {
-                    &self.image_client
-                };
-
-                let mut resp = client
-                    .get(current.clone())
-                    .send_audited_quiet("filter.image.fetch")
-                    .await
-                    .map_err(|e| {
-                        FilterServiceError::BadRequest(format!("拉取预览图失败 ({current}): {e}"))
-                    })?;
-
-                if resp.status().is_redirection() {
-                    if hop == MAX_REDIRECT_HOPS {
-                        return Err(FilterServiceError::BadRequest(
-                            "预览图重定向次数过多".to_string(),
-                        ));
-                    }
-                    let loc = resp
-                        .headers()
-                        .get(reqwest::header::LOCATION)
-                        .and_then(|v| v.to_str().ok())
-                        .ok_or_else(|| {
-                            FilterServiceError::BadRequest(
-                                "预览图重定向缺少 Location 头".to_string(),
-                            )
-                        })?;
-                    let next = current.join(loc).map_err(|_| {
-                        FilterServiceError::BadRequest("预览图重定向 URL 非法".to_string())
-                    })?;
-                    current = validate_allowed_image_url(next.as_str(), allow_loopback)?;
-                    continue;
-                }
-
-                if !resp.status().is_success() {
-                    return Err(FilterServiceError::BadRequest(format!(
-                        "拉取预览图返回 HTTP {}",
-                        resp.status()
-                    )));
-                }
-
-                if let Some(len) = resp.content_length() {
-                    if len > MAX_IMAGE_BYTES as u64 {
-                        return Err(FilterServiceError::BadRequest(
-                            "单张预览图大小超过 16 MiB 限制".to_string(),
-                        ));
-                    }
-                }
-
-                let mut buf = Vec::new();
-                while let Some(chunk) = resp.chunk().await.map_err(|e| {
-                    FilterServiceError::BadRequest(format!("读取预览图响应体失败: {e}"))
-                })? {
-                    if buf.len().saturating_add(chunk.len()) > MAX_IMAGE_BYTES {
-                        return Err(FilterServiceError::BadRequest(
-                            "单张预览图大小超过 16 MiB 限制".to_string(),
-                        ));
-                    }
-                    buf.extend_from_slice(&chunk);
-                }
-
-                if buf.is_empty() {
-                    return Err(FilterServiceError::BadRequest(
-                        "预览图响应体为空".to_string(),
-                    ));
-                }
-
-                return prepare_fetched_image(buf).await;
-            }
-            Err(FilterServiceError::BadRequest(
-                "预览图重定向次数超限".to_string(),
-            ))
+            let bytes = self
+                .download_preview(
+                    initial_url,
+                    allow_loopback,
+                    MAX_IMAGE_BYTES,
+                    "filter.image.fetch",
+                )
+                .await?;
+            prepare_fetched_image(bytes).await
         };
-
         tokio::time::timeout(IMAGE_FETCH_TIMEOUT, fut)
             .await
             .map_err(|_| FilterServiceError::BadRequest("读取或缩放预览图超时 (8s)".to_string()))?
+    }
+
+    pub(crate) async fn download_mcp_preview(
+        &self,
+        url: &Url,
+        max_bytes: usize,
+    ) -> Result<Vec<u8>, FilterServiceError> {
+        let url = validate_allowed_image_url(url.as_str(), false)?;
+        tokio::time::timeout(
+            IMAGE_FETCH_TIMEOUT,
+            self.download_preview(&url, false, max_bytes, "mcp.image.fetch"),
+        )
+        .await
+        .map_err(|_| FilterServiceError::BadRequest("读取预览图超时 (8s)".to_string()))?
+    }
+
+    async fn download_preview(
+        &self,
+        initial_url: &Url,
+        allow_loopback: bool,
+        max_bytes: usize,
+        audit_label: &'static str,
+    ) -> Result<Vec<u8>, FilterServiceError> {
+        let mut current = initial_url.clone();
+        for hop in 0..=MAX_REDIRECT_HOPS {
+            let client = if is_loopback_url(&current) {
+                &self.loopback_image_client
+            } else {
+                &self.image_client
+            };
+
+            let mut resp = client
+                .get(current.clone())
+                .send_audited_quiet(audit_label)
+                .await
+                .map_err(|e| {
+                    FilterServiceError::BadRequest(format!("拉取预览图失败 ({current}): {e}"))
+                })?;
+
+            if resp.status().is_redirection() {
+                if hop == MAX_REDIRECT_HOPS {
+                    return Err(FilterServiceError::BadRequest(
+                        "预览图重定向次数过多".to_string(),
+                    ));
+                }
+                let loc = resp
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .ok_or_else(|| {
+                        FilterServiceError::BadRequest("预览图重定向缺少 Location 头".to_string())
+                    })?;
+                let next = current.join(loc).map_err(|_| {
+                    FilterServiceError::BadRequest("预览图重定向 URL 非法".to_string())
+                })?;
+                current = validate_allowed_image_url(next.as_str(), allow_loopback)?;
+                continue;
+            }
+
+            if !resp.status().is_success() {
+                return Err(FilterServiceError::BadRequest(format!(
+                    "拉取预览图返回 HTTP {}",
+                    resp.status()
+                )));
+            }
+
+            if let Some(len) = resp.content_length() {
+                if len > max_bytes as u64 {
+                    return Err(FilterServiceError::BadRequest(
+                        "单张预览图大小超出限制".to_string(),
+                    ));
+                }
+            }
+
+            let mut buf = Vec::new();
+            while let Some(chunk) = resp
+                .chunk()
+                .await
+                .map_err(|e| FilterServiceError::BadRequest(format!("读取预览图响应体失败: {e}")))?
+            {
+                if buf.len().saturating_add(chunk.len()) > max_bytes {
+                    return Err(FilterServiceError::BadRequest(
+                        "单张预览图大小超出限制".to_string(),
+                    ));
+                }
+                buf.extend_from_slice(&chunk);
+            }
+
+            if buf.is_empty() {
+                return Err(FilterServiceError::BadRequest(
+                    "预览图响应体为空".to_string(),
+                ));
+            }
+
+            return Ok(buf);
+        }
+        Err(FilterServiceError::BadRequest(
+            "预览图重定向次数超限".to_string(),
+        ))
     }
 
     fn clear_cache(&self) {
@@ -2186,7 +2217,7 @@ fn split_image_ranges_by_bytes(
     ranges
 }
 
-fn collect_item_preview_urls(
+pub(crate) fn collect_item_preview_urls(
     record: &l4a_protocol::WorkshopItemRecord,
     max_images: usize,
     allow_loopback: bool,
@@ -2733,6 +2764,87 @@ mod tests {
         buf.extend_from_slice(&[8, 2, 0, 0, 0]);
         buf.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
         buf
+    }
+
+    #[tokio::test]
+    async fn bounded_preview_downloader_reuses_connection_and_rechecks_redirects() {
+        use axum::{extract::ConnectInfo, response::Redirect, routing::get, Router};
+        use std::net::SocketAddr;
+
+        let peers = Arc::new(StdMutex::new(Vec::new()));
+        let observed = Arc::clone(&peers);
+        let app = Router::new()
+            .route(
+                "/preview",
+                get(move |ConnectInfo(addr): ConnectInfo<SocketAddr>| {
+                    let observed = Arc::clone(&observed);
+                    async move {
+                        observed.lock().unwrap().push(addr);
+                        minimal_png(1, 1)
+                    }
+                }),
+            )
+            .route(
+                "/redirect",
+                get(|| async { Redirect::temporary("https://blocked.example/preview") }),
+            )
+            .route(
+                "/stream",
+                get(|| async {
+                    axum::body::Body::from_stream(futures_util::stream::iter([
+                        Ok::<_, std::io::Error>(vec![1u8; 8]),
+                        Ok(vec![2u8; 8]),
+                    ]))
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let state = crate::ServerState::in_memory("test").unwrap();
+        let preview = base.join("/preview").unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                state
+                    .filter
+                    .download_preview(&preview, true, 64, "mcp.image.fetch")
+                    .await
+                    .unwrap(),
+                minimal_png(1, 1)
+            );
+        }
+        {
+            let observed = peers.lock().unwrap();
+            assert_eq!(observed.len(), 2);
+            assert_eq!(observed[0], observed[1]);
+        }
+        assert!(state
+            .filter
+            .download_mcp_preview(&preview, 64)
+            .await
+            .is_err());
+        assert!(state
+            .filter
+            .download_preview(
+                &base.join("/redirect").unwrap(),
+                true,
+                64,
+                "mcp.image.fetch"
+            )
+            .await
+            .is_err());
+        assert!(state
+            .filter
+            .download_preview(&base.join("/stream").unwrap(), true, 12, "mcp.image.fetch")
+            .await
+            .is_err());
+        server.abort();
     }
 
     #[test]

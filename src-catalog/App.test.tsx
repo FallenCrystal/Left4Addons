@@ -860,3 +860,60 @@ it('opens the console shell immediately during startup migration and recovers au
   expect(screen.getByRole('button', { name: 'Inspect item' })).toBeTruthy();
 });
 
+it('switches to MCP tab and preserves unsaved MCP draft across overview polls', async () => {
+  vi.useFakeTimers();
+  const fetchMock = vi.fn(async (path: string) => {
+    if (path.endsWith('/auth/me')) {
+      return Response.json({ authenticated: true, username: 'admin' });
+    }
+    if (path.endsWith('/overview')) {
+      return Response.json({
+        steam: { connectionState: 'connected', mode: 'anonymous' },
+        mcp: {
+          config: {
+            enabled: false,
+            origin: 'https://catalog.example.com',
+            toolDescriptions: {},
+            allowDynamicClientRegistration: true,
+            trustedProxyIps: ['127.0.0.1'],
+            imageMaxBytes: 2097152,
+            public: {
+              enabled: true,
+              allowHybrid: false,
+              maxResults: 10,
+              maxPage: 20,
+              quotas: [{ windowSecs: 60, limit: 10 }],
+            },
+            clients: [],
+          },
+          tokens: [],
+          dynamicClientCount: 0,
+          active: false,
+          activePublicGrants: 0,
+          activeDedicatedGrants: 0,
+          pendingAuthorizations: 0,
+        },
+      });
+    }
+    throw new Error(`Unexpected request ${path}`);
+  });
+  vi.stubGlobal('fetch', fetchMock);
+
+  await act(async () => {
+    render(<App />);
+  });
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: 'MCP 接入' }));
+  });
+
+  const nameInput = screen.getByLabelText<HTMLInputElement>('MCP 服务显示名称（可选）');
+  fireEvent.change(nameInput, { target: { value: '自定义工坊 MCP' } });
+
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(8_000);
+  });
+
+  expect(nameInput.value).toBe('自定义工坊 MCP');
+  expect(screen.getByText('有未保存修改')).toBeTruthy();
+});
+

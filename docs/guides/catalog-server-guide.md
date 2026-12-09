@@ -155,6 +155,74 @@ catalog.example.com {
 }
 ```
 
+### Catalog MCP（可选）
+
+最省心的方式是直接登录 Web 管理控制台（`/admin/` -> **MCP 接入**），在界面里开启服务、自动带入当前 HTTPS 域名、一键生成专用 Token 并复制客户端配置——**保存后立即热生效，无需重启服务**。
+
+#### 3 步快速开始（以 TOML 配置为例）
+
+1. **最小配置（面向 Gemini / Claude / Cursor / VS Code 等支持 OAuth 的客户端）**：
+   默认开启 **OAuth 动态客户端注册（DCR）**，不再需要手填 `[mcp.clients]` 或查回调地址。请编辑 `catalog.toml` 中已有的 `[mcp]` 和 `[mcp.public]` 表，仅在对应表缺失时添加：
+
+   ```toml
+   [mcp]
+   enabled = true
+   origin = "https://catalog.example.com"
+   trusted_proxy_ips = ["127.0.0.1"] # 反代与 Catalog 同机时填写
+
+   [mcp.public]
+   enabled = true # 允许访客免密公开只读；若只想自用，可关闭并在控制台生成专用 Token
+   ```
+
+2. **在 AI 客户端里接入**：
+   - **OAuth 接入（推荐）**：填写远程 MCP 地址 `https://catalog.example.com/mcp`，**OAuth Client ID 和 Client Secret 均留空**，点击连接后在浏览器弹出的授权页确认（或输入管理员分发的专用 Token）即可。
+   - **静态 Bearer 直连（适合 JSON 配置 / CLI / 自用）**：在控制台创建一个勾选「允许静态 Bearer 直连」的专用 Token（对应 TOML 中 `allow_direct_bearer = true`），将生成的配置粘贴到客户端即可，无需浏览器授权且重启服务后无需重连：
+
+     ```json
+     {
+       "mcpServers": {
+         "left4addons-catalog": {
+           "url": "https://catalog.example.com/mcp",
+           "headers": {
+             "Authorization": "Bearer l4amcp_..."
+           }
+         }
+       }
+     }
+     ```
+
+3. **反向代理要求**：
+   - **Caddy** 使用上方 `reverse_proxy 127.0.0.1:8787` 即可开箱工作（自动保留公开 `Host` 与 `X-Forwarded-For`）。
+   - **Nginx** 需将 `/mcp`、`/mcp/oauth/*` 与 `/.well-known/*` 转发到 Catalog，保留公开 `Host`、透传 `X-Forwarded-For` / `Authorization` / `MCP-Protocol-Version` / `Mcp-Method` / `Mcp-Name`，并关闭缓冲、缓存及请求/响应体日志。
+
+#### 进阶配置：自定义 ToolSpec、静态白名单与专用 Token
+
+- **自定义显示名称与 AI 引导（ToolSpec）**：通过 `[mcp].server_name` 可修改授权页品牌标题与 MCP 握手标题；通过 `[mcp].instructions` 和 `[mcp.tool_descriptions]`（或在 `/admin/` -> **MCP 接入** 中在线编辑热生效）可自定义下发给 AI 的全局指引与三个工具的描述。留空时默认内置 L4D2 工坊最佳实践（提醒 AI 不要空搜照搬第 1 页老图与多卷分包、优先用具体中英文关键词或合集核验，并结合 `fileSize` 与 `descriptionSnippet` 过滤乱打标签的条目）。
+- **关闭 DCR 改用静态客户端白名单**：将 `[mcp].allow_dynamic_client_registration = false` 并在 `[mcp.clients.<id>]` 配置 `redirect_uris`（支持可选 `name` 作为授权页友好显示名）。客户端需填入对应的 `Client ID`，**`Client Secret` 留空**（PKCE S256 公开客户端无密钥）。HTTPS 回调要求完整匹配；回环 HTTP 回调（`http://127.0.0.1`、`http://[::1]`、`http://localhost`）允许动态端口。
+- **命令行手工生成专用 Token 摘要**（若不使用控制台的一键生成）：
+
+  ```bash
+  openssl rand -hex 32
+  read -rs -p '专用 token: ' catalog_token; printf '\n'
+  printf '%s' "$catalog_token" | sha256sum
+  unset catalog_token
+  ```
+
+#### 限流、工具能力与安全边界
+
+| 默认限制 | Public | 每个专用 Token |
+| --- | --- | --- |
+| 每 60 秒 / 每 300 秒 | 10 / 30 次 | 30 / 100 次 |
+| 每页 / 最大页码 | 10 条 / 20 页 | 20 条 / 20 页 |
+| Steam Hybrid | 关闭 | 关闭（可单独启用） |
+| 读取预览图 | 关闭 | 关闭（可单独启用） |
+| 静态 Bearer 直连 | 不适用 | 关闭（可单独启用） |
+
+- `quotas` 支持多个滚动窗口，所有窗口同时有余额才会执行工具，超额返回 `retryAfterSeconds`。三种工具共享额度：Public 每次重新授权独立计数；专用 Token（含其 OAuth 会话与静态 Bearer 直连）共用同一额度。
+- Access token 有效期 1 小时，轮换 refresh token 最长 7 天（最多轮换 256 次，间隔不少于 60 秒）。在控制台修改非破坏性配置会自动保留仍有效的会话；轮换/删除 Token、关闭 Public 或点击「吊销全部会话」会立即吊销对应授权。
+- DCR 注册端点 `/mcp/oauth/register` 与授权会话均受单源 IP 频控和有界 LRU 池保护（每来源最多 16 个动态客户端 / 16 个待确认授权位，300 秒内最多 10 次 DCR 注册），仅接受 `token_endpoint_auth_method = "none"` 与 HTTPS/回环回调地址。 客户端省略 `grant_types` 时仅启用 `authorization_code`，需显式请求 `refresh_token` 才会签发刷新令牌。
+- `catalog_search` 与 `catalog_get_item` 默认查询本地公开目录；`trend` 与 `toprated` 排序依赖 Steam 实时排名，未启用或不可用时返回 `sort_unavailable`。显式打开 `allow_hybrid` 后仍受 `search.enable_hybrid_search` 和 `sync.enable_read_through` 约束。`catalog_get_image` 仅对启用图片权限的专用 Token 开放，默认单图上限 2 MiB。
+
 ---
 
 ## 四、Web 管理控制台 (`GET /admin/`)
@@ -167,7 +235,8 @@ catalog.example.com {
 2. **SteamKit 账号会话**：支持通过 **Steam 手机令牌扫码**、**账号密码 + Steam Guard** 或 **Refresh Token** 登录普通 Steam 账号，登录态自动持久化为 `refresh_token`，也可随时一键切回匿名会话。
 3. **工坊缓存库与人工覆写**：按关键词/标签/状态检索缓存、查看画廊与历史版本时间线、强制从 Steam CM 重刷单条直链，或对已下架模组配置人工覆写与锁定保护。
 4. **内容过滤模型**：实时查看 `ManagedPython` / `UpstreamHttp` 推理服务状态与缓存命中率，一键应用预设（推荐均衡、严格高召回、宽松防误伤、仅擦边 NSFW、仅重口血腥、轻量低占用）或微调校准权重并写回 `catalog.toml`，以及通过**在线概率试算沙盒**输入工坊 ID 或自定义文本检验分项敏感度概率。
-5. **安全与审计**：在线修改控制台管理员密码、审阅下架墓碑、过滤配置变更与人工操作审计记录。
+5. **MCP 接入与 OAuth 授权**：在线开关 MCP 服务、自动带入当前 HTTPS 域名、开关动态客户端注册（DCR）、一键签发/轮换/吊销专用 Token（支持静态 Bearer 直连）、管理静态客户端与友好显示名、复制开箱即用的客户端接入配置与反代片段，所有改动立即热生效并记录审计日志。
+6. **安全与审计**：在线修改控制台管理员密码、审阅下架墓碑、过滤配置变更与人工操作审计记录。
 
 ---
 

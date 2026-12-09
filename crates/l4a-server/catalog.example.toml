@@ -75,3 +75,51 @@ gore_weight = 1.0
 nsfw_weight = 1.0
 temperature = 1.0
 bias = 0.0
+
+[mcp]
+# MCP 提供只读工坊工具，支持在 Web 控制台 (/admin/ -> MCP 接入) 中可视化配置并热生效。
+enabled = false
+# 客户端访问的 HTTPS 源，不能包含路径。MCP 端点位于该源的 /mcp。
+# origin = "https://catalog.example.com"
+# 可选：显示在 OAuth 授权页顶部与 MCP 服务标题中的自定义名称（默认 "Left4Addons Catalog"）
+# server_name = "Left4Addons Catalog"
+# 可选：自定义下发给 AI 客户端的 MCP 全局使用指引（instructions）；留空则使用内置的 L4D2 推荐/检索最佳实践文案
+# instructions = """
+# 仅在需要查询或核验真实创意工坊条目时调用此 MCP；推荐战役时请避开常见老图并合并多卷分包。
+# """
+# 默认开启 OAuth 动态客户端注册（DCR），Gemini / Claude / Cursor 等客户端只填 /mcp 地址即可自动接入。
+# 如需严格锁定到固定客户端白名单，可改为 false 并在下方配置 [mcp.clients.<id>]。
+allow_dynamic_client_registration = true
+# 仅信任列出的直连代理提供的 X-Forwarded-For。反代与 Catalog 同机时填 ["127.0.0.1"]。
+# trusted_proxy_ips = ["127.0.0.1"]
+image_max_bytes = 2097152
+
+# 可选：自定义单个 MCP 工具的 description（也可在 /admin/ -> MCP 接入 中在线编辑并热生效）
+# [mcp.tool_descriptions]
+# catalog_search = "..."
+# catalog_get_item = "..."
+# catalog_get_image = "..."
+
+[mcp.public]
+# 开启后，访客可在授权页点击确认自行取得免密 Public 只读授权（不可调用看图工具）。
+enabled = false
+allow_hybrid = false
+max_results = 10
+max_page = 20
+quotas = [{ window_secs = 60, limit = 10 }, { window_secs = 300, limit = 30 }]
+
+# 可选：静态预置 OAuth 客户端（开启 DCR 时可省略；表名即 client_id，name 为授权页友好显示名）。
+# [mcp.clients.desktop]
+# name = "本地桌面客户端"
+# redirect_uris = ["http://127.0.0.1/callback", "http://localhost/callback"]
+#
+# 可选：专用 Token（推荐直接在 /admin/ 控制台一键生成，服务端仅保存 SHA-256 摘要）。
+# allow_direct_bearer = true 时，也支持在客户端以 `Authorization: Bearer <原 token>` 直连，无需 OAuth 弹窗。
+# [mcp.tokens.reader]
+# token_sha256 = "<64 位十六进制 SHA-256 摘要>"
+# allow_hybrid = false
+# allow_images = false
+# allow_direct_bearer = false
+# max_results = 20
+# max_page = 20
+# quotas = [{ window_secs = 60, limit = 30 }, { window_secs = 300, limit = 100 }]

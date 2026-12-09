@@ -69,30 +69,33 @@ describe('Left4Addons v2 Material 3 frontend', () => {
   it('renders library items, searches directly by map ID without a Map toggle, and navigates across all 5 M3 rail destinations', async () => {
     render(<App />);
 
-    expect(await screen.findByText('Chernobyl: Chapter One')).toBeTruthy();
-    expect(screen.queryByRole('button', { name: 'Map' })).toBeNull();
+    const workspace = within(screen.getByRole('main'));
+    const rail = within(screen.getByRole('navigation', { name: 'Primary' }));
+    expect(await workspace.findByText('Chernobyl: Chapter One')).toBeTruthy();
+    expect(workspace.queryByRole('button', { name: 'Map' })).toBeNull();
 
-    const libSearch = screen.getByPlaceholderText('Title, author, ID, map ID, filename');
+    const libSearch = workspace.getByPlaceholderText('Title, author, ID, map ID, filename');
     fireEvent.change(libSearch, { target: { value: 'l4d2_chernobyl_01.bsp' } });
-    expect(screen.getByText('Chernobyl: Chapter One')).toBeTruthy();
-    expect(screen.queryByText('Yama Campaign Remastered')).toBeNull();
+    expect(workspace.getByText('Chernobyl: Chapter One')).toBeTruthy();
+    expect(workspace.queryByText('Yama Campaign Remastered')).toBeNull();
     fireEvent.change(libSearch, { target: { value: '' } });
 
-    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
-    expect(await screen.findByRole('tab', { name: /Bundles/ })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: /Collections/ })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: /Groups/ })).toBeTruthy();
-    expect(screen.getByRole('tab', { name: /Profiles/ })).toBeTruthy();
+    fireEvent.click(rail.getByRole('button', { name: 'Organize' }));
+    const organizeTabs = within(await workspace.findByRole('tablist'));
+    expect(organizeTabs.getByRole('tab', { name: /Bundles/ })).toBeTruthy();
+    expect(organizeTabs.getByRole('tab', { name: /Collections/ })).toBeTruthy();
+    expect(organizeTabs.getByRole('tab', { name: /Groups/ })).toBeTruthy();
+    expect(organizeTabs.getByRole('tab', { name: /Profiles/ })).toBeTruthy();
 
-    fireEvent.click(screen.getByRole('button', { name: /Reconcile/ }));
-    expect((await screen.findAllByText('Dummy Overwritten')).length).toBeGreaterThan(0);
+    fireEvent.click(rail.getByRole('button', { name: /Reconcile/ }));
+    expect((await workspace.findAllByText('Dummy Overwritten')).length).toBeGreaterThan(0);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-    expect(await screen.findByPlaceholderText('Search Workshop, ID, or URL')).toBeTruthy();
-    expect(screen.queryByPlaceholderText('Workshop ID or URL')).toBeNull();
+    fireEvent.click(rail.getByRole('button', { name: 'Workshop' }));
+    expect(await workspace.findByPlaceholderText('Search Workshop, ID, or URL')).toBeTruthy();
+    expect(workspace.queryByPlaceholderText('Workshop ID or URL')).toBeNull();
 
-    fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
-    expect(await screen.findByText('Manual Addons Directory (addons)')).toBeTruthy();
+    fireEvent.click(rail.getByRole('button', { name: 'Settings' }));
+    expect(await workspace.findByText('Manual Addons Directory (addons)')).toBeTruthy();
   });
 
   it('opts into WebGPU on update and switches back on redeploy', async () => {

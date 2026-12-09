@@ -569,6 +569,44 @@ body,
   color: var(--cat-accent);
 }
 
+.cat-banner[data-tone='warning'] {
+  background: var(--cat-warning-soft);
+  border-color: rgba(224, 169, 67, 0.35);
+  color: var(--cat-warning);
+}
+
+.cat-code-block {
+  margin: 0;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--cat-border);
+  background: var(--cat-surface-1);
+  color: var(--cat-text);
+  font-size: 12px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+}
+
+.cat-subcard {
+  background: var(--cat-surface-1);
+  border: 1px solid var(--cat-border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cat-checkbox-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--cat-text);
+  cursor: pointer;
+}
+
 /* Tabs */
 .cat-tabs {
   display: inline-flex;

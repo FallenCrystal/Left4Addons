@@ -230,11 +230,117 @@ export interface CatalogFilterStatus {
   lastError?: string;
 }
 
+export interface CatalogMcpQuotaDto {
+  windowSecs: number;
+  limit: number;
+}
+
+export interface CatalogMcpPublicConfigDto {
+  enabled: boolean;
+  allowHybrid: boolean;
+  maxResults: number;
+  maxPage: number;
+  quotas: CatalogMcpQuotaDto[];
+}
+
+export interface CatalogMcpClientDto {
+  id: string;
+  name?: string;
+  redirectUris: string[];
+}
+
+export interface CatalogMcpTokenDto {
+  id: string;
+  tokenSha256Prefix: string;
+  policyRevision: string;
+  allowHybrid: boolean;
+  allowImages: boolean;
+  allowDirectBearer: boolean;
+  maxResults: number;
+  maxPage: number;
+  quotas: CatalogMcpQuotaDto[];
+  activeGrants: number;
+}
+
+export interface CatalogMcpDynamicClientDto {
+  clientId: string;
+  clientName?: string;
+  redirectUris: string[];
+  activeGrants: number;
+}
+
+export interface CatalogMcpDynamicClientPage {
+  clients: CatalogMcpDynamicClientDto[];
+  total: number;
+  page: number;
+  pageSize: number;
+}
+
+export interface CatalogMcpToolDescriptionsDto {
+  catalogSearch?: string;
+  catalogGetItem?: string;
+  catalogGetImage?: string;
+}
+
+export interface CatalogMcpConfigDto {
+  enabled: boolean;
+  origin?: string;
+  serverName?: string;
+  instructions?: string;
+  toolDescriptions: CatalogMcpToolDescriptionsDto;
+  allowDynamicClientRegistration: boolean;
+  trustedProxyIps: string[];
+  imageMaxBytes: number;
+  public: CatalogMcpPublicConfigDto;
+  clients: CatalogMcpClientDto[];
+}
+
+export interface CatalogMcpStatus {
+  config: CatalogMcpConfigDto;
+  configRevision: string;
+  defaultInstructions?: string;
+  defaultToolDescriptions?: CatalogMcpToolDescriptionsDto;
+  tokens: CatalogMcpTokenDto[];
+  dynamicClientCount: number;
+  active: boolean;
+  endpointUrl?: string;
+  lastError?: string;
+  activePublicGrants: number;
+  activeDedicatedGrants: number;
+  pendingAuthorizations: number;
+}
+
+export interface AdminCreateMcpTokenRequest {
+  id: string;
+  allowHybrid: boolean;
+  allowImages: boolean;
+  allowDirectBearer: boolean;
+  maxResults?: number;
+  maxPage?: number;
+  quotas?: CatalogMcpQuotaDto[];
+}
+
+export interface AdminUpdateMcpTokenRequest {
+  allowHybrid: boolean;
+  allowImages: boolean;
+  allowDirectBearer: boolean;
+  maxResults: number;
+  maxPage: number;
+  quotas: CatalogMcpQuotaDto[];
+}
+
+export interface AdminMcpTokenIssuedResponse {
+  tokenId: string;
+  plaintextToken: string;
+  status: CatalogMcpStatus;
+}
+
 export interface CatalogOverviewResponse {
   stats: CatalogStats;
   steam: CatalogSteamStatus;
   sync: CatalogSyncStatus;
   filter: CatalogFilterStatus;
+  mcp?: CatalogMcpStatus;
   configPath: string | null;
   bindAddr: string;
   dbPath: string;
@@ -626,6 +732,108 @@ export async function updateFilterConfig(
 export async function restartFilterBackend(): Promise<CatalogFilterStatus> {
   return requestJson<CatalogFilterStatus>('/api/v1/admin/filter/restart', {
     method: 'POST',
+  });
+}
+
+export const DEFAULT_MCP_STATUS: CatalogMcpStatus = {
+  configRevision: '',
+  config: {
+    enabled: false,
+    toolDescriptions: {},
+    allowDynamicClientRegistration: true,
+    trustedProxyIps: [],
+    imageMaxBytes: 2 * 1024 * 1024,
+    public: {
+      enabled: false,
+      allowHybrid: false,
+      maxResults: 10,
+      maxPage: 20,
+      quotas: [
+        { windowSecs: 60, limit: 10 },
+        { windowSecs: 300, limit: 30 },
+      ],
+    },
+    clients: [],
+  },
+  defaultInstructions: '',
+  defaultToolDescriptions: {},
+  tokens: [],
+  dynamicClientCount: 0,
+  active: false,
+  activePublicGrants: 0,
+  activeDedicatedGrants: 0,
+  pendingAuthorizations: 0,
+};
+
+export async function getMcpStatus(): Promise<CatalogMcpStatus> {
+  return requestJson<CatalogMcpStatus>('/api/v1/admin/mcp/status');
+}
+
+export async function getMcpDynamicClients(
+  page: number,
+  signal: AbortSignal,
+): Promise<CatalogMcpDynamicClientPage> {
+  return requestJson<CatalogMcpDynamicClientPage>(
+    `/api/v1/admin/mcp/dynamic-clients?page=${page}`,
+    { signal },
+  );
+}
+
+export async function updateMcpConfig(
+  config: CatalogMcpConfigDto,
+  revision: string,
+): Promise<CatalogMcpStatus> {
+  return requestJson<CatalogMcpStatus>('/api/v1/admin/config/mcp', {
+    method: 'PATCH',
+    headers: { 'If-Match': revision },
+    body: JSON.stringify(config),
+  });
+}
+
+export async function createMcpToken(
+  payload: AdminCreateMcpTokenRequest,
+): Promise<AdminMcpTokenIssuedResponse> {
+  return requestJson<AdminMcpTokenIssuedResponse>('/api/v1/admin/mcp/tokens', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function updateMcpToken(
+  tokenId: string,
+  payload: AdminUpdateMcpTokenRequest,
+  revision: string,
+): Promise<CatalogMcpStatus> {
+  return requestJson<CatalogMcpStatus>(
+    `/api/v1/admin/mcp/token?id=${encodeURIComponent(tokenId)}`,
+    {
+      method: 'PATCH',
+      headers: { 'If-Match': revision },
+      body: JSON.stringify(payload),
+    },
+  );
+}
+
+export async function rotateMcpToken(tokenId: string, revision: string): Promise<AdminMcpTokenIssuedResponse> {
+  return requestJson<AdminMcpTokenIssuedResponse>(
+    `/api/v1/admin/mcp/token/rotate?id=${encodeURIComponent(tokenId)}`,
+    { method: 'POST', headers: { 'If-Match': revision } },
+  );
+}
+
+export async function deleteMcpToken(tokenId: string, revision: string): Promise<CatalogMcpStatus> {
+  return requestJson<CatalogMcpStatus>(
+    `/api/v1/admin/mcp/token?id=${encodeURIComponent(tokenId)}`,
+    { method: 'DELETE', headers: { 'If-Match': revision } },
+  );
+}
+
+export async function revokeMcpSessions(
+  revokeDynamicClients: boolean,
+): Promise<CatalogMcpStatus> {
+  return requestJson<CatalogMcpStatus>('/api/v1/admin/mcp/revoke', {
+    method: 'POST',
+    body: JSON.stringify({ revokeDynamicClients }),
   });
 }
 

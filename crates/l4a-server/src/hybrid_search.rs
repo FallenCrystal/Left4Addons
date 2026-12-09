@@ -50,6 +50,13 @@ pub enum SearchExecutionMode {
     LocalFallback,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchPolicy {
+    LocalOnly,
+    Hybrid,
+    SteamRanked,
+}
+
 impl SearchExecutionMode {
     pub fn as_header_value(self) -> &'static str {
         match self {
@@ -64,6 +71,7 @@ impl SearchExecutionMode {
 pub struct HybridSearchOutput {
     pub response: SearchResponse,
     pub mode: SearchExecutionMode,
+    pub(crate) steam_ranked: bool,
 }
 
 struct SharedSteamPage {
@@ -170,6 +178,7 @@ impl Pagination {
                 source: MetadataSource::CatalogServer,
             },
             mode,
+            steam_ranked: false,
         }
     }
 }
@@ -495,6 +504,16 @@ impl HybridSearchService {
         query: &SearchQuery,
         accept_language: Option<&str>,
     ) -> anyhow::Result<HybridSearchOutput> {
+        self.search_with_policy(query, accept_language, SearchPolicy::Hybrid)
+            .await
+    }
+
+    pub(crate) async fn search_with_policy(
+        self: &Arc<Self>,
+        query: &SearchQuery,
+        accept_language: Option<&str>,
+        policy: SearchPolicy,
+    ) -> anyhow::Result<HybridSearchOutput> {
         let pagination = Pagination::new(query);
         let cfg = self.config_store.get();
         let search_cfg = &cfg.search;
@@ -532,7 +551,10 @@ impl HybridSearchService {
             query.file_type = Some(WorkshopFileType::Item);
         }
 
-        if !search_cfg.enable_hybrid_search || should_use_local_only(&query) {
+        if policy == SearchPolicy::LocalOnly
+            || !search_cfg.enable_hybrid_search
+            || should_use_local_only(&query)
+        {
             return self
                 .run_local_only(&query, exact_untyped_id, SearchExecutionMode::LocalOnly)
                 .await;
@@ -651,6 +673,28 @@ impl HybridSearchService {
             Err(
                 err @ (SteamSearchError::Visibility(_) | SteamSearchError::VisibilityAborted(_)),
             ) => Err(err.into()),
+            Ok(SteamResults::Complete(pages)) if policy == SearchPolicy::SteamRanked => {
+                let mut items = self
+                    .apply_local_overlay(
+                        &query,
+                        ctx.app_id,
+                        pages.iter().flat_map(|page| &page.raw.outcomes),
+                        true,
+                    )
+                    .await?
+                    .items;
+                let mut seen = HashSet::new();
+                items.retain(|item| seen.insert(item.workshop_id));
+                let total = items.len() as u64;
+                let items = items
+                    .into_iter()
+                    .skip(pagination.offset)
+                    .take(pagination.size as usize)
+                    .collect();
+                let mut output = pagination.output(items, total, SearchExecutionMode::Hybrid);
+                output.steam_ranked = true;
+                Ok(output)
+            }
             Ok(SteamResults::Complete(pages)) if !pages.is_empty() => {
                 let (local, local_degraded) = match self
                     .catalog_matches_with_budget(
@@ -716,18 +760,19 @@ impl HybridSearchService {
                 .await
             }
             Ok(SteamResults::NativePage { page, total }) => {
-                let exact_collection = if exact_untyped_id.is_some() {
-                    self.load_exact_match(
-                        &exact_query,
-                        ctx.app_id,
-                        exact_observation.as_deref(),
-                        exact_untyped_id,
-                    )
-                    .await?
-                    .filter(|item| item.file_type == WorkshopFileType::Collection)
-                } else {
-                    None
-                };
+                let exact_collection =
+                    if policy != SearchPolicy::SteamRanked && exact_untyped_id.is_some() {
+                        self.load_exact_match(
+                            &exact_query,
+                            ctx.app_id,
+                            exact_observation.as_deref(),
+                            exact_untyped_id,
+                        )
+                        .await?
+                        .filter(|item| item.file_type == WorkshopFileType::Collection)
+                    } else {
+                        None
+                    };
                 if let Some(collection) = exact_collection.as_ref() {
                     // The native item feed cannot contain this exact collection.
                     self.local_with_exact(
@@ -752,7 +797,9 @@ impl HybridSearchService {
                     let mut seen = HashSet::new();
                     items.retain(|item| seen.insert(item.workshop_id));
                     // Keep the native page boundaries and ranking.
-                    Ok(pagination.output(items, total, SearchExecutionMode::Hybrid))
+                    let mut output = pagination.output(items, total, SearchExecutionMode::Hybrid);
+                    output.steam_ranked = true;
+                    Ok(output)
                 }
             }
             remaining => {
@@ -1037,6 +1084,7 @@ impl HybridSearchService {
         Ok(HybridSearchOutput {
             response: normalize_response(resp),
             mode,
+            steam_ranked: false,
         })
     }
 

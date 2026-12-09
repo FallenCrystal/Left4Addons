@@ -1,7 +1,8 @@
 use crate::auth::{build_clear_session_cookie, build_session_cookie, AdminAuthManager};
-use crate::config::CatalogConfigStore;
+use crate::config::{CatalogConfigStore, ConfigUpdateError};
 use crate::db::{MigrationProgress, ServerRepo};
 use crate::filter::FilterServiceError;
+use crate::mcp::{self, McpService};
 use crate::sync::with_catalog_source;
 use crate::web_assets;
 use crate::ServerState;
@@ -10,7 +11,7 @@ use axum::{
         rejection::JsonRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
     },
     http::{
-        header::{ACCEPT_LANGUAGE, CACHE_CONTROL, SET_COOKIE, VARY},
+        header::{ACCEPT_LANGUAGE, CACHE_CONTROL, IF_MATCH, SET_COOKIE, VARY},
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
     },
     middleware::{self, Next},
@@ -19,12 +20,14 @@ use axum::{
     Json, Router,
 };
 use l4a_protocol::{
-    AdminChangePasswordRequest, AdminFetchUpstreamRequest, AdminFetchUpstreamResponse,
-    AdminItemDetailResponse, AdminItemOverrideRequest, AdminLoginRequest, AdminSessionInfo,
-    AuditLogEntry, BatchItemsRequest, BatchItemsResponse, CatalogFilterConfigDto,
-    CatalogFilterPublicInfo, CatalogFilterStatus, CatalogOverviewResponse, CatalogStats,
-    CatalogSteamStatus, CatalogSyncConfigPatch, CatalogSyncStatus, FilterPredictRequest,
-    FilterProbabilities, SearchQuery, SearchResponse, SetRefreshTokenRequest,
+    AdminChangePasswordRequest, AdminCreateMcpTokenRequest, AdminFetchUpstreamRequest,
+    AdminFetchUpstreamResponse, AdminItemDetailResponse, AdminItemOverrideRequest,
+    AdminLoginRequest, AdminMcpTokenIssuedResponse, AdminRevokeMcpSessionsRequest,
+    AdminSessionInfo, AdminUpdateMcpTokenRequest, AuditLogEntry, BatchItemsRequest,
+    BatchItemsResponse, CatalogFilterConfigDto, CatalogFilterPublicInfo, CatalogFilterStatus,
+    CatalogMcpConfigDto, CatalogMcpDynamicClientPage, CatalogMcpStatus, CatalogOverviewResponse,
+    CatalogStats, CatalogSteamStatus, CatalogSyncConfigPatch, CatalogSyncStatus,
+    FilterPredictRequest, FilterProbabilities, SearchQuery, SearchResponse, SetRefreshTokenRequest,
     StartCredentialsAuthRequest, SteamAuthFlowStatus, SubmitSteamGuardRequest,
     WorkshopCollectionRecord, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
     CATALOG_FILTER_MAX_BODY_BYTES,
@@ -358,6 +361,30 @@ pub fn router(state: ServerState) -> Router {
         )
         .route("/api/v1/admin/filter/restart", post(admin_restart_filter))
         .route("/api/v1/admin/filter/test", admin_filter_test_route)
+        .route("/api/v1/admin/mcp/status", get(admin_mcp_status))
+        .route(
+            "/api/v1/admin/mcp/dynamic-clients",
+            get(admin_mcp_dynamic_clients),
+        )
+        .route("/api/v1/admin/config/mcp", patch(admin_update_mcp_config))
+        .route("/api/v1/admin/mcp/tokens", post(admin_create_mcp_token))
+        .route(
+            "/api/v1/admin/mcp/token",
+            patch(admin_update_mcp_token_by_query).delete(admin_delete_mcp_token_by_query),
+        )
+        .route(
+            "/api/v1/admin/mcp/token/rotate",
+            post(admin_rotate_mcp_token_by_query),
+        )
+        .route(
+            "/api/v1/admin/mcp/tokens/{token_id}",
+            patch(admin_update_mcp_token).delete(admin_delete_mcp_token),
+        )
+        .route(
+            "/api/v1/admin/mcp/tokens/{token_id}/rotate",
+            post(admin_rotate_mcp_token),
+        )
+        .route("/api/v1/admin/mcp/revoke", post(admin_revoke_mcp_sessions))
         .route("/api/v1/admin/steam/status", get(admin_steam_status))
         .route("/api/v1/admin/steam/reconnect", post(admin_steam_reconnect))
         .route(
@@ -398,11 +425,13 @@ pub fn router(state: ServerState) -> Router {
             guard_admin_api,
         ));
 
+    let mcp = crate::mcp::router(state.server.mcp.clone());
     Router::new()
         .merge(search_route)
         .merge(public_routes)
         .merge(admin_routes)
         .with_state(state)
+        .merge(mcp)
         .layer(
             TraceLayer::new_for_http()
                 .make_span_with(access_log_span)
@@ -834,6 +863,7 @@ async fn admin_overview(
     let stats = stats_res?;
     let sync = sync_res.map_err(internal_err)?;
     let filter = state.server.filter.overview_status();
+    let mcp = state.server.mcp.status().await;
     let cfg = state.server.config_store.get();
 
     Ok(Json(CatalogOverviewResponse {
@@ -841,6 +871,7 @@ async fn admin_overview(
         steam,
         sync,
         filter,
+        mcp,
         config_path: state
             .server
             .config_store
@@ -1484,6 +1515,369 @@ async fn admin_test_filter(
         .await
         .map_err(admin_filter_err)?;
     Ok(Json(probs))
+}
+
+fn config_update_err(err: ConfigUpdateError) -> (StatusCode, Json<Value>) {
+    match err {
+        ConfigUpdateError::Invalid(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        ConfigUpdateError::Persist(e) => internal_err(e),
+    }
+}
+
+async fn admin_mcp_status(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+) -> ApiResult<CatalogMcpStatus> {
+    state.require_admin(&headers)?;
+    Ok(Json(state.server.mcp.status().await))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct McpDynamicClientQuery {
+    page: Option<usize>,
+    page_size: Option<usize>,
+}
+
+async fn admin_mcp_dynamic_clients(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Query(query): Query<McpDynamicClientQuery>,
+) -> ApiResult<CatalogMcpDynamicClientPage> {
+    state.require_admin(&headers)?;
+    let page = query.page.unwrap_or(1);
+    let page_size = query.page_size.unwrap_or(25).clamp(1, 50);
+    Ok(Json(
+        state.server.mcp.dynamic_clients(page, page_size).await,
+    ))
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}已变更，请获取最新配置后重新编辑")]
+struct StaleMcpConfig(&'static str);
+
+fn mcp_update_err(err: ConfigUpdateError) -> (StatusCode, Json<Value>) {
+    if let ConfigUpdateError::Invalid(cause) = &err {
+        if cause.is::<StaleMcpConfig>() {
+            return err_resp(StatusCode::PRECONDITION_FAILED, cause.to_string());
+        }
+    }
+    config_update_err(err)
+}
+
+async fn admin_update_mcp_config(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Json(dto): Json<CatalogMcpConfigDto>,
+) -> ApiResult<CatalogMcpStatus> {
+    let actor = state.require_admin(&headers)?;
+    let revision = headers.get(IF_MATCH).cloned().ok_or_else(|| {
+        err_resp(
+            StatusCode::PRECONDITION_REQUIRED,
+            "保存 MCP 配置需要 If-Match 版本",
+        )
+    })?;
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .mcp
+            .update_config(move |cfg| {
+                if revision.as_bytes() != mcp::config_revision(&cfg.to_admin_dto()).as_bytes() {
+                    return Err(StaleMcpConfig("MCP 配置").into());
+                }
+                cfg.apply_admin_dto(&dto)
+            })
+            .await
+            .map_err(mcp_update_err)?;
+        let applied = &status.config;
+        let reason = format!(
+            "更新 MCP 配置: enabled={}, dcr={}, public={}, clients={}, tokens={}",
+            applied.enabled,
+            applied.allow_dynamic_client_registration,
+            applied.public.enabled,
+            applied.clients.len(),
+            status.tokens.len(),
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "mcp_config_update", &reason, None, None)
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
+    Ok(Json(status))
+}
+
+async fn admin_create_mcp_token(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminCreateMcpTokenRequest>,
+) -> ApiResult<AdminMcpTokenIssuedResponse> {
+    let actor = state.require_admin(&headers)?;
+    let (plaintext_token, sha256_hex) = McpService::generate_dedicated_token();
+    let (token_id, token_cfg) = McpService::build_new_token_config(&req, sha256_hex)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
+    let id_for_log = token_id.clone();
+    let allow_hybrid = token_cfg.allow_hybrid;
+    let allow_images = token_cfg.allow_images;
+    let allow_direct_bearer = token_cfg.allow_direct_bearer;
+    let id_for_update = token_id.clone();
+
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .mcp
+            .update_config(move |cfg| {
+                if cfg.tokens.contains_key(&id_for_update) {
+                    anyhow::bail!("专用 Token 标识已存在: {id_for_update}");
+                }
+                cfg.tokens.insert(id_for_update, token_cfg);
+                Ok(())
+            })
+            .await
+            .map_err(config_update_err)?;
+        let reason = format!(
+            "创建 MCP 专用 Token: id={id_for_log}, hybrid={allow_hybrid}, images={allow_images}, direct_bearer={allow_direct_bearer}"
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "mcp_token_create", &reason, None, None)
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
+
+    Ok(Json(AdminMcpTokenIssuedResponse {
+        token_id,
+        plaintext_token,
+        status,
+    }))
+}
+
+#[derive(Deserialize)]
+struct McpTokenQuery {
+    id: String,
+}
+
+async fn admin_update_mcp_token_by_query(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Query(query): Query<McpTokenQuery>,
+    Json(req): Json<AdminUpdateMcpTokenRequest>,
+) -> ApiResult<CatalogMcpStatus> {
+    update_mcp_token_inner(state, headers, query.id, req).await
+}
+
+async fn admin_update_mcp_token(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+    Json(req): Json<AdminUpdateMcpTokenRequest>,
+) -> ApiResult<CatalogMcpStatus> {
+    update_mcp_token_inner(state, headers, token_id, req).await
+}
+
+fn require_mcp_token_revision(
+    headers: &HeaderMap,
+) -> Result<HeaderValue, (StatusCode, Json<Value>)> {
+    headers.get(IF_MATCH).cloned().ok_or_else(|| {
+        err_resp(
+            StatusCode::PRECONDITION_REQUIRED,
+            "修改专用 Token 需要 If-Match 版本",
+        )
+    })
+}
+
+fn checked_mcp_token<'a>(
+    config: &'a mut mcp::McpConfig,
+    token_id: &str,
+    revision: &HeaderValue,
+) -> Result<&'a mut mcp::TokenConfig, StaleMcpConfig> {
+    let token = config
+        .tokens
+        .get_mut(token_id)
+        .ok_or(StaleMcpConfig("专用 Token"))?;
+    if revision.as_bytes() != token.policy_revision(token_id).as_bytes() {
+        return Err(StaleMcpConfig("专用 Token"));
+    }
+    Ok(token)
+}
+
+async fn update_mcp_token_inner(
+    state: RouteState,
+    headers: HeaderMap,
+    token_id: String,
+    req: AdminUpdateMcpTokenRequest,
+) -> ApiResult<CatalogMcpStatus> {
+    let actor = state.require_admin(&headers)?;
+    let revision = require_mcp_token_revision(&headers)?;
+    let id_for_log = token_id.clone();
+    let allow_hybrid = req.allow_hybrid;
+    let allow_images = req.allow_images;
+    let allow_direct_bearer = req.allow_direct_bearer;
+
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .mcp
+            .update_config(move |cfg| {
+                let existing = checked_mcp_token(cfg, &token_id, &revision)?;
+                McpService::apply_token_update(existing, &req)
+            })
+            .await
+            .map_err(mcp_update_err)?;
+        let reason = format!(
+            "更新 MCP 专用 Token 策略: id={id_for_log}, hybrid={allow_hybrid}, images={allow_images}, direct_bearer={allow_direct_bearer}"
+        );
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "mcp_token_update", &reason, None, None)
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
+
+    Ok(Json(status))
+}
+
+async fn admin_rotate_mcp_token_by_query(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Query(query): Query<McpTokenQuery>,
+) -> ApiResult<AdminMcpTokenIssuedResponse> {
+    rotate_mcp_token_inner(state, headers, query.id).await
+}
+
+async fn admin_rotate_mcp_token(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> ApiResult<AdminMcpTokenIssuedResponse> {
+    rotate_mcp_token_inner(state, headers, token_id).await
+}
+
+async fn rotate_mcp_token_inner(
+    state: RouteState,
+    headers: HeaderMap,
+    token_id: String,
+) -> ApiResult<AdminMcpTokenIssuedResponse> {
+    let actor = state.require_admin(&headers)?;
+    let revision = require_mcp_token_revision(&headers)?;
+    let (plaintext_token, sha256_hex) = McpService::generate_dedicated_token();
+    let id_for_log = token_id.clone();
+    let id_for_resp = token_id.clone();
+
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .mcp
+            .update_config(move |cfg| {
+                let existing = checked_mcp_token(cfg, &token_id, &revision)?;
+                existing.token_sha256 = sha256_hex;
+                Ok(())
+            })
+            .await
+            .map_err(mcp_update_err)?;
+        let reason = format!("轮换 MCP 专用 Token 密钥并吊销旧会话: id={id_for_log}");
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "mcp_token_rotate", &reason, None, None)
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
+
+    Ok(Json(AdminMcpTokenIssuedResponse {
+        token_id: id_for_resp,
+        plaintext_token,
+        status,
+    }))
+}
+
+async fn admin_delete_mcp_token_by_query(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Query(query): Query<McpTokenQuery>,
+) -> ApiResult<CatalogMcpStatus> {
+    delete_mcp_token_inner(state, headers, query.id).await
+}
+
+async fn admin_delete_mcp_token(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Path(token_id): Path<String>,
+) -> ApiResult<CatalogMcpStatus> {
+    delete_mcp_token_inner(state, headers, token_id).await
+}
+
+async fn delete_mcp_token_inner(
+    state: RouteState,
+    headers: HeaderMap,
+    token_id: String,
+) -> ApiResult<CatalogMcpStatus> {
+    let actor = state.require_admin(&headers)?;
+    let revision = require_mcp_token_revision(&headers)?;
+    let id_for_log = token_id.clone();
+
+    let status = tokio::spawn(async move {
+        let status = state
+            .server
+            .mcp
+            .update_config(move |cfg| {
+                checked_mcp_token(cfg, &token_id, &revision)?;
+                McpService::ensure_can_delete_token(cfg, &token_id)?;
+                cfg.tokens.remove(&token_id);
+                Ok(())
+            })
+            .await
+            .map_err(mcp_update_err)?;
+        let reason = format!("删除 MCP 专用 Token 并吊销对应会话: id={id_for_log}");
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "mcp_token_delete", &reason, None, None)
+            })
+            .await;
+        Ok::<_, (StatusCode, Json<Value>)>(status)
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))??;
+
+    Ok(Json(status))
+}
+
+async fn admin_revoke_mcp_sessions(
+    State(state): State<RouteState>,
+    headers: HeaderMap,
+    Json(req): Json<AdminRevokeMcpSessionsRequest>,
+) -> ApiResult<CatalogMcpStatus> {
+    let actor = state.require_admin(&headers)?;
+    let revoke_dynamic = req.revoke_dynamic_clients;
+    let status = tokio::spawn(async move {
+        let status = state.server.mcp.revoke_sessions(revoke_dynamic).await;
+        let reason = if revoke_dynamic {
+            "管理员吊销全部 MCP 活跃会话并清空动态注册客户端"
+        } else {
+            "管理员吊销全部 MCP 活跃会话"
+        };
+        let _ = state
+            .db_write(move |repo| {
+                repo.append_audit_log(None, &actor, "mcp_sessions_revoke", reason, None, None)
+            })
+            .await;
+        status
+    })
+    .await
+    .map_err(|err| internal_err(err.into()))?;
+
+    Ok(Json(status))
 }
 
 #[cfg(test)]

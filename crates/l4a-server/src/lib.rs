@@ -6,6 +6,7 @@ pub mod filter;
 pub mod hybrid_search;
 #[path = "../../filter-assets/image_prep.rs"]
 mod image_prep;
+mod mcp;
 pub mod routes;
 pub mod search;
 pub mod sync;
@@ -70,6 +71,7 @@ use config::{CatalogConfig, CatalogConfigStore};
 use db::ServerRepo;
 use filter::CatalogFilterService;
 use hybrid_search::HybridSearchService;
+use mcp::McpService;
 use std::path::Path;
 use std::sync::Arc;
 use sync::CatalogSyncCoordinator;
@@ -84,6 +86,7 @@ pub struct ServerState {
     pub sync: Arc<CatalogSyncCoordinator>,
     pub search: Arc<HybridSearchService>,
     pub filter: Arc<CatalogFilterService>,
+    pub mcp: Arc<McpService>,
 }
 
 impl ServerState {
@@ -141,6 +144,7 @@ impl ServerState {
             upstream.clone(),
         ));
         let filter = CatalogFilterService::new(config_store.clone(), repo.clone());
+        let mcp = McpService::new(config_store.clone(), search.clone(), filter.clone());
         Self {
             config_store,
             repo,
@@ -149,6 +153,7 @@ impl ServerState {
             sync,
             search,
             filter,
+            mcp,
         }
     }
 

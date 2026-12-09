@@ -5,6 +5,7 @@ import {
   Gauge,
   LogOut,
   Moon,
+  Plug,
   Radio,
   RefreshCw,
   Server,
@@ -14,23 +15,26 @@ import {
 import {
   ApiError,
   DEFAULT_FILTER_STATUS,
+  DEFAULT_MCP_STATUS,
   getAdminSession,
   getOverview,
   logoutAdmin,
   setSessionToken,
   type CatalogFilterStatus,
+  type CatalogMcpStatus,
   type CatalogOverviewResponse,
   type CatalogSteamStatus,
 } from './api';
 import { FilterPanel } from './components/FilterPanel';
 import { ItemInspectorDrawer } from './components/ItemInspectorDrawer';
 import { LoginScreen } from './components/LoginScreen';
+import { McpPanel } from './components/McpPanel';
 import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsAuditPanel } from './components/SettingsAuditPanel';
 import { SteamAuthPanel } from './components/SteamAuthPanel';
 import { WorkshopCachePanel } from './components/WorkshopCachePanel';
 
-type NavTab = 'overview' | 'cache' | 'steam' | 'filter' | 'settings';
+type NavTab = 'overview' | 'cache' | 'steam' | 'filter' | 'mcp' | 'settings';
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -171,6 +175,11 @@ export function App() {
     setOverview((prev) => (prev ? { ...prev, filter: nextFilter } : prev));
   }, []);
 
+  const handleMcpUpdated = useCallback((nextMcp: CatalogMcpStatus) => {
+    overviewEpochRef.current += 1;
+    setOverview((prev) => (prev ? { ...prev, mcp: nextMcp } : prev));
+  }, []);
+
   if (checkingSession) {
     return (
       <div className="cat-login-shell">
@@ -241,6 +250,15 @@ export function App() {
           >
             <Filter size={16} />
             <span>内容过滤模型</span>
+          </button>
+          <button
+            type="button"
+            className="cat-nav-btn"
+            data-active={activeTab === 'mcp' ? 'true' : 'false'}
+            onClick={() => setActiveTab('mcp')}
+          >
+            <Plug size={16} />
+            <span>MCP 接入</span>
           </button>
           <button
             type="button"
@@ -353,6 +371,12 @@ export function App() {
               hidden={activeTab !== 'filter'}
               filter={overview.filter ?? DEFAULT_FILTER_STATUS}
               onFilterUpdated={handleFilterUpdated}
+              onNotify={notify}
+            />
+            <McpPanel
+              hidden={activeTab !== 'mcp'}
+              mcp={overview.mcp ?? DEFAULT_MCP_STATUS}
+              onMcpUpdated={handleMcpUpdated}
               onNotify={notify}
             />
             {activeTab === 'settings' && (

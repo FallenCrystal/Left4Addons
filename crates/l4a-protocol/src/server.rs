@@ -1,5 +1,6 @@
 use crate::filter::CatalogFilterStatus;
 use crate::ids::WorkshopId;
+use crate::mcp::CatalogMcpStatus;
 use crate::workshop::{MetadataSource, WorkshopDependency, WorkshopItemRecord, WorkshopItemStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -298,6 +299,8 @@ pub struct CatalogOverviewResponse {
     pub sync: CatalogSyncStatus,
     #[serde(default)]
     pub filter: CatalogFilterStatus,
+    #[serde(default)]
+    pub mcp: CatalogMcpStatus,
     pub config_path: Option<String>,
     pub bind_addr: String,
     pub db_path: String,
