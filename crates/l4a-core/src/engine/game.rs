@@ -643,7 +643,7 @@ impl L4aEngine {
                     progress_made = true;
                 }
                 Err(CoreError::Io(ref io_err)) if io_err.kind() == io::ErrorKind::InvalidData => {
-                    tracing::warn!(error = %io_err, "Pausing deferred addonlist sync due to unreadable non-UTF8 addonlist.txt");
+                    tracing::warn!(error = %io_err, "Pausing deferred addonlist sync due to unreadable addonlist.txt");
                     if let Some((addonlist_path, _)) = resolve_addonlist_context(&cfg, true) {
                         if let Some((len, mtime)) = file_len_and_mtime(&addonlist_path) {
                             pending.paused_invalid_addonlist = Some((addonlist_path, len, mtime));
@@ -692,12 +692,20 @@ impl L4aEngine {
                             progress_made = true;
                         }
                         Err(CoreError::Conflict(ref key)) if key == ADDONLIST_SYNC_FAILED => {
-                            let is_invalid_utf8 = resolve_addonlist_context(&cfg, true)
-                                .is_some_and(|(addonlist_path, _)| {
-                                    AddonListFile::read_source(&addonlist_path)
-                                        .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+                            let is_invalid_addonlist = resolve_addonlist_context(&cfg, true)
+                                .is_some_and(|(addonlist_path, addons_dir)| {
+                                    let empty_indexed = HashSet::new();
+                                    AddonListFile::read_source_with_probe(&addonlist_path, |key| {
+                                        addonlist_key_exists_on_disk(
+                                            key,
+                                            &addons_dir,
+                                            &cfg,
+                                            &empty_indexed,
+                                        )
+                                    })
+                                    .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
                                 });
-                            if is_invalid_utf8 {
+                            if is_invalid_addonlist {
                                 if let Some((addonlist_path, _)) =
                                     resolve_addonlist_context(&cfg, true)
                                 {
@@ -1776,7 +1784,16 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
     let mut addonlist_rank: HashMap<String, usize> = HashMap::new();
     if let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, true) {
         addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
-        if let Ok(parsed) = AddonListFile::read(&addonlist_path) {
+        let indexed: HashSet<String> = paths
+            .iter()
+            .map(|full| {
+                relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix)
+                    .to_lowercase()
+            })
+            .collect();
+        if let Ok(parsed) = AddonListFile::read_with_probe(&addonlist_path, |key| {
+            addonlist_key_exists_on_disk(key, &addons_dir, cfg, &indexed)
+        }) {
             for (idx, (key, _)) in parsed.entries.into_iter().enumerate() {
                 addonlist_rank.entry(key.to_lowercase()).or_insert(idx);
             }
@@ -1809,7 +1826,7 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
 
 struct AddonListUpdate {
     path: PathBuf,
-    original: Option<String>,
+    original: Option<Vec<u8>>,
     list: AddonListFile,
 }
 
@@ -1841,6 +1858,55 @@ fn addonlist_entry_exists(key: &str, addons_dir: &Path, cfg: &AppConfig) -> bool
             ))
 }
 
+/// Strictly probes whether an `addonlist.txt` key matches an existing addon file, `.vpk.disabled`
+/// file, or unpacked addon directory on disk (used only to disambiguate non-ASCII encodings).
+fn addonlist_key_exists_on_disk(
+    key: &str,
+    addons_dir: &Path,
+    cfg: &AppConfig,
+    indexed_rel_lower: &HashSet<String>,
+) -> bool {
+    let folded = key.to_lowercase();
+    if indexed_rel_lower.contains(&folded) {
+        return true;
+    }
+    let mut components = key.split('\\');
+    if components
+        .clone()
+        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains([':', '/']))
+    {
+        return false;
+    }
+    let is_workshop = components
+        .next()
+        .is_some_and(|part| part.eq_ignore_ascii_case("workshop"));
+    let relative: PathBuf = key.split('\\').collect();
+    let workshop_relative: PathBuf = components.collect();
+    let is_vpk = folded.ends_with(".vpk");
+
+    let exists_in = |root: &Path, rel: &Path| -> bool {
+        if root.as_os_str().is_empty() || rel.as_os_str().is_empty() {
+            return false;
+        }
+        let candidate = root.join(rel);
+        if std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file() || meta.is_dir()) {
+            return true;
+        }
+        if is_vpk {
+            let mut disabled = candidate.into_os_string();
+            disabled.push(".disabled");
+            if std::fs::metadata(Path::new(&disabled)).is_ok_and(|meta| meta.is_file()) {
+                return true;
+            }
+        }
+        false
+    };
+
+    exists_in(addons_dir, &relative)
+        || exists_in(Path::new(&cfg.loading_dir), &relative)
+        || (is_workshop && exists_in(Path::new(&cfg.workshop_dir), &workshop_relative))
+}
+
 fn reconcile_addonlist(
     cfg: &AppConfig,
     on_disk_full_paths: &[String],
@@ -1862,9 +1928,14 @@ fn reconcile_addonlist(
 
     let mut rel_on_disk: Vec<_> = on_disk_full_paths.iter().map(to_rel).collect();
     let rel_activated: Vec<_> = activated_full_paths.iter().map(to_rel).collect();
-    let original = AddonListFile::read_source(&addonlist_path)?;
-    let mut list = AddonListFile::parse(original.as_deref().unwrap_or_default());
     let indexed: HashSet<_> = rel_on_disk.iter().map(|key| key.to_lowercase()).collect();
+    let source = AddonListFile::read_source_with_probe(&addonlist_path, |key| {
+        addonlist_key_exists_on_disk(key, &addons_dir, cfg, &indexed)
+    })?;
+    let (original, mut list) = match source {
+        Some(src) => (Some(src.raw_bytes), AddonListFile::parse(&src.text)),
+        None => (None, AddonListFile::default()),
+    };
     // The game can save entries before the next workspace scan finds their VPKs.
     rel_on_disk.extend(list.entries.iter().filter_map(|(key, _)| {
         let folded = key.to_lowercase();

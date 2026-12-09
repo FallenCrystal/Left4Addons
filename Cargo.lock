@@ -2689,6 +2689,7 @@ version = "2.0.0-alpha.1"
 dependencies = [
  "chrono",
  "crc32fast",
+ "encoding_rs",
  "hex",
  "image",
  "l4a-protocol",
@@ -2698,6 +2699,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "vtf",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

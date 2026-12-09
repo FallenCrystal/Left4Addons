@@ -657,6 +657,578 @@ pub fn inspect_vpk_reload_hints(path: &Path) -> Result<HotplugReloadHints, VpkRe
     ))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddonListSource {
+    pub text: String,
+    pub raw_bytes: Vec<u8>,
+}
+
+const LEGACY_FALLBACK_ENCODINGS: &[&encoding_rs::Encoding] = &[
+    encoding_rs::GB18030,
+    encoding_rs::BIG5,
+    encoding_rs::SHIFT_JIS,
+    encoding_rs::EUC_KR,
+    encoding_rs::WINDOWS_1252,
+    encoding_rs::WINDOWS_1251,
+    encoding_rs::WINDOWS_1250,
+    encoding_rs::WINDOWS_1254,
+    encoding_rs::WINDOWS_1253,
+    encoding_rs::WINDOWS_1255,
+    encoding_rs::WINDOWS_1256,
+    encoding_rs::WINDOWS_1257,
+    encoding_rs::WINDOWS_1258,
+    encoding_rs::WINDOWS_874,
+];
+
+trait AnsiCodec {
+    fn is_non_utf8(&self) -> bool;
+    fn is_single_byte(&self) -> bool;
+    fn decode_strict(&self, bytes: &[u8]) -> Option<String>;
+    fn encode_strict(&self, text: &str) -> Option<Vec<u8>>;
+}
+
+#[cfg(not(windows))]
+struct Utf8OnlyCodec;
+
+#[cfg(not(windows))]
+impl AnsiCodec for Utf8OnlyCodec {
+    fn is_non_utf8(&self) -> bool {
+        false
+    }
+
+    fn is_single_byte(&self) -> bool {
+        false
+    }
+
+    fn decode_strict(&self, bytes: &[u8]) -> Option<String> {
+        std::str::from_utf8(bytes).ok().map(str::to_owned)
+    }
+
+    fn encode_strict(&self, text: &str) -> Option<Vec<u8>> {
+        Some(text.as_bytes().to_vec())
+    }
+}
+
+#[cfg(windows)]
+struct Win32AcpCodec;
+
+#[cfg(windows)]
+impl Win32AcpCodec {
+    fn acp() -> u32 {
+        unsafe { windows_sys::Win32::Globalization::GetACP() }
+    }
+}
+
+#[cfg(windows)]
+impl AnsiCodec for Win32AcpCodec {
+    fn is_non_utf8(&self) -> bool {
+        Self::acp() != windows_sys::Win32::Globalization::CP_UTF8
+    }
+
+    fn is_single_byte(&self) -> bool {
+        !matches!(Self::acp(), 932 | 936 | 949 | 950 | 54936 | 65001)
+    }
+
+    fn decode_strict(&self, bytes: &[u8]) -> Option<String> {
+        use windows_sys::Win32::Globalization::{
+            MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS,
+        };
+
+        if bytes.is_empty() {
+            return Some(String::new());
+        }
+        let byte_len = i32::try_from(bytes.len()).ok()?;
+        let wide_len = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                byte_len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if wide_len <= 0 {
+            return None;
+        }
+        let mut wide = vec![0u16; wide_len as usize];
+        let written = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                MB_ERR_INVALID_CHARS,
+                bytes.as_ptr(),
+                byte_len,
+                wide.as_mut_ptr(),
+                wide_len,
+            )
+        };
+        if written <= 0 {
+            return None;
+        }
+        wide.truncate(written as usize);
+        let decoded = String::from_utf16(&wide).ok()?;
+        if contains_disallowed_control(&decoded) {
+            return None;
+        }
+        Some(decoded)
+    }
+
+    fn encode_strict(&self, text: &str) -> Option<Vec<u8>> {
+        use windows_sys::core::BOOL;
+        use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_FLAGS, FALSE};
+        use windows_sys::Win32::Globalization::{
+            WideCharToMultiByte, CP_ACP, CP_UTF8, WC_NO_BEST_FIT_CHARS,
+        };
+
+        if text.is_empty() {
+            return Some(Vec::new());
+        }
+        let acp = Self::acp();
+        if acp == CP_UTF8 {
+            return Some(text.as_bytes().to_vec());
+        }
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let wide_len = i32::try_from(wide.len()).ok()?;
+        // GB18030 (CP 54936) encodes all Unicode scalar values losslessly and rejects
+        // both `WC_NO_BEST_FIT_CHARS` and non-NULL `lpUsedDefaultChar`.
+        let is_gb18030 = acp == 54936;
+        let try_encode = |flags: u32, check_default: bool| -> Result<Option<Vec<u8>>, u32> {
+            let mut used_default: BOOL = FALSE;
+            let used_default_ptr: *mut BOOL = if check_default {
+                &mut used_default
+            } else {
+                std::ptr::null_mut()
+            };
+            let needed = unsafe {
+                WideCharToMultiByte(
+                    CP_ACP,
+                    flags,
+                    wide.as_ptr(),
+                    wide_len,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null(),
+                    used_default_ptr,
+                )
+            };
+            if needed <= 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            if check_default && used_default != FALSE {
+                return Ok(None);
+            }
+            let mut out = vec![0u8; needed as usize];
+            used_default = FALSE;
+            let used_default_ptr: *mut BOOL = if check_default {
+                &mut used_default
+            } else {
+                std::ptr::null_mut()
+            };
+            let written = unsafe {
+                WideCharToMultiByte(
+                    CP_ACP,
+                    flags,
+                    wide.as_ptr(),
+                    wide_len,
+                    out.as_mut_ptr(),
+                    needed,
+                    std::ptr::null(),
+                    used_default_ptr,
+                )
+            };
+            if written <= 0 {
+                return Err(unsafe { GetLastError() });
+            }
+            if check_default && used_default != FALSE {
+                return Ok(None);
+            }
+            out.truncate(written as usize);
+            Ok(Some(out))
+        };
+
+        if is_gb18030 {
+            return try_encode(0, false).ok().flatten();
+        }
+        match try_encode(WC_NO_BEST_FIT_CHARS, true) {
+            Ok(encoded) => encoded,
+            Err(ERROR_INVALID_FLAGS) => try_encode(0, true)
+                .ok()
+                .flatten()
+                .filter(|encoded| self.decode_strict(encoded).as_deref() == Some(text)),
+            Err(_) => None,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn system_ansi_codec() -> Win32AcpCodec {
+    Win32AcpCodec
+}
+
+#[cfg(not(windows))]
+fn system_ansi_codec() -> Utf8OnlyCodec {
+    Utf8OnlyCodec
+}
+
+fn contains_disallowed_control(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
+}
+
+fn has_valid_addonlist_structure(text: &str) -> bool {
+    let content = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let tokens = tokenize_addonlist_kv(content);
+    if tokens.is_empty() {
+        return true;
+    }
+    let mut saw_open = false;
+    let mut depth = 0usize;
+    for tok in &tokens {
+        match tok {
+            KvListToken::OpenBrace => {
+                saw_open = true;
+                depth += 1;
+            }
+            KvListToken::CloseBrace => {
+                depth = depth.saturating_sub(1);
+            }
+            KvListToken::Atom(_) => {}
+        }
+    }
+    saw_open && depth == 0
+}
+
+fn extract_line_non_ascii_keys(line: &str) -> Vec<String> {
+    let parsed = if line.contains('{') {
+        AddonListFile::parse(line).entries
+    } else {
+        AddonListFile::parse(&format!("\"AddonList\" {{\n{line}\n}}")).entries
+    };
+    parsed
+        .into_iter()
+        .map(|(key, _)| key)
+        .filter(|key| !key.is_ascii())
+        .collect()
+}
+
+fn count_disk_hits<F: Fn(&str) -> bool>(line: &str, key_exists: &F) -> usize {
+    extract_line_non_ascii_keys(line)
+        .iter()
+        .filter(|key| key_exists(key))
+        .count()
+}
+
+fn decode_with_encoding_rs_strict(
+    enc: &'static encoding_rs::Encoding,
+    bytes: &[u8],
+) -> Option<String> {
+    let decoded = enc.decode_without_bom_handling_and_without_replacement(bytes)?;
+    if contains_disallowed_control(&decoded) {
+        return None;
+    }
+    Some(decoded.into_owned())
+}
+
+fn decode_utf16_addonlist(rest: &[u8], read_unit: fn([u8; 2]) -> u16) -> io::Result<String> {
+    if rest.is_empty() || !rest.len().is_multiple_of(2) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "addonlist.txt contains truncated UTF-16 data",
+        ));
+    }
+    let (pairs, _) = rest.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().copied().map(read_unit).collect();
+    let decoded = String::from_utf16(&units).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "addonlist.txt contains invalid UTF-16 data",
+        )
+    })?;
+    if contains_disallowed_control(&decoded) || !has_valid_addonlist_structure(&decoded) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "addonlist.txt does not contain a valid AddonList block",
+        ));
+    }
+    Ok(decoded)
+}
+
+enum DecodedLine<'a> {
+    Resolved {
+        text: String,
+        non_utf8: bool,
+    },
+    AcpOnly {
+        raw: &'a [u8],
+        acp: String,
+        acp_hits: usize,
+    },
+    Ambiguous {
+        utf8: String,
+        acp: String,
+    },
+    Unresolved {
+        raw: &'a [u8],
+    },
+}
+
+fn best_group_legacy_decode<F: Fn(&str) -> bool>(
+    raw_lines: &[&[u8]],
+    key_exists: &F,
+) -> Option<Vec<String>> {
+    let mut best: Option<(usize, Vec<String>)> = None;
+    for &enc in LEGACY_FALLBACK_ENCODINGS {
+        let mut decoded_group = Vec::with_capacity(raw_lines.len());
+        let mut total_hits = 0usize;
+        let mut all_ok = true;
+        for &raw_line in raw_lines {
+            let Some(decoded) = decode_with_encoding_rs_strict(enc, raw_line) else {
+                all_ok = false;
+                break;
+            };
+            total_hits += count_disk_hits(&decoded, key_exists);
+            decoded_group.push(decoded);
+        }
+        if all_ok && total_hits > 0 && best.as_ref().is_none_or(|(hits, _)| total_hits > *hits) {
+            best = Some((total_hits, decoded_group));
+        }
+    }
+    best.map(|(_, decoded)| decoded)
+}
+
+fn best_single_line_legacy_decode<F: Fn(&str) -> bool>(
+    raw_line: &[u8],
+    key_exists: &F,
+) -> Option<String> {
+    let mut best: Option<(usize, String)> = None;
+    for &enc in LEGACY_FALLBACK_ENCODINGS {
+        let Some(decoded) = decode_with_encoding_rs_strict(enc, raw_line) else {
+            continue;
+        };
+        let hits = count_disk_hits(&decoded, key_exists);
+        if hits > 0 && best.as_ref().is_none_or(|(best_hits, _)| hits > *best_hits) {
+            best = Some((hits, decoded));
+        }
+    }
+    best.map(|(_, decoded)| decoded)
+}
+
+fn decode_addonlist_bytes_with_codec<C, F>(
+    raw: &[u8],
+    codec: &C,
+    key_exists: &F,
+) -> io::Result<String>
+where
+    C: AnsiCodec,
+    F: Fn(&str) -> bool,
+{
+    if raw.is_empty() || raw.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(String::from_utf8(raw.to_vec()).expect("ASCII is valid UTF-8"));
+    }
+
+    let body = if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        if rest.contains(&0) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "addonlist.txt contains NUL bytes",
+            ));
+        }
+        if let Ok(text) = std::str::from_utf8(rest) {
+            return Ok(text.to_owned());
+        }
+        rest
+    } else if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
+        return decode_utf16_addonlist(rest, u16::from_le_bytes);
+    } else if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
+        return decode_utf16_addonlist(rest, u16::from_be_bytes);
+    } else {
+        raw
+    };
+
+    if body.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "addonlist.txt contains NUL bytes",
+        ));
+    }
+
+    if body.is_ascii() {
+        return Ok(String::from_utf8(body.to_vec()).expect("ASCII is valid UTF-8"));
+    }
+
+    let mut lines: Vec<DecodedLine<'_>> = body
+        .split_inclusive(|&b| b == b'\n')
+        .map(|line| {
+            if line.is_ascii() {
+                return DecodedLine::Resolved {
+                    text: std::str::from_utf8(line)
+                        .expect("ASCII is valid UTF-8")
+                        .to_owned(),
+                    non_utf8: false,
+                };
+            }
+            let utf8 = std::str::from_utf8(line).ok().map(str::to_owned);
+            let acp = if codec.is_non_utf8() {
+                codec.decode_strict(line)
+            } else {
+                None
+            };
+            match (utf8, acp) {
+                (Some(text), None) => DecodedLine::Resolved {
+                    text,
+                    non_utf8: false,
+                },
+                (None, Some(acp)) => {
+                    let acp_hits = count_disk_hits(&acp, key_exists);
+                    DecodedLine::AcpOnly {
+                        raw: line,
+                        acp,
+                        acp_hits,
+                    }
+                }
+                (Some(utf8), Some(acp)) => DecodedLine::Ambiguous { utf8, acp },
+                (None, None) => DecodedLine::Unresolved { raw: line },
+            }
+        })
+        .collect();
+
+    // First try a single disk-verified legacy encoding across all unresolved and zero-hit ACP
+    // lines (covers legacy GBK/Shift_JIS/Big5/etc. files on Windows UTF-8 Beta, Linux/Proton,
+    // or a different system locale such as CP1252).
+    let unresolved_and_zero_hit_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| match line {
+            DecodedLine::Unresolved { .. } | DecodedLine::AcpOnly { acp_hits: 0, .. } => Some(idx),
+            _ => None,
+        })
+        .collect();
+    if !unresolved_and_zero_hit_indices.is_empty() {
+        let group_raw: Vec<&[u8]> = unresolved_and_zero_hit_indices
+            .iter()
+            .map(|&idx| match &lines[idx] {
+                DecodedLine::Unresolved { raw } | DecodedLine::AcpOnly { raw, .. } => *raw,
+                _ => unreachable!(),
+            })
+            .collect();
+        if let Some(decoded_group) = best_group_legacy_decode(&group_raw, key_exists) {
+            for (idx, text) in unresolved_and_zero_hit_indices
+                .into_iter()
+                .zip(decoded_group)
+            {
+                lines[idx] = DecodedLine::Resolved {
+                    text,
+                    non_utf8: true,
+                };
+            }
+        }
+    }
+
+    // If any unresolved lines remain, try a single legacy encoding across just those lines,
+    // then per-line disk-verified legacy decoding. Fail closed if any line remains unresolved.
+    let unresolved_indices: Vec<usize> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| matches!(line, DecodedLine::Unresolved { .. }).then_some(idx))
+        .collect();
+    if !unresolved_indices.is_empty() {
+        let group_raw: Vec<&[u8]> = unresolved_indices
+            .iter()
+            .map(|&idx| match &lines[idx] {
+                DecodedLine::Unresolved { raw } => *raw,
+                _ => unreachable!(),
+            })
+            .collect();
+        if let Some(decoded_group) = best_group_legacy_decode(&group_raw, key_exists) {
+            for (idx, text) in unresolved_indices.into_iter().zip(decoded_group) {
+                lines[idx] = DecodedLine::Resolved {
+                    text,
+                    non_utf8: true,
+                };
+            }
+        } else {
+            for idx in unresolved_indices {
+                let raw_line = match &lines[idx] {
+                    DecodedLine::Unresolved { raw } => *raw,
+                    _ => unreachable!(),
+                };
+                let Some(text) = best_single_line_legacy_decode(raw_line, key_exists) else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stream did not contain valid UTF-8 or system ANSI text",
+                    ));
+                };
+                lines[idx] = DecodedLine::Resolved {
+                    text,
+                    non_utf8: true,
+                };
+            }
+        }
+    }
+
+    // Per-line legacy check for any remaining zero-hit ACP lines (e.g. a mixed CP1252 + GBK
+    // file where one line matched CP1252 on disk and another line matches GBK on disk).
+    for line in &mut lines {
+        if let DecodedLine::AcpOnly {
+            raw, acp_hits: 0, ..
+        } = line
+        {
+            if let Some(text) = best_single_line_legacy_decode(raw, key_exists) {
+                *line = DecodedLine::Resolved {
+                    text,
+                    non_utf8: true,
+                };
+            }
+        }
+    }
+
+    let file_has_acp_only = lines
+        .iter()
+        .any(|line| matches!(line, DecodedLine::AcpOnly { .. }));
+
+    let mut used_non_utf8 = false;
+    let mut decoded = String::with_capacity(body.len());
+    for line in lines {
+        match line {
+            DecodedLine::Resolved { text, non_utf8 } => {
+                used_non_utf8 |= non_utf8;
+                decoded.push_str(&text);
+            }
+            DecodedLine::AcpOnly { acp, .. } => {
+                used_non_utf8 = true;
+                decoded.push_str(&acp);
+            }
+            DecodedLine::Ambiguous { utf8, acp } => {
+                let utf8_hits = count_disk_hits(&utf8, key_exists);
+                let acp_hits = count_disk_hits(&acp, key_exists);
+                let choose_acp = if acp_hits != utf8_hits {
+                    acp_hits > utf8_hits
+                } else if file_has_acp_only {
+                    !(codec.is_single_byte() && codec.encode_strict(&utf8).is_none())
+                } else {
+                    false
+                };
+                if choose_acp {
+                    used_non_utf8 = true;
+                    decoded.push_str(&acp);
+                } else {
+                    decoded.push_str(&utf8);
+                }
+            }
+            DecodedLine::Unresolved { .. } => unreachable!("unresolved lines returned above"),
+        }
+    }
+
+    if used_non_utf8 && !has_valid_addonlist_structure(&decoded) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "addonlist.txt does not contain a valid AddonList block",
+        ));
+    }
+
+    Ok(decoded)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct AddonListFile {
     pub entries: Vec<(String, bool)>,
@@ -664,17 +1236,38 @@ pub struct AddonListFile {
 
 impl AddonListFile {
     pub fn read(path: &Path) -> io::Result<Self> {
-        Ok(Self::parse(
-            Self::read_source(path)?.as_deref().unwrap_or_default(),
-        ))
+        Self::read_with_probe(path, |_| false)
     }
 
-    pub fn read_source(path: &Path) -> io::Result<Option<String>> {
-        match fs::read_to_string(path) {
-            Ok(content) => Ok(Some(content)),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(err),
-        }
+    pub fn read_with_probe<F>(path: &Path, key_exists: F) -> io::Result<Self>
+    where
+        F: Fn(&str) -> bool,
+    {
+        Ok(match Self::read_source_with_probe(path, key_exists)? {
+            Some(source) => Self::parse(&source.text),
+            None => Self::default(),
+        })
+    }
+
+    pub fn read_source(path: &Path) -> io::Result<Option<AddonListSource>> {
+        Self::read_source_with_probe(path, |_| false)
+    }
+
+    pub fn read_source_with_probe<F>(
+        path: &Path,
+        key_exists: F,
+    ) -> io::Result<Option<AddonListSource>>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let raw_bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let codec = system_ansi_codec();
+        let text = decode_addonlist_bytes_with_codec(&raw_bytes, &codec, &key_exists)?;
+        Ok(Some(AddonListSource { text, raw_bytes }))
     }
 
     pub fn parse(content: &str) -> Self {
@@ -756,6 +1349,40 @@ impl AddonListFile {
         out
     }
 
+    pub fn serialize_for_disk(&self) -> Vec<u8> {
+        let codec = system_ansi_codec();
+        self.serialize_with_codec(&codec)
+    }
+
+    fn serialize_with_codec<C: AnsiCodec>(&self, codec: &C) -> Vec<u8> {
+        if !codec.is_non_utf8() {
+            return self.serialize().into_bytes();
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\"AddonList\"\n{\n");
+        for (key, enabled) in &self.entries {
+            // `engine.dll!LoadAddonListFile` (+0x17E2E0) reads raw `CP_ACP` 8-bit keys without
+            // escape sequences (`m_bHasEscapeSequences = 0`), matching `FindFirstFileA` output.
+            let sanitized = key.replace(['"', '\0'], "");
+            let flag = if *enabled { b"1" } else { b"0" };
+            out.extend_from_slice(b"\t\"");
+            if sanitized.is_ascii() {
+                out.extend_from_slice(sanitized.as_bytes());
+            } else if let Some(acp_bytes) = codec.encode_strict(&sanitized) {
+                out.extend_from_slice(&acp_bytes);
+            } else {
+                // Keep characters outside the active ANSI code page as UTF-8 instead of
+                // corrupting them into `?` placeholders.
+                out.extend_from_slice(sanitized.as_bytes());
+            }
+            out.extend_from_slice(b"\"\t\t\"");
+            out.extend_from_slice(flag);
+            out.extend_from_slice(b"\"\n");
+        }
+        out.extend_from_slice(b"}\n");
+        out
+    }
+
     /// 按当前磁盘上实际存在的 `.vpk` 相对路径列表对账更新 `AddonList`（与 `engine.dll!UpdateAddonListFile` 一致）：
     /// - 保留既有顺序、原始大小写、非 `.vpk` 解包目录型模组状态，以及**既有未操作 `.vpk` 条目原有的 `"0"` / `"1"` 状态**
     ///   （绝不把玩家在游戏内手动禁用的 `"0"` 模组擅自改回 `"1"`）；
@@ -817,7 +1444,13 @@ impl AddonListFile {
         on_disk_relative_vpks: &[String],
         activated_relative_vpks: &[String],
     ) -> io::Result<()> {
-        let mut list = Self::read(path)?;
+        let on_disk_lower: HashSet<String> = on_disk_relative_vpks
+            .iter()
+            .map(|p| normalize_addonlist_key(p).to_lowercase())
+            .filter(|p| !p.is_empty())
+            .collect();
+        let mut list =
+            Self::read_with_probe(path, |key| on_disk_lower.contains(&key.to_lowercase()))?;
         list.reconcile_vpks(on_disk_relative_vpks, activated_relative_vpks);
         list.write(path)
     }
@@ -827,7 +1460,7 @@ impl AddonListFile {
         Ok(())
     }
 
-    pub fn write_if_unchanged(&self, path: &Path, original: Option<&str>) -> io::Result<()> {
+    pub fn write_if_unchanged(&self, path: &Path, original: Option<&[u8]>) -> io::Result<()> {
         let Some(original) = original else {
             self.stage_write(path)?.persist_noclobber(path)?;
             return Ok(());
@@ -839,7 +1472,12 @@ impl AddonListFile {
         #[cfg(not(windows))]
         {
             let temporary = self.stage_write(path)?;
-            if Self::read_source(path)?.as_deref() != Some(original) {
+            let current = match fs::read(path) {
+                Ok(bytes) => Some(bytes),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err),
+            };
+            if current.as_deref() != Some(original) {
                 return Err(io::Error::other(
                     "addonlist.txt changed during synchronization",
                 ));
@@ -850,7 +1488,7 @@ impl AddonListFile {
     }
 
     #[cfg(windows)]
-    fn write_locked(&self, path: &Path, original: &str) -> io::Result<()> {
+    fn write_locked(&self, path: &Path, original: &[u8]) -> io::Result<()> {
         use std::io::{Read, Seek, Write};
         use std::os::windows::fs::OpenOptionsExt;
 
@@ -861,20 +1499,20 @@ impl AddonListFile {
             .write(true)
             .share_mode(0)
             .open(path)?;
-        let mut current = String::new();
-        file.read_to_string(&mut current)?;
+        let mut current = Vec::new();
+        file.read_to_end(&mut current)?;
         if current != original {
             return Err(io::Error::other(
                 "addonlist.txt changed during synchronization",
             ));
         }
-        let new_content = self.serialize();
+        let new_content = self.serialize_for_disk();
         if new_content == current {
             return Ok(());
         }
         Self::write_with_recovery_copy(path, &current, &new_content, |content| {
             file.rewind()?;
-            file.write_all(content.as_bytes())?;
+            file.write_all(content)?;
             file.set_len(content.len() as u64)?;
             file.sync_all()
         })
@@ -883,9 +1521,9 @@ impl AddonListFile {
     #[cfg(windows)]
     fn write_with_recovery_copy(
         path: &Path,
-        original: &str,
-        updated: &str,
-        mut write: impl FnMut(&str) -> io::Result<()>,
+        original: &[u8],
+        updated: &[u8],
+        mut write: impl FnMut(&[u8]) -> io::Result<()>,
     ) -> io::Result<()> {
         use std::io::Write;
 
@@ -896,7 +1534,7 @@ impl AddonListFile {
         let mut backup = tempfile::Builder::new()
             .prefix("addonlist.txt.l4a-backup-")
             .tempfile_in(parent)?;
-        backup.write_all(original.as_bytes())?;
+        backup.write_all(original)?;
         backup.as_file().sync_all()?;
         let (backup_file, backup_path) = backup.keep()?;
         drop(backup_file);
@@ -907,7 +1545,7 @@ impl AddonListFile {
                 io::Error::other(format!(
                     "addonlist.txt write failed ({error}) and restoring it failed ({restore_error}). The original is saved at {}",
                     backup_path.display()
-            ))
+                ))
             })?;
         }
         let _ = fs::remove_file(backup_path);
@@ -923,7 +1561,7 @@ impl AddonListFile {
             .unwrap_or_else(|| Path::new("."));
         fs::create_dir_all(parent)?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-        temporary.write_all(self.serialize().as_bytes())?;
+        temporary.write_all(&self.serialize_for_disk())?;
         Ok(temporary)
     }
 }
@@ -1028,13 +1666,45 @@ fn tokenize_addonlist_kv(content: &str) -> Vec<KvListToken> {
 mod tests {
     use super::*;
 
+    struct TestAnsiCodec {
+        encoding: &'static encoding_rs::Encoding,
+        non_utf8: bool,
+        single_byte: bool,
+    }
+
+    impl AnsiCodec for TestAnsiCodec {
+        fn is_non_utf8(&self) -> bool {
+            self.non_utf8
+        }
+
+        fn is_single_byte(&self) -> bool {
+            self.single_byte
+        }
+
+        fn decode_strict(&self, bytes: &[u8]) -> Option<String> {
+            decode_with_encoding_rs_strict(self.encoding, bytes)
+        }
+
+        fn encode_strict(&self, text: &str) -> Option<Vec<u8>> {
+            if !self.non_utf8 {
+                return Some(text.as_bytes().to_vec());
+            }
+            let (encoded, _, had_unmappable) = self.encoding.encode(text);
+            if had_unmappable {
+                None
+            } else {
+                Some(encoded.into_owned())
+            }
+        }
+    }
+
     #[cfg(windows)]
     #[test]
     fn addonlist_keeps_a_durable_backup_when_write_and_restore_fail() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("addonlist.txt");
-        let original = "\"AddonList\"\n{\n\t\"skin.vpk\" \"0\"\n}\n";
-        let updated = "\"AddonList\"\n{\n\t\"skin.vpk\" \"1\"\n}\n";
+        let original = b"\"AddonList\"\n{\n\t\"skin.vpk\" \"0\"\n}\n";
+        let updated = b"\"AddonList\"\n{\n\t\"skin.vpk\" \"1\"\n}\n";
         fs::write(&path, original).unwrap();
         let backups = || {
             fs::read_dir(root.path())
@@ -1051,7 +1721,7 @@ mod tests {
         let error = AddonListFile::write_with_recovery_copy(&path, original, updated, |content| {
             let copies = backups();
             assert_eq!(copies.len(), 1);
-            assert_eq!(fs::read_to_string(&copies[0]).unwrap(), original);
+            assert_eq!(fs::read(&copies[0]).unwrap(), original);
             fs::write(&path, &content[..10])?;
             Err(io::Error::other("injected write failure"))
         })
@@ -1061,16 +1731,17 @@ mod tests {
         assert!(error
             .to_string()
             .contains(retained[0].to_string_lossy().as_ref()));
-        assert_eq!(fs::read_to_string(&retained[0]).unwrap(), original);
-        let partial = fs::read_to_string(&path).unwrap();
-        assert_ne!(partial, original);
+        assert_eq!(fs::read(&retained[0]).unwrap(), original);
+        let partial = fs::read(&path).unwrap();
+        assert_ne!(partial.as_slice(), original.as_slice());
 
-        AddonListFile::parse(updated)
+        let updated_str = std::str::from_utf8(updated).unwrap();
+        AddonListFile::parse(updated_str)
             .write_if_unchanged(&path, Some(&partial))
             .unwrap();
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
-            AddonListFile::parse(updated).serialize()
+            AddonListFile::parse(updated_str).serialize()
         );
         assert_eq!(backups(), retained);
     }
@@ -1086,17 +1757,101 @@ mod tests {
         let game_writer = fs::OpenOptions::new().write(true).open(&path).unwrap();
         let stale = AddonListFile::parse(original);
 
-        let error = stale.write_if_unchanged(&path, Some(original)).unwrap_err();
+        let error = stale
+            .write_if_unchanged(&path, Some(original.as_bytes()))
+            .unwrap_err();
         assert_eq!(error.raw_os_error(), Some(32));
         fs::write(&path, saved_by_game).unwrap();
         drop(game_writer);
 
-        assert!(stale.write_if_unchanged(&path, Some(original)).is_err());
+        assert!(stale
+            .write_if_unchanged(&path, Some(original.as_bytes()))
+            .is_err());
         assert_eq!(fs::read_to_string(path).unwrap(), saved_by_game);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn win32_acp_addonlist_roundtrip_and_locked_write() {
+        let codec = Win32AcpCodec;
+        if !codec.is_non_utf8() {
+            return;
+        }
+        let Some((sample, encoded)) = [
+            "求生之路.vpk",
+            "accenté.vpk",
+            "表.vpk",
+            "한글.vpk",
+            "мод.vpk",
+        ]
+        .into_iter()
+        .find_map(|candidate| {
+            let bytes = codec.encode_strict(candidate)?;
+            std::str::from_utf8(&bytes)
+                .is_err()
+                .then_some((candidate, bytes))
+        }) else {
+            return;
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("addonlist.txt");
+        let mut initial = Vec::new();
+        initial.extend_from_slice(b"\"AddonList\"\n{\n\t\"");
+        initial.extend_from_slice(&encoded);
+        initial.extend_from_slice(b"\"\t\t\"0\"\n}\n");
+        fs::write(&path, &initial).unwrap();
+
+        let source = AddonListFile::read_source(&path).unwrap().unwrap();
+        let mut list = AddonListFile::parse(&source.text);
+        assert_eq!(list.entries, vec![(sample.to_string(), false)]);
+
+        list.reconcile_vpks(&[sample.to_string(), "extra.vpk".to_string()], &[]);
+        list.write_if_unchanged(&path, Some(&source.raw_bytes))
+            .unwrap();
+
+        let written = fs::read(&path).unwrap();
+        assert!(
+            written
+                .windows(encoded.len())
+                .any(|w| w == encoded.as_slice()),
+            "Windows locked write must persist CP_ACP key bytes"
+        );
+        let reloaded = AddonListFile::read(&path).unwrap();
+        assert_eq!(
+            reloaded.entries,
+            vec![(sample.to_string(), false), ("extra.vpk".to_string(), true),]
+        );
     }
 
     #[test]
     fn syncing_non_utf8_addonlist_preserves_the_original_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("addonlist.txt");
+        let original =
+            b"\"AddonList\"\n{\n\t\"corrupt\x00.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
+        fs::write(&path, original).unwrap();
+
+        let result = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read(&path).unwrap(), original);
+
+        for invalid in [
+            b"\xff".as_slice(),
+            b"\xff\xfe".as_slice(),
+            b"\xff\xfe\x00".as_slice(),
+            b"\xff\xfe\x00\xd8".as_slice(),
+        ] {
+            fs::write(&path, invalid).unwrap();
+            let err = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(&path).unwrap(), invalid);
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn syncing_unverified_legacy_bytes_without_disk_match_fails_closed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("addonlist.txt");
         let original =
@@ -1106,6 +1861,186 @@ mod tests {
         let result = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]);
         assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn gbk_acp_roundtrip_handles_cjk_accidental_utf8_mixed_lines_and_unmappable_fallback() {
+        let gbk_codec = TestAnsiCodec {
+            encoding: encoding_rs::GBK,
+            non_utf8: true,
+            single_byte: false,
+        };
+        let (gbk_raw, _, had_unmappable) = encoding_rs::GBK.encode(
+            "\"AddonList\"\n{\n\t\"求生之路.vpk\"\t\t\"1\"\n\t\"中文皮肤.vpk\"\t\t\"0\"\n\t\"猫.vpk\"\t\t\"0\"\n\t\"未解包目录\"\t\t\"0\"\n}\n",
+        );
+        assert!(!had_unmappable);
+        assert!(std::str::from_utf8(&gbk_raw).is_err());
+
+        let decoded = decode_addonlist_bytes_with_codec(&gbk_raw, &gbk_codec, &|key| {
+            matches!(
+                key,
+                "求生之路.vpk" | "中文皮肤.vpk" | "猫.vpk" | "未解包目录"
+            )
+        })
+        .unwrap();
+        let mut parsed = AddonListFile::parse(&decoded);
+        assert_eq!(
+            parsed.entries,
+            vec![
+                ("求生之路.vpk".to_string(), true),
+                ("中文皮肤.vpk".to_string(), false),
+                ("猫.vpk".to_string(), false),
+                ("未解包目录".to_string(), false),
+            ]
+        );
+
+        // Add an emoji filename not representable in GBK: GBK keys stay GBK, emoji falls back to UTF-8.
+        parsed.reconcile_vpks(
+            &[
+                "求生之路.vpk".to_string(),
+                "中文皮肤.vpk".to_string(),
+                "猫.vpk".to_string(),
+                "🔥.vpk".to_string(),
+            ],
+            &[],
+        );
+        let serialized = parsed.serialize_with_codec(&gbk_codec);
+        let (expected_gbk_key, _, _) = encoding_rs::GBK.encode("求生之路.vpk");
+        assert!(
+            serialized
+                .windows(expected_gbk_key.len())
+                .any(|w| w == expected_gbk_key.as_ref()),
+            "GBK ACP serialization must write native GBK bytes for L4D2"
+        );
+        assert!(
+            serialized
+                .windows("🔥.vpk".len())
+                .any(|w| w == "🔥.vpk".as_bytes()),
+            "Unmappable Unicode characters must fall back to UTF-8 instead of '?' placeholders"
+        );
+        let round_trip = decode_addonlist_bytes_with_codec(&serialized, &gbk_codec, &|key| {
+            matches!(
+                key,
+                "求生之路.vpk" | "中文皮肤.vpk" | "猫.vpk" | "未解包目录" | "🔥.vpk"
+            )
+        })
+        .unwrap();
+        assert_eq!(AddonListFile::parse(&round_trip), parsed);
+
+        // GBK `猫.vpk` alone (`C3 A8 2E 76 70 6B`) is accidentally valid UTF-8 (`è.vpk`):
+        // disk probe must disambiguate it back to `猫.vpk`!
+        let (cat_only_gbk, _, _) =
+            encoding_rs::GBK.encode("\"AddonList\"\n{\n\t\"猫.vpk\"\t\t\"0\"\n}\n");
+        assert!(std::str::from_utf8(&cat_only_gbk).is_ok());
+        let cat_decoded =
+            decode_addonlist_bytes_with_codec(&cat_only_gbk, &gbk_codec, &|key| key == "猫.vpk")
+                .unwrap();
+        assert_eq!(
+            AddonListFile::parse(&cat_decoded).entries,
+            vec![("猫.vpk".to_string(), false)]
+        );
+
+        // Mixed UTF-8 odd-length CJK line (`中.vpk`, invalid in GBK!) + GBK line (`求生之路.vpk`).
+        let mut mixed = Vec::new();
+        mixed.extend_from_slice(b"\"AddonList\"\n{\n\t\"");
+        mixed.extend_from_slice("中.vpk".as_bytes());
+        mixed.extend_from_slice(b"\"\t\t\"1\"\n\t\"");
+        mixed.extend_from_slice(&expected_gbk_key);
+        mixed.extend_from_slice(b"\"\t\t\"0\"\n}\n");
+        let mixed_decoded =
+            decode_addonlist_bytes_with_codec(&mixed, &gbk_codec, &|_| false).unwrap();
+        assert_eq!(
+            AddonListFile::parse(&mixed_decoded).entries,
+            vec![
+                ("中.vpk".to_string(), true),
+                ("求生之路.vpk".to_string(), false),
+            ]
+        );
+    }
+
+    #[test]
+    fn shift_jis_trail_backslash_and_cp1252_legacy_decoding_work_without_corruption() {
+        let sjis_codec = TestAnsiCodec {
+            encoding: encoding_rs::SHIFT_JIS,
+            non_utf8: true,
+            single_byte: false,
+        };
+        // `表` in Shift_JIS is `0x95 0x5C` (trail byte is ASCII `\`).
+        let (sjis_raw, _, had_unmappable) =
+            encoding_rs::SHIFT_JIS.encode("\"AddonList\"\n{\n\t\"workshop\\表.vpk\"\t\t\"0\"\n}\n");
+        assert!(!had_unmappable);
+        let sjis_decoded =
+            decode_addonlist_bytes_with_codec(&sjis_raw, &sjis_codec, &|_| false).unwrap();
+        let sjis_parsed = AddonListFile::parse(&sjis_decoded);
+        assert_eq!(
+            sjis_parsed.entries,
+            vec![("workshop\\表.vpk".to_string(), false)]
+        );
+        let sjis_out = sjis_parsed.serialize_with_codec(&sjis_codec);
+        assert_eq!(sjis_out, sjis_raw.as_ref());
+
+        // Single-byte CP1252 codec: `accent\xe9.vpk` decodes cleanly, `b"\xff"` still fails closed,
+        // and a GBK file on a CP1252 machine resolves via disk-verified legacy fallback.
+        let cp1252_codec = TestAnsiCodec {
+            encoding: encoding_rs::WINDOWS_1252,
+            non_utf8: true,
+            single_byte: true,
+        };
+        let cp1252_raw =
+            b"\"AddonList\"\n{\n\t\"accent\xe9.vpk\"\t\t\"0\"\n\t\"unchecked.vpk\"\t\t\"0\"\n}\n";
+        let cp1252_decoded =
+            decode_addonlist_bytes_with_codec(cp1252_raw, &cp1252_codec, &|_| false).unwrap();
+        let cp1252_parsed = AddonListFile::parse(&cp1252_decoded);
+        assert_eq!(
+            cp1252_parsed.entries,
+            vec![
+                ("accenté.vpk".to_string(), false),
+                ("unchecked.vpk".to_string(), false),
+            ]
+        );
+        assert_eq!(
+            cp1252_parsed.serialize_with_codec(&cp1252_codec),
+            cp1252_raw
+        );
+        assert_eq!(
+            decode_addonlist_bytes_with_codec(b"\xff", &cp1252_codec, &|_| false)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+
+        let (gbk_on_cp1252, _, _) = encoding_rs::GBK.encode(
+            "\"AddonList\"\n{\n\t\"求生之路.vpk\"\t\t\"0\"\n\t\"旧模组.vpk\"\t\t\"1\"\n}\n",
+        );
+        let recovered = decode_addonlist_bytes_with_codec(&gbk_on_cp1252, &cp1252_codec, &|key| {
+            key == "求生之路.vpk"
+        })
+        .unwrap();
+        assert_eq!(
+            AddonListFile::parse(&recovered).entries,
+            vec![
+                ("求生之路.vpk".to_string(), false),
+                ("旧模组.vpk".to_string(), true),
+            ]
+        );
+
+        // UTF-16LE with BOM decodes cleanly when well-formed.
+        let utf16_text = "\"AddonList\"\n{\n\t\"求生之路.vpk\"\t\t\"0\"\n}\n";
+        let mut utf16le = vec![0xFF, 0xFE];
+        for unit in utf16_text.encode_utf16() {
+            utf16le.extend_from_slice(&unit.to_le_bytes());
+        }
+        let utf8_codec = TestAnsiCodec {
+            encoding: encoding_rs::UTF_8,
+            non_utf8: false,
+            single_byte: false,
+        };
+        let utf16_decoded =
+            decode_addonlist_bytes_with_codec(&utf16le, &utf8_codec, &|_| false).unwrap();
+        assert_eq!(
+            AddonListFile::parse(&utf16_decoded).entries,
+            vec![("求生之路.vpk".to_string(), false)]
+        );
     }
 
     #[test]

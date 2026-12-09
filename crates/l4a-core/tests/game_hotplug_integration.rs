@@ -1462,7 +1462,7 @@ async fn manual_sync_preserves_an_addonlist_it_cannot_decode() {
     let root = tempdir().unwrap();
     let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
     let addonlist = mod_dir.join("addonlist.txt");
-    let original = b"\"AddonList\"\n{\n\t\"accent\xe9.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
+    let original = b"\"AddonList\"\n{\n\t\"corrupt\x00.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
     fs::write(&addonlist, original).unwrap();
     write_custom_vpk(
         &Path::new(&cfg.loading_dir).join("unchecked.vpk"),
@@ -3402,5 +3402,139 @@ fn hotplug_includes_main_menu_head_scopes_and_expansion() {
             .any(|s| s.path.ends_with("toggle_skin.vpk")),
         "newly toggled addon scope must be supplied: {:?}",
         apply_options.vpk_scopes
+    );
+}
+
+#[tokio::test]
+async fn hotplug_toggle_and_manual_sync_succeed_with_gbk_and_utf16_addonlist() {
+    let root = tempdir().unwrap();
+    let (exe, mod_dir, cfg) = setup_fake_game_layout(root.path());
+    let addons_dir = Path::new(&cfg.loading_dir);
+
+    let cjk_enabled = addons_dir.join("求生之路.vpk");
+    let cjk_unchecked = addons_dir.join("中文皮肤.vpk");
+    let extra_disabled = addons_dir.join("extra_mod.vpk.disabled");
+    let unpacked_dir = addons_dir.join("未解包目录");
+    fs::create_dir_all(&unpacked_dir).unwrap();
+    write_custom_vpk(&cjk_enabled, "Left 4 Dead CN", None, true, false, false);
+    write_custom_vpk(
+        &cjk_unchecked,
+        "CN Skin Unchecked",
+        None,
+        true,
+        false,
+        false,
+    );
+    write_custom_vpk(&extra_disabled, "Extra Mod", None, true, false, false);
+
+    // Seed `addonlist.txt` with real L4D2 GBK (CP936) bytes for CJK filenames.
+    let addonlist_path = mod_dir.join("addonlist.txt");
+    let gbk_addonlist = b"\"AddonList\"\n{\n\t\"\xc7\xf3\xc9\xfa\xd6\xae\xc2\xb7.vpk\"\t\t\"1\"\n\t\"\xd6\xd0\xce\xc4\xc6\xa4\xb7\xf4.vpk\"\t\t\"0\"\n\t\"\xce\xb4\xbd\xe2\xb0\xfc\xc4\xbf\xc2\xbc\"\t\t\"0\"\n}\n";
+    fs::write(&addonlist_path, gbk_addonlist).unwrap();
+
+    let vanilla_pak = mod_dir.join("pak01_dir.vpk");
+    fs::write(&vanilla_pak, b"VANILLA").unwrap();
+
+    let hook = Arc::new(MockGameHookBridge::new());
+    hook.set_hold_real_os_locks(true);
+    hook.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid: 19804,
+        exe_path: Some(exe.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    hook.mount_and_lock_vpks(&[
+        cjk_enabled.to_string_lossy().into_owned(),
+        vanilla_pak.to_string_lossy().into_owned(),
+    ]);
+
+    let engine = make_engine_with_hook(root.path(), cfg.clone(), hook.clone(), Arc::default());
+    let snap = engine.scan().unwrap();
+    let cjk_enabled_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Left 4 Dead CN")
+        .unwrap()
+        .id
+        .clone();
+    let extra_id = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Extra Mod")
+        .unwrap()
+        .id
+        .clone();
+
+    // 1. Disabling `求生之路.vpk` while L4D2 is attached must read the GBK `addonlist.txt`,
+    //    unmount the locked VPK, update disk + `addonlist.txt`, and apply hotplug cleanly.
+    let disable_report = engine
+        .toggle_addons(std::slice::from_ref(&cjk_enabled_id), false, false)
+        .unwrap();
+    assert_eq!(
+        disable_report.items[0].outcome,
+        AddonOperationOutcome::Applied
+    );
+    assert!(addons_dir.join("求生之路.vpk.disabled").is_file());
+    assert!(hook.calls().iter().any(|call| {
+        matches!(call, MockHookCall::ApplyHotplug { unmount_vpks, .. }
+            if unmount_vpks.iter().any(|p| p.ends_with("求生之路.vpk")))
+    }));
+    let parsed_after_disable =
+        AddonListFile::read_with_probe(&addonlist_path, |key| addons_dir.join(key).exists())
+            .unwrap();
+    assert_eq!(
+        parsed_after_disable.entries,
+        vec![
+            ("中文皮肤.vpk".to_string(), false),
+            ("未解包目录".to_string(), false),
+        ],
+        "GBK addonlist hotplug must preserve player-unchecked CJK VPKs and unpacked folders"
+    );
+    assert!(
+        !hook
+            .snapshot()
+            .mounted_vpks
+            .iter()
+            .any(|p| p.ends_with("中文皮肤.vpk")),
+        "player-unchecked 中文皮肤.vpk must remain unmounted"
+    );
+
+    // 2. Enabling `extra_mod.vpk` and running manual sync with a UTF-16LE `addonlist.txt`
+    //    must also decode cleanly and preserve `"0"` flags.
+    let enable_report = engine
+        .toggle_addons(std::slice::from_ref(&extra_id), true, false)
+        .unwrap();
+    assert_eq!(
+        enable_report.items[0].outcome,
+        AddonOperationOutcome::Applied
+    );
+
+    let utf16_text =
+        "\"AddonList\"\n{\n\t\"中文皮肤.vpk\"\t\t\"0\"\n\t\"extra_mod.vpk\"\t\t\"1\"\n\t\"未解包目录\"\t\t\"0\"\n}\n";
+    let mut utf16le = vec![0xFF, 0xFE];
+    for unit in utf16_text.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(&addonlist_path, &utf16le).unwrap();
+
+    let sync_report = engine.sync_game_hotplug(true).await.unwrap();
+    assert!(sync_report.applied);
+    assert!(sync_report
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("extra_mod.vpk")));
+    assert!(!sync_report
+        .mounted_vpks
+        .iter()
+        .any(|p| p.ends_with("中文皮肤.vpk")));
+    let parsed_after_utf16 =
+        AddonListFile::read_with_probe(&addonlist_path, |key| addons_dir.join(key).exists())
+            .unwrap();
+    assert_eq!(
+        parsed_after_utf16.entries,
+        vec![
+            ("中文皮肤.vpk".to_string(), false),
+            ("extra_mod.vpk".to_string(), true),
+            ("未解包目录".to_string(), false),
+        ]
     );
 }
