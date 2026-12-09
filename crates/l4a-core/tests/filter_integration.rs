@@ -436,10 +436,19 @@ class Left4Filter:
         start_after_deploy: true,
         ..webgpu_request
     };
-    engine
+    let webgpu_err = engine
         .deploy_local_filter(start_webgpu.clone())
         .await
-        .unwrap_err();
+        .unwrap_err()
+        .to_string();
+    assert!(
+        webgpu_err.contains("mock WebGPU adapter unavailable"),
+        "expected WebGPU startup failure details in error, got: {webgpu_err}"
+    );
+    assert!(
+        !webgpu_err.contains("Fatal Python error") && !webgpu_err.contains("_enter_buffered_busy"),
+        "startup failure must not trigger Python buffered-I/O fatal error: {webgpu_err}"
+    );
 
     #[cfg(unix)]
     assert!(!stale_venv.exists());
@@ -4753,4 +4762,157 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
     );
 
     server_handle.abort();
+}
+
+#[test]
+fn watch_stdin_runner_exits_cleanly_without_buffered_lock_crash_on_startup_error() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::Stdio;
+
+    let env_report = l4a_core::filter::deploy::probe_environment();
+    assert!(env_report.python_available, "Python 3 must be available");
+    let python_bin = env_report.python_path.expect("python_path present");
+    let runner_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../filter-assets/filter_runner.py")
+        .canonicalize()
+        .unwrap();
+
+    let dir = tempdir().unwrap();
+    write_offline_runner_shims(dir.path());
+    let deploy_dir = dir.path().join("deploy");
+    std::fs::create_dir_all(&deploy_dir).unwrap();
+    std::fs::write(
+        deploy_dir.join("l4filter.py"),
+        r#"import os
+class Left4Filter:
+    def __init__(self, deploy_dir, num_threads=4):
+        if os.environ.get("L4A_FAIL_INIT") == "1":
+            raise RuntimeError("mock startup failure")
+        self.config = {"model_name": "MockWatchdog", "version": "1.0.0"}
+"#,
+    )
+    .unwrap();
+
+    let run_while_keeping_stdin_open = |args: &[&str], fail_init: bool| {
+        let mut cmd = Command::new(&python_bin);
+        cmd.args(args)
+            .env("PYTHONPATH", dir.path())
+            .env("PYTHONUNBUFFERED", "1")
+            .env("PYTHONIOENCODING", "utf-8")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if fail_init {
+            cmd.env("L4A_FAIL_INIT", "1");
+        }
+        let mut child = cmd.spawn().expect("python runner should spawn");
+        // Keep `stdin` open until after the child exits so the watchdog thread is still blocked.
+        let stdin_keepalive = child.stdin.take().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let out_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        });
+        let err_thread = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        });
+        let status = child.wait().unwrap();
+        drop(stdin_keepalive);
+        let stdout = String::from_utf8_lossy(&out_thread.join().unwrap()).into_owned();
+        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap()).into_owned();
+        (status, stdout, stderr)
+    };
+
+    let runner_str = runner_path.to_str().unwrap();
+    let dir_str = dir.path().to_str().unwrap();
+
+    // 1. Failing CLI `--watch-stdin` exits cleanly with code 1 and never hits buffered shutdown crash.
+    for _ in 0..5 {
+        let (status, _stdout, stderr) = run_while_keeping_stdin_open(
+            &[runner_str, "--deploy-dir", dir_str, "--watch-stdin"],
+            true,
+        );
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "expected clean exit code 1, got {status:?}; stderr:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("mock startup failure"),
+            "expected startup traceback in stderr, got:\n{stderr}"
+        );
+        assert!(
+            !stderr.contains("Fatal Python error") && !stderr.contains("_enter_buffered_busy"),
+            "must not hit Python buffered-I/O fatal shutdown error:\n{stderr}"
+        );
+    }
+
+    // 2. Even if `start_stdin_watchdog()` runs inside a normal Python finalization (`Py_FinalizeEx`),
+    //    closing `sys.stdin` must not contend with the watchdog thread.
+    let direct_script = r#"import importlib.util, sys, time
+spec = importlib.util.spec_from_file_location("filter_runner", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.start_stdin_watchdog()
+time.sleep(0.01)
+raise RuntimeError("direct finalize test")
+"#;
+    for _ in 0..5 {
+        let (status, _stdout, stderr) =
+            run_while_keeping_stdin_open(&["-c", direct_script, runner_str], false);
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "expected clean exit code 1 during Py_FinalizeEx, got {status:?}; stderr:\n{stderr}"
+        );
+        assert!(stderr.contains("direct finalize test"), "stderr:\n{stderr}");
+        assert!(
+            !stderr.contains("Fatal Python error") && !stderr.contains("_enter_buffered_busy"),
+            "Py_FinalizeEx must not contend on stdin buffer lock:\n{stderr}"
+        );
+    }
+
+    // 3. Normal `--watch-stdin` execution still exits immediately with code 0 when stdin closes.
+    let mut child = Command::new(&python_bin)
+        .args([
+            runner_str,
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--deploy-dir",
+            dir_str,
+            "--watch-stdin",
+        ])
+        .env("PYTHONPATH", dir.path())
+        .env("PYTHONUNBUFFERED", "1")
+        .env("PYTHONIOENCODING", "utf-8")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let stdin_pipe = child.stdin.take().unwrap();
+    let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    let mut saw_ready = false;
+    while stdout_reader.read_line(&mut line).unwrap() > 0 {
+        if line.trim_start().starts_with("L4A_FILTER_READY ") {
+            saw_ready = true;
+            break;
+        }
+        line.clear();
+    }
+    assert!(saw_ready, "runner must print L4A_FILTER_READY");
+    drop(stdin_pipe);
+    let status = child.wait().unwrap();
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "watchdog EOF exit must return code 0, got {status:?}"
+    );
 }

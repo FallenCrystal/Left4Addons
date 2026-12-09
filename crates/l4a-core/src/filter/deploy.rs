@@ -1972,7 +1972,7 @@ impl LocalFilterManager {
 
         let stderr_tail = Arc::new(Mutex::new(String::new()));
         let stderr_tail_writer = stderr_tail.clone();
-        tokio::spawn(async move {
+        let stderr_task = tokio::spawn(async move {
             let mut stderr = stderr;
             let mut buf = [0u8; 4096];
             let mut pending_line = String::new();
@@ -2085,6 +2085,7 @@ impl LocalFilterManager {
                 drop(stdin);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
                 let err_detail = stderr_tail.lock().unwrap().trim().to_string();
                 let full_msg = if err_detail.is_empty() {
                     msg
@@ -2097,6 +2098,7 @@ impl LocalFilterManager {
                 drop(stdin);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
                 let err_detail = stderr_tail.lock().unwrap().trim().to_string();
                 return Err(CoreError::Unsupported(format!(
                     "本地过滤守护进程启动中断{}",
