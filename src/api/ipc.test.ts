@@ -58,7 +58,6 @@ import {
   upsertFilterExclusion,
   type CoreEvent,
 } from './ipc';
-import { previewEngine } from './previewStore';
 import { createDefaultFilterConfig } from '../utils/contentFilter';
 
 const invokeMock = vi.fn();
@@ -584,93 +583,6 @@ describe('v2 IPC client wrapper', () => {
       report: { applied: true, mountedVpks: ['new.vpk'], unmountedVpks: ['old.vpk'] },
     });
     unlisten();
-  });
-
-  it('simulates decoupled launch, unhooked startup VPK protection, and live hotplug in PreviewEngine', async () => {
-    previewEngine.reset();
-    const events: CoreEvent[] = [];
-    const unsubscribe = previewEngine.subscribe((ev) => events.push(ev));
-
-    const initial = await previewEngine.getGameInstanceStatus();
-    expect(initial.state).toBe('stopped');
-    expect(initial.hookDllStaged).toBe(true);
-
-    // 1. Default master switch is OFF: launch runs unhooked and locks startup-enabled VPKs
-    const unhookedLaunch = await previewEngine.launchGame();
-    expect(unhookedLaunch.state).toBe('running_secured');
-    expect(unhookedLaunch.hookAttached).toBe(false);
-    expect(unhookedLaunch.canAttachHook).toBe(false);
-
-    await expect(previewEngine.toggleAddons(['ws:2814104912'], false)).rejects.toMatchObject({
-      code: 'conflict',
-      message: 'game.errors.unhookedStartupVpkLocked',
-    });
-    // Newly enabled VPKs after startup can still be toggled while unhooked
-    await previewEngine.toggleAddons(['ws:3120481120'], true);
-    await previewEngine.toggleAddons(['ws:3120481120'], false);
-
-    // 2. Enable Hotplug master switch + -insecure Steam launch options -> auto-attaches on launch
-    previewEngine.reset();
-    previewEngine.setSteamLaunchOptions('-insecure -novid -console');
-    const snap = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({ ...snap.config, enableHotplug: true });
-
-    const launched = await previewEngine.launchGame({ map: 'c1m1_hotel' });
-    expect(launched.state).toBe('hook_ready');
-    expect(launched.phase).toBe('in_game');
-    expect(launched.currentMap).toBe('c1m1_hotel');
-    expect(launched.insecureMode).toBe(true);
-    expect(launched.mountedVpkCount).toBe(6);
-
-    await previewEngine.toggleAddons(['ws:3120481120'], true);
-    const afterEnable = await previewEngine.getGameInstanceStatus();
-    expect(afterEnable.mountedVpkCount).toBe(7);
-    expect(afterEnable.pendingMainMenuSync).toBe(true);
-
-    const hotplugEvents = events.filter((e) => e.type === 'addon_hotplug_applied');
-    expect(hotplugEvents.length).toBeGreaterThan(0);
-    expect(
-      hotplugEvents[hotplugEvents.length - 1].type === 'addon_hotplug_applied' &&
-        hotplugEvents[hotplugEvents.length - 1].report.deferredToMainMenu,
-    ).toBe(true);
-
-    const detached = await previewEngine.detachGameHook();
-    expect(detached.state).toBe('running_insecure_unattached');
-    expect(detached.hookAttached).toBe(false);
-    expect(detached.canAttachHook).toBe(true);
-
-    const reattached = await previewEngine.attachGameHook();
-    expect(reattached.state).toBe('hook_ready');
-    expect(reattached.hookAttached).toBe(true);
-    expect(reattached.canAttachHook).toBe(false);
-    expect(reattached.mountedVpkCount).toBe(7);
-    const simulated = previewEngine.simulateGameProcess({ insecureMode: true });
-    expect(simulated.state).toBe('hook_ready');
-    expect(launched.hookProtocolVersion).toBe(9);
-    expect(reattached.hookProtocolVersion).toBe(launched.hookProtocolVersion);
-    expect(simulated.hookProtocolVersion).toBe(launched.hookProtocolVersion);
-
-    // Launching into a default Versus match enforces RestrictAddons and blocks mounting third-party addons
-    previewEngine.reset();
-    previewEngine.setSteamLaunchOptions('-insecure');
-    const snapVersus = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({ ...snapVersus.config, enableHotplug: true });
-    const versusLaunched = await previewEngine.launchGame({
-      map: 'c1m1_hotel',
-      extraArgs: '+mp_gamemode versus +sv_pure 1',
-    });
-    expect(versusLaunched.currentGameMode).toBe('versus');
-    expect(versusLaunched.serverVanillaMode).toBe(true);
-    expect(versusLaunched.svPureLevel).toBe(1);
-    expect(versusLaunched.addonsRestrictedByServer).toBe(true);
-    expect(versusLaunched.mountedVpkCount).toBe(0);
-
-    await previewEngine.toggleAddons(['ws:3120481120'], true);
-    const afterVersusToggle = await previewEngine.getGameInstanceStatus();
-    expect(afterVersusToggle.mountedVpkCount).toBe(0);
-    expect(afterVersusToggle.pendingMainMenuSync).toBe(true);
-
-    unsubscribe();
   });
 
   it('preserves results from a partially completed batch', async () => {

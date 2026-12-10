@@ -4,12 +4,14 @@ import './i18n';
 import { setAppLanguage } from './i18n';
 import { en } from './i18n/en';
 import { zh } from './i18n/zh';
-import type {
-  AppConfig,
-  CoreEvent,
-  DashboardSnapshot,
-  FilterEvaluationTarget,
-  GameInstanceStatus,
+import {
+  createDefaultGameInstanceStatus,
+  type AppConfig,
+  type CoreEvent,
+  type DashboardSnapshot,
+  type FilterEvaluationTarget,
+  type GameInstanceStatus,
+  type UpsertFilterExclusionRequest,
 } from './api/ipc';
 import { previewEngine } from './api/previewStore';
 import { App } from './App';
@@ -912,20 +914,93 @@ describe('Left4Addons v2 Material 3 frontend', () => {
   });
 
   it('supports blur_card click-once text reveal while keeping image hidden, and subdivides Workshop detail gallery screenshots', async () => {
-    const initial = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({
-      ...initial.config,
-      filter: {
-        ...initial.config.filter,
-        enabled: true,
-        applyToWorkshop: true,
-        flaggedAction: 'blur_card',
-        subdivideModalities: true,
-        localParams: {
-          ...initial.config.filter.localParams,
-          maxImages: 4,
-        },
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.filter = {
+      ...snapshot.config.filter,
+      enabled: true,
+      applyToWorkshop: true,
+      flaggedAction: 'blur_card',
+      subdivideModalities: true,
+      localParams: {
+        ...snapshot.config.filter.localParams,
+        maxImages: 4,
       },
+    };
+    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
+      httpsOnly: snapshot.config.httpsOnly,
+    });
+    snapshot.filterPolicySignature = policySig;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'search_workshop') {
+        return previewEngine.searchWorkshop((args?.query as Parameters<typeof previewEngine.searchWorkshop>[0]) ?? {});
+      }
+      if (cmd === 'evaluate_filter_items') {
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
+        return {
+          policySignature: policySig,
+          cacheGeneration: 0,
+          items: targets.map((t) => {
+            if (t.targetKey === 'ws:3410887766') {
+              return {
+                targetKey: t.targetKey,
+                status: 'completed' as const,
+                complete: true,
+                verdict: {
+                  targetKey: t.targetKey,
+                  revisionHint: t.revisionHint,
+                  flagged: true,
+                  decisionSource: 'model_direct_flag' as const,
+                  evaluatedScore: 0.88,
+                  probabilities: {
+                    prob: 0.88,
+                    goreProb: 0.88,
+                    nsfwProb: 0.01,
+                    textProb: 0.87,
+                    titleProb: 0.87,
+                    descriptionProb: 0.87,
+                    imageProb: 0.88,
+                    perImageProbs: [0.02, 0.88, 0.02],
+                  },
+                  textSensitive: true,
+                  titleSensitive: true,
+                  descriptionSensitive: true,
+                  imageSensitive: true,
+                  evaluatedImageIndices: [0, 1, 2],
+                  sensitiveImageIndices: [1],
+                  complete: true,
+                  evaluatedAt: '2026-11-26T00:00:00Z',
+                },
+              };
+            }
+            return {
+              targetKey: t.targetKey,
+              status: 'completed' as const,
+              complete: true,
+              verdict: {
+                targetKey: t.targetKey,
+                revisionHint: t.revisionHint,
+                flagged: false,
+                decisionSource: 'model_safe' as const,
+                evaluatedScore: 0.01,
+                probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
+                textSensitive: false,
+                titleSensitive: false,
+                descriptionSensitive: false,
+                imageSensitive: false,
+                evaluatedImageIndices: t.imageSources.map((_, idx) => idx),
+                sensitiveImageIndices: [],
+                complete: true,
+                evaluatedAt: '2026-11-26T00:00:00Z',
+              },
+            };
+          }),
+        };
+      }
+      return structuredClone(snapshot);
     });
 
     render(<App />);
@@ -985,15 +1060,96 @@ describe('Left4Addons v2 Material 3 frontend', () => {
   });
 
   it('manages fingerprint-bound exclusions across updates, hide_text masking, and sandbox testing', async () => {
-    const initial = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({
-      ...initial.config,
-      collapseCampaignBundles: false,
-      filter: {
-        ...initial.config.filter,
-        enabled: true,
-        applyToLibrary: true,
-      },
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.collapseCampaignBundles = false;
+    snapshot.config.filter = {
+      ...snapshot.config.filter,
+      enabled: true,
+      applyToLibrary: true,
+    };
+    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
+      httpsOnly: snapshot.config.httpsOnly,
+    });
+    snapshot.filterPolicySignature = policySig;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'upsert_filter_exclusion') {
+        const req = args?.request as UpsertFilterExclusionRequest;
+        const addon = snapshot.addons.find((a) => a.id === req.addonId)!;
+        const existingIdx = snapshot.filterExclusions.findIndex((e) => e.addonId === req.addonId);
+        const existing = snapshot.filterExclusions[existingIdx];
+        const bindFingerprint = req.bindFingerprint ?? existing?.bindFingerprint ?? false;
+        const boundFingerprint =
+          req.bindFingerprint === undefined
+            ? existing?.boundFingerprint
+            : req.bindFingerprint
+              ? addon.contentHash
+              : undefined;
+        const now = '2026-11-26T00:00:00Z';
+        const next = {
+          addonId: req.addonId,
+          displayLevel: req.displayLevel,
+          bindFingerprint,
+          boundFingerprint,
+          currentFingerprint: addon.contentHash,
+          fingerprintValid: !bindFingerprint || boundFingerprint === addon.contentHash,
+          createdAt: existing?.createdAt ?? now,
+          updatedAt: now,
+        };
+        if (existingIdx >= 0) snapshot.filterExclusions[existingIdx] = next;
+        else snapshot.filterExclusions.unshift(next);
+        return structuredClone(snapshot);
+      }
+      if (cmd === 'resolve_reconcile_issue') {
+        const issueId = String(args?.issueId);
+        snapshot.openIssues = snapshot.openIssues.filter((i) => i.id !== issueId);
+        snapshot.addons[0].contentHash = 'adopted_workshop_hash_9999';
+        for (const excl of snapshot.filterExclusions) {
+          if (excl.addonId === snapshot.addons[0].id) {
+            excl.currentFingerprint = snapshot.addons[0].contentHash;
+            excl.fingerprintValid =
+              !excl.bindFingerprint || excl.boundFingerprint === excl.currentFingerprint;
+          }
+        }
+        return structuredClone(snapshot);
+      }
+      if (cmd === 'evaluate_filter_items') {
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
+        return {
+          policySignature: policySig,
+          cacheGeneration: 0,
+          items: targets.map((t) => {
+            const isSandbox = t.targetKey.startsWith('sandbox:');
+            return {
+              targetKey: t.targetKey,
+              status: 'completed' as const,
+              complete: true,
+              verdict: {
+                targetKey: t.targetKey,
+                revisionHint: t.revisionHint,
+                flagged: isSandbox,
+                decisionSource: isSandbox ? ('model_direct_flag' as const) : ('model_safe' as const),
+                evaluatedScore: isSandbox ? 0.89 : 0.01,
+                probabilities: isSandbox
+                  ? { prob: 0.89, goreProb: 0.01, nsfwProb: 0.89 }
+                  : { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
+                textSensitive: isSandbox,
+                titleSensitive: isSandbox,
+                descriptionSensitive: false,
+                imageSensitive: false,
+                evaluatedImageIndices: t.imageSources.map((_, idx) => idx),
+                sensitiveImageIndices: [],
+                complete: true,
+                evaluatedAt: '2026-11-26T00:00:00Z',
+              },
+            };
+          }),
+        };
+      }
+      return structuredClone(snapshot);
     });
 
     const { container } = render(<App />);
@@ -2035,25 +2191,30 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     failureDisplay,
     revealLabel,
   ) => {
-    const { config } = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({
-      ...config,
-      filter: {
-        ...config.filter,
-        enabled: true,
-        applyToLibrary: false,
-        flaggedAction: 'blur_card',
-        failureDisplay,
-      },
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.filter = {
+      ...snapshot.config.filter,
+      enabled: true,
+      applyToLibrary: false,
+      applyToWorkshop: true,
+      flaggedAction: 'blur_card',
+      failureDisplay,
+    };
+    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
+      httpsOnly: snapshot.config.httpsOnly,
     });
+    snapshot.filterPolicySignature = policySig;
     const workshopId = '66778899';
     const title = 'Direct Inspect Preview';
     const description = 'Description for the directly inspected item';
-    const originalSearch = previewEngine.searchWorkshop.bind(previewEngine);
-    const searchSpy = vi
-      .spyOn(previewEngine, 'searchWorkshop')
-      .mockImplementation(async (query) => {
-        if (query.query === workshopId) {
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'search_workshop') {
+        const query = (args?.query as { query?: string } | undefined)?.query;
+        if (query === workshopId) {
           return {
             items: [
               {
@@ -2077,37 +2238,63 @@ describe('Left4Addons v2 Material 3 frontend', () => {
             source: 'catalog_server',
           };
         }
-        return originalSearch(query);
-      });
+        return { items: [], total: 0, page: 1, pageSize: 24, source: 'catalog_server' };
+      }
+      if (cmd === 'evaluate_filter_items') {
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
+        return {
+          policySignature: policySig,
+          cacheGeneration: 0,
+          items: targets.map((t) => ({
+            targetKey: t.targetKey,
+            status: 'completed' as const,
+            complete: false,
+            verdict: {
+              targetKey: t.targetKey,
+              revisionHint: t.revisionHint,
+              flagged: true,
+              decisionSource: 'model_direct_flag' as const,
+              evaluatedScore: 0.87,
+              probabilities: { prob: 0.87, goreProb: 0.87, nsfwProb: 0.01 },
+              textSensitive: false,
+              titleSensitive: false,
+              descriptionSensitive: false,
+              imageSensitive: true,
+              evaluatedImageIndices: [0],
+              sensitiveImageIndices: [0],
+              complete: false,
+              evaluatedAt: '2026-11-26T00:00:00Z',
+            },
+          })),
+        };
+      }
+      return structuredClone(snapshot);
+    });
 
-    try {
-      render(<App />);
-      await screen.findByText('Chernobyl: Chapter One');
-      fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-      const wsSearchInput = await screen.findByPlaceholderText('Search Workshop, ID, or URL');
-      fireEvent.change(wsSearchInput, { target: { value: workshopId } });
-      fireEvent.submit(wsSearchInput.closest('form')!);
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+    fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
+    const wsSearchInput = await screen.findByPlaceholderText('Search Workshop, ID, or URL');
+    fireEvent.change(wsSearchInput, { target: { value: workshopId } });
+    fireEvent.submit(wsSearchInput.closest('form')!);
 
-      const reveal = await screen.findByRole('button', { name: revealLabel });
-      const card = reveal.closest('article')!;
-      expect(card.getAttribute('data-blur-card')).toBe('true');
-      expect(card.querySelector('.l4a-blur-card-inner')?.hasAttribute('inert')).toBe(true);
-      expect(screen.queryByRole('button', { name: title })).toBeNull();
-      expect(screen.queryByText(description)).toBeNull();
+    const reveal = await screen.findByRole('button', { name: revealLabel });
+    const card = reveal.closest('article')!;
+    expect(card.getAttribute('data-blur-card')).toBe('true');
+    expect(card.querySelector('.l4a-blur-card-inner')?.hasAttribute('inert')).toBe(true);
+    expect(screen.queryByRole('button', { name: title })).toBeNull();
+    expect(screen.queryByText(description)).toBeNull();
 
-      fireEvent.click(reveal);
-      expect(card.getAttribute('data-blur-card')).toBe('false');
-      expect(screen.getByRole('button', { name: title })).toBeTruthy();
-      expect(screen.getByText(description)).toBeTruthy();
+    fireEvent.click(reveal);
+    expect(card.getAttribute('data-blur-card')).toBe('false');
+    expect(screen.getByRole('button', { name: title })).toBeTruthy();
+    expect(screen.getByText(description)).toBeTruthy();
 
-      fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
-      const sheet = within(await screen.findByRole('dialog'));
-      expect(sheet.getByRole('heading', { name: title })).toBeTruthy();
-      expect(sheet.getByText(description)).toBeTruthy();
-      expect(sheet.getByAltText(title).closest('[data-blurred="true"]')).toBeTruthy();
-    } finally {
-      searchSpy.mockRestore();
-    }
+    fireEvent.click(screen.getByRole('button', { name: 'Inspect' }));
+    const sheet = within(await screen.findByRole('dialog'));
+    expect(sheet.getByRole('heading', { name: title })).toBeTruthy();
+    expect(sheet.getByText(description)).toBeTruthy();
+    expect(sheet.getByAltText(title).closest('[data-blurred="true"]')).toBeTruthy();
   });
 
   it('shields flagged Workshop URL search text until explicitly revealed and redacts AddonPicker author under blur_card', async () => {
@@ -2744,6 +2931,39 @@ describe('Left4Addons v2 Material 3 frontend', () => {
   });
 
   it('defaults Hotplug master switch to off, launches unhooked with Gamepad icon, blocks disabling startup VPKs, and notifies on enable', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    let gameStatus: GameInstanceStatus = createDefaultGameInstanceStatus();
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'get_game_instance_status') return structuredClone(gameStatus);
+      if (cmd === 'launch_game') {
+        gameStatus = {
+          ...gameStatus,
+          state: 'running_secured',
+          phase: 'main_menu',
+          pid: 24800,
+        };
+        eventHandler?.({ payload: { type: 'game_instance_status_changed', status: structuredClone(gameStatus) } });
+        return structuredClone(gameStatus);
+      }
+      if (cmd === 'toggle_addons') {
+        const addonIds = (args?.addonIds as string[]) ?? [];
+        const enabled = Boolean(args?.enabled);
+        if (addonIds.includes('ws:3011942811') && !enabled) {
+          throw { code: 'conflict', message: 'game.errors.unhookedStartupVpkLocked' };
+        }
+        for (const id of addonIds) {
+          const addon = snapshot.addons.find((a) => a.id === id);
+          if (addon) addon.enabled = enabled;
+        }
+        return { items: addonIds.map((addonId) => ({ addonId, status: 'applied' })) };
+      }
+      return structuredClone(snapshot);
+    });
+
     render(<App />);
 
     // TitleBar Launch button does not emphasize -insecure and retains Gamepad settings icon
@@ -2831,12 +3051,78 @@ describe('Left4Addons v2 Material 3 frontend', () => {
   });
 
   it('switches Gamepad icon to Plug icon when eligible unhooked, attaches directly, displays Hotplug · Location, and preserves Hotplug toast over appliedCount', async () => {
-    previewEngine.setSteamLaunchOptions('-insecure -novid');
-    const initialSnap = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({
-      ...initialSnap.config,
-      enableHotplug: true,
-      enableLiveHotplug: false,
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    snapshot.config.enableHotplug = true;
+    snapshot.config.enableLiveHotplug = false;
+    let gameStatus: GameInstanceStatus = {
+      ...createDefaultGameInstanceStatus(),
+      hookDllStaged: true,
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
+      if (cmd === 'get_game_instance_status') return structuredClone(gameStatus);
+      if (cmd === 'launch_game') {
+        gameStatus = {
+          ...gameStatus,
+          state: 'running_insecure_unattached',
+          phase: 'main_menu',
+          pid: 24800,
+          insecureMode: true,
+          hookAttached: false,
+          canAttachHook: true,
+        };
+        eventHandler?.({ payload: { type: 'game_instance_status_changed', status: structuredClone(gameStatus) } });
+        return structuredClone(gameStatus);
+      }
+      if (cmd === 'attach_game_hook') {
+        gameStatus = {
+          ...gameStatus,
+          state: 'hook_ready',
+          phase: 'main_menu',
+          hookAttached: true,
+          canAttachHook: false,
+          mountedVpkCount: 6,
+          hookProtocolVersion: 9,
+        };
+        eventHandler?.({ payload: { type: 'game_instance_status_changed', status: structuredClone(gameStatus) } });
+        return structuredClone(gameStatus);
+      }
+      if (cmd === 'detach_game_hook') {
+        gameStatus = {
+          ...gameStatus,
+          state: 'running_insecure_unattached',
+          hookAttached: false,
+          canAttachHook: true,
+        };
+        eventHandler?.({ payload: { type: 'game_instance_status_changed', status: structuredClone(gameStatus) } });
+        return structuredClone(gameStatus);
+      }
+      if (cmd === 'toggle_addons') {
+        const addonIds = (args?.addonIds as string[]) ?? [];
+        for (const id of addonIds) {
+          const addon = snapshot.addons.find((a) => a.id === id);
+          if (addon) addon.enabled = Boolean(args?.enabled);
+        }
+        eventHandler?.({
+          payload: {
+            type: 'addon_hotplug_applied',
+            report: {
+              applied: true,
+              phase: 'main_menu',
+              deferredToMainMenu: false,
+              mountedVpks: ['tactical_m4a1.vpk'],
+              unmountedVpks: [],
+              executedCommands: [],
+              warnings: [],
+            },
+          },
+        });
+        return { items: addonIds.map((addonId) => ({ addonId, status: 'applied' })) };
+      }
+      return structuredClone(snapshot);
     });
 
     render(<App />);
@@ -2868,8 +3154,10 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     });
 
     // Enable live sync so toggling an addon triggers Hotplug sync; verify "1 applied" does NOT overwrite Hotplug toast!
-    const snap2 = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({ ...snap2.config, enableHotplug: true, enableLiveHotplug: true });
+    snapshot.config.enableLiveHotplug = true;
+    await act(async () => {
+      eventHandler?.({ payload: { type: 'snapshot_updated', externalChange: false } });
+    });
 
     const m4Row = await screen.findByText('Tactical M4A1 SOPMOD');
     const m4Card = m4Row.closest('[data-addon-card]') ?? m4Row.closest('article') ?? m4Row.parentElement!;
