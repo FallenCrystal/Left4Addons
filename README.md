@@ -122,10 +122,11 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 
 ## 生成式 AI 声明
 
-该项目使用了 AI 生成代码, 文档等内容. 以下是该项目使用过的模型
-- GPT 6.2 Sol: Catalog后端代码审查/修改. [Left4Filters](https://github.com/FallenCrystal/Left4Filters) 集成审查.
+该项目使用了 AI 生成代码, 文档等内容. 以下是该项目使用过的模型:
+- GPT 6.2 Sol: Catalog后端代码审查/修改. [Left4Filters](https://github.com/FallenCrystal/Left4Filters) 集成审查. PR 审查和决定 PR 是否合并.
 - Gemini 4 Carbon: 前后端代码编写和审查.
 - Gemini 4 Neon: 前端代码编写. [Left4Filters](https://github.com/FallenCrystal/Left4Filters) 训练和集成.
+- Claude Opus 5.5: 日志模块编写. PR 审查和决定 PR 是否合并.
 
 有关 [v1 版本](https://github.com/FallenCrystal/Left4Addons/tree/v1) 所使用的模型, 请前往该分支的 README 查看.
 
