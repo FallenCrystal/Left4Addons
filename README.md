@@ -24,7 +24,6 @@
 <img src="preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
 <img src="preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
 <img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 OAuth 2.0 MCP AI 搜图" width="100%" />
-
 </div>
 
 ---
