@@ -572,9 +572,7 @@ function rustDebugScoreTarget(target: FilterScoreTarget): string {
 }
 
 export interface FilterPolicySignatureOptions {
-  catalogServerUrl?: string | null;
   httpsOnly?: boolean;
-  catalogScoringRevision?: string | null;
 }
 
 export function computeFilterPolicySignature(
@@ -586,9 +584,6 @@ export function computeFilterPolicySignature(
 
   let modePart: string;
   switch (filter.mode) {
-    case 'catalog':
-      modePart = `catalog:url=${trimTrailingSlashes(options?.catalogServerUrl ?? '')}:https=${httpsOnly}:rev=${options?.catalogScoringRevision ?? 'unverified'}`;
-      break;
     case 'custom_endpoint':
       modePart = `custom:url=${trimTrailingSlashes(filter.customEndpointUrl ?? '')}:https=${httpsOnly}:max=${p.maxImages}`;
       break;

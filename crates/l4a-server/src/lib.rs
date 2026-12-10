@@ -2,18 +2,13 @@ pub mod auth;
 pub mod config;
 mod credentials;
 pub mod db;
-pub mod filter;
 pub mod hybrid_search;
-#[path = "../../filter-assets/image_prep.rs"]
-mod image_prep;
 mod mcp;
 pub mod routes;
 pub mod search;
 pub mod sync;
 pub mod upstream;
 pub mod web_assets;
-
-pub use image_prep::init_filter_image_worker;
 
 #[cfg(target_os = "linux")]
 #[global_allocator]
@@ -69,7 +64,6 @@ pub(crate) fn purge_allocator_pages() {}
 use auth::AdminAuthManager;
 use config::{CatalogConfig, CatalogConfigStore};
 use db::ServerRepo;
-use filter::CatalogFilterService;
 use hybrid_search::HybridSearchService;
 use mcp::McpService;
 use std::path::Path;
@@ -85,7 +79,6 @@ pub struct ServerState {
     pub upstream: Arc<dyn WorkshopUpstream>,
     pub sync: Arc<CatalogSyncCoordinator>,
     pub search: Arc<HybridSearchService>,
-    pub filter: Arc<CatalogFilterService>,
     pub mcp: Arc<McpService>,
 }
 
@@ -143,8 +136,7 @@ impl ServerState {
             repo.clone(),
             upstream.clone(),
         ));
-        let filter = CatalogFilterService::new(config_store.clone(), repo.clone());
-        let mcp = McpService::new(config_store.clone(), search.clone(), filter.clone());
+        let mcp = McpService::new(config_store.clone(), search.clone());
         Self {
             config_store,
             repo,
@@ -152,7 +144,6 @@ impl ServerState {
             upstream,
             sync,
             search,
-            filter,
             mcp,
         }
     }

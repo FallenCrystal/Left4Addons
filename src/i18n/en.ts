@@ -583,12 +583,9 @@ export const en = {
       recheckFailed: 'Recheck failed items',
       modes: {
         local: 'Local Service',
-        catalog: 'Catalog Server',
         custom_endpoint: 'Custom Endpoint',
       },
       customEndpointUrl: 'Custom Filter Endpoint URL',
-      catalogUrlHint: 'Uses the Catalog Server URL configured under Sources & SDK',
-      catalogUrlMissing: 'Catalog Server URL is not configured under Sources & SDK',
       deployTitle: 'One-Click Local Deployment (Left4Filters)',
       envPrereqNote:
         'Git and Python 3 + venv are user-installed system prerequisites (never auto-installed by Left4Addons).',
@@ -628,8 +625,6 @@ export const en = {
       refreshStatusBtn: 'Refresh Status',
       paramsTitle: 'Model Parameters & Calibration Presets',
       customEndpointParamsHint: 'The custom endpoint controls the model, input modalities, and calibration.',
-      catalogParamsBanner:
-        'Catalog Server mode is active: model runtime and calibration parameters are controlled exclusively on the Catalog Server.',
       preset: 'Parameter Preset',
       applyPresetThresholds: 'Also apply recommended thresholds when selecting a preset',
       presets: {

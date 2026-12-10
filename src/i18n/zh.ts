@@ -582,12 +582,9 @@ export const zh = {
       recheckFailed: '重新检测失败项',
       modes: {
         local: '本地推理服务',
-        catalog: 'Catalog 服务端',
         custom_endpoint: '自定义端点',
       },
       customEndpointUrl: '自定义过滤端点 URL',
-      catalogUrlHint: '将调用数据源设置中配置的 Catalog Server 过滤接口',
-      catalogUrlMissing: '尚未配置 Catalog Server 地址，请先在“数据源与 SDK”中填写',
       deployTitle: '本地模型一键部署 (Left4Filters)',
       envPrereqNote:
         'Git 与 Python 3 + venv 属于系统前置环境，需由用户预先安装（客户端不会自动安装系统级运行环境）。',
@@ -626,8 +623,6 @@ export const zh = {
       refreshStatusBtn: '刷新状态',
       paramsTitle: '本地模型参数与校准预设',
       customEndpointParamsHint: '模型、输入模态和校准参数由自定义端点控制。',
-      catalogParamsBanner:
-        '当前使用 Catalog 服务端过滤源：模型线程、图像聚合及校准权重均由 Catalog 服务端统一控制，客户端不会覆盖服务端模型参数。',
       preset: '参数预设',
       applyPresetThresholds: '切换预设时同步应用推荐拦截阈值',
       presets: {

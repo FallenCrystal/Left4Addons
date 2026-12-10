@@ -32,11 +32,9 @@ function safeVerdict(target: FilterEvaluationTarget, evaluatedAt = Date.now()): 
   };
 }
 
-function policy(snapshot: DashboardSnapshot, catalogScoringRevision?: string): string {
+function policy(snapshot: DashboardSnapshot): string {
   return computeFilterPolicySignature(snapshot.config.filter, {
-    catalogServerUrl: snapshot.config.catalogServerUrl,
     httpsOnly: snapshot.config.httpsOnly,
-    catalogScoringRevision,
   });
 }
 
@@ -101,33 +99,6 @@ describe('automatic content filter lifecycle', () => {
       expect(evaluate).toHaveBeenCalledTimes(4);
     },
   );
-
-  it('discards and requeues prior verdicts when a batch adopts a new Catalog policy', async () => {
-    const snapshot = await previewEngine.getDashboardSnapshot();
-    snapshot.config.filter.enabled = true;
-    snapshot.config.filter.mode = 'catalog';
-    snapshot.addons = snapshot.addons.slice(0, 2);
-    snapshot.filterPolicySignature = policy(snapshot, 'a');
-    const existing = buildAddonFilterTarget(snapshot.addons[0]);
-    snapshot.cachedFilterVerdicts = [safeVerdict(existing)];
-    const nextPolicy = policy(snapshot, 'b');
-    const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) => ({
-      policySignature: nextPolicy,
-      items: targets.map((target) => ({
-        targetKey: target.targetKey,
-        status: 'completed' as const,
-        complete: true,
-        verdict: safeVerdict(target),
-      })),
-    }));
-    const { result } = setup(snapshot, { evaluateFilterItems: evaluate });
-    expect(result.current.filterVerdicts[existing.targetKey]).toBeDefined();
-    await act(() => vi.advanceTimersByTimeAsync(50));
-    expect(evaluate.mock.calls[0][0].map((target) => target.targetKey)).not.toContain(existing.targetKey);
-    expect(result.current.filterVerdicts[existing.targetKey]).toBeUndefined();
-    await act(() => vi.advanceTimersByTimeAsync(50));
-    expect(evaluate.mock.calls[1][0].map((target) => target.targetKey)).toEqual([existing.targetKey]);
-  });
 
   it('expires an in-memory remote verdict and rejects events from before a cache clear', async () => {
     const snapshot = await previewEngine.getDashboardSnapshot();
@@ -375,67 +346,6 @@ describe('automatic content filter lifecycle', () => {
       resolvers.get('addon:addon-bg-1')?.();
     });
     expect(dispatchedKeys.slice(4, 6)).toEqual(['addon:addon-bg-7', 'ws:9999001']);
-  });
-
-  it('adopts a new Catalog policy across staggered concurrent calls without duplicating in-flight siblings', async () => {
-    const snapshot = await previewEngine.getDashboardSnapshot();
-    snapshot.config.filter.enabled = true;
-    snapshot.config.filter.mode = 'catalog';
-    snapshot.addons = Array.from({ length: 3 }, (_, i) => ({
-      ...snapshot.addons[0],
-      id: `addon-cat-${i}`,
-    }));
-    const oldPolicy = policy(snapshot, 'a');
-    const nextPolicy = policy(snapshot, 'b');
-    snapshot.filterPolicySignature = oldPolicy;
-
-    const resolvers = new Map<string, (pol: string) => void>();
-    const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) => {
-      const target = targets[0];
-      const responsePolicy = await new Promise<string>((resolve) => {
-        resolvers.set(`${target.targetKey}#${evaluate.mock.calls.length}`, resolve);
-      });
-      return {
-        policySignature: responsePolicy,
-        items: [{
-          targetKey: target.targetKey,
-          status: 'completed' as const,
-          complete: true,
-          verdict: safeVerdict(target),
-        }],
-      };
-    });
-
-    const { result } = setup(snapshot, { evaluateFilterItems: evaluate });
-    await act(() => vi.advanceTimersByTimeAsync(50));
-    expect(evaluate).toHaveBeenCalledTimes(3);
-
-    // Call 1 adopts pol_b while Call 2 and Call 3 are STILL in flight.
-    await act(async () => {
-      resolvers.get('addon:addon-cat-0#1')?.(nextPolicy);
-    });
-    expect(result.current.filterVerdicts['addon:addon-cat-0']).toBeDefined();
-
-    // Advancing past the debounce timer must NOT dispatch duplicate calls for in-flight siblings.
-    await act(() => vi.advanceTimersByTimeAsync(100));
-    expect(evaluate).toHaveBeenCalledTimes(3);
-
-    // Call 2 returns pol_b (accepted), Call 3 returns stale pol_a (dropped and re-queued once).
-    await act(async () => {
-      resolvers.get('addon:addon-cat-1#2')?.(nextPolicy);
-      resolvers.get('addon:addon-cat-2#3')?.(oldPolicy);
-    });
-    expect(result.current.filterVerdicts['addon:addon-cat-1']).toBeDefined();
-    expect(result.current.filterVerdicts['addon:addon-cat-2']).toBeUndefined();
-
-    // Dropped stale sibling addon-cat-2 re-dispatches cleanly under pol_b.
-    await act(() => vi.advanceTimersByTimeAsync(50));
-    expect(evaluate).toHaveBeenCalledTimes(4);
-    expect(evaluate.mock.calls[3][0][0].targetKey).toBe('addon:addon-cat-2');
-    await act(async () => {
-      resolvers.get('addon:addon-cat-2#4')?.(nextPolicy);
-    });
-    expect(result.current.filterVerdicts['addon:addon-cat-2']).toBeDefined();
   });
 
   it('ignores a late failed or incomplete response once a card already completed via streaming event', async () => {

@@ -1,15 +1,12 @@
 use crate::auth::{build_clear_session_cookie, build_session_cookie, AdminAuthManager};
 use crate::config::{CatalogConfigStore, ConfigUpdateError};
 use crate::db::{MigrationProgress, ServerRepo};
-use crate::filter::FilterServiceError;
 use crate::mcp::{self, McpService};
 use crate::sync::with_catalog_source;
 use crate::web_assets;
 use crate::ServerState;
 use axum::{
-    extract::{
-        rejection::JsonRejection, DefaultBodyLimit, FromRequest, Path, Query, Request, State,
-    },
+    extract::{Path, Query, Request, State},
     http::{
         header::{ACCEPT_LANGUAGE, CACHE_CONTROL, IF_MATCH, SET_COOKIE, VARY},
         HeaderMap, HeaderName, HeaderValue, Method, StatusCode,
@@ -24,20 +21,17 @@ use l4a_protocol::{
     AdminFetchUpstreamResponse, AdminItemDetailResponse, AdminItemOverrideRequest,
     AdminLoginRequest, AdminMcpTokenIssuedResponse, AdminRevokeMcpSessionsRequest,
     AdminSessionInfo, AdminUpdateMcpTokenRequest, AuditLogEntry, BatchItemsRequest,
-    BatchItemsResponse, CatalogFilterConfigDto, CatalogFilterPublicInfo, CatalogFilterStatus,
-    CatalogMcpConfigDto, CatalogMcpDynamicClientPage, CatalogMcpStatus, CatalogOverviewResponse,
-    CatalogStats, CatalogSteamStatus, CatalogSyncConfigPatch, CatalogSyncStatus,
-    FilterPredictRequest, FilterProbabilities, SearchQuery, SearchResponse, SetRefreshTokenRequest,
+    BatchItemsResponse, CatalogMcpConfigDto, CatalogMcpDynamicClientPage, CatalogMcpStatus,
+    CatalogOverviewResponse, CatalogStats, CatalogSteamStatus, CatalogSyncConfigPatch,
+    CatalogSyncStatus, SearchQuery, SearchResponse, SetRefreshTokenRequest,
     StartCredentialsAuthRequest, SteamAuthFlowStatus, SubmitSteamGuardRequest,
     WorkshopCollectionRecord, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
-    CATALOG_FILTER_MAX_BODY_BYTES,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
 use tower_http::{
     cors::CorsLayer,
     trace::{DefaultOnFailure, DefaultOnResponse, TraceLayer},
@@ -312,26 +306,11 @@ pub fn router(state: ServerState) -> Router {
         .layer(CorsLayer::permissive())
         .layer(middleware::from_fn(append_search_vary));
 
-    let filter_predict_route = post(filter_predict)
-        .layer(DefaultBodyLimit::max(CATALOG_FILTER_MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            guard_filter_enabled,
-        ));
-    let admin_filter_test_route = post(admin_test_filter)
-        .layer(DefaultBodyLimit::max(CATALOG_FILTER_MAX_BODY_BYTES))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            guard_admin_filter_test,
-        ));
-
     let public_routes = Router::new()
         .route("/api/v1/health", get(health))
         .route("/api/v1/items/batch", post(batch_items))
         .route("/api/v1/items/{workshop_id}", get(get_item))
         .route("/api/v1/collections/{collection_id}", get(get_collection))
-        .route("/api/v1/filter/info", get(filter_info))
-        .route("/api/v1/filter/predict", filter_predict_route)
         .layer(CorsLayer::permissive());
 
     let admin_routes = Router::new()
@@ -354,13 +333,6 @@ pub fn router(state: ServerState) -> Router {
             post(admin_reset_backfill_cursor),
         )
         .route("/api/v1/admin/sync/fetch", post(admin_fetch_upstream))
-        .route("/api/v1/admin/filter/status", get(admin_filter_status))
-        .route(
-            "/api/v1/admin/config/filter",
-            patch(admin_update_filter_config),
-        )
-        .route("/api/v1/admin/filter/restart", post(admin_restart_filter))
-        .route("/api/v1/admin/filter/test", admin_filter_test_route)
         .route("/api/v1/admin/mcp/status", get(admin_mcp_status))
         .route(
             "/api/v1/admin/mcp/dynamic-clients",
@@ -862,7 +834,6 @@ async fn admin_overview(
     );
     let stats = stats_res?;
     let sync = sync_res.map_err(internal_err)?;
-    let filter = state.server.filter.overview_status();
     let mcp = state.server.mcp.status().await;
     let cfg = state.server.config_store.get();
 
@@ -870,7 +841,6 @@ async fn admin_overview(
         stats,
         steam,
         sync,
-        filter,
         mcp,
         config_path: state
             .server
@@ -1266,257 +1236,6 @@ async fn admin_clear_item_override(
     Ok(Json(detail))
 }
 
-async fn guard_filter_enabled(
-    State(state): State<RouteState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    if !state.server.filter.is_enabled() {
-        return Err(err_resp(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "内容过滤服务未启用",
-        ));
-    }
-    admit_filter_request(&state, request, next).await
-}
-
-async fn guard_admin_filter_test(
-    State(state): State<RouteState>,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    state.require_admin(request.headers())?;
-    admit_filter_request(&state, request, next).await
-}
-
-async fn admit_filter_request(
-    state: &RouteState,
-    request: Request,
-    next: Next,
-) -> Result<Response, (StatusCode, Json<Value>)> {
-    let _admission_permit = state
-        .server
-        .filter
-        .acquire_request_admission()
-        .await
-        .ok_or_else(|| {
-            err_resp(
-                StatusCode::TOO_MANY_REQUESTS,
-                "内容过滤请求繁忙，请稍后重试",
-            )
-        })?;
-    Ok(next.run(request).await)
-}
-
-struct FilterPredictJson(FilterPredictRequest);
-
-enum FilterJsonRejection {
-    Json(JsonRejection),
-    Timeout,
-}
-
-impl IntoResponse for FilterJsonRejection {
-    fn into_response(self) -> Response {
-        match self {
-            Self::Json(rejection) => rejection.into_response(),
-            Self::Timeout => {
-                err_resp(StatusCode::REQUEST_TIMEOUT, "读取内容过滤请求超时").into_response()
-            }
-        }
-    }
-}
-
-impl<S: Send + Sync> FromRequest<S> for FilterPredictJson {
-    type Rejection = FilterJsonRejection;
-
-    async fn from_request(request: Request, state: &S) -> Result<Self, Self::Rejection> {
-        read_filter_json(request, state, Duration::from_secs(10)).await
-    }
-}
-
-async fn read_filter_json<S: Send + Sync>(
-    request: Request,
-    state: &S,
-    deadline: Duration,
-) -> Result<FilterPredictJson, FilterJsonRejection> {
-    match tokio::time::timeout(deadline, Json::from_request(request, state)).await {
-        Ok(Ok(Json(body))) => Ok(FilterPredictJson(body)),
-        Ok(Err(rejection)) => Err(FilterJsonRejection::Json(rejection)),
-        Err(_) => Err(FilterJsonRejection::Timeout),
-    }
-}
-
-fn public_filter_err(err: FilterServiceError) -> (StatusCode, Json<Value>) {
-    match err {
-        FilterServiceError::Disabled(_) => {
-            err_resp(StatusCode::SERVICE_UNAVAILABLE, "内容过滤服务未启用")
-        }
-        FilterServiceError::Unavailable(detail) => {
-            tracing::warn!(error = %detail, "Public content filter backend temporarily unavailable");
-            err_resp(StatusCode::SERVICE_UNAVAILABLE, "内容过滤服务暂不可用")
-        }
-        FilterServiceError::NotFound(msg) => err_resp(StatusCode::NOT_FOUND, msg),
-        FilterServiceError::BadRequest(msg) => err_resp(StatusCode::BAD_REQUEST, msg),
-        FilterServiceError::BackendRejected(detail) => {
-            tracing::debug!(error = %detail, "Filter inference backend rejected request");
-            err_resp(StatusCode::BAD_REQUEST, "内容过滤模型无法处理该请求")
-        }
-        FilterServiceError::ImageFetch(msg) => filter_image_fetch_err(msg),
-        FilterServiceError::ScoringChanged => {
-            err_resp(StatusCode::SERVICE_UNAVAILABLE, err.to_string())
-        }
-        FilterServiceError::Internal(err) => internal_err(err),
-    }
-}
-
-fn admin_filter_err(err: FilterServiceError) -> (StatusCode, Json<Value>) {
-    match err {
-        FilterServiceError::Disabled(msg) => err_resp(StatusCode::SERVICE_UNAVAILABLE, msg),
-        FilterServiceError::Unavailable(msg) => err_resp(StatusCode::SERVICE_UNAVAILABLE, msg),
-        FilterServiceError::NotFound(msg) => err_resp(StatusCode::NOT_FOUND, msg),
-        FilterServiceError::BadRequest(msg) | FilterServiceError::BackendRejected(msg) => {
-            err_resp(StatusCode::BAD_REQUEST, msg)
-        }
-        FilterServiceError::ImageFetch(msg) => filter_image_fetch_err(msg),
-        FilterServiceError::ScoringChanged => {
-            err_resp(StatusCode::SERVICE_UNAVAILABLE, err.to_string())
-        }
-        FilterServiceError::Internal(err) => internal_err(err),
-    }
-}
-
-fn filter_image_fetch_err(msg: String) -> (StatusCode, Json<Value>) {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({ "error": msg, "code": l4a_protocol::CATALOG_FILTER_IMAGE_FETCH_FAILED })),
-    )
-}
-
-async fn filter_info(State(state): State<RouteState>) -> ApiResult<CatalogFilterPublicInfo> {
-    Ok(Json(state.server.filter.public_info().await))
-}
-
-async fn filter_predict(
-    State(state): State<RouteState>,
-    FilterPredictJson(req): FilterPredictJson,
-) -> ApiResult<FilterProbabilities> {
-    let probs = state
-        .server
-        .filter
-        .predict(req)
-        .await
-        .map_err(public_filter_err)?;
-    Ok(Json(probs))
-}
-
-async fn admin_filter_status(
-    State(state): State<RouteState>,
-    headers: HeaderMap,
-) -> ApiResult<CatalogFilterStatus> {
-    state.require_admin(&headers)?;
-    Ok(Json(state.server.filter.status().await))
-}
-
-async fn admin_update_filter_config(
-    State(state): State<RouteState>,
-    headers: HeaderMap,
-    Json(dto): Json<CatalogFilterConfigDto>,
-) -> ApiResult<CatalogFilterStatus> {
-    let actor = state.require_admin(&headers)?;
-    if !state
-        .server
-        .config_store
-        .get()
-        .filter
-        .host_paths_match(&dto)
-    {
-        return Err(err_resp(
-            StatusCode::BAD_REQUEST,
-            "请在主机的 catalog.toml 中配置过滤模型部署路径和 Python 解释器",
-        ));
-    }
-    if let Some(raw_url) = dto
-        .upstream_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        crate::filter::validate_upstream_base_url(raw_url)
-            .map_err(|msg| err_resp(StatusCode::BAD_REQUEST, msg))?;
-    }
-    // Keep the persisted configuration and managed process in sync after a disconnect.
-    let status = tokio::spawn(async move {
-        let applied = state
-            .server
-            .config_store
-            .update_async(move |cfg| cfg.filter.apply_admin_dto(&dto))
-            .await?
-            .filter
-            .to_dto();
-        let status = state.server.filter.reconfigure().await;
-
-        let reason = format!(
-            "更新内容过滤模型配置: enabled={}, backend={:?}, ttl={}s, threads={}, max_images={}, gore_w={:.2}, nsfw_w={:.2}, temp={:.2}, bias={:.2}",
-            applied.enabled,
-            applied.backend,
-            applied.cache_ttl_secs,
-            applied.params.threads,
-            applied.params.max_images,
-            applied.params.gore_weight,
-            applied.params.nsfw_weight,
-            applied.params.temperature,
-            applied.params.bias,
-        );
-        let _ = state
-            .db_write(move |repo| {
-                repo.append_audit_log(None, &actor, "filter_config_update", &reason, None, None)
-            })
-            .await;
-        Ok::<_, anyhow::Error>(status)
-    })
-    .await
-    .map_err(|err| internal_err(err.into()))?
-    .map_err(internal_err)?;
-    Ok(Json(status))
-}
-
-async fn admin_restart_filter(
-    State(state): State<RouteState>,
-    headers: HeaderMap,
-) -> ApiResult<CatalogFilterStatus> {
-    let actor = state.require_admin(&headers)?;
-    let status = tokio::spawn(async move {
-        let status = state.server.filter.restart().await;
-        let reason = format!(
-            "重启/探测内容过滤模型后端: backend={:?}, ready={}",
-            status.config.backend, status.ready
-        );
-        let _ = state
-            .db_write(move |repo| {
-                repo.append_audit_log(None, &actor, "filter_restart", &reason, None, None)
-            })
-            .await;
-        status
-    })
-    .await
-    .map_err(|err| internal_err(err.into()))?;
-
-    Ok(Json(status))
-}
-
-async fn admin_test_filter(
-    State(state): State<RouteState>,
-    FilterPredictJson(req): FilterPredictJson,
-) -> ApiResult<FilterProbabilities> {
-    let probs = state
-        .server
-        .filter
-        .predict(req)
-        .await
-        .map_err(admin_filter_err)?;
-    Ok(Json(probs))
-}
-
 fn config_update_err(err: ConfigUpdateError) -> (StatusCode, Json<Value>) {
     match err {
         ConfigUpdateError::Invalid(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1883,92 +1602,10 @@ async fn admin_revoke_mcp_sessions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::body::Body;
     use std::future::{poll_fn, Future};
     use std::sync::Arc;
     use std::task::Poll;
-
-    #[tokio::test]
-    async fn filter_json_read_has_a_deadline() {
-        let body = Body::from_stream(futures_util::stream::pending::<
-            Result<bytes::Bytes, std::io::Error>,
-        >());
-        let request = Request::builder()
-            .header("content-type", "application/json")
-            .body(body)
-            .unwrap();
-        let result = read_filter_json(request, &(), Duration::from_millis(1)).await;
-        assert_eq!(
-            result.err().unwrap().into_response().status(),
-            StatusCode::REQUEST_TIMEOUT
-        );
-    }
-
-    #[tokio::test]
-    async fn cancelled_filter_config_request_finishes_the_update_and_audit() {
-        use crate::config::{CatalogConfig, CatalogConfigStore};
-        use crate::upstream::MockWorkshopUpstream;
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("catalog.toml");
-        let mut config = CatalogConfig::default();
-        config.admin.password = "fixture-admin-password".into();
-        let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
-        let state = RouteState {
-            server: ServerState::with_components(
-                store.clone(),
-                Arc::new(ServerRepo::open_in_memory().unwrap()),
-                Arc::new(MockWorkshopUpstream::new()),
-            ),
-        };
-        let (editing, wait_for_edit) = tokio::sync::oneshot::channel();
-        let (release, wait_for_release) = tokio::sync::oneshot::channel();
-        let writer = tokio::task::spawn_blocking(move || {
-            store.update(|_| {
-                editing.send(()).unwrap();
-                let _ = wait_for_release.blocking_recv();
-            })
-        });
-        wait_for_edit.await.unwrap();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-admin-token",
-            HeaderValue::from_static("fixture-admin-password"),
-        );
-        let mut dto = state.server.config_store.get().filter.to_dto();
-        dto.cache_ttl_secs = 420;
-        let mut request = Box::pin(admin_update_filter_config(
-            State(state.clone()),
-            headers,
-            Json(dto),
-        ));
-        assert!(poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx).is_pending())).await);
-        drop(request);
-        release.send(()).unwrap();
-        writer.await.unwrap().unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let entries = state.db_read(|repo| repo.list_audit_logs(1)).await.unwrap();
-                if entries
-                    .first()
-                    .is_some_and(|entry| entry.action == "filter_config_update")
-                {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(
-            state.server.filter.status().await.config.cache_ttl_secs,
-            420
-        );
-        let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
-        assert_eq!(persisted.filter.cache_ttl_secs, 420);
-    }
+    use std::time::Duration;
 
     #[tokio::test]
     async fn cancelled_sync_config_and_password_requests_finish_notify_and_audit() {
@@ -2083,59 +1720,5 @@ mod tests {
         .unwrap();
         let (persisted, _) = CatalogConfig::load_or_init(&path).unwrap();
         assert_eq!(persisted.admin.password, "updated-secure-password-123");
-    }
-
-    #[tokio::test]
-    async fn cancelled_filter_restart_finishes_and_writes_audit_log() {
-        use crate::config::{CatalogConfig, CatalogConfigStore};
-        use crate::upstream::MockWorkshopUpstream;
-
-        let dir = tempfile::tempdir().unwrap();
-        let mut config = CatalogConfig::default();
-        config.admin.password = "fixture-admin-password".into();
-        let store = Arc::new(CatalogConfigStore::new(None, config));
-        let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
-        let state = RouteState {
-            server: ServerState::with_components(
-                store,
-                Arc::clone(&repo),
-                Arc::new(MockWorkshopUpstream::new()),
-            ),
-        };
-
-        let (locked, wait_for_lock) = tokio::sync::oneshot::channel();
-        let (release, wait_for_release) = tokio::sync::oneshot::channel();
-        let hold_writer = tokio::task::spawn_blocking(move || {
-            repo.with_transaction(|_| {
-                locked.send(()).unwrap();
-                let _ = wait_for_release.blocking_recv();
-                Ok(())
-            })
-        });
-        wait_for_lock.await.unwrap();
-
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            "x-admin-token",
-            HeaderValue::from_static("fixture-admin-password"),
-        );
-        let mut restart_req = Box::pin(admin_restart_filter(State(state.clone()), headers));
-        assert!(poll_fn(|cx| Poll::Ready(restart_req.as_mut().poll(cx).is_pending())).await);
-        drop(restart_req);
-
-        release.send(()).unwrap();
-        hold_writer.await.unwrap().unwrap();
-
-        tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                let entries = state.db_read(|repo| repo.list_audit_logs(5)).await.unwrap();
-                if entries.iter().any(|entry| entry.action == "filter_restart") {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
     }
 }

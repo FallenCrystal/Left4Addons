@@ -232,7 +232,7 @@ export type FilterPresetId =
   | 'low_cpu'
   | 'custom';
 
-export type ClientFilterSourceMode = 'local' | 'catalog' | 'custom_endpoint';
+export type ClientFilterSourceMode = 'local' | 'custom_endpoint';
 export type FilterScoreTarget = 'overall' | 'gore' | 'nsfw' | 'max_category';
 export type LlmTokenSource = 'env_var' | 'encrypted_local';
 export type FlaggedItemAction = 'mark_only' | 'hide_image' | 'blur_card' | 'hide_card';

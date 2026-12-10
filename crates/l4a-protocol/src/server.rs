@@ -1,4 +1,3 @@
-use crate::filter::CatalogFilterStatus;
 use crate::ids::WorkshopId;
 use crate::mcp::CatalogMcpStatus;
 use crate::workshop::{MetadataSource, WorkshopDependency, WorkshopItemRecord, WorkshopItemStatus};
@@ -297,8 +296,6 @@ pub struct CatalogOverviewResponse {
     pub stats: CatalogStats,
     pub steam: CatalogSteamStatus,
     pub sync: CatalogSyncStatus,
-    #[serde(default)]
-    pub filter: CatalogFilterStatus,
     #[serde(default)]
     pub mcp: CatalogMcpStatus,
     pub config_path: Option<String>,

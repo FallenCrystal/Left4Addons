@@ -14,11 +14,11 @@ use image::{ImageBuffer, Rgb};
 use l4a_core::db::LocalDb;
 use l4a_core::{AppPaths, EventSink, L4aEngine, NullEventSink, TokenVault};
 use l4a_protocol::{
-    AppConfig, CatalogFilterPublicInfo, ClientFilterConfig, ClientFilterSourceMode, CoreEvent,
-    DeployLocalFilterRequest, ExclusionDisplayLevel, FilterDecisionSource,
-    FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict, FilterPredictRequest,
-    FilterProbabilities, FilterTargetOutcome, LlmTokenSource, LocalFilterServiceState,
-    RawFilterPredictRequest, UpsertFilterExclusionRequest,
+    AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent, DeployLocalFilterRequest,
+    ExclusionDisplayLevel, FilterDecisionSource, FilterEvaluationBatchResponse,
+    FilterEvaluationTarget, FilterItemVerdict, FilterPredictRequest, FilterProbabilities,
+    FilterTargetOutcome, LlmTokenSource, LocalFilterServiceState, RawFilterPredictRequest,
+    UpsertFilterExclusionRequest,
 };
 use l4a_steam::MockSteamBridge;
 use serde_json::{json, Value};
@@ -705,10 +705,10 @@ async fn two_stage_evaluator_openai_judge_and_modality_subdivision_end_to_end() 
     let cfg = AppConfig {
         loading_dir: loading_dir.to_str().unwrap().into(),
         https_only: false,
-        catalog_server_url: Some(base_url.clone()),
         filter: ClientFilterConfig {
             enabled: true,
-            mode: ClientFilterSourceMode::Catalog,
+            mode: ClientFilterSourceMode::CustomEndpoint,
+            custom_endpoint_url: Some(base_url.clone()),
             enable_direct_flag: true,
             flag_threshold: 0.72,
             llm_enabled: true,
@@ -1443,10 +1443,10 @@ async fn llm_judge_safe_json_think_tags_content_filter_and_direct_flag_disabled(
         AppConfig {
             loading_dir: loading_dir.to_str().unwrap().into(),
             https_only: false,
-            catalog_server_url: Some(base_url.clone()),
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::Catalog,
+                mode: ClientFilterSourceMode::CustomEndpoint,
+                custom_endpoint_url: Some(base_url.clone()),
                 enable_direct_flag: false,
                 flag_threshold: 0.72,
                 llm_enabled: false,
@@ -2777,7 +2777,7 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
 }
 
 #[tokio::test]
-async fn catalog_mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
+async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
     let safe_jpeg = make_tiny_jpeg(25, 200, 25);
     let nsfw_jpeg = make_tiny_jpeg(245, 25, 210);
     let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
@@ -2792,7 +2792,7 @@ async fn catalog_mixed_local_and_remote_images_preserve_exact_gallery_slot_order
                 async move {
                     assert!(
                         req.image_urls.is_empty(),
-                        "mixed remote + inline sources in Catalog mode must send all images in slot order via images_base64"
+                        "mixed remote + inline sources must send all images in slot order via images_base64"
                     );
                     let per_img: Vec<f32> = req
                         .images_base64
@@ -2842,10 +2842,10 @@ async fn catalog_mixed_local_and_remote_images_preserve_exact_gallery_slot_order
         AppConfig {
             loading_dir: loading_dir.to_str().unwrap().into(),
             https_only: false,
-            catalog_server_url: Some(base_url.clone()),
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::Catalog,
+                mode: ClientFilterSourceMode::CustomEndpoint,
+                custom_endpoint_url: Some(base_url.clone()),
                 subdivide_modalities: true,
                 modality_threshold: 0.30,
                 ..Default::default()
@@ -2857,11 +2857,10 @@ async fn catalog_mixed_local_and_remote_images_preserve_exact_gallery_slot_order
     engine.set_allow_loopback_image_urls_for_testing(true);
 
     // Slot 0 is a remote URL (safe), Slot 1 is a data URL (NSFW).
-    // Previously Catalog mode sent `images_base64` before `image_urls`, inverting slots 0 and 1!
     let verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:mixed-catalog-slots".into(),
+                target_key: "ws:mixed-gallery-slots".into(),
                 addon_id: None,
                 workshop_id: None,
                 title: "Mixed Gallery Item".into(),
@@ -2880,245 +2879,6 @@ async fn catalog_mixed_local_and_remote_images_preserve_exact_gallery_slot_order
         vec![1],
         "slot 1 (inline NSFW) must not shift ahead of slot 0 (remote safe)"
     );
-}
-
-#[tokio::test]
-async fn catalog_uses_advertised_image_cap_and_retries_with_available_inline_data() {
-    let jpeg = make_tiny_jpeg(35, 80, 180);
-    let encoded = STANDARD.encode(&jpeg);
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let captured = requests.clone();
-    let app = Router::new()
-        .route(
-            "/api/v1/filter/info",
-            get(|| async {
-                Json(CatalogFilterPublicInfo {
-                    enabled: true,
-                    ready: true,
-                    model_name: None,
-                    model_version: None,
-                    max_images: 1,
-                    scoring_revision: Some("rev-one".into()),
-                })
-            }),
-        )
-        .route(
-            "/api/v1/filter/predict",
-            post(move |Json(req): Json<FilterPredictRequest>| {
-                captured.lock().unwrap().push(req.clone());
-                async move {
-                    if !req.image_urls.is_empty() {
-                        return (
-                            StatusCode::BAD_REQUEST,
-                            Json(json!({
-                                "code": l4a_protocol::CATALOG_FILTER_IMAGE_FETCH_FAILED,
-                            })),
-                        )
-                            .into_response();
-                    }
-                    Json(FilterProbabilities {
-                        prob: 0.05,
-                        image_prob: Some(0.05),
-                        per_image_probs: vec![0.05],
-                        scoring_revision: Some("rev-one".into()),
-                        ..Default::default()
-                    })
-                    .into_response()
-                }
-            }),
-        )
-        .route(
-            "/preview.jpg",
-            get(move || {
-                let jpeg = jpeg.clone();
-                async move { ([(header::CONTENT_TYPE, "image/jpeg")], jpeg) }
-            }),
-        );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let dir = tempdir().unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            https_only: false,
-            catalog_server_url: Some(base.clone()),
-            filter: ClientFilterConfig {
-                mode: ClientFilterSourceMode::Catalog,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-    engine.set_allow_loopback_image_urls_for_testing(true);
-
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:catalog-retry".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Catalog gallery".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![
-                    format!("{base}/preview.jpg"),
-                    "data:image/png;base64,unused".into(),
-                ],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(verdicts[0].complete);
-    assert_eq!(verdicts[0].evaluated_image_indices, vec![0]);
-    let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].image_urls, vec![format!("{base}/preview.jpg")]);
-    assert!(requests[0].images_base64.is_empty());
-    assert!(requests[1].image_urls.is_empty());
-    assert_eq!(requests[1].images_base64, vec![encoded]);
-    task.abort();
-}
-
-#[tokio::test]
-async fn catalog_revision_change_during_llm_review_rechecks_the_old_prediction() {
-    use std::sync::atomic::AtomicBool;
-    use std::time::Duration;
-    use tokio::sync::Notify;
-
-    let newer = Arc::new(AtomicBool::new(false));
-    let health_revision = newer.clone();
-    let predict_revision = newer.clone();
-    let review_started = Arc::new(Notify::new());
-    let finish_review = Arc::new(Notify::new());
-    let review_route_started = review_started.clone();
-    let review_route_finish = finish_review.clone();
-    let fake_catalog = Router::new()
-        .route(
-            "/api/v1/filter/info",
-            get(move || {
-                let revision = if health_revision.load(Ordering::SeqCst) {
-                    "b"
-                } else {
-                    "a"
-                };
-                async move {
-                    Json(CatalogFilterPublicInfo {
-                        enabled: true,
-                        ready: true,
-                        model_name: None,
-                        model_version: None,
-                        max_images: 2,
-                        scoring_revision: Some(revision.into()),
-                    })
-                }
-            }),
-        )
-        .route(
-            "/api/v1/filter/predict",
-            post(move || {
-                let (revision, prob) = if predict_revision.load(Ordering::SeqCst) {
-                    ("b", 0.91)
-                } else {
-                    ("a", 0.4)
-                };
-                async move {
-                    Json(FilterProbabilities {
-                        prob,
-                        scoring_revision: Some(revision.into()),
-                        ..Default::default()
-                    })
-                }
-            }),
-        )
-        .route(
-            "/v1/chat/completions",
-            post(move || {
-                let started = review_route_started.clone();
-                let finish = review_route_finish.clone();
-                async move {
-                    started.notify_one();
-                    finish.notified().await;
-                    Json(json!({ "choices": [{ "message": { "content": "false" } }] }))
-                }
-            }),
-        );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, fake_catalog).await.unwrap() });
-    let dir = tempdir().unwrap();
-    let engine = Arc::new(make_engine(
-        dir.path(),
-        AppConfig {
-            https_only: false,
-            catalog_server_url: Some(base.clone()),
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::Catalog,
-                llm_enabled: true,
-                llm_endpoint: format!("{base}/v1"),
-                llm_token_source: LlmTokenSource::EncryptedLocal,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    ));
-    engine.set_token_vault(TokenVault::with_custom_identity(
-        &engine.paths().llm_token_path,
-        dir.path().join("test.key"),
-        "machine",
-        "account",
-    ));
-    engine
-        .set_filter_llm_token(Some("fixture-key".into()))
-        .unwrap();
-
-    fn target(id: &str) -> FilterEvaluationTarget {
-        FilterEvaluationTarget {
-            target_key: format!("ws:{id}"),
-            addon_id: None,
-            workshop_id: None,
-            title: format!("Fixture {id}"),
-            description: None,
-            tags: vec![],
-            image_sources: vec![],
-            revision_hint: None,
-            bypass_cache: false,
-        }
-    }
-
-    let old_engine = engine.clone();
-    let old_batch = tokio::spawn(async move {
-        old_engine
-            .evaluate_filter_items(vec![target("1")])
-            .await
-            .unwrap()
-    });
-    tokio::time::timeout(Duration::from_secs(5), review_started.notified())
-        .await
-        .unwrap();
-    newer.store(true, Ordering::SeqCst);
-    let new_batch = engine
-        .evaluate_filter_items(vec![target("2")])
-        .await
-        .unwrap();
-    finish_review.notify_one();
-    let old_batch = old_batch.await.unwrap();
-    assert_eq!(old_batch.policy_signature, new_batch.policy_signature);
-    assert_eq!(
-        unwrap_verdicts(old_batch)[0].decision_source,
-        FilterDecisionSource::ModelDirectFlag
-    );
-    let cached = engine.snapshot().unwrap().cached_filter_verdicts;
-    assert_eq!(cached.len(), 2);
-    assert!(cached
-        .iter()
-        .all(|v| v.probabilities.scoring_revision.as_deref() == Some("b")));
-    server.abort();
 }
 
 #[tokio::test]
@@ -3247,51 +3007,27 @@ class Left4Filter:
 }
 
 #[tokio::test]
-async fn catalog_scoring_revision_rotation_and_remote_ttl_invalidate_cached_verdicts() {
-    let active_rev = Arc::new(Mutex::new("rev-alpha".to_string()));
+async fn remote_endpoint_verdicts_expire_after_max_age_ttl() {
     let predict_hits = Arc::new(AtomicUsize::new(0));
-
-    let rev_info = active_rev.clone();
-    let rev_pred = active_rev.clone();
     let hits_pred = predict_hits.clone();
 
-    let app = Router::new()
-        .route(
-            "/api/v1/filter/info",
-            get(move || {
-                let rev = rev_info.lock().unwrap().clone();
-                async move {
-                    Json(CatalogFilterPublicInfo {
-                        enabled: true,
-                        ready: true,
-                        model_name: Some("Left4FiltersModel".into()),
-                        model_version: Some("1.0.0".into()),
-                        max_images: 4,
-                        scoring_revision: Some(rev),
-                    })
-                }
-            }),
-        )
-        .route(
-            "/api/v1/filter/predict",
-            post(move |Json(_req): Json<FilterPredictRequest>| {
-                let rev = rev_pred.lock().unwrap().clone();
-                let hits_pred = hits_pred.clone();
-                async move {
-                    hits_pred.fetch_add(1, Ordering::SeqCst);
-                    let p = if rev == "rev-alpha" { 0.05 } else { 0.91 };
-                    Json(FilterProbabilities {
-                        prob: p,
-                        gore_prob: 0.01,
-                        nsfw_prob: p,
-                        text_prob: Some(p),
-                        title_prob: Some(p),
-                        scoring_revision: Some(rev),
-                        ..Default::default()
-                    })
-                }
-            }),
-        );
+    let app = Router::new().route(
+        "/api/v1/filter/predict",
+        post(move |Json(_req): Json<FilterPredictRequest>| {
+            let hits_pred = hits_pred.clone();
+            async move {
+                hits_pred.fetch_add(1, Ordering::SeqCst);
+                Json(FilterProbabilities {
+                    prob: 0.91,
+                    gore_prob: 0.01,
+                    nsfw_prob: 0.91,
+                    text_prob: Some(0.91),
+                    title_prob: Some(0.91),
+                    ..Default::default()
+                })
+            }
+        }),
+    );
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -3308,10 +3044,10 @@ async fn catalog_scoring_revision_rotation_and_remote_ttl_invalidate_cached_verd
         AppConfig {
             loading_dir: loading_dir.to_str().unwrap().into(),
             https_only: false,
-            catalog_server_url: Some(base_url),
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::Catalog,
+                mode: ClientFilterSourceMode::CustomEndpoint,
+                custom_endpoint_url: Some(base_url),
                 ..Default::default()
             },
             ..Default::default()
@@ -3320,10 +3056,10 @@ async fn catalog_scoring_revision_rotation_and_remote_ttl_invalidate_cached_verd
     );
 
     let target = FilterEvaluationTarget {
-        target_key: "ws:cat-rot-1".into(),
+        target_key: "ws:remote-ttl-1".into(),
         addon_id: None,
         workshop_id: None,
-        title: "Mod Sensitive Under Beta Calibration".into(),
+        title: "Mod Sensitive Under Remote Endpoint".into(),
         description: None,
         tags: vec![],
         image_sources: vec![],
@@ -3331,52 +3067,23 @@ async fn catalog_scoring_revision_rotation_and_remote_ttl_invalidate_cached_verd
         bypass_cache: false,
     };
 
-    let batch_alpha = engine
+    let batch = engine
         .evaluate_filter_items(vec![target.clone()])
         .await
         .unwrap();
-    let sig_alpha = batch_alpha.policy_signature.clone();
-    let v_alpha = unwrap_verdicts(batch_alpha);
-    assert!(!v_alpha[0].flagged);
+    let sig = batch.policy_signature.clone();
+    let verdicts = unwrap_verdicts(batch);
+    assert!(verdicts[0].flagged);
     assert_eq!(predict_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(
-        engine.snapshot().unwrap().filter_policy_signature,
-        sig_alpha
-    );
     assert_eq!(engine.snapshot().unwrap().cached_filter_verdicts.len(), 1);
 
-    // Rotate Catalog scoring_revision to `rev-beta` and expire 30s info TTL
-    *active_rev.lock().unwrap() = "rev-beta".into();
-    engine.expire_catalog_scoring_cache_for_testing();
-
-    let batch_beta = engine
-        .evaluate_filter_items(vec![target.clone()])
-        .await
-        .unwrap();
-    let sig_beta = batch_beta.policy_signature.clone();
-    assert_ne!(sig_alpha, sig_beta);
-    let v_beta = unwrap_verdicts(batch_beta);
-    assert!(
-        v_beta[0].flagged,
-        "Catalog scoring_revision rotation must invalidate cached rev-alpha safe verdict!"
-    );
-    assert_eq!(predict_hits.load(Ordering::SeqCst), 2);
-    assert_eq!(engine.snapshot().unwrap().filter_policy_signature, sig_beta);
-
-    // Also verify 1-hour max-age expiry on remote verdicts even when policy_sig is unchanged
-    let mut aged = v_beta[0].clone();
+    // Verify 1-hour max-age expiry on remote verdicts even when policy_sig is unchanged
+    let mut aged = verdicts[0].clone();
     aged.evaluated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(61);
-    let content_sig = l4a_core::filter::evaluator::compute_content_signature(&target, 8);
+    let content_sig = l4a_core::filter::evaluator::compute_content_signature(&target, 4);
     engine
         .db()
-        .put_cached_filter_verdict(
-            &target.target_key,
-            &content_sig,
-            None,
-            &sig_beta,
-            &sig_beta,
-            &aged,
-        )
+        .put_cached_filter_verdict(&target.target_key, &content_sig, None, &sig, &sig, &aged)
         .unwrap();
     assert!(
         engine.snapshot().unwrap().cached_filter_verdicts.is_empty(),
@@ -3385,7 +3092,7 @@ async fn catalog_scoring_revision_rotation_and_remote_ttl_invalidate_cached_verd
     let _ = engine.evaluate_filter_items(vec![target]).await.unwrap();
     assert_eq!(
         predict_hits.load(Ordering::SeqCst),
-        3,
+        2,
         "expired >1h remote verdict must trigger fresh backend evaluation"
     );
 }
@@ -4125,141 +3832,6 @@ async fn environment_token_changes_retire_cached_and_in_flight_llm_verdicts() {
 }
 
 #[tokio::test]
-async fn catalog_image_scoring_disabled_still_allows_llm_image_review() {
-    use l4a_protocol::WorkshopId;
-    use std::sync::atomic::{AtomicBool, Ordering};
-
-    let llm_saw_image = Arc::new(AtomicBool::new(false));
-    let llm_saw_image_route = llm_saw_image.clone();
-
-    let app = Router::new()
-        .route(
-            "/api/v1/filter/info",
-            get(|| async {
-                Json(CatalogFilterPublicInfo {
-                    enabled: true,
-                    ready: true,
-                    model_name: None,
-                    model_version: None,
-                    max_images: 0,
-                    scoring_revision: Some("text-only".into()),
-                })
-            }),
-        )
-        .route(
-            "/api/v1/filter/predict",
-            post(|Json(request): Json<FilterPredictRequest>| async move {
-                assert!(request.image_urls.is_empty());
-                assert!(request.images_base64.is_empty());
-                assert_eq!(request.workshop_id, Some(WorkshopId::new(42).unwrap()));
-                Json(serde_json::json!({
-                    "prob": 0.45,
-                    "goreProb": 0.10,
-                    "nsfwProb": 0.44,
-                    "textProb": 0.45,
-                    "titleProb": 0.45,
-                    "scoringRevision": "text-only"
-                }))
-            }),
-        )
-        .route(
-            "/v1/chat/completions",
-            post(move |Json(body): Json<serde_json::Value>| {
-                let llm_saw_image = llm_saw_image_route.clone();
-                async move {
-                    let raw = body.to_string();
-                    if raw.contains("image_url") {
-                        llm_saw_image.store(true, Ordering::SeqCst);
-                    }
-                    Json(serde_json::json!({
-                        "choices": [{
-                            "message": {
-                                "content": "{\"sensitive\": true}"
-                            }
-                        }]
-                    }))
-                }
-            }),
-        );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
-
-    let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            catalog_server_url: Some(format!("http://{addr}")),
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::Catalog,
-                enable_direct_flag: true,
-                flag_threshold: 0.80,
-                llm_enabled: true,
-                llm_threshold: 0.20,
-                llm_endpoint: format!("http://{addr}/v1/chat/completions"),
-                llm_model: "mock-vision".into(),
-                llm_send_images: true,
-                llm_token_source: LlmTokenSource::EncryptedLocal,
-                subdivide_modalities: true,
-                modality_threshold: 0.30,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-    engine
-        .set_filter_llm_token(Some("sk-test-token-123".into()))
-        .unwrap();
-
-    // Valid 1x1 PNG data URL
-    let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:llm-image-fallback".into(),
-                addon_id: None,
-                workshop_id: Some(WorkshopId::new(42).unwrap()),
-                title: "Borderline Title".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![png_data_url.into()],
-                revision_hint: None,
-                bypass_cache: true,
-            }])
-            .await
-            .unwrap(),
-    );
-    assert_eq!(verdicts.len(), 1);
-    let verdict = &verdicts[0];
-    assert!(
-        llm_saw_image.load(Ordering::SeqCst),
-        "LLM request must include the image"
-    );
-    assert!(verdict.flagged);
-    assert_eq!(
-        verdict.decision_source,
-        FilterDecisionSource::LlmFlaggedTrue
-    );
-    assert_eq!(verdict.evaluated_image_indices, vec![0]);
-    assert!(
-        verdict.image_sensitive,
-        "LLM flagging with images must conservatively mark images sensitive when model did not score images"
-    );
-    assert_eq!(verdict.sensitive_image_indices, vec![0]);
-
-    server_handle.abort();
-}
-
-#[tokio::test]
 async fn custom_endpoint_image_disabled_does_not_fabricate_zero_image_scores_for_llm_flagged_item()
 {
     use axum::{routing::post, Json, Router};
@@ -4798,7 +4370,7 @@ fn watch_stdin_runner_exits_cleanly_without_buffered_lock_crash_on_startup_error
     assert!(env_report.python_available, "Python 3 must be available");
     let python_bin = env_report.python_path.expect("python_path present");
     let runner_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../filter-assets/filter_runner.py")
+        .join("src/filter/filter_runner.py")
         .canonicalize()
         .unwrap();
 

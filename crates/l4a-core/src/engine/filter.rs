@@ -377,9 +377,6 @@ impl L4aEngine {
         let mut cache = self.filter_cache.lock().unwrap();
         let count = self.db.clear_filter_verdicts()?;
         cache.generation += 1;
-        if let Some(entry) = self.catalog_scoring_cache.lock().unwrap().as_mut() {
-            entry.checked_at = None;
-        }
         Ok(FilterCacheClearResult {
             count,
             cache_generation: cache.generation,

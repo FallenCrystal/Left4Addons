@@ -19,7 +19,6 @@ use crate::config::{load_config, save_config, AppPaths};
 use crate::db::LocalDb;
 use crate::download_gate::DownloadGate;
 use crate::error::CoreError;
-use crate::filter::evaluator::CatalogScoringState;
 use crate::filter::{LocalFilterManager, TokenVault};
 use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
@@ -29,7 +28,7 @@ use crate::watcher::AddonWatcher;
 pub(crate) use filter::FilterCacheState;
 use filter::{sanitize_filter_config, sanitize_filter_config_for_startup};
 use l4a_mirror::MirrorRouter;
-use l4a_protocol::{AppConfig, ClientFilterSourceMode, CoreEvent, DashboardSnapshot, WorkshopId};
+use l4a_protocol::{AppConfig, CoreEvent, DashboardSnapshot, WorkshopId};
 use l4a_steam::{DynamicSteamBridge, SteamBridge, SteamCapabilities};
 use l4a_workshop::{ResilientDownloader, WorkshopResolver};
 use std::collections::HashMap;
@@ -92,8 +91,6 @@ pub struct L4aEngine {
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
     pub(crate) filter_cache: Mutex<FilterCacheState>,
-    pub(crate) catalog_scoring_cache: Mutex<Option<CatalogScoringState>>,
-    pub(crate) catalog_scoring_probe: tokio::sync::Mutex<()>,
     allow_loopback_image_urls_for_testing: AtomicBool,
     loopback_http_client: reqwest::Client,
 }
@@ -187,8 +184,6 @@ impl L4aEngine {
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
-            catalog_scoring_cache: Mutex::new(None),
-            catalog_scoring_probe: tokio::sync::Mutex::new(()),
             allow_loopback_image_urls_for_testing: AtomicBool::new(false),
             loopback_http_client,
         })
@@ -265,8 +260,6 @@ impl L4aEngine {
             token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
             filter_cache: Mutex::new(filter_cache),
-            catalog_scoring_cache: Mutex::new(None),
-            catalog_scoring_probe: tokio::sync::Mutex::new(()),
             allow_loopback_image_urls_for_testing: AtomicBool::new(false),
             loopback_http_client,
         })
@@ -278,13 +271,6 @@ impl L4aEngine {
             .store(allow, Ordering::Release);
     }
 
-    /// Expires the 30-second Catalog `/api/v1/filter/info` cache timestamp strictly for integration tests.
-    pub fn expire_catalog_scoring_cache_for_testing(&self) {
-        if let Some(entry) = self.catalog_scoring_cache.lock().unwrap().as_mut() {
-            entry.checked_at = None;
-        }
-    }
-
     pub(crate) fn allow_loopback_image_urls_for_testing(&self) -> bool {
         self.allow_loopback_image_urls_for_testing
             .load(Ordering::Acquire)
@@ -292,27 +278,6 @@ impl L4aEngine {
 
     pub(crate) fn loopback_http_client(&self) -> &reqwest::Client {
         &self.loopback_http_client
-    }
-
-    pub(crate) fn prepare_routed_get(
-        &self,
-        url: &str,
-        timeout: Duration,
-    ) -> Result<reqwest::RequestBuilder, CoreError> {
-        if crate::filter::llm::is_loopback_url(url) {
-            return Ok(self.loopback_http_client.get(url).timeout(timeout));
-        }
-        let https_only = self.config.read().unwrap().https_only;
-        let (req, _) = self
-            .mirror
-            .request_with_insecure_mirror_redirects(
-                reqwest::Method::GET,
-                url,
-                Some(timeout),
-                https_only,
-            )
-            .map_err(|e| CoreError::Network(e.to_string()))?;
-        Ok(req)
     }
 
     pub(crate) fn prepare_routed_post(
@@ -336,35 +301,8 @@ impl L4aEngine {
         Ok(req)
     }
 
-    pub(crate) fn cached_catalog_scoring_revision(
-        &self,
-        catalog_server_url: Option<&str>,
-    ) -> Option<String> {
-        let normalized = catalog_server_url
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('/');
-        if normalized.is_empty() {
-            return None;
-        }
-        let guard = self.catalog_scoring_cache.lock().unwrap();
-        match &*guard {
-            Some(entry) if entry.url == normalized => entry.revision.clone(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn current_filter_policy_signature(&self, cfg: &AppConfig) -> String {
-        let catalog_rev = if cfg.filter.mode == ClientFilterSourceMode::Catalog {
-            self.cached_catalog_scoring_revision(cfg.catalog_server_url.as_deref())
-        } else {
-            None
-        };
-        cfg.filter.canonical_policy_signature(
-            cfg.catalog_server_url.as_deref(),
-            cfg.https_only,
-            catalog_rev.as_deref(),
-        )
+        cfg.filter.canonical_policy_signature(cfg.https_only)
     }
 
     pub fn paths(&self) -> &AppPaths {

@@ -83,7 +83,6 @@ class PreviewEngine {
   private cloneSnapshot(): DashboardSnapshot {
     reconcilePreviewExclusions(this.state);
     this.state.filterPolicySignature = computeFilterPolicySignature(this.state.config.filter, {
-      catalogServerUrl: this.state.config.catalogServerUrl,
       httpsOnly: this.state.config.httpsOnly,
     });
     this.state.cachedFilterVerdicts = this.filterRuntime.getCachedVerdictsForSnapshot(this.state);
@@ -493,7 +492,6 @@ class PreviewEngine {
     automatic = false,
   ): Promise<FilterEvaluationBatchResponse> {
     return this.filterRuntime.evaluateItems(targets, this.state.config.filter, this.emit, {
-      catalogServerUrl: this.state.config.catalogServerUrl,
       httpsOnly: this.state.config.httpsOnly,
     }, automatic);
   }

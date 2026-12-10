@@ -17,28 +17,25 @@ use chrono::{TimeDelta, Utc};
 use futures_util::stream::{self, StreamExt};
 use l4a_logging::http::AuditedSend;
 use l4a_protocol::{
-    AddonId, AddonSummary, AppConfig, CatalogFilterPublicInfo, ClientFilterConfig,
-    ClientFilterSourceMode, CoreEvent, FilterDecisionSource, FilterEvaluationBatchResponse,
-    FilterEvaluationItemResult, FilterEvaluationTarget, FilterItemVerdict, FilterPredictRequest,
-    FilterProbabilities, FilterScoreTarget, FilterTargetOutcome, RawFilterPredictRequest,
-    CATALOG_FILTER_IMAGE_FETCH_FAILED, CATALOG_FILTER_MAX_BODY_BYTES,
+    AddonId, AddonSummary, AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent,
+    FilterDecisionSource, FilterEvaluationBatchResponse, FilterEvaluationItemResult,
+    FilterEvaluationTarget, FilterItemVerdict, FilterPredictRequest, FilterProbabilities,
+    FilterScoreTarget, FilterTargetOutcome, RawFilterPredictRequest, CATALOG_FILTER_MAX_BODY_BYTES,
     FILTER_REMOTE_VERDICT_MAX_AGE_SECS,
 };
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use zeroize::Zeroizing;
 
-const MAX_CATALOG_IMAGES: usize = 8;
 const EVAL_CONCURRENCY: usize = 4;
-const CATALOG_SCORING_INFO_TTL: Duration = Duration::from_secs(30);
 
 pub(crate) fn remote_verdict_cache_max_age(cfg: &ClientFilterConfig) -> Option<TimeDelta> {
     match cfg.mode {
         ClientFilterSourceMode::Local => None,
-        ClientFilterSourceMode::Catalog | ClientFilterSourceMode::CustomEndpoint => {
+        ClientFilterSourceMode::CustomEndpoint => {
             Some(TimeDelta::seconds(FILTER_REMOTE_VERDICT_MAX_AGE_SECS))
         }
     }
@@ -252,169 +249,6 @@ pub fn compute_content_signature(target: &FilterEvaluationTarget, max_images: us
     hex::encode(hasher.finalize())
 }
 
-fn normalize_catalog_base_key(raw: &str) -> String {
-    raw.trim().trim_end_matches('/').to_string()
-}
-
-#[derive(Default, Clone)]
-pub(crate) struct CatalogScoringState {
-    pub url: String,
-    pub checked_at: Option<Instant>,
-    pub revision: Option<String>,
-    max_images: Option<usize>,
-}
-
-fn catalog_scoring_state(engine: &L4aEngine, cfg: &AppConfig) -> CatalogScoringState {
-    let url = normalize_catalog_base_key(cfg.catalog_server_url.as_deref().unwrap_or_default());
-    engine
-        .catalog_scoring_cache
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|entry| entry.url == url)
-        .cloned()
-        .unwrap_or(CatalogScoringState {
-            url,
-            ..Default::default()
-        })
-}
-
-fn record_catalog_observation(
-    engine: &L4aEngine,
-    cfg: &AppConfig,
-    generation: u64,
-    expected: &CatalogScoringState,
-    revision: Option<&str>,
-    info_max_images: Option<usize>,
-) {
-    let cache = engine.filter_cache.lock().unwrap();
-    let live = engine.config();
-    if cache.generation != generation
-        || live.filter.mode != ClientFilterSourceMode::Catalog
-        || live.https_only != cfg.https_only
-        || normalize_catalog_base_key(live.catalog_server_url.as_deref().unwrap_or_default())
-            != expected.url
-    {
-        return;
-    }
-
-    let changed = {
-        let mut guard = engine.catalog_scoring_cache.lock().unwrap();
-        let mut state = guard
-            .as_ref()
-            .filter(|entry| entry.url == expected.url)
-            .cloned()
-            .unwrap_or_else(|| CatalogScoringState {
-                url: expected.url.clone(),
-                ..Default::default()
-            });
-        // A late response may carry an older model revision. Only let a request
-        // advance the revision it started with, or confirm the one now active.
-        if state.revision != expected.revision && state.revision.as_deref() != revision {
-            return;
-        }
-        let changed = revision.is_some() && revision != state.revision.as_deref();
-        if changed {
-            state.revision = revision.map(str::to_owned);
-            state.checked_at = None;
-            state.max_images = None;
-        }
-        if let Some(cap) = info_max_images {
-            state.max_images = Some(cap.min(MAX_CATALOG_IMAGES));
-            state.checked_at = Some(Instant::now());
-        }
-        *guard = Some(state);
-        changed
-    };
-
-    if changed {
-        let active_sig = engine.current_filter_policy_signature(&live);
-        if let Err(err) = engine.db().prune_filter_verdicts_except(&active_sig) {
-            tracing::warn!(error = %err, "Failed to clear stale cache after catalog server score version changed");
-        }
-        engine.emit_event(CoreEvent::SnapshotUpdated {
-            external_change: false,
-        });
-    }
-}
-
-fn resolve_catalog_info_url(raw_base: &str) -> Result<String, CoreError> {
-    let mut parsed = url::Url::parse(raw_base.trim())
-        .map_err(|_| CoreError::InvalidInput("目录服务器地址不是有效的 URL".into()))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(CoreError::InvalidInput(
-            "目录服务器地址仅支持不带内联凭据的 HTTP/HTTPS 协议".into(),
-        ));
-    }
-    let clean_path = parsed.path().trim_end_matches('/').to_string();
-    if let Some(prefix) = clean_path.strip_suffix("/api/v1/filter/predict") {
-        parsed.set_path(&format!("{prefix}/api/v1/filter/info"));
-    } else if clean_path.ends_with("/api/v1/filter/info") {
-        parsed.set_path(&clean_path);
-    } else {
-        parsed.set_path(&format!("{clean_path}/api/v1/filter/info"));
-    }
-    parsed.set_fragment(None);
-    Ok(parsed.into())
-}
-
-async fn ensure_catalog_scoring_revision_fresh(
-    engine: &L4aEngine,
-    app_cfg: &AppConfig,
-    generation: u64,
-) {
-    let _probe = engine.catalog_scoring_probe.lock().await;
-    let expected = catalog_scoring_state(engine, app_cfg);
-    if expected.url.is_empty()
-        || expected
-            .checked_at
-            .is_some_and(|at| at.elapsed() < CATALOG_SCORING_INFO_TTL)
-    {
-        return;
-    }
-    let Ok(info_url) = resolve_catalog_info_url(&expected.url) else {
-        return;
-    };
-    let Ok(req) = engine.prepare_routed_get(&info_url, Duration::from_secs(5)) else {
-        return;
-    };
-
-    if let Ok(resp) = req.send_audited("filter.catalog.info").await {
-        if resp.status().is_success() {
-            if let Ok(info) = resp.json::<CatalogFilterPublicInfo>().await {
-                record_catalog_observation(
-                    engine,
-                    app_cfg,
-                    generation,
-                    &expected,
-                    info.scoring_revision.as_deref(),
-                    Some(info.max_images as usize),
-                );
-                return;
-            }
-        }
-    }
-
-    // Rate-limit info probes if an older Catalog has no /info endpoint.
-    let cache = engine.filter_cache.lock().unwrap();
-    if cache.generation == generation {
-        let mut guard = engine.catalog_scoring_cache.lock().unwrap();
-        if guard
-            .as_ref()
-            .is_none_or(|state| state.url == expected.url && state.revision == expected.revision)
-        {
-            *guard = Some(CatalogScoringState {
-                checked_at: Some(Instant::now()),
-                ..expected
-            });
-        }
-    }
-}
-
 struct DeduplicatedMiss {
     indices: Vec<usize>,
     target: FilterEvaluationTarget,
@@ -429,7 +263,6 @@ const POLICY_CHANGED: &str = "过滤评估策略已更新，请重试";
 struct EvaluationPolicy {
     signature: String,
     cache_generation: u64,
-    catalog: Option<CatalogScoringState>,
     max_images: usize,
     automatic: bool,
 }
@@ -499,74 +332,47 @@ pub async fn evaluate_targets(
     if credential_changed {
         engine.emit_workspace_update();
     }
-    let is_catalog = app_cfg.filter.mode == ClientFilterSourceMode::Catalog;
 
-    for attempt in 0..2 {
-        if is_catalog && !targets.is_empty() {
-            ensure_catalog_scoring_revision_fresh(engine, &app_cfg, generation).await;
-        }
-        let catalog = is_catalog.then(|| catalog_scoring_state(engine, &app_cfg));
-        let policy = EvaluationPolicy {
-            signature: app_cfg.filter.canonical_policy_signature(
-                app_cfg.catalog_server_url.as_deref(),
-                app_cfg.https_only,
-                catalog.as_ref().and_then(|state| state.revision.as_deref()),
-            ),
-            cache_generation: generation,
-            max_images: catalog
-                .as_ref()
-                .and_then(|state| state.max_images)
-                .filter(|&cap| {
-                    cap > 0 || !app_cfg.filter.llm_enabled || !app_cfg.filter.llm_send_images
-                })
-                .unwrap_or_else(|| effective_max_images(&app_cfg.filter)),
-            catalog,
-            automatic,
-        };
-        let items = evaluate_on_policy(engine, &app_cfg, &targets, &policy).await?;
-        let mut cache = engine.filter_cache.lock().unwrap();
-        let live = engine.config();
-        let credential_changed = engine.refresh_filter_env_token(&mut cache, &live.filter)?;
-        let current_policy = engine.current_filter_policy_signature(&live);
+    let policy = EvaluationPolicy {
+        signature: app_cfg
+            .filter
+            .canonical_policy_signature(app_cfg.https_only),
+        cache_generation: generation,
+        max_images: effective_max_images(&app_cfg.filter),
+        automatic,
+    };
+    let items = evaluate_on_policy(engine, &app_cfg, &targets, &policy).await?;
+    let mut cache = engine.filter_cache.lock().unwrap();
+    let live = engine.config();
+    let credential_changed = engine.refresh_filter_env_token(&mut cache, &live.filter)?;
+    let current_policy = engine.current_filter_policy_signature(&live);
 
-        if cache.generation == generation && current_policy == policy.signature {
-            return Ok(FilterEvaluationBatchResponse {
-                policy_signature: policy.signature,
-                cache_generation: generation,
-                items,
-            });
-        }
-
-        let latest_catalog_sig = engine.current_filter_policy_signature(&app_cfg);
-        if is_catalog
-            && cache.generation == generation
-            && attempt == 0
-            && current_policy == latest_catalog_sig
-            && policy.signature != latest_catalog_sig
-        {
-            // Re-evaluate the entire batch against one revision, including prior cache hits.
-            continue;
-        }
-        if credential_changed {
-            drop(cache);
-            engine.emit_workspace_update();
-        }
-
+    if cache.generation == generation && current_policy == policy.signature {
         return Ok(FilterEvaluationBatchResponse {
             policy_signature: policy.signature,
             cache_generation: generation,
-            items: targets
-                .into_iter()
-                .map(|target| FilterEvaluationItemResult {
-                    target_key: target.target_key,
-                    outcome: FilterTargetOutcome::Failed {
-                        error: POLICY_CHANGED.into(),
-                    },
-                })
-                .collect(),
+            items,
         });
     }
-    unreachable!("at most one policy retry")
+
+    if credential_changed {
+        drop(cache);
+        engine.emit_workspace_update();
+    }
+
+    Ok(FilterEvaluationBatchResponse {
+        policy_signature: policy.signature,
+        cache_generation: generation,
+        items: targets
+            .into_iter()
+            .map(|target| FilterEvaluationItemResult {
+                target_key: target.target_key,
+                outcome: FilterTargetOutcome::Failed {
+                    error: POLICY_CHANGED.into(),
+                },
+            })
+            .collect(),
+    })
 }
 
 async fn evaluate_on_policy(
@@ -939,9 +745,6 @@ fn is_llm_verdict(verdict: &FilterItemVerdict) -> bool {
 }
 
 fn effective_max_images(cfg: &ClientFilterConfig) -> usize {
-    if cfg.mode == ClientFilterSourceMode::Catalog {
-        return MAX_CATALOG_IMAGES;
-    }
     let sanitized = cfg.local_params.sanitized();
     if cfg.mode == ClientFilterSourceMode::Local
         && !sanitized.enable_image
@@ -957,16 +760,6 @@ enum ValidatedRemoteImage {
     SteamCdn(String),
     LoopbackTest(String),
     Mirrored(String),
-}
-
-enum CatalogImagePlan {
-    RemoteUrls {
-        slot_indices: Vec<usize>,
-        image_urls: Vec<String>,
-        remotes: Vec<(usize, ValidatedRemoteImage)>,
-        had_load_error: bool,
-    },
-    InlineBase64,
 }
 
 #[derive(Debug, Clone)]
@@ -985,114 +778,14 @@ async fn evaluate_single_target(
     let cfg = &app_cfg.filter;
     let max_images = policy.max_images;
 
-    let mut had_load_error;
-    let mut loaded_images: Vec<LoadedImage> = Vec::new();
-    let mut loaded_slot_indices: Vec<usize> = Vec::new();
-    let mut deferred_remotes: Vec<(usize, ValidatedRemoteImage)> = Vec::new();
-    let submitted_slot_indices: Vec<usize>;
-
-    let (mut probs, custom_endpoint) = if cfg.mode == ClientFilterSourceMode::Catalog {
-        let catalog = policy
-            .catalog
-            .as_ref()
-            .expect("Catalog mode has a scoring snapshot");
-        let model_max_images = catalog.max_images.unwrap_or(max_images);
-        let base = app_cfg
-            .catalog_server_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CoreError::Config("未配置目录服务器地址 (catalogServerUrl)".into()))?;
-        let url = resolve_filter_endpoint_url(
-            base,
-            "/api/v1/filter/predict",
-            &["/api/v1/filter/predict"],
-            "目录服务器地址",
-        )?;
-
-        let mut req = FilterPredictRequest {
-            workshop_id: target.workshop_id,
-            title: Some(target.title.clone()),
-            description: target.description.clone(),
-            tags: target.tags.clone(),
-            ..Default::default()
-        };
-        let plan = prepare_catalog_images(engine, target, model_max_images);
-        let remote_result = if let CatalogImagePlan::RemoteUrls {
-            slot_indices,
-            image_urls,
-            remotes,
-            had_load_error: prep_err,
-        } = plan
-        {
-            deferred_remotes = remotes;
-            req.image_urls = image_urls;
-            if model_max_images > 0 && req.image_urls.is_empty() && !target.image_sources.is_empty()
-            {
-                req.workshop_id = None;
-            }
-            policy.check_target(engine, target)?;
-            match post_catalog_predict(engine, &url, &req).await {
-                Ok(probs) => Some((probs, slot_indices, prep_err)),
-                Err(PredictHttpOutcome::ImageFetch(_)) if !req.image_urls.is_empty() => None,
-                Err(err) => return Err(err.into_core_error(&url)),
-            }
-        } else {
-            None
-        };
-
-        let probs = match remote_result {
-            Some((probs, slots, missing)) => {
-                submitted_slot_indices = slots;
-                had_load_error = missing;
-                probs
-            }
-            None => {
-                req.image_urls.clear();
-                let (loaded, load_err) =
-                    resolve_catalog_inline_images(engine, target, model_max_images, &req).await?;
-                had_load_error = load_err;
-                deferred_remotes.clear();
-                submitted_slot_indices = loaded.iter().map(|(slot, _)| *slot).collect();
-                loaded_slot_indices = submitted_slot_indices.clone();
-                if loaded.is_empty() && !target.image_sources.is_empty() {
-                    req.workshop_id = None;
-                }
-                req.images_base64 = loaded.iter().map(|(_, img)| img.b64.clone()).collect();
-                loaded_images = loaded.into_iter().map(|(_, img)| img).collect();
-                policy.check_target(engine, target)?;
-                post_catalog_predict(engine, &url, &req)
-                    .await
-                    .map_err(|err| err.into_core_error(&url))?
-            }
-        };
-
-        let returned_revision = probs.scoring_revision.as_deref();
-        record_catalog_observation(
-            engine,
-            app_cfg,
-            policy.cache_generation,
-            catalog,
-            returned_revision,
-            None,
-        );
-        if returned_revision != catalog.revision.as_deref() {
-            return Err(CoreError::Network(POLICY_CHANGED.into()));
-        }
-
-        (probs, None)
-    } else {
-        let (imgs, load_err) = resolve_target_images(engine, target, max_images).await;
-        had_load_error = load_err;
-        submitted_slot_indices = imgs.iter().map(|(idx, _)| *idx).collect();
-        loaded_slot_indices = submitted_slot_indices.clone();
-        let images_b64: Vec<String> = imgs.iter().map(|(_, img)| img.b64.clone()).collect();
-        loaded_images = imgs.into_iter().map(|(_, img)| img).collect();
-        policy.check_target(engine, target)?;
-        let (probs, custom_ep) =
-            fetch_non_catalog_probabilities(engine, app_cfg, target, &images_b64).await?;
-        (probs, custom_ep)
-    };
+    let (imgs, had_load_error) = resolve_target_images(engine, target, max_images).await;
+    let submitted_slot_indices: Vec<usize> = imgs.iter().map(|(idx, _)| *idx).collect();
+    let loaded_slot_indices = submitted_slot_indices.clone();
+    let images_b64: Vec<String> = imgs.iter().map(|(_, img)| img.b64.clone()).collect();
+    let loaded_images: Vec<LoadedImage> = imgs.into_iter().map(|(_, img)| img).collect();
+    policy.check_target(engine, target)?;
+    let (mut probs, custom_endpoint) =
+        fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
 
     let evaluated_score = probs.score_for(cfg.score_target);
     let direct_flag_score = match cfg.score_target {
@@ -1114,20 +807,6 @@ async fn evaluate_single_target(
     let (flagged, decision_source) = if direct_flag {
         (true, FilterDecisionSource::ModelDirectFlag)
     } else if cfg.llm_enabled && evaluated_score >= llm_threshold {
-        if let Some(catalog) = policy
-            .catalog
-            .as_ref()
-            .filter(|_| cfg.llm_send_images && loaded_images.is_empty())
-        {
-            let (materialized, mat_err) = if catalog.max_images == Some(0) {
-                resolve_target_images(engine, target, max_images).await
-            } else {
-                materialize_deferred_remotes_for_llm(engine, &deferred_remotes).await
-            };
-            had_load_error |= mat_err;
-            loaded_slot_indices = materialized.iter().map(|(slot, _)| *slot).collect();
-            loaded_images = materialized.into_iter().map(|(_, img)| img).collect();
-        }
         policy.check_target(engine, target)?;
         let is_sensitive = judge_with_openai_llm_using_token(
             engine,
@@ -1253,112 +932,6 @@ fn indexed_image_sources(
         .map(|(slot, src)| (slot, src.trim()))
         .filter(|(_, src)| !src.is_empty())
         .take(max_images)
-}
-
-fn prepare_catalog_images(
-    engine: &L4aEngine,
-    target: &FilterEvaluationTarget,
-    max_images: usize,
-) -> CatalogImagePlan {
-    let requires_inline_mode = indexed_image_sources(target, max_images).any(|(_, src)| {
-        is_valid_local_cover_key(src)
-            || has_ascii_prefix_ignore_case(src, b"data:")
-            || matches!(
-                validate_remote_filter_image_url(engine, src),
-                Ok(ValidatedRemoteImage::Mirrored(_))
-            )
-    });
-    if requires_inline_mode {
-        return CatalogImagePlan::InlineBase64;
-    }
-
-    let mut slot_indices = Vec::new();
-    let mut image_urls = Vec::new();
-    let mut remotes = Vec::new();
-    let mut had_load_error = false;
-
-    for (slot_idx, trimmed) in indexed_image_sources(target, max_images) {
-        if is_remote_image_url(trimmed) {
-            match validate_remote_filter_image_url(engine, trimmed) {
-                Ok(
-                    remote @ (ValidatedRemoteImage::SteamCdn(_)
-                    | ValidatedRemoteImage::LoopbackTest(_)),
-                ) => {
-                    let url_str = match &remote {
-                        ValidatedRemoteImage::SteamCdn(u)
-                        | ValidatedRemoteImage::LoopbackTest(u) => u.clone(),
-                        ValidatedRemoteImage::Mirrored(_) => unreachable!(),
-                    };
-                    slot_indices.push(slot_idx);
-                    image_urls.push(url_str);
-                    remotes.push((slot_idx, remote));
-                }
-                Ok(ValidatedRemoteImage::Mirrored(_)) => return CatalogImagePlan::InlineBase64,
-                Err(err) => {
-                    had_load_error = true;
-                    tracing::debug!(source = %trimmed, error = %err, "Rejected unsafe remote filter preview image URL");
-                }
-            }
-        } else {
-            had_load_error = true;
-            tracing::debug!(source = %trimmed, "Skipping unsupported filter preview image source format");
-        }
-    }
-
-    CatalogImagePlan::RemoteUrls {
-        slot_indices,
-        image_urls,
-        remotes,
-        had_load_error,
-    }
-}
-
-async fn resolve_catalog_inline_images(
-    engine: &L4aEngine,
-    target: &FilterEvaluationTarget,
-    max_images: usize,
-    request_without_images: &FilterPredictRequest,
-) -> Result<(Vec<(usize, LoadedImage)>, bool), CoreError> {
-    // Base64 uses only JSON-safe ASCII. Account for the new field, quotes and commas.
-    let base_json =
-        serialize_catalog_request(request_without_images).map_err(|err| err.into_core_error(""))?;
-    let mut remaining = CATALOG_FILTER_MAX_BODY_BYTES
-        .saturating_sub(base_json.len() + b",\"imagesBase64\":[]".len());
-    drop(base_json);
-    let mut loaded = Vec::new();
-    let mut missing = false;
-    for (slot, src) in indexed_image_sources(target, max_images) {
-        match load_single_image(engine, src).await {
-            Ok(img) if img.b64.len() + 3 <= remaining => {
-                remaining -= img.b64.len() + 3;
-                loaded.push((slot, img));
-            }
-            Ok(_) => missing = true,
-            Err(err) => {
-                missing = true;
-                tracing::debug!(slot, error = %err, "Failed to load catalog filter preview image");
-            }
-        }
-    }
-    Ok((loaded, missing))
-}
-
-async fn materialize_deferred_remotes_for_llm(
-    engine: &L4aEngine,
-    remotes: &[(usize, ValidatedRemoteImage)],
-) -> (Vec<(usize, LoadedImage)>, bool) {
-    let mut out = Vec::with_capacity(remotes.len());
-    let mut had_error = false;
-    for (slot, remote) in remotes {
-        match fetch_validated_remote_image(engine, remote).await {
-            Ok(img) => out.push((*slot, img)),
-            Err(err) => {
-                had_error = true;
-                tracing::debug!(slot = *slot, error = %err, "Failed to download remote preview image during LLM review");
-            }
-        }
-    }
-    (out, had_error)
 }
 
 async fn resolve_target_images(
@@ -1690,7 +1263,7 @@ pub(crate) fn resolve_filter_endpoint_url(
     Ok(parsed.into())
 }
 
-async fn fetch_non_catalog_probabilities(
+async fn fetch_probabilities(
     engine: &L4aEngine,
     app_cfg: &AppConfig,
     target: &FilterEvaluationTarget,
@@ -1713,7 +1286,6 @@ async fn fetch_non_catalog_probabilities(
                 .await?;
             Ok((probs, None))
         }
-        ClientFilterSourceMode::Catalog => unreachable!("handled in evaluate_single_target"),
         ClientFilterSourceMode::CustomEndpoint => {
             let base = cfg
                 .custom_endpoint_url
@@ -1857,7 +1429,6 @@ async fn post_raw_predict_subbatched(
 enum PredictHttpOutcome {
     NotFound,
     PayloadTooLarge(CoreError),
-    ImageFetch(CoreError),
     Other(CoreError),
 }
 
@@ -1865,7 +1436,7 @@ impl PredictHttpOutcome {
     fn into_core_error(self, url: &str) -> CoreError {
         match self {
             Self::NotFound => CoreError::NotFound(format!("过滤预测接口不存在 (404): {url}")),
-            Self::PayloadTooLarge(err) | Self::ImageFetch(err) | Self::Other(err) => err,
+            Self::PayloadTooLarge(err) | Self::Other(err) => err,
         }
     }
 }
@@ -1875,7 +1446,7 @@ fn serialize_catalog_request(req: &FilterPredictRequest) -> Result<Vec<u8>, Pred
         .map_err(|e| PredictHttpOutcome::Other(CoreError::InvalidInput(e.to_string())))?;
     if body.len() > CATALOG_FILTER_MAX_BODY_BYTES {
         return Err(PredictHttpOutcome::PayloadTooLarge(
-            CoreError::InvalidInput("内容过滤请求超过 Catalog 的 48 MiB 体积限制".into()),
+            CoreError::InvalidInput("内容过滤请求超过 48 MiB 体积限制".into()),
         ));
     }
     Ok(body)
@@ -1912,7 +1483,7 @@ async fn post_predict_with_status<T: Serialize + ?Sized>(
 async fn send_predict_request(
     builder: reqwest::RequestBuilder,
 ) -> Result<FilterProbabilities, PredictHttpOutcome> {
-    let mut resp = builder
+    let resp = builder
         .send_audited("filter.predict")
         .await
         .map_err(|e| PredictHttpOutcome::Other(CoreError::Network(e.to_string())))?;
@@ -1922,25 +1493,9 @@ async fn send_predict_request(
         return Err(PredictHttpOutcome::NotFound);
     }
     if !status.is_success() {
-        let err = CoreError::Network(format!("过滤服务端点返回 HTTP {status}"));
-        if status == reqwest::StatusCode::BAD_REQUEST {
-            let mut body = Vec::new();
-            while let Ok(Some(chunk)) = resp.chunk().await {
-                if body.len() + chunk.len() > 4096 {
-                    break;
-                }
-                body.extend_from_slice(&chunk);
-            }
-            if serde_json::from_slice::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| v.get("code").and_then(|c| c.as_str()).map(str::to_owned))
-                .as_deref()
-                == Some(CATALOG_FILTER_IMAGE_FETCH_FAILED)
-            {
-                return Err(PredictHttpOutcome::ImageFetch(err));
-            }
-        }
-        return Err(PredictHttpOutcome::Other(err));
+        return Err(PredictHttpOutcome::Other(CoreError::Network(format!(
+            "过滤服务端点返回 HTTP {status}"
+        ))));
     }
     resp.json::<FilterProbabilities>()
         .await

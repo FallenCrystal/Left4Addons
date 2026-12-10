@@ -722,20 +722,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     // Changing UI-only flaggedAction preserves cached verdict policy signature; changing threshold invalidates it!
     expect(sig1).toBe(computeFilterPolicySignature(c2));
     expect(sig1).not.toBe(computeFilterPolicySignature(c3));
-
-    const catCfg = makeEnabledConfig({ mode: 'catalog' });
-    const catSigR1 = computeFilterPolicySignature(catCfg, {
-      catalogServerUrl: 'https://cat.example/',
-      httpsOnly: true,
-      catalogScoringRevision: 'r1',
-    });
-    const catSigR2 = computeFilterPolicySignature(catCfg, {
-      catalogServerUrl: 'https://cat.example',
-      httpsOnly: true,
-      catalogScoringRevision: 'r2',
-    });
-    expect(catSigR1).toMatch(/^pol_[0-9a-f]{32}$/);
-    expect(catSigR1).not.toBe(catSigR2);
   });
 
   it('redacts pending and failed unrevealed titles under blur_card/hide_card and preserves mixed bundle blur', () => {

@@ -140,7 +140,7 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 
 - **Hotplug 边界**：仅支持 Windows 上带 `-insecure` 参数运行的最新未修改 L4D2 与 DXVK，绝不触碰受 VAC 保护的正常对局；热插拔瞬间窗口会短暂冻结数秒（不接受叠加 L4N、Skeeto 等第三方 Hook 时的崩溃反馈）。
 - **Steamworks SDK 与 VAC**：启用本地 SDK 时启动游戏会导致短暂不被 VAC 信任（退出本软件后重启游戏即恢复）；推荐接入自托管 `l4a-server` 并在设置中关闭本地 SDK。
-- **内容过滤依赖**：本地推理依赖 [Left4Filters](https://github.com/FallenCrystal/Left4Filters)（系统需预先具备 Git 与 Python 3 + venv），亦可直接切换至 Catalog 服务端或自定义端点。
+- **内容过滤依赖**：本地推理依赖 [Left4Filters](https://github.com/FallenCrystal/Left4Filters)（系统需预先具备 Git 与 Python 3 + venv），亦可切换至自定义推理端点。
 
 基于 [MIT License](LICENSE) 开源。
 

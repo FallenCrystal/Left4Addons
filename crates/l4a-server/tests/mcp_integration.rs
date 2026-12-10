@@ -3354,7 +3354,7 @@ async fn detail_returns_default_image_urls_and_get_image_fetches_steam_previews(
         Arc::clone(&repo),
         upstream.clone(),
     );
-    state.filter.set_allow_loopback_image_urls_for_testing(true);
+    state.mcp.set_allow_loopback_image_urls_for_testing(true);
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

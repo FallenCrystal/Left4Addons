@@ -1251,7 +1251,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     snapshot.config.filter.applyToLibrary = true;
     snapshot.config.filter.flaggedAction = 'blur_card';
     const canonicalSig = computeFilterPolicySignature(snapshot.config.filter, {
-      catalogServerUrl: snapshot.config.catalogServerUrl,
       httpsOnly: snapshot.config.httpsOnly,
     });
     expect(canonicalSig).toMatch(/^pol_[0-9a-f]{32}$/);
@@ -1594,7 +1593,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
         if (cmd === 'evaluate_filter_items') {
           return {
             policySignature: computeFilterPolicySignature(snapshot.config.filter, {
-              catalogServerUrl: snapshot.config.catalogServerUrl,
               httpsOnly: snapshot.config.httpsOnly,
             }),
             items: (args?.targets ?? []).map((t) => ({
@@ -1703,7 +1701,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     initial.config.filter.applyToLibrary = true;
     initial.config.filter.flaggedAction = 'hide_card';
     const sig = computeFilterPolicySignature(initial.config.filter, {
-      catalogServerUrl: initial.config.catalogServerUrl,
       httpsOnly: initial.config.httpsOnly,
     });
     initial.filterPolicySignature = sig;
@@ -1786,7 +1783,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(within(inspector).queryByText('Explicit R18 Bikini Assets Pack')).toBeNull();
   });
 
-  it('preserves invalidated exclusion bindings on display-level change, locks presets in Catalog mode, and redacts download/update task titles and toasts', async () => {
+  it('preserves invalidated exclusion bindings on display-level change, hides presets in Custom Endpoint mode, and redacts download/update task titles and toasts', async () => {
     setTauriMode(true);
     const initial = await previewEngine.getDashboardSnapshot();
     const targetAddon = {
@@ -1818,7 +1815,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       filter: {
         ...initial.config.filter,
         enabled: true,
-        mode: 'catalog',
+        mode: 'custom_endpoint',
         applyToLibrary: true,
         flaggedAction: 'blur_card',
       },
@@ -1902,12 +1899,9 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Content Filter' }));
 
-    // Preset selector must be disabled in Catalog mode
-    const presetSelect = await screen.findByRole('combobox', { name: 'Parameter Preset' });
-    expect((presetSelect as HTMLButtonElement).disabled).toBe(true);
-
-    // Changing invalidated exclusion's display level MUST omit bindFingerprint (no silent rebind!)
-    const levelSelect = screen.getByRole('combobox', { name: 'Display Level When Excluded' });
+    // Preset selector is hidden in Custom Endpoint mode
+    const levelSelect = await screen.findByRole('combobox', { name: 'Display Level When Excluded' });
+    expect(screen.queryByRole('combobox', { name: 'Parameter Preset' })).toBeNull();
     fireEvent.click(levelSelect);
     fireEvent.click(
       within(screen.getByRole('listbox', { name: 'Display Level When Excluded' })).getByRole(
@@ -2193,7 +2187,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     snapshot.config.filter.flaggedAction = 'blur_card';
     snapshot.addons[3].author = 'HiddenPickerAuthor';
     const sig = computeFilterPolicySignature(snapshot.config.filter, {
-      catalogServerUrl: snapshot.config.catalogServerUrl,
       httpsOnly: snapshot.config.httpsOnly,
     });
     snapshot.filterPolicySignature = sig;

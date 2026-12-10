@@ -167,15 +167,16 @@ async fn covers_and_routed_requests_reuse_tcp_keep_alive_connections() {
         );
     }
 
-    // 2. The insecure mirror follows same-origin redirects on its pooled connection.
-    let resp_get = engine
-        .prepare_routed_get("http://192.168.0.1/redirect/get", Duration::from_secs(5))
+    // 2. The insecure mirror blocks cross-origin redirects and follows same-origin redirects on its pooled connection.
+    let resp_cross_origin = engine
+        .prepare_routed_post("http://192.168.0.1/redirect/get", Duration::from_secs(5))
         .unwrap()
-        .send_audited_quiet("test.routed.cross_origin.get")
+        .body("{}")
+        .send_audited_quiet("test.routed.cross_origin.post")
         .await
         .unwrap();
-    assert_eq!(resp_get.status(), reqwest::StatusCode::FOUND);
-    let _ = resp_get.bytes().await.unwrap();
+    assert_eq!(resp_cross_origin.status(), reqwest::StatusCode::FOUND);
+    let _ = resp_cross_origin.bytes().await.unwrap();
     settle_keep_alive_pool().await;
 
     let resp_post = engine
@@ -195,7 +196,7 @@ async fn covers_and_routed_requests_reuse_tcp_keep_alive_connections() {
     assert_eq!(
         routed_conns.len(),
         1,
-        "routed GET, POST and its same-origin redirect should reuse a single connection"
+        "routed POST and its same-origin redirect should reuse a single connection"
     );
     assert_ne!(
         recorded[0].1, recorded[3].1,
@@ -249,9 +250,6 @@ async fn shared_mirror_router_does_not_override_engine_https_only_policy() {
 
     // Strict engine MUST still reject plain HTTP even though shared_mirror was mutated.
     assert!(strict_engine
-        .prepare_routed_get("http://192.168.0.1/info", Duration::from_secs(5))
-        .is_err());
-    assert!(strict_engine
         .prepare_routed_post("http://192.168.0.1/predict", Duration::from_secs(5))
         .is_err());
     assert!(strict_engine
@@ -261,6 +259,6 @@ async fn shared_mirror_router_does_not_override_engine_https_only_policy() {
 
     // Permissive engine continues to accept HTTP according to its own config.
     assert!(permissive_engine
-        .prepare_routed_get("http://192.168.0.1/info", Duration::from_secs(5))
+        .prepare_routed_post("http://192.168.0.1/predict", Duration::from_secs(5))
         .is_ok());
 }

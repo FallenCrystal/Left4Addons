@@ -26,14 +26,8 @@ export type {
 
 function samePolicy(a: AppConfig, b: AppConfig): boolean {
   return (
-    computeFilterPolicySignature(a.filter, {
-      catalogServerUrl: a.catalogServerUrl,
-      httpsOnly: a.httpsOnly,
-    }) ===
-    computeFilterPolicySignature(b.filter, {
-      catalogServerUrl: b.catalogServerUrl,
-      httpsOnly: b.httpsOnly,
-    })
+    computeFilterPolicySignature(a.filter, { httpsOnly: a.httpsOnly }) ===
+    computeFilterPolicySignature(b.filter, { httpsOnly: b.httpsOnly })
   );
 }
 
@@ -132,10 +126,7 @@ export function useAppController(onOpenReconcile?: () => void) {
         cachedFilterVerdicts: policyUnchanged ? current.cachedFilterVerdicts : [],
         filterPolicySignature: policyUnchanged
           ? current.filterPolicySignature
-          : computeFilterPolicySignature(config.filter, {
-              catalogServerUrl: config.catalogServerUrl,
-              httpsOnly: config.httpsOnly,
-            }),
+          : computeFilterPolicySignature(config.filter, { httpsOnly: config.httpsOnly }),
       });
     },
     [nextSnapshotSeq, publishSnapshot],

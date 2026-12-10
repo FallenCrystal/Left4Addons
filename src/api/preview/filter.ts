@@ -215,7 +215,6 @@ export class PreviewFilterRuntime {
 
   getCachedVerdictsForSnapshot(state: DashboardSnapshot): FilterItemVerdict[] {
     const policySig = computeFilterPolicySignature(state.config.filter, {
-      catalogServerUrl: state.config.catalogServerUrl,
       httpsOnly: state.config.httpsOnly,
     });
     const prefix = `${policySig}::`;

@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_FILTER_REPO_URL: &str = "https://github.com/FallenCrystal/Left4Filters.git";
 pub const CATALOG_FILTER_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
-pub const CATALOG_FILTER_IMAGE_FETCH_FAILED: &str = "image_fetch_failed";
 pub const FILTER_REMOTE_VERDICT_MAX_AGE_SECS: i64 = 3_600;
 pub const DEFAULT_LLM_ENDPOINT: &str = "https://api.openai.com/v1";
 pub const DEFAULT_LLM_MODEL: &str = "gpt-4o-mini";
@@ -64,10 +63,6 @@ fn default_llm_env_var() -> String {
 
 fn default_llm_system_prompt() -> String {
     DEFAULT_LLM_SYSTEM_PROMPT.to_string()
-}
-
-fn default_catalog_filter_cache_ttl() -> u64 {
-    3600
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -650,81 +645,6 @@ pub struct RawFilterPredictRequest {
     pub images_base64: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFilterPublicInfo {
-    pub enabled: bool,
-    pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_version: Option<String>,
-    pub max_images: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scoring_revision: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogFilterBackendKind {
-    #[default]
-    ManagedPython,
-    UpstreamHttp,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFilterConfigDto {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub backend: CatalogFilterBackendKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deploy_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub python_bin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_url: Option<String>,
-    #[serde(default = "default_catalog_filter_cache_ttl")]
-    pub cache_ttl_secs: u64,
-    #[serde(default)]
-    pub params: FilterModelParams,
-}
-
-impl Default for CatalogFilterConfigDto {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            backend: CatalogFilterBackendKind::ManagedPython,
-            deploy_dir: None,
-            python_bin: None,
-            upstream_url: None,
-            cache_ttl_secs: default_catalog_filter_cache_ttl(),
-            params: FilterModelParams::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFilterStatus {
-    pub config: CatalogFilterConfigDto,
-    pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running_pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_version: Option<String>,
-    pub total_requests: u64,
-    pub cache_hits: u64,
-    pub failed_requests: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
 // ============================================================================
 // Desktop Client Filter Configuration, Deployment, LLM Escalation & Exclusions
 // ============================================================================
@@ -733,8 +653,8 @@ pub struct CatalogFilterStatus {
 #[serde(rename_all = "snake_case")]
 pub enum ClientFilterSourceMode {
     #[default]
+    #[serde(alias = "catalog")]
     Local,
-    Catalog,
     CustomEndpoint,
 }
 
@@ -1103,12 +1023,7 @@ pub struct FilterEvaluationBatchResponse {
 
 impl ClientFilterConfig {
     /// Canonical deterministic policy identifier shared across native engine, IPC events, and UI.
-    pub fn canonical_policy_signature(
-        &self,
-        catalog_server_url: Option<&str>,
-        https_only: bool,
-        catalog_scoring_revision: Option<&str>,
-    ) -> String {
+    pub fn canonical_policy_signature(&self, https_only: bool) -> String {
         let p = self.local_params.sanitized();
         let mode_part = match self.mode {
             ClientFilterSourceMode::Local => format!(
@@ -1126,15 +1041,6 @@ impl ClientFilterConfig {
                 } else {
                     self.pinned_commit.as_deref().unwrap_or("latest")
                 }
-            ),
-            ClientFilterSourceMode::Catalog => format!(
-                "catalog:url={}:https={}:rev={}",
-                catalog_server_url
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches('/'),
-                https_only,
-                catalog_scoring_revision.unwrap_or("unverified")
             ),
             ClientFilterSourceMode::CustomEndpoint => format!(
                 "custom:url={}:https={}:max={}",
@@ -1326,25 +1232,19 @@ mod tests {
     }
 
     #[test]
-    fn canonical_policy_signature_tracks_catalog_scoring_revision() {
-        let cfg = ClientFilterConfig {
-            enabled: true,
-            mode: ClientFilterSourceMode::Catalog,
-            ..Default::default()
-        };
-        let sig_a = cfg.canonical_policy_signature(Some("https://cat.example"), true, Some("r1"));
-        let sig_b = cfg.canonical_policy_signature(Some("https://cat.example"), true, Some("r2"));
-        assert_ne!(sig_a, sig_b);
+    fn legacy_catalog_filter_mode_deserializes_to_local() {
+        let parsed: ClientFilterSourceMode = serde_json::from_str("\"catalog\"").unwrap();
+        assert_eq!(parsed, ClientFilterSourceMode::Local);
     }
 
     #[test]
     fn failure_display_defaults_to_notice_and_does_not_change_the_policy() {
         let mut cfg: ClientFilterConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(cfg.failure_display, FilterFailureDisplay::Notice);
-        let signature = cfg.canonical_policy_signature(None, true, None);
+        let signature = cfg.canonical_policy_signature(true);
 
         cfg.failure_display = FilterFailureDisplay::AsFlagged;
-        assert_eq!(cfg.canonical_policy_signature(None, true, None), signature);
+        assert_eq!(cfg.canonical_policy_signature(true), signature);
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["failureDisplay"],
             "as_flagged"
@@ -1370,12 +1270,12 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(
-            base.canonical_policy_signature(None, true, None),
-            with_stale_pin.canonical_policy_signature(None, true, None)
+            base.canonical_policy_signature(true),
+            with_stale_pin.canonical_policy_signature(true)
         );
         assert_ne!(
-            base.canonical_policy_signature(None, true, None),
-            pinned.canonical_policy_signature(None, true, None)
+            base.canonical_policy_signature(true),
+            pinned.canonical_policy_signature(true)
         );
     }
 }

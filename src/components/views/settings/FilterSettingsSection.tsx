@@ -4,7 +4,6 @@ import {
   AlertCircle,
   AlertTriangle,
   CheckCircle2,
-  Cpu,
   Download,
   Eye,
   EyeOff,
@@ -320,7 +319,6 @@ export function FilterSettingsSection({
   const serviceRunning = localStatus?.serviceState === 'running';
   const serviceTransitioning =
     localStatus?.serviceState === 'deploying' || localStatus?.serviceState === 'starting';
-  const catalogParamsLocked = filter.mode === 'catalog';
   const customEndpoint = filter.mode === 'custom_endpoint';
   const missingPinnedCommit = !filter.trackLatest && !filter.pinnedCommit?.trim();
 
@@ -445,7 +443,6 @@ export function FilterSettingsSection({
             onChange={(next) => onUpdateFilter((curr) => ({ ...curr, mode: next }))}
             options={[
               { value: 'local', label: t('filter.settings.modes.local') },
-              { value: 'catalog', label: t('filter.settings.modes.catalog') },
               { value: 'custom_endpoint', label: t('filter.settings.modes.custom_endpoint') },
             ]}
           />
@@ -463,17 +460,6 @@ export function FilterSettingsSection({
               }))
             }
           />
-        )}
-
-        {filter.mode === 'catalog' && (
-          <div className="l4a-callout">
-            <Cpu size={15} style={{ flexShrink: 0, marginTop: 2 }} />
-            <span className="md-body-small">
-              {effectiveConfig.catalogServerUrl?.trim()
-                ? `${t('filter.settings.catalogUrlHint')} (${effectiveConfig.catalogServerUrl})`
-                : t('filter.settings.catalogUrlMissing')}
-            </span>
-          </div>
         )}
 
         <div className="l4a-divider" />
@@ -780,16 +766,6 @@ export function FilterSettingsSection({
       <section className="l4a-section-card">
         <span className="md-title-medium">{t('filter.settings.paramsTitle')}</span>
 
-        {catalogParamsLocked && (
-          <div className="l4a-callout">
-            <AlertTriangle
-              size={16}
-              style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-            />
-            <span className="md-body-small">{t('filter.settings.catalogParamsBanner')}</span>
-          </div>
-        )}
-
         {!customEndpoint && (
           <>
             <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
@@ -797,7 +773,6 @@ export function FilterSettingsSection({
               <Select<FilterPresetId>
                 ariaLabel={t('filter.settings.preset')}
                 value={filter.preset}
-                disabled={catalogParamsLocked}
                 onChange={handleSelectPreset}
                 options={PRESET_OPTIONS.map((p) => ({
                   value: p,
@@ -811,7 +786,6 @@ export function FilterSettingsSection({
               <Switch
                 compact
                 checked={applyPresetThresholds}
-                disabled={catalogParamsLocked}
                 label={t('filter.settings.applyPresetThresholds')}
                 onChange={setApplyPresetThresholds}
               />
@@ -823,7 +797,6 @@ export function FilterSettingsSection({
               <span className="md-title-small">{t('filter.settings.enableText')}</span>
               <Switch
                 checked={filter.localParams.enableText}
-                disabled={catalogParamsLocked}
                 label={t('filter.settings.enableText')}
                 onChange={(next) => updateParams((p) => ({ ...p, enableText: next }))}
               />
@@ -833,7 +806,6 @@ export function FilterSettingsSection({
               <span className="md-title-small">{t('filter.settings.enableImage')}</span>
               <Switch
                 checked={filter.localParams.enableImage}
-                disabled={catalogParamsLocked}
                 label={t('filter.settings.enableImage')}
                 onChange={(next) => updateParams((p) => ({ ...p, enableImage: next }))}
               />
@@ -849,17 +821,14 @@ export function FilterSettingsSection({
                   {
                     value: 'max',
                     label: t('filter.settings.aggregations.max'),
-                    disabled: catalogParamsLocked,
                   },
                   {
                     value: 'top2_mean',
                     label: t('filter.settings.aggregations.top2_mean'),
-                    disabled: catalogParamsLocked,
                   },
                   {
                     value: 'mean',
                     label: t('filter.settings.aggregations.mean'),
-                    disabled: catalogParamsLocked,
                   },
                 ]}
               />
@@ -877,7 +846,6 @@ export function FilterSettingsSection({
               min={1}
               max={16}
               integer
-              disabled={catalogParamsLocked}
               value={filter.localParams.threads}
               onCommit={(threads) => updateParams((p) => ({ ...p, threads }))}
             />
@@ -887,7 +855,6 @@ export function FilterSettingsSection({
             min={1}
             max={8}
             integer
-            disabled={catalogParamsLocked}
             value={filter.localParams.maxImages}
             onCommit={(maxImages) => updateParams((p) => ({ ...p, maxImages }))}
           />
@@ -897,7 +864,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.goreWeight')}
                 min={0}
                 max={3}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.goreWeight}
                 onCommit={(goreWeight) => updateParams((p) => ({ ...p, goreWeight }))}
               />
@@ -905,7 +871,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.nsfwWeight')}
                 min={0}
                 max={3}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.nsfwWeight}
                 onCommit={(nsfwWeight) => updateParams((p) => ({ ...p, nsfwWeight }))}
               />
@@ -913,7 +878,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.temperature')}
                 min={0.25}
                 max={4}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.temperature}
                 onCommit={(temperature) => updateParams((p) => ({ ...p, temperature }))}
               />
@@ -921,7 +885,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.bias')}
                 min={-5}
                 max={5}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.bias}
                 onCommit={(bias) => updateParams((p) => ({ ...p, bias }))}
               />

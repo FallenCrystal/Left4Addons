@@ -554,7 +554,6 @@ export function createInitialSnapshot(): DashboardSnapshot {
     filterExclusions: [],
     cachedFilterVerdicts: [],
     filterPolicySignature: computeFilterPolicySignature(createDefaultFilterConfig(), {
-      catalogServerUrl: null,
       httpsOnly: true,
     }),
   };

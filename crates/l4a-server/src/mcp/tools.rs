@@ -1,13 +1,12 @@
 use super::{
     config::EffectiveToolSpec,
+    image::{self, McpImageFetcher},
     oauth::{ChargeError, Principal},
     ActiveMcp, McpRequestAuth,
 };
 use crate::{
     config::CatalogConfigStore,
-    filter::{self, CatalogFilterService},
     hybrid_search::{HybridSearchService, SearchExecutionMode, SearchPolicy},
-    image_prep,
 };
 use axum::http::request::Parts;
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -30,7 +29,7 @@ const MAX_IMAGE_URL_LEN: usize = 2048;
 pub(super) struct CatalogTools {
     config_store: Arc<CatalogConfigStore>,
     search: Arc<HybridSearchService>,
-    filter: Arc<CatalogFilterService>,
+    image_fetcher: Arc<McpImageFetcher>,
     origin: String,
     image_max_bytes: usize,
     server_name: String,
@@ -321,7 +320,7 @@ fn item_image_urls(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .and_then(|raw| filter::validate_allowed_image_url(raw, allow_loopback).ok())
+        .and_then(|raw| image::validate_allowed_image_url(raw, allow_loopback).ok())
         .map(|valid| {
             let url = valid.to_string();
             seen.insert(url.clone());
@@ -343,7 +342,7 @@ fn item_image_urls(
             if trimmed.is_empty() {
                 continue;
             }
-            if let Ok(valid) = filter::validate_allowed_image_url(trimmed, allow_loopback) {
+            if let Ok(valid) = image::validate_allowed_image_url(trimmed, allow_loopback) {
                 let url = valid.to_string();
                 if seen.insert(url.clone()) {
                     gallery_urls.push(url);
@@ -383,7 +382,7 @@ fn parse_image_target(
             {
                 return Err(invalid());
             }
-            let parsed = filter::validate_allowed_image_url(trimmed, allow_loopback)
+            let parsed = image::validate_allowed_image_url(trimmed, allow_loopback)
                 .map_err(|_| invalid())?;
             Ok(ImageTarget::DirectUrl(parsed))
         }
@@ -402,25 +401,11 @@ fn parse_image_target(
     }
 }
 
-fn preview_mime(bytes: &[u8]) -> Option<&'static str> {
-    let (width, height, format) = image_prep::sniff_image_dimensions(bytes).ok()?;
-    if width == 0 || height == 0 || image_prep::fit_within_filter_limits(width, height).is_some() {
-        return None;
-    }
-    match format {
-        image::ImageFormat::Png => Some("image/png"),
-        image::ImageFormat::Jpeg => Some("image/jpeg"),
-        image::ImageFormat::Gif => Some("image/gif"),
-        image::ImageFormat::WebP => Some("image/webp"),
-        _ => None,
-    }
-}
-
 impl CatalogTools {
     pub fn new(
         config_store: Arc<CatalogConfigStore>,
         search: Arc<HybridSearchService>,
-        filter: Arc<CatalogFilterService>,
+        image_fetcher: Arc<McpImageFetcher>,
         origin: String,
         image_max_bytes: usize,
         server_name: String,
@@ -429,7 +414,7 @@ impl CatalogTools {
         Self {
             config_store,
             search,
-            filter,
+            image_fetcher,
             origin,
             image_max_bytes,
             server_name,
@@ -654,7 +639,7 @@ impl CatalogTools {
             }
             Err(error) => return error,
         };
-        let allow_loopback = self.filter.allow_loopback_image_urls();
+        let allow_loopback = self.image_fetcher.allow_loopback();
         let (preview_url, gallery_urls) = item_image_urls(&item, GALLERY_LIMIT, allow_loopback);
         let preview_count =
             (usize::from(preview_url.is_some()) + gallery_urls.len()).min(PREVIEW_LIMIT);
@@ -702,7 +687,7 @@ impl CatalogTools {
     }
 
     async fn image(&self, args: ImageArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
-        let allow_loopback = self.filter.allow_loopback_image_urls();
+        let allow_loopback = self.image_fetcher.allow_loopback();
         let target = match parse_image_target(&args, allow_loopback) {
             Ok(target) => target,
             Err(error) => return error,
@@ -727,7 +712,7 @@ impl CatalogTools {
                     Err(error) => return error,
                 };
                 let Some(url) =
-                    filter::collect_item_preview_urls(&item, PREVIEW_LIMIT, allow_loopback)
+                    image::collect_item_preview_urls(&item, PREVIEW_LIMIT, allow_loopback)
                         .into_iter()
                         .nth(index)
                 else {
@@ -740,8 +725,8 @@ impl CatalogTools {
             }
         };
         let bytes = match self
-            .filter
-            .download_mcp_preview(&url, self.image_max_bytes)
+            .image_fetcher
+            .download_preview(&url, self.image_max_bytes)
             .await
         {
             Ok(bytes) => bytes,
@@ -752,7 +737,7 @@ impl CatalogTools {
                 )
             }
         };
-        let Some(mime) = preview_mime(&bytes) else {
+        let Some(mime) = image::preview_mime(&bytes) else {
             return tool_error(
                 "invalid_image",
                 "The preview has an unsupported format or dimensions.",
@@ -835,6 +820,7 @@ impl ServerHandler for CatalogTools {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mcp::image::preview_mime;
 
     #[test]
     fn preview_mime_comes_from_a_bounded_image_header() {
