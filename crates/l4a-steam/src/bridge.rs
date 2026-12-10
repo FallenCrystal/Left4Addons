@@ -192,7 +192,7 @@ struct LoadedBridge {
 }
 
 struct DynamicBridgeState {
-    base_dir: PathBuf,
+    hooks_dirs: Vec<PathBuf>,
     enabled: Mutex<bool>,
     inner: Mutex<Option<LoadedBridge>>,
     last_error: Mutex<Option<String>>,
@@ -205,9 +205,24 @@ pub struct DynamicSteamBridge {
 
 impl DynamicSteamBridge {
     pub fn new(base_dir: impl AsRef<Path>, enabled: bool) -> Self {
+        Self::with_hooks_dirs([default_hooks_dir(base_dir.as_ref())], enabled)
+    }
+
+    pub fn with_hooks_dirs<I, P>(hooks_dirs: I, enabled: bool) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<PathBuf>,
+    {
+        let mut deduped = Vec::new();
+        for dir in hooks_dirs {
+            let dir = dir.into();
+            if !deduped.contains(&dir) {
+                deduped.push(dir);
+            }
+        }
         Self {
             state: Arc::new(DynamicBridgeState {
-                base_dir: base_dir.as_ref().to_path_buf(),
+                hooks_dirs: deduped,
                 enabled: Mutex::new(enabled),
                 inner: Mutex::new(None),
                 last_error: Mutex::new(None),
@@ -255,14 +270,16 @@ impl DynamicBridgeState {
             return Ok((loaded.api.clone(), loaded.capabilities.clone()));
         }
 
-        let lib_path = bridge_library_path(&self.base_dir);
-        if !lib_path.exists() {
-            let msg = format!("未找到 Steam bridge 库: {}", lib_path.display());
-            if let Ok(mut err) = self.last_error.lock() {
-                *err = Some(msg.clone());
+        let lib_path = match resolve_bridge_library_path(&self.hooks_dirs) {
+            Ok(path) => path,
+            Err(expected) => {
+                let msg = format!("未找到 Steam bridge 库: {}", expected.display());
+                if let Ok(mut err) = self.last_error.lock() {
+                    *err = Some(msg.clone());
+                }
+                return Err(BridgeError::Unavailable(msg));
             }
-            return Err(BridgeError::Unavailable(msg));
-        }
+        };
 
         match unsafe { load_bridge_api(&lib_path) } {
             Ok((api, caps)) => {
@@ -661,15 +678,33 @@ pub fn parse_sdk_item_value(val: &Value) -> Option<WorkshopItemRecord> {
     })
 }
 
-fn bridge_library_path(base_dir: &Path) -> PathBuf {
-    let name = if cfg!(target_os = "windows") {
+fn default_hooks_dir(base_dir: &Path) -> PathBuf {
+    base_dir.join("l4a").join("hooks")
+}
+
+fn bridge_library_name() -> &'static str {
+    if cfg!(target_os = "windows") {
         "l4a-steam-bridge.dll"
     } else if cfg!(target_os = "macos") {
         "libl4a-steam-bridge.dylib"
     } else {
         "libl4a-steam-bridge.so"
-    };
-    base_dir.join("steam").join(name)
+    }
+}
+
+fn resolve_bridge_library_path(hooks_dirs: &[PathBuf]) -> Result<PathBuf, PathBuf> {
+    let name = bridge_library_name();
+    for dir in hooks_dirs {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Ok(std::path::absolute(&candidate).unwrap_or(candidate));
+        }
+    }
+    let expected = hooks_dirs
+        .first()
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|| PathBuf::from("l4a").join("hooks").join(name));
+    Err(expected)
 }
 
 #[cfg_attr(target_os = "windows", allow(dead_code))]
@@ -798,6 +833,7 @@ fn invoke_raw_string(api: &BridgeApi, request: Option<&str>) -> Result<String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn parse_sdk_item_value_accepts_l4d2_or_unset_and_rejects_other_apps() {
@@ -821,5 +857,41 @@ mod tests {
             "title": "Garry's Mod Addon"
         }));
         assert!(foreign.is_none());
+    }
+
+    #[test]
+    fn resolves_bridge_library_from_l4a_hooks_dir_and_fallback() {
+        let dir = tempdir().unwrap();
+        let exe_dir = dir.path().join("app");
+        let primary_hooks = default_hooks_dir(&exe_dir);
+        assert_eq!(primary_hooks, exe_dir.join("l4a").join("hooks"));
+
+        // Old `./steam/<bridge>` layout must not be matched.
+        let legacy_steam_dir = exe_dir.join("steam");
+        std::fs::create_dir_all(&legacy_steam_dir).unwrap();
+        std::fs::write(legacy_steam_dir.join(bridge_library_name()), b"legacy").unwrap();
+
+        let fallback_hooks = dir.path().join("runtime-l4a").join("hooks");
+        let search_dirs = vec![primary_hooks.clone(), fallback_hooks.clone()];
+        assert_eq!(
+            resolve_bridge_library_path(&search_dirs),
+            Err(primary_hooks.join(bridge_library_name()))
+        );
+
+        std::fs::create_dir_all(&fallback_hooks).unwrap();
+        let fallback_file = fallback_hooks.join(bridge_library_name());
+        std::fs::write(&fallback_file, b"fallback").unwrap();
+        assert_eq!(
+            resolve_bridge_library_path(&search_dirs),
+            Ok(std::path::absolute(&fallback_file).unwrap())
+        );
+
+        std::fs::create_dir_all(&primary_hooks).unwrap();
+        let primary_file = primary_hooks.join(bridge_library_name());
+        std::fs::write(&primary_file, b"primary").unwrap();
+        assert_eq!(
+            resolve_bridge_library_path(&search_dirs),
+            Ok(std::path::absolute(&primary_file).unwrap())
+        );
     }
 }

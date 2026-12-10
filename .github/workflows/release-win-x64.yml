@@ -140,7 +140,7 @@ jobs:
           }
 
           $releaseDir = 'target/x86_64-pc-windows-msvc/release'
-          foreach ($dll in @((Join-Path $releaseDir 'hook/l4a-game-hook.dll'), (Join-Path $releaseDir 'steam/l4a-steam-bridge.dll'))) {
+          foreach ($dll in @((Join-Path $releaseDir 'l4a/hooks/l4a-game-hook.dll'), (Join-Path $releaseDir 'l4a/hooks/l4a-steam-bridge.dll'))) {
             $bytes = [System.IO.File]::ReadAllBytes($dll)
             $ascii = [System.Text.Encoding]::ASCII.GetString($bytes).ToLowerInvariant()
             if ($ascii.Contains('vcruntime140') -or $ascii.Contains('msvcp140')) {
@@ -174,9 +174,9 @@ jobs:
 
           $releaseDir = 'target/x86_64-pc-windows-msvc/release'
           $exePath = Join-Path $releaseDir 'l4a-tauri.exe'
-          $bridgeDll = Join-Path $releaseDir 'steam/l4a-steam-bridge.dll'
-          $steamApiDll = Join-Path $releaseDir 'steam/steam_api64.dll'
-          $gameHookDll = Join-Path $releaseDir 'hook/l4a-game-hook.dll'
+          $bridgeDll = Join-Path $releaseDir 'l4a/hooks/l4a-steam-bridge.dll'
+          $steamApiDll = Join-Path $releaseDir 'l4a/hooks/steam_api64.dll'
+          $gameHookDll = Join-Path $releaseDir 'l4a/hooks/l4a-game-hook.dll'
 
           foreach ($required in @($exePath, $bridgeDll, $steamApiDll, $gameHookDll)) {
             if (-not (Test-Path -LiteralPath $required -PathType Leaf)) {
@@ -188,13 +188,13 @@ jobs:
           if (Test-Path -LiteralPath $stageDir) {
             Remove-Item -LiteralPath $stageDir -Recurse -Force
           }
-          New-Item -ItemType Directory -Path (Join-Path $stageDir 'steam') -Force | Out-Null
-          New-Item -ItemType Directory -Path (Join-Path $stageDir 'hook') -Force | Out-Null
+          $stageHooksDir = Join-Path $stageDir 'l4a/hooks'
+          New-Item -ItemType Directory -Path $stageHooksDir -Force | Out-Null
 
           Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir 'l4a-tauri.exe')
-          Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $stageDir 'steam/l4a-steam-bridge.dll')
-          Copy-Item -LiteralPath $steamApiDll -Destination (Join-Path $stageDir 'steam/steam_api64.dll')
-          Copy-Item -LiteralPath $gameHookDll -Destination (Join-Path $stageDir 'hook/l4a-game-hook.dll')
+          Copy-Item -LiteralPath $bridgeDll -Destination (Join-Path $stageHooksDir 'l4a-steam-bridge.dll')
+          Copy-Item -LiteralPath $steamApiDll -Destination (Join-Path $stageHooksDir 'steam_api64.dll')
+          Copy-Item -LiteralPath $gameHookDll -Destination (Join-Path $stageHooksDir 'l4a-game-hook.dll')
           if (Test-Path -LiteralPath 'LICENSE' -PathType Leaf) {
             Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path $stageDir 'LICENSE')
           }
@@ -246,9 +246,9 @@ jobs:
             ''
             '### Contents'
             '- `l4a-tauri.exe`'
-            '- `steam/l4a-steam-bridge.dll`'
-            '- `steam/steam_api64.dll`'
-            '- `hook/l4a-game-hook.dll`'
+            '- `l4a/hooks/l4a-steam-bridge.dll`'
+            '- `l4a/hooks/steam_api64.dll`'
+            '- `l4a/hooks/l4a-game-hook.dll`'
             ''
             '> Requires Microsoft Edge WebView2 Runtime on Windows.'
           ) -join "`n"

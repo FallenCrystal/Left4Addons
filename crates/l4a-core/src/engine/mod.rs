@@ -131,18 +131,20 @@ impl L4aEngine {
         mirror.set_https_only(config.https_only);
         let exe_dir = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent().map(Path::to_path_buf))
-            .unwrap_or_else(|| paths.runtime_dir.clone());
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        let hooks_dirs =
+            crate::game::default_hooks_search_dirs(exe_dir.as_deref(), &paths.hooks_dir);
         #[cfg(windows)]
         let game_bridge: Arc<dyn GameHookBridge> =
-            Arc::new(crate::game::win32::WindowsGameHookBridge::new(
-                exe_dir.clone(),
+            Arc::new(crate::game::win32::WindowsGameHookBridge::with_hooks_dirs(
+                exe_dir.unwrap_or_else(|| paths.runtime_dir.clone()),
+                hooks_dirs.clone(),
                 paths.hook_cache_dir.clone(),
             ));
         #[cfg(not(windows))]
         let game_bridge: Arc<dyn GameHookBridge> = Arc::new(NullGameHookBridge);
-        let dynamic_bridge = Arc::new(DynamicSteamBridge::new(
-            exe_dir,
+        let dynamic_bridge = Arc::new(DynamicSteamBridge::with_hooks_dirs(
+            hooks_dirs,
             !config.disable_steamworks_sdk,
         ));
         let steam_bridge: Arc<dyn SteamBridge> = dynamic_bridge.clone();

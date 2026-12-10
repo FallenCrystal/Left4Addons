@@ -107,14 +107,25 @@ struct ProbeCacheState {
 
 pub struct WindowsGameHookBridge {
     exe_dir: PathBuf,
+    hooks_dirs: Vec<PathBuf>,
     hook_cache_dir: PathBuf,
     probe_cache: Mutex<ProbeCacheState>,
 }
 
 impl WindowsGameHookBridge {
     pub fn new(exe_dir: PathBuf, hook_cache_dir: PathBuf) -> Self {
+        let default_hooks = exe_dir.join("l4a").join("hooks");
+        Self::with_hooks_dirs(exe_dir, vec![default_hooks], hook_cache_dir)
+    }
+
+    pub fn with_hooks_dirs(
+        exe_dir: PathBuf,
+        hooks_dirs: Vec<PathBuf>,
+        hook_cache_dir: PathBuf,
+    ) -> Self {
         Self {
             exe_dir,
+            hooks_dirs,
             hook_cache_dir,
             probe_cache: Mutex::new(ProbeCacheState {
                 started_at: Instant::now(),
@@ -327,45 +338,12 @@ impl WindowsGameHookBridge {
     }
 
     fn resolve_hook_dll_source(&self) -> Option<PathBuf> {
-        let staged = self.exe_dir.join("hook").join("l4a-game-hook.dll");
-        if staged.is_file() {
-            return Some(staged);
-        }
-
-        // 开发态回退：支持 `cargo run` / `tauri dev` 直接读取工作区编译出的 32 位 DLL
-        for ancestor in self.exe_dir.ancestors().take(5) {
-            for rel in [
-                "src-tauri/target/game-hook/i686-pc-windows-msvc/release/l4a_game_hook.dll",
-                "src-tauri/target/game-hook/i686-pc-windows-msvc/debug/l4a_game_hook.dll",
-                "target/i686-pc-windows-msvc/release/l4a_game_hook.dll",
-                "target/i686-pc-windows-msvc/debug/l4a_game_hook.dll",
-                "target/i686-pc-windows-gnu/release/l4a_game_hook.dll",
-                "target/i686-pc-windows-gnu/debug/l4a_game_hook.dll",
-            ] {
-                let candidate = ancestor.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
-            }
-        }
-
-        if let Ok(cwd) = std::env::current_dir() {
-            for ancestor in cwd.ancestors().take(3) {
-                for rel in [
-                    "src-tauri/target/game-hook/i686-pc-windows-msvc/release/l4a_game_hook.dll",
-                    "src-tauri/target/game-hook/i686-pc-windows-msvc/debug/l4a_game_hook.dll",
-                    "target/i686-pc-windows-msvc/release/l4a_game_hook.dll",
-                    "target/i686-pc-windows-msvc/debug/l4a_game_hook.dll",
-                ] {
-                    let candidate = ancestor.join(rel);
-                    if candidate.is_file() {
-                        return Some(candidate);
-                    }
-                }
-            }
-        }
-
-        None
+        super::resolve_hook_dll_source_from_dirs(
+            &self.hooks_dirs,
+            &self.exe_dir,
+            std::env::current_dir().ok().as_deref(),
+            cfg!(debug_assertions),
+        )
     }
 
     fn resolve_hook_dll_source_cached(&self, force_refresh: bool) -> Option<PathBuf> {
@@ -384,7 +362,8 @@ impl WindowsGameHookBridge {
     }
 
     fn runtime_dll_path(&self, pid: u32) -> PathBuf {
-        self.hook_cache_dir.join(format!("l4a_game_hook_{pid}.dll"))
+        let path = self.hook_cache_dir.join(format!("l4a_game_hook_{pid}.dll"));
+        std::path::absolute(&path).unwrap_or(path)
     }
 }
 
@@ -1192,7 +1171,10 @@ impl GameHookBridge for WindowsGameHookBridge {
         }
 
         let source_dll = self.resolve_hook_dll_source_cached(true).ok_or_else(|| {
-            tracing::error!("Missing 32-bit hook module hook/l4a-game-hook.dll");
+            tracing::error!(
+                searched_dirs = ?self.hooks_dirs,
+                "Missing 32-bit hook module l4a/hooks/l4a-game-hook.dll"
+            );
             CoreError::NotFound("game.errors.hookDllMissing".into())
         })?;
 

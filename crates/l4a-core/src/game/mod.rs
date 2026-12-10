@@ -1342,6 +1342,88 @@ impl GameInstanceManager {
     }
 }
 
+pub(crate) fn default_hooks_search_dirs(
+    exe_dir: Option<&Path>,
+    runtime_hooks_dir: &Path,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::with_capacity(2);
+    if let Some(dir) = exe_dir {
+        dirs.push(dir.join("l4a").join("hooks"));
+    }
+    if !dirs.iter().any(|d| d == runtime_hooks_dir) {
+        dirs.push(runtime_hooks_dir.to_path_buf());
+    }
+    dirs
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn is_l4a_workspace_root(dir: &Path) -> bool {
+    dir.join("crates")
+        .join("l4a-game-hook")
+        .join("Cargo.toml")
+        .is_file()
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+pub(crate) fn resolve_hook_dll_source_from_dirs(
+    hooks_dirs: &[PathBuf],
+    exe_dir: &Path,
+    cwd: Option<&Path>,
+    allow_dev_workspace_fallback: bool,
+) -> Option<PathBuf> {
+    const DEV_GAME_HOOK_REL_PATHS: &[&str] = &[
+        "l4a/hooks/l4a-game-hook.dll",
+        "src-tauri/target/game-hook/i686-pc-windows-msvc/release/l4a_game_hook.dll",
+        "src-tauri/target/game-hook/i686-pc-windows-msvc/debug/l4a_game_hook.dll",
+        "src-tauri/target/game-hook/i686-pc-windows-gnu/release/l4a_game_hook.dll",
+        "src-tauri/target/game-hook/i686-pc-windows-gnu/debug/l4a_game_hook.dll",
+        "target/i686-pc-windows-msvc/release/l4a_game_hook.dll",
+        "target/i686-pc-windows-msvc/debug/l4a_game_hook.dll",
+        "target/i686-pc-windows-gnu/release/l4a_game_hook.dll",
+        "target/i686-pc-windows-gnu/debug/l4a_game_hook.dll",
+    ];
+
+    for hooks_dir in hooks_dirs {
+        let staged = hooks_dir.join("l4a-game-hook.dll");
+        if staged.is_file() {
+            return Some(staged);
+        }
+    }
+
+    if !allow_dev_workspace_fallback {
+        return None;
+    }
+
+    // 开发态回退：仅在确认命中 Left4Addons Cargo 工作区根目录时读取编译出的 32 位 DLL，避免越界向上加载
+    for ancestor in exe_dir.ancestors().take(5) {
+        if !is_l4a_workspace_root(ancestor) {
+            continue;
+        }
+        for rel in DEV_GAME_HOOK_REL_PATHS {
+            let candidate = ancestor.join(rel);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(cwd) = cwd {
+        for ancestor in cwd.ancestors().take(3) {
+            if !is_l4a_workspace_root(ancestor) {
+                continue;
+            }
+            for rel in DEV_GAME_HOOK_REL_PATHS {
+                let candidate = ancestor.join(rel);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn push_launch_tokens_dedup_flags(args: &mut Vec<String>, raw: &str) {
     let mut iter = split_command_line_tokens(raw).into_iter().peekable();
     while let Some(tok) = iter.next() {
@@ -1554,5 +1636,91 @@ mod tests {
         let err_status = manager.refresh_status(&disabled_cfg);
         assert_eq!(err_status.state, GameInstanceState::Error);
         assert!(err_status.hook_attached);
+    }
+
+    #[test]
+    fn resolves_game_hook_dll_from_l4a_hooks_dir_and_blocks_unanchored_parent_planting() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent_downloads = dir.path().join("Downloads");
+        let exe_dir = parent_downloads.join("Left4Addons");
+        let runtime_hooks = exe_dir.join("l4a").join("hooks");
+        let search_dirs = default_hooks_search_dirs(Some(&exe_dir), &runtime_hooks);
+        assert_eq!(search_dirs, vec![exe_dir.join("l4a").join("hooks")]);
+
+        // Legacy `./hook/l4a-game-hook.dll` and unanchored parent `Downloads/l4a/hooks/...` must not be picked up.
+        let legacy_dir = exe_dir.join("hook");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("l4a-game-hook.dll"), b"legacy").unwrap();
+        let planted_parent_hooks = parent_downloads.join("l4a").join("hooks");
+        std::fs::create_dir_all(&planted_parent_hooks).unwrap();
+        std::fs::write(planted_parent_hooks.join("l4a-game-hook.dll"), b"planted").unwrap();
+
+        assert_eq!(
+            resolve_hook_dll_source_from_dirs(
+                &search_dirs,
+                &exe_dir,
+                Some(&parent_downloads),
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_hook_dll_source_from_dirs(
+                &search_dirs,
+                &exe_dir,
+                Some(&parent_downloads),
+                true
+            ),
+            None
+        );
+
+        // Verified Cargo workspace root fallback works in dev mode (`allow_dev_workspace_fallback = true`),
+        // and remains disabled in release mode (`false`).
+        let fake_ws = dir.path().join("ws");
+        let ws_marker = fake_ws
+            .join("crates")
+            .join("l4a-game-hook")
+            .join("Cargo.toml");
+        std::fs::create_dir_all(ws_marker.parent().unwrap()).unwrap();
+        std::fs::write(&ws_marker, b"[package]\nname = \"l4a-game-hook\"\n").unwrap();
+        let ws_built_dll =
+            fake_ws.join("src-tauri/target/game-hook/i686-pc-windows-msvc/debug/l4a_game_hook.dll");
+        std::fs::create_dir_all(ws_built_dll.parent().unwrap()).unwrap();
+        std::fs::write(&ws_built_dll, b"dev-built").unwrap();
+        let dev_exe_dir = fake_ws.join("target").join("debug");
+        let dev_search_dirs =
+            default_hooks_search_dirs(Some(&dev_exe_dir), &fake_ws.join("l4a").join("hooks"));
+        assert_eq!(
+            resolve_hook_dll_source_from_dirs(&dev_search_dirs, &dev_exe_dir, None, false),
+            None
+        );
+        assert_eq!(
+            resolve_hook_dll_source_from_dirs(&dev_search_dirs, &dev_exe_dir, None, true),
+            Some(ws_built_dll)
+        );
+
+        // Separate fallback runtime hooks dir (e.g. dev mode or fallback `%APPDATA%/.../l4a/hooks`).
+        let fallback_hooks = dir.path().join("runtime-l4a").join("hooks");
+        let dual_dirs = default_hooks_search_dirs(Some(&exe_dir), &fallback_hooks);
+        assert_eq!(
+            dual_dirs,
+            vec![exe_dir.join("l4a").join("hooks"), fallback_hooks.clone()]
+        );
+
+        std::fs::create_dir_all(&fallback_hooks).unwrap();
+        let fallback_dll = fallback_hooks.join("l4a-game-hook.dll");
+        std::fs::write(&fallback_dll, b"fallback").unwrap();
+        assert_eq!(
+            resolve_hook_dll_source_from_dirs(&dual_dirs, &exe_dir, None, false),
+            Some(fallback_dll)
+        );
+
+        std::fs::create_dir_all(&runtime_hooks).unwrap();
+        let primary_dll = runtime_hooks.join("l4a-game-hook.dll");
+        std::fs::write(&primary_dll, b"primary").unwrap();
+        assert_eq!(
+            resolve_hook_dll_source_from_dirs(&dual_dirs, &exe_dir, None, false),
+            Some(primary_dll)
+        );
     }
 }

@@ -853,7 +853,7 @@ export const zh = {
       alreadyRunning: '求生之路 2 已在运行中 (PID {{pid}})。',
       exeNotFound: '未能定位求生之路 2 可执行文件或 Steam 客户端，请检查目录设置。',
       processNotReady: '目标游戏进程尚未就绪或已退出。',
-      hookDllMissing: '未找到 l4a_game_hook.dll，请重新构建或检查安装完整性。',
+      hookDllMissing: '未找到 l4a/hooks/l4a-game-hook.dll，请重新构建或检查安装完整性。',
       hookAttachFailed: '连接 Hotplug 失败，详情请查看 latest.log。',
       hookVtableConflict: '检测到不兼容的引擎虚表修改，已中止连接 Hotplug 以避免崩溃。',
       hookSelfCheckFailed: 'Hotplug 引擎接口自检未通过，当前游戏版本可能不受支持。',

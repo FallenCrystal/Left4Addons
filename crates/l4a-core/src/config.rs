@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone)]
 pub struct AppPaths {
     pub runtime_dir: PathBuf,
+    pub hooks_dir: PathBuf,
     pub config_dir: PathBuf,
     pub settings_path: PathBuf,
     pub mirrors_path: PathBuf,
@@ -25,11 +26,13 @@ pub struct AppPaths {
 impl AppPaths {
     pub fn from_runtime_dir(runtime_dir: impl AsRef<Path>) -> Self {
         let root = runtime_dir.as_ref().to_path_buf();
+        let hooks_dir = root.join("hooks");
         let config_dir = root.join("config");
         let cache_dir = root.join("cache");
         let filters_dir = root.join("filters");
         Self {
             runtime_dir: root.clone(),
+            hooks_dir,
             settings_path: config_dir.join("settings.toml"),
             mirrors_path: config_dir.join("mirrors.json"),
             llm_token_path: config_dir.join("llm_token.sealed"),
@@ -49,6 +52,7 @@ impl AppPaths {
 
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
         fs::create_dir_all(&self.runtime_dir)?;
+        fs::create_dir_all(&self.hooks_dir)?;
         fs::create_dir_all(&self.config_dir)?;
         fs::create_dir_all(&self.cache_dir)?;
         fs::create_dir_all(&self.image_cache_dir)?;

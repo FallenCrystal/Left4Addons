@@ -863,7 +863,7 @@ export const en = {
       exeNotFound: 'Could not locate left4dead2.exe or Steam. Check your game directory settings.',
       processNotReady: 'Target game process is not ready or has exited.',
       hookDllMissing:
-        'l4a_game_hook.dll is missing. Rebuild the hook DLL or verify your installation.',
+        'l4a/hooks/l4a-game-hook.dll is missing. Rebuild the hook DLL or verify your installation.',
       hookAttachFailed: 'Failed to attach Hotplug hook. Check latest.log for diagnostic details.',
       hookVtableConflict:
         'Incompatible engine vtable hook detected; aborted Hotplug attach to prevent a crash.',

@@ -77,15 +77,8 @@ fn stage_game_hook() -> Result<(), String> {
         other => vec!["--profile", other],
     };
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| e.to_string())?);
-    let app_profile_dir = out_dir
-        .ancestors()
-        .find(|p| p.file_name().and_then(OsStr::to_str) == Some(profile.as_str()))
-        .ok_or_else(|| "failed to resolve Cargo profile directory".to_string())?
-        .to_path_buf();
-
-    let hook_dir = app_profile_dir.join("hook");
-    let staged_hook_dll = hook_dir.join("l4a-game-hook.dll");
+    let hooks_dir = resolve_hooks_stage_dir(&profile)?;
+    let staged_hook_dll = hooks_dir.join("l4a-game-hook.dll");
     // Remove any previously staged DLL before building so incremental/cached failures never ship stale binaries.
     let _ = fs::remove_file(&staged_hook_dll);
 
@@ -105,7 +98,7 @@ fn stage_game_hook() -> Result<(), String> {
         return Err(format!("l4a-game-hook build failed with status {status}"));
     }
 
-    fs::create_dir_all(&hook_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
 
     let hook_output_dir = hook_target_dir.join(hook_target).join(&profile);
     copy_if_newer(&hook_output_dir.join("l4a_game_hook.dll"), &staged_hook_dll)?;
@@ -160,6 +153,12 @@ fn stage_steam_bridge() -> Result<(), String> {
         other => vec!["--profile", other],
     };
 
+    let hooks_dir = resolve_hooks_stage_dir(&profile)?;
+    let staged_bridge = hooks_dir.join(bridge_staged_name);
+    let staged_steam_api = hooks_dir.join(steam_api_name);
+    let _ = fs::remove_file(&staged_bridge);
+    let _ = fs::remove_file(&staged_steam_api);
+
     let status = Command::new(cargo)
         .arg("build")
         .arg("--manifest-path")
@@ -176,25 +175,19 @@ fn stage_steam_bridge() -> Result<(), String> {
         return Err(format!("steam bridge build failed with status {status}"));
     }
 
-    let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| e.to_string())?);
-    let app_profile_dir = out_dir
-        .ancestors()
-        .find(|p| p.file_name().and_then(OsStr::to_str) == Some(profile.as_str()))
-        .ok_or_else(|| "failed to resolve Cargo profile directory".to_string())?
-        .to_path_buf();
-
-    let steam_dir = app_profile_dir.join("steam");
-    fs::create_dir_all(&steam_dir).map_err(|e| e.to_string())?;
+    fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
 
     let bridge_output_dir = bridge_target_dir.join(&target).join(&profile);
-    copy_if_newer(
-        &bridge_output_dir.join(bridge_source_name),
-        &steam_dir.join(bridge_staged_name),
-    )?;
+    copy_if_newer(&bridge_output_dir.join(bridge_source_name), &staged_bridge)?;
 
-    if let Some(steam_api) = find_file_named(&bridge_output_dir.join("build"), steam_api_name) {
-        copy_if_newer(&steam_api, &steam_dir.join(steam_api_name))?;
-    }
+    let steam_api =
+        find_file_named(&bridge_output_dir.join("build"), steam_api_name).ok_or_else(|| {
+            format!(
+                "missing {steam_api_name} under {}",
+                bridge_output_dir.join("build").display()
+            )
+        })?;
+    copy_if_newer(&steam_api, &staged_steam_api)?;
 
     if target.contains("windows") && target.contains("gnu") {
         let gxx = format!("{target}-g++");
@@ -211,7 +204,7 @@ fn stage_steam_bridge() -> Result<(), String> {
                     let resolved = String::from_utf8_lossy(&output.stdout).trim().to_string();
                     let src_path = Path::new(&resolved);
                     if src_path.is_file() {
-                        let _ = copy_if_newer(src_path, &steam_dir.join(dll));
+                        let _ = copy_if_newer(src_path, &hooks_dir.join(dll));
                     }
                 }
             }
@@ -219,6 +212,15 @@ fn stage_steam_bridge() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn resolve_hooks_stage_dir(profile: &str) -> Result<PathBuf, String> {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").map_err(|e| e.to_string())?);
+    let app_profile_dir = out_dir
+        .ancestors()
+        .find(|p| p.file_name().and_then(OsStr::to_str) == Some(profile))
+        .ok_or_else(|| "failed to resolve Cargo profile directory".to_string())?;
+    Ok(app_profile_dir.join("l4a").join("hooks"))
 }
 
 fn copy_if_newer(src: &Path, dst: &Path) -> Result<(), String> {
