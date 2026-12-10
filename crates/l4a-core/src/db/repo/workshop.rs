@@ -78,7 +78,7 @@ impl LocalDb {
         let file_url = item
             .file_url
             .as_deref()
-            .and_then(l4a_workshop::normalize_workshop_url);
+            .and_then(crate::workshop::normalize_workshop_url);
 
         tx.execute(
             r#"

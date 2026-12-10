@@ -1,6 +1,6 @@
 # Steamworks SDK 细节与限制
 
-> **v2 架构定位注记**：在 v2 中，`l4a-steam-bridge`（独立动态库）被隔离在 `crates/l4a-steam` 之后并通过 `SteamBridge` Trait 与 `SteamBridgeProvider` 接入 `WorkshopResolver`；无 Steam 环境或测试环境通过 `NullSteamBridge` / `MockSteamBridge` 无缝运行。下文保留自 v1 实测的全部 Steamworks SDK 一手行为记录。
+> **v2 架构定位注记**：在 v2 中，`l4a-steam-bridge`（独立动态库）被隔离在 `crates/l4a-core/src/steam` 之后并通过 `SteamBridge` Trait 与 `SteamBridgeProvider` 接入 `WorkshopResolver`；无 Steam 环境或测试环境通过 `NullSteamBridge` / `MockSteamBridge` 无缝运行。下文保留自 v1 实测的全部 Steamworks SDK 一手行为记录。
 
 本文档记录 Left 4 Addons 接入 Steamworks SDK 时已经确认的行为、限制和取舍. 
 

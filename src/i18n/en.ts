@@ -461,7 +461,6 @@ export const en = {
       'catalog-server': 'Catalog Server',
       'steamworks-sdk': 'Steamworks SDK',
       'steam-web-api': 'Steam Web API',
-      'web-scraper': 'Web Scraper',
     },
   },
   dialogs: {
@@ -553,8 +552,6 @@ export const en = {
     decisionSource: {
       model_safe: 'Model Safe',
       model_direct_flag: 'Model Direct Flag',
-      llm_flagged_true: 'LLM Judge Flagged',
-      llm_flagged_false: 'LLM Judge Cleared',
     },
     screenshots: 'Screenshots ({{count}})',
     exclusionLevelLabel: 'Display Level When Excluded',
@@ -584,12 +581,9 @@ export const en = {
       recheckFailed: 'Recheck failed items',
       modes: {
         local: 'Local Service',
-        catalog: 'Catalog Server',
         custom_endpoint: 'Custom Endpoint',
       },
       customEndpointUrl: 'Custom Filter Endpoint URL',
-      catalogUrlHint: 'Uses the Catalog Server URL configured under Sources & SDK',
-      catalogUrlMissing: 'Catalog Server URL is not configured under Sources & SDK',
       deployTitle: 'One-Click Local Deployment (Left4Filters)',
       envPrereqNote:
         'Git and Python 3 + venv are user-installed system prerequisites (never auto-installed by Left4Addons).',
@@ -629,8 +623,6 @@ export const en = {
       refreshStatusBtn: 'Refresh Status',
       paramsTitle: 'Model Parameters & Calibration Presets',
       customEndpointParamsHint: 'The custom endpoint controls the model, input modalities, and calibration.',
-      catalogParamsBanner:
-        'Catalog Server mode is active: model runtime and calibration parameters are controlled exclusively on the Catalog Server.',
       preset: 'Parameter Preset',
       applyPresetThresholds: 'Also apply recommended thresholds when selecting a preset',
       presets: {
@@ -656,7 +648,7 @@ export const en = {
       nsfwWeight: 'NSFW Weight (0–3)',
       temperature: 'Temperature (0.25–4)',
       bias: 'Logit Bias (-5–5)',
-      llmTitle: 'Threshold Routing & External LLM Judge',
+      routingTitle: 'Score Target & Flagging Threshold',
       scoreTarget: 'Evaluated Score Target',
       scoreTargets: {
         overall: 'Overall Probability',
@@ -666,36 +658,9 @@ export const en = {
       },
       enableDirectFlag: 'Enable High-Score Direct Flagging',
       flagThreshold: 'Direct Flag Threshold (0–1)',
-      llmEnabled: 'Enable External LLM Review for Borderline Scores',
-      llmThreshold: 'LLM Escalation Threshold (0–1)',
       routingHint:
-        'Scores below LLM threshold pass; scores in between escalate to the LLM judge; scores at or above Direct Flag threshold flag immediately.',
-      routingThresholdOverlapWarning:
-        'Warning: LLM Escalation Threshold is greater than or equal to Direct Flag Threshold — items reaching Direct Flag Threshold will flag immediately without ever escalating to the LLM judge.',
-      routingBothDisabledWarning: 'Both decision routes are disabled. Every item passes regardless of its score.',
-      llmEndpoint: 'OpenAI-Compatible Endpoint',
-      llmModel: 'Model Name',
-      llmSendImages: 'Send Preview Images to Vision LLM',
-      llmTokenSource: 'API Key Source',
-      tokenSources: {
-        env_var: 'Environment Variable',
-        encrypted_local: 'Encrypted Local Store',
-      },
-      llmTokenEnvVar: 'Environment Variable Name',
-      envVarPresent: 'Environment variable detected',
-      envVarMissing: 'Environment variable not set',
-      encryptedTokenInput: 'Enter New API Key',
-      encryptedTokenPlaceholder: 'sk-... (encrypted locally, never stored in plaintext config)',
-      saveTokenBtn: 'Encrypt & Save Token',
-      clearTokenBtn: 'Clear Saved Token',
-      tokenStoredPill: 'Encrypted token stored',
-      tokenEmptyPill: 'No local token stored',
-      encryptedTokenNote:
-        'Encrypted with a key derived from the current OS user and machine identity; never saved in AppConfig.',
-      llmSystemPrompt: 'System Prompt',
-      resetSystemPrompt: 'Reset Default Prompt',
-      builtinUserPromptNote:
-        'The built-in non-configurable user prompt injects addon metadata (title, tags, and description), requiring a strict JSON boolean response (true = flag, false = allow).',
+        'Scores below the Direct Flag Threshold pass; scores at or above it are flagged immediately.',
+      routingDisabledWarning: 'Direct flagging is disabled. Every item passes regardless of its score.',
       actionsTitle: 'Flagged Actions, Modality Subdivision, Sandbox & Exclusions',
       flaggedAction: 'Card & List Flagged Action',
       failureDisplay: 'Display After a Failed Check',
@@ -735,8 +700,6 @@ export const en = {
     toastDeployed: 'Left4Filters deployed',
     toastServiceStarted: 'Local filter service started',
     toastServiceStopped: 'Local filter service stopped',
-    toastTokenSaved: 'Encrypted API key saved',
-    toastTokenCleared: 'Saved API key cleared',
     toastCacheCleared: 'Cleared {{count}} cached verdicts',
     toastExclusionSaved: 'Filter exclusion saved',
     toastExclusionRemoved: 'Filter exclusion removed',

@@ -15,23 +15,22 @@ mod preview_ssrf_tests;
 #[cfg(test)]
 mod routing_tests;
 
-use crate::config::{load_config, save_config, AppPaths};
+use crate::config::{load_config_with_migration, save_config, AppPaths};
 use crate::db::LocalDb;
 use crate::download_gate::DownloadGate;
 use crate::error::CoreError;
-use crate::filter::evaluator::CatalogScoringState;
-use crate::filter::{LocalFilterManager, TokenVault};
+use crate::filter::LocalFilterManager;
 use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
+use crate::mirror::MirrorRouter;
 use crate::reconcile::{auto_resolve_by_policy_checked, select_auto_policy_action};
 use crate::scanner::scan_workspace;
+use crate::steam::{DynamicSteamBridge, SteamBridge, SteamCapabilities};
 use crate::watcher::AddonWatcher;
+use crate::workshop::{ResilientDownloader, WorkshopResolver};
 pub(crate) use filter::FilterCacheState;
 use filter::{sanitize_filter_config, sanitize_filter_config_for_startup};
-use l4a_mirror::MirrorRouter;
-use l4a_protocol::{AppConfig, ClientFilterSourceMode, CoreEvent, DashboardSnapshot, WorkshopId};
-use l4a_steam::{DynamicSteamBridge, SteamBridge, SteamCapabilities};
-use l4a_workshop::{ResilientDownloader, WorkshopResolver};
+use l4a_protocol::{AppConfig, CoreEvent, DashboardSnapshot, WorkshopId};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -88,12 +87,9 @@ pub struct L4aEngine {
     game_monitor_cancel: CancellationToken,
     game_monitor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     deferred_hotplug: Arc<Mutex<Option<game::DeferredHotplug>>>,
-    token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
     pub(crate) filter_cache: Mutex<FilterCacheState>,
-    pub(crate) catalog_scoring_cache: Mutex<Option<CatalogScoringState>>,
-    pub(crate) catalog_scoring_probe: tokio::sync::Mutex<()>,
     allow_loopback_image_urls_for_testing: AtomicBool,
     loopback_http_client: reqwest::Client,
 }
@@ -106,11 +102,30 @@ impl L4aEngine {
         let paths = AppPaths::from_runtime_dir(runtime_dir);
         paths.ensure_dirs()?;
 
-        let mut config = load_config(&paths.settings_path)?;
+        let retired_llm_token_path = paths.config_dir.join("llm_token.sealed");
+        match fs::remove_file(&retired_llm_token_path) {
+            Ok(()) => {
+                tracing::info!(
+                    path = %retired_llm_token_path.display(),
+                    "Removed retired LLM credential file on startup"
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %retired_llm_token_path.display(),
+                    error = %err,
+                    "Failed to remove retired LLM credential file"
+                );
+            }
+        }
+
+        let (mut config, filter_migration) = load_config_with_migration(&paths.settings_path)?;
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
+        let mut config_needs_save = filter_migration.any();
         if config.loading_dir.is_empty() {
-            if let Some(detected) = l4a_steam::detect_l4d2_addons_path() {
+            if let Some(detected) = crate::steam::detect_l4d2_addons_path() {
                 let loading = Path::new(&detected);
                 config.workshop_dir = loading.join("workshop").to_string_lossy().into_owned();
                 config.loading_dir = detected;
@@ -122,6 +137,9 @@ impl L4aEngine {
                     .into_owned();
                 config.loading_dir = default_loading.to_string_lossy().into_owned();
             }
+            config_needs_save = true;
+        }
+        if config_needs_save {
             save_config(&paths.settings_path, &config)?;
         }
 
@@ -157,8 +175,6 @@ impl L4aEngine {
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
-        let token_vault = TokenVault::default_for_paths(&paths);
-        let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
         let loopback_http_client = build_loopback_http_client();
 
         Ok(Self {
@@ -184,11 +200,8 @@ impl L4aEngine {
             game_monitor_cancel: CancellationToken::new(),
             game_monitor_task: Mutex::new(None),
             deferred_hotplug: Arc::new(Mutex::new(None)),
-            token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
-            filter_cache: Mutex::new(filter_cache),
-            catalog_scoring_cache: Mutex::new(None),
-            catalog_scoring_probe: tokio::sync::Mutex::new(()),
+            filter_cache: Mutex::new(FilterCacheState::default()),
             allow_loopback_image_urls_for_testing: AtomicBool::new(false),
             loopback_http_client,
         })
@@ -236,8 +249,6 @@ impl L4aEngine {
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
-        let token_vault = TokenVault::default_for_paths(&paths);
-        let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
         let loopback_http_client = build_loopback_http_client();
         Ok(Self {
             downloader: ResilientDownloader::new(&paths.download_cache_dir, mirror.clone()),
@@ -262,11 +273,8 @@ impl L4aEngine {
             game_monitor_cancel: CancellationToken::new(),
             game_monitor_task: Mutex::new(None),
             deferred_hotplug: Arc::new(Mutex::new(None)),
-            token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
-            filter_cache: Mutex::new(filter_cache),
-            catalog_scoring_cache: Mutex::new(None),
-            catalog_scoring_probe: tokio::sync::Mutex::new(()),
+            filter_cache: Mutex::new(FilterCacheState::default()),
             allow_loopback_image_urls_for_testing: AtomicBool::new(false),
             loopback_http_client,
         })
@@ -278,13 +286,6 @@ impl L4aEngine {
             .store(allow, Ordering::Release);
     }
 
-    /// Expires the 30-second Catalog `/api/v1/filter/info` cache timestamp strictly for integration tests.
-    pub fn expire_catalog_scoring_cache_for_testing(&self) {
-        if let Some(entry) = self.catalog_scoring_cache.lock().unwrap().as_mut() {
-            entry.checked_at = None;
-        }
-    }
-
     pub(crate) fn allow_loopback_image_urls_for_testing(&self) -> bool {
         self.allow_loopback_image_urls_for_testing
             .load(Ordering::Acquire)
@@ -294,33 +295,12 @@ impl L4aEngine {
         &self.loopback_http_client
     }
 
-    pub(crate) fn prepare_routed_get(
-        &self,
-        url: &str,
-        timeout: Duration,
-    ) -> Result<reqwest::RequestBuilder, CoreError> {
-        if crate::filter::llm::is_loopback_url(url) {
-            return Ok(self.loopback_http_client.get(url).timeout(timeout));
-        }
-        let https_only = self.config.read().unwrap().https_only;
-        let (req, _) = self
-            .mirror
-            .request_with_insecure_mirror_redirects(
-                reqwest::Method::GET,
-                url,
-                Some(timeout),
-                https_only,
-            )
-            .map_err(|e| CoreError::Network(e.to_string()))?;
-        Ok(req)
-    }
-
     pub(crate) fn prepare_routed_post(
         &self,
         url: &str,
         timeout: Duration,
     ) -> Result<reqwest::RequestBuilder, CoreError> {
-        if crate::filter::llm::is_loopback_url(url) {
+        if crate::filter::evaluator::is_loopback_url(url) {
             return Ok(self.loopback_http_client.post(url).timeout(timeout));
         }
         let https_only = self.config.read().unwrap().https_only;
@@ -336,35 +316,8 @@ impl L4aEngine {
         Ok(req)
     }
 
-    pub(crate) fn cached_catalog_scoring_revision(
-        &self,
-        catalog_server_url: Option<&str>,
-    ) -> Option<String> {
-        let normalized = catalog_server_url
-            .unwrap_or("")
-            .trim()
-            .trim_end_matches('/');
-        if normalized.is_empty() {
-            return None;
-        }
-        let guard = self.catalog_scoring_cache.lock().unwrap();
-        match &*guard {
-            Some(entry) if entry.url == normalized => entry.revision.clone(),
-            _ => None,
-        }
-    }
-
     pub(crate) fn current_filter_policy_signature(&self, cfg: &AppConfig) -> String {
-        let catalog_rev = if cfg.filter.mode == ClientFilterSourceMode::Catalog {
-            self.cached_catalog_scoring_revision(cfg.catalog_server_url.as_deref())
-        } else {
-            None
-        };
-        cfg.filter.canonical_policy_signature(
-            cfg.catalog_server_url.as_deref(),
-            cfg.https_only,
-            catalog_rev.as_deref(),
-        )
+        cfg.filter.canonical_policy_signature(cfg.https_only)
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -654,9 +607,8 @@ impl L4aEngine {
     }
 
     fn snapshot_locked(&self) -> Result<DashboardSnapshot, CoreError> {
-        let mut filter_cache = self.filter_cache.lock().unwrap();
+        let filter_cache = self.filter_cache.lock().unwrap();
         let config = self.config();
-        self.refresh_filter_env_token(&mut filter_cache, &config.filter)?;
         let addons = self.db.list_addons()?;
         let filter_policy_signature = self.current_filter_policy_signature(&config);
         let max_age = crate::filter::evaluator::remote_verdict_cache_max_age(&config.filter);
@@ -810,5 +762,52 @@ impl L4aEngine {
         if let Ok(guard) = self.watcher.lock() {
             guard.suppress_for(duration);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_migration_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn open_default_removes_retired_llm_token_and_persists_migrated_filter_config() {
+        let dir = tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let sealed_path = config_dir.join("llm_token.sealed");
+        fs::write(&sealed_path, b"retired-secret").unwrap();
+
+        let loading_dir = dir.path().join("addons-loading");
+        let workshop_dir = loading_dir.join("workshop");
+        fs::create_dir_all(&workshop_dir).unwrap();
+        let settings_path = config_dir.join("settings.toml");
+        fs::write(
+            &settings_path,
+            format!(
+                r#"
+loadingDir = {:?}
+workshopDir = {:?}
+disableSteamworksSdk = true
+
+[filter]
+enabled = true
+mode = "catalog"
+enableDirectFlag = false
+llmEnabled = true
+"#,
+                loading_dir.to_string_lossy(),
+                workshop_dir.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let engine = L4aEngine::open_default(dir.path(), Arc::new(NullEventSink)).unwrap();
+        assert!(!sealed_path.exists());
+        assert!(!engine.config().filter.enabled);
+
+        let saved = fs::read_to_string(&settings_path).unwrap();
+        assert!(!saved.contains("llmEnabled"));
+        assert!(!saved.contains(r#"mode = "catalog""#));
     }
 }

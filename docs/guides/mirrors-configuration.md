@@ -4,7 +4,7 @@ Left4Addons 支持配置自定义的请求镜像代理 (`mirrors.json`)。通过
 
 ## 配置文件位置
 
-在 Left4Addons v2 中，镜像配置由可注入的 `l4a-mirror` 模块读取自运行时目录下的 `config/mirrors.json`（若不存在则等价于空规则集）。你也可以直接修改后重启或重载引擎。
+在 Left4Addons v2 中，镜像配置由可注入的 `l4a-core::mirror` 模块读取自运行时目录下的 `config/mirrors.json`（若不存在则等价于空规则集）。你也可以直接修改后重启或重载引擎。
 
 ## 基本语法
 

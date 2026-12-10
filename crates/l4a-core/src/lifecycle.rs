@@ -1,12 +1,12 @@
 use crate::db::LocalDb;
 use crate::error::CoreError;
+use crate::workshop::WorkshopResolver;
 use chrono::Utc;
 use l4a_protocol::{
     CollectionSyncDiff, DependencyDiff, InstallState, MetadataSource, ObsoleteDependencyHint,
     RemovedUpstreamItem, SyncReport, UpdateAvailableItem, WorkshopFetchOutcome, WorkshopId,
     WorkshopItemStatus,
 };
-use l4a_workshop::WorkshopResolver;
 use std::collections::{HashMap, HashSet};
 
 /// 远程生命周期同步：检测模组更新、上游下架/私密、父模组依赖新增/移除（含多父引用保护），
@@ -300,7 +300,6 @@ pub(crate) fn source_provides_dependencies(source: MetadataSource) -> bool {
         MetadataSource::SteamworksSdk
             | MetadataSource::SteamKit
             | MetadataSource::CatalogServer
-            | MetadataSource::WebScraper
             | MetadataSource::AdminOverride
     )
 }

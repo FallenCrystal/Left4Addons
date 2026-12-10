@@ -10,14 +10,14 @@ use crate::lifecycle::source_provides_dependencies;
 use crate::ops::{addon_path, append_os_suffix, build_target_vpk_name, take_addon_file};
 use crate::scanner::scan_and_commit;
 use crate::tasks::{create_task, update_task};
+use crate::workshop::{
+    DownloadProgress, DownloadRequest, DownloadResult, ProgressSink, WorkshopError,
+};
 use l4a_protocol::{
     AddonDirType, AddonId, AddonSummary, AppConfig, CoreEvent, InstallState, TaskKind, TaskStatus,
     WorkshopId, WorkshopItemRecord,
 };
 use l4a_vpk::{extract_addon_metadata, inspect_dummy_vpk, DummyInspection, DummySpec};
-use l4a_workshop::{
-    DownloadProgress, DownloadRequest, DownloadResult, ProgressSink, WorkshopError,
-};
 use std::collections::HashMap;
 use std::fs;
 use std::future::Future;

@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Database,
-  Filter,
   Gauge,
   LogOut,
   Moon,
@@ -14,18 +13,15 @@ import {
 } from 'lucide-react';
 import {
   ApiError,
-  DEFAULT_FILTER_STATUS,
   DEFAULT_MCP_STATUS,
   getAdminSession,
   getOverview,
   logoutAdmin,
   setSessionToken,
-  type CatalogFilterStatus,
   type CatalogMcpStatus,
   type CatalogOverviewResponse,
   type CatalogSteamStatus,
 } from './api';
-import { FilterPanel } from './components/FilterPanel';
 import { ItemInspectorDrawer } from './components/ItemInspectorDrawer';
 import { LoginScreen } from './components/LoginScreen';
 import { McpPanel } from './components/McpPanel';
@@ -34,7 +30,7 @@ import { SettingsAuditPanel } from './components/SettingsAuditPanel';
 import { SteamAuthPanel } from './components/SteamAuthPanel';
 import { WorkshopCachePanel } from './components/WorkshopCachePanel';
 
-type NavTab = 'overview' | 'cache' | 'steam' | 'filter' | 'mcp' | 'settings';
+type NavTab = 'overview' | 'cache' | 'steam' | 'mcp' | 'settings';
 
 export function App() {
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
@@ -170,11 +166,6 @@ export function App() {
     setOverview((prev) => (prev ? { ...prev, steam: nextSteam } : prev));
   }, []);
 
-  const handleFilterUpdated = useCallback((nextFilter: CatalogFilterStatus) => {
-    overviewEpochRef.current += 1;
-    setOverview((prev) => (prev ? { ...prev, filter: nextFilter } : prev));
-  }, []);
-
   const handleMcpUpdated = useCallback((nextMcp: CatalogMcpStatus) => {
     overviewEpochRef.current += 1;
     setOverview((prev) => (prev ? { ...prev, mcp: nextMcp } : prev));
@@ -241,15 +232,6 @@ export function App() {
           >
             <Radio size={16} />
             <span>SteamKit 账号会话</span>
-          </button>
-          <button
-            type="button"
-            className="cat-nav-btn"
-            data-active={activeTab === 'filter' ? 'true' : 'false'}
-            onClick={() => setActiveTab('filter')}
-          >
-            <Filter size={16} />
-            <span>内容过滤模型</span>
           </button>
           <button
             type="button"
@@ -367,12 +349,6 @@ export function App() {
                 onNotify={notify}
               />
             )}
-            <FilterPanel
-              hidden={activeTab !== 'filter'}
-              filter={overview.filter ?? DEFAULT_FILTER_STATUS}
-              onFilterUpdated={handleFilterUpdated}
-              onNotify={notify}
-            />
             <McpPanel
               hidden={activeTab !== 'mcp'}
               mcp={overview.mcp ?? DEFAULT_MCP_STATUS}

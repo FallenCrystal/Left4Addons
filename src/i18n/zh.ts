@@ -460,7 +460,6 @@ export const zh = {
       'catalog-server': 'Catalog Server',
       'steamworks-sdk': 'Steamworks SDK',
       'steam-web-api': 'Steam Web API',
-      'web-scraper': 'Web Scraper',
     },
   },
   dialogs: {
@@ -552,8 +551,6 @@ export const zh = {
     decisionSource: {
       model_safe: '模型判定安全',
       model_direct_flag: '模型直接拦截',
-      llm_flagged_true: '大模型复核拦截',
-      llm_flagged_false: '大模型复核放行',
     },
     screenshots: '预览截图 ({{count}})',
     exclusionLevelLabel: '排除时展示页面等级',
@@ -583,12 +580,9 @@ export const zh = {
       recheckFailed: '重新检测失败项',
       modes: {
         local: '本地推理服务',
-        catalog: 'Catalog 服务端',
         custom_endpoint: '自定义端点',
       },
       customEndpointUrl: '自定义过滤端点 URL',
-      catalogUrlHint: '将调用数据源设置中配置的 Catalog Server 过滤接口',
-      catalogUrlMissing: '尚未配置 Catalog Server 地址，请先在“数据源与 SDK”中填写',
       deployTitle: '本地模型一键部署 (Left4Filters)',
       envPrereqNote:
         'Git 与 Python 3 + venv 属于系统前置环境，需由用户预先安装（客户端不会自动安装系统级运行环境）。',
@@ -627,8 +621,6 @@ export const zh = {
       refreshStatusBtn: '刷新状态',
       paramsTitle: '本地模型参数与校准预设',
       customEndpointParamsHint: '模型、输入模态和校准参数由自定义端点控制。',
-      catalogParamsBanner:
-        '当前使用 Catalog 服务端过滤源：模型线程、图像聚合及校准权重均由 Catalog 服务端统一控制，客户端不会覆盖服务端模型参数。',
       preset: '参数预设',
       applyPresetThresholds: '切换预设时同步应用推荐拦截阈值',
       presets: {
@@ -654,7 +646,7 @@ export const zh = {
       nsfwWeight: '色情擦边权重 (0–3)',
       temperature: '校准温度 Temperature (0.25–4)',
       bias: '校准偏置 Bias (-5–5)',
-      llmTitle: '阈值路由与外部大模型复核 (OpenAI Chat Completions)',
+      routingTitle: '评分目标与拦截阈值',
       scoreTarget: '判定目标分数',
       scoreTargets: {
         overall: '综合敏感概率',
@@ -664,36 +656,8 @@ export const zh = {
       },
       enableDirectFlag: '启用高分直接标记',
       flagThreshold: '直接标记阈值 (0–1)',
-      llmEnabled: '启用疑似区间外部大模型复核',
-      llmThreshold: '进入大模型复核阈值 (0–1)',
-      routingHint:
-        '低于复核阈值直接放行；介于复核阈值与直接标记阈值之间交由大模型二次裁决；达到直接标记阈值立即拦截。',
-      routingThresholdOverlapWarning:
-        '注意：大模型复核阈值大于或等于直接标记阈值，疑似复核区间为空，达到直接标记阈值的条目将直接拦截而不会触发大模型复核。',
-      routingBothDisabledWarning: '高分直接标记和大模型复核均已关闭，所有条目都会放行。',
-      llmEndpoint: 'OpenAI 兼容接口地址',
-      llmModel: '模型名称',
-      llmSendImages: '向多模态大模型附带预览图片',
-      llmTokenSource: 'API Key 来源',
-      tokenSources: {
-        env_var: '环境变量',
-        encrypted_local: '本机加密存储',
-      },
-      llmTokenEnvVar: '环境变量名',
-      envVarPresent: '已检测到环境变量',
-      envVarMissing: '未检测到该环境变量',
-      encryptedTokenInput: '输入新的 API Key',
-      encryptedTokenPlaceholder: 'sk-... (仅加密写入本机密钥库，不写入明文配置)',
-      saveTokenBtn: '加密保存 Token',
-      clearTokenBtn: '清除已存 Token',
-      tokenStoredPill: '已加密保存 Token',
-      tokenEmptyPill: '未保存本地 Token',
-      encryptedTokenNote:
-        '使用绑定当前操作系统账户与机器标识的派生密钥进行加密存储，更换用户或设备后无法解密。',
-      llmSystemPrompt: 'System Prompt (系统提示词)',
-      resetSystemPrompt: '恢复默认提示词',
-      builtinUserPromptNote:
-        '内置用户提示词（不可更改）会自动注入组件标题、标签与简介摘要，并要求大模型仅输出严格的 JSON 布尔值（true 表示敏感拦截，false 表示正常放行）。',
+      routingHint: '低于直接标记阈值正常放行；达到或超过阈值时立即标记为敏感内容。',
+      routingDisabledWarning: '高分直接标记已关闭，所有条目都会放行。',
       actionsTitle: '标记行为、模态细分、测试沙盒与排除项总览',
       flaggedAction: '卡片与列表标记行为',
       failureDisplay: '检测失败时的显示',
@@ -732,8 +696,6 @@ export const zh = {
     toastDeployed: 'Left4Filters 本地部署已完成',
     toastServiceStarted: '本地过滤推理服务已启动',
     toastServiceStopped: '本地过滤推理服务已停止',
-    toastTokenSaved: '已加密保存大模型 API Key',
-    toastTokenCleared: '已清除本地保存的 API Key',
     toastCacheCleared: '已清空过滤缓存 · {{count}} 条',
     toastExclusionSaved: '已保存过滤排除项',
     toastExclusionRemoved: '已移除过滤排除项',

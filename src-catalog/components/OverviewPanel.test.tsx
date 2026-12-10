@@ -1,6 +1,6 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
-import { DEFAULT_FILTER_STATUS, type CatalogOverviewResponse } from '../api';
+import { type CatalogOverviewResponse } from '../api';
 import { OverviewPanel } from './OverviewPanel';
 
 afterEach(() => {
@@ -44,7 +44,6 @@ it('keeps the recheck TTL editable and normalizes it on blur and save', async ()
       backfillRunning: false,
       backfillSyncedTotal: 0,
     },
-    filter: DEFAULT_FILTER_STATUS,
     configPath: null,
     bindAddr: '127.0.0.1:8787',
     dbPath: ':memory:',
@@ -131,7 +130,6 @@ it.each([false, true])('preserves concurrent TTL edits while saving with blur se
       backfillRunning: false,
       backfillSyncedTotal: 0,
     },
-    filter: DEFAULT_FILTER_STATUS,
     configPath: null,
     bindAddr: '127.0.0.1:8787',
     dbPath: ':memory:',
@@ -213,7 +211,6 @@ it('preserves committed listingRecheckTtlSecs when another sync field is edited 
       backfillRunning: false,
       backfillSyncedTotal: 0,
     },
-    filter: DEFAULT_FILTER_STATUS,
     configPath: null,
     bindAddr: '127.0.0.1:8787',
     dbPath: ':memory:',

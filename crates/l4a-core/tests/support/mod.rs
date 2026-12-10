@@ -1,15 +1,13 @@
-use super::{AppPaths, EventSink, L4aEngine, LocalDb, NullEventSink};
+use super::{
+    AppPaths, EventSink, L4aEngine, LocalDb, MirrorRouter, MockSteamBridge, NullEventSink,
+    SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver,
+};
 use chrono::Utc;
-use l4a_mirror::MirrorRouter;
 use l4a_protocol::{
     AppConfig, CoreEvent, MetadataSource, WorkshopDependency, WorkshopFileType, WorkshopId,
     WorkshopItemRecord, WorkshopItemStatus,
 };
-use l4a_steam::MockSteamBridge;
 use l4a_vpk::{write_vpk, VpkFileToWrite};
-use l4a_workshop::{
-    SourceRoutingPolicy, SteamBridgeProvider, WebScraperPlaceholderProvider, WorkshopResolver,
-};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -68,10 +66,7 @@ pub(super) fn make_engine_with_events(
     let db = Arc::new(LocalDb::open(&paths.db_path).unwrap());
     let mirror = Arc::new(MirrorRouter::empty());
     let resolver = Arc::new(WorkshopResolver::new(
-        vec![
-            Arc::new(WebScraperPlaceholderProvider::placeholder()),
-            Arc::new(SteamBridgeProvider::new(bridge.clone())),
-        ],
+        vec![Arc::new(SteamBridgeProvider::new(bridge.clone()))],
         SourceRoutingPolicy::default(),
     ));
     L4aEngine::with_dependencies(paths, db, config, mirror, bridge, resolver, events).unwrap()

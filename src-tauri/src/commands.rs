@@ -4,19 +4,19 @@ use crate::audit::{
     OP_TARGET,
 };
 use crate::TauriState;
+use l4a_core::steam::SteamCapabilities;
 use l4a_core::{validate_external_url, CoreError};
 use l4a_logging::redact::redact_url_str;
 use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonId, AddonSummary, AppConfig, BundleId, BundleRecord,
     DashboardSnapshot, DependencyCheckResult, DeployLocalFilterRequest, DesktopError,
     DesktopErrorCode, FilterCacheClearResult, FilterEvaluationBatchResponse,
-    FilterEvaluationTarget, FilterTokenStatus, GameInstanceStatus, GroupId, HotplugSyncReport,
-    IssueId, LaunchGameRequest, LoadoutProfile, LocalFilterDeploymentStatus, ProfileApplyReport,
-    ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem,
-    RenameRuleConfig, SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
+    FilterEvaluationTarget, GameInstanceStatus, GroupId, HotplugSyncReport, IssueId,
+    LaunchGameRequest, LoadoutProfile, LocalFilterDeploymentStatus, ProfileApplyReport, ProfileId,
+    ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig,
+    SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
     UpsertFilterExclusionRequest, UserGroup, WorkshopId, WorkshopItemRecord,
 };
-use l4a_steam::SteamCapabilities;
 use std::io;
 use std::path::{Path, PathBuf};
 use tauri::State;
@@ -271,7 +271,7 @@ pub async fn save_config(
 
 #[tauri::command]
 pub async fn detect_game_addons_path() -> Result<Option<String>, DesktopError> {
-    let detected = l4a_steam::detect_l4d2_addons_path();
+    let detected = l4a_core::steam::detect_l4d2_addons_path();
     tracing::info!(target: OP_TARGET, op = "detect_game_addons_path", result = ?detected, "Detected game addons directory");
     Ok(detected)
 }
@@ -820,29 +820,6 @@ pub async fn stop_local_filter_service(
         String::new(),
         filter_status_summary,
         state.engine.stop_local_filter_service(),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn get_filter_token_status(
-    state: State<'_, TauriState>,
-) -> Result<FilterTokenStatus, DesktopError> {
-    state.engine.get_filter_token_status().map_err(Into::into)
-}
-
-#[tauri::command]
-pub async fn set_filter_llm_token(
-    token: Option<String>,
-    state: State<'_, TauriState>,
-) -> Result<FilterTokenStatus, DesktopError> {
-    // Never log the token itself, only whether one was provided.
-    let provided = token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    audited(
-        "set_filter_llm_token",
-        format!("token_provided={provided}"),
-        no_summary,
-        async { state.engine.set_filter_llm_token(token) },
     )
     .await
 }

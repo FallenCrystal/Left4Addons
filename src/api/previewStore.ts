@@ -1,130 +1,131 @@
-import type {
-  AddonBatchReport,
-  AddonDirType,
-  AddonId,
-  AddonSummary,
-  AppConfig,
-  BundleRecord,
-  CoreEvent,
-  DashboardSnapshot,
-  DependencyCheckResult,
-  DeployLocalFilterRequest,
-  FilterCacheClearResult,
-  FilterEvaluationBatchResponse,
-  FilterEvaluationTarget,
-  FilterTokenStatus,
-  GameInstanceStatus,
-  HotplugSyncReport,
-  LaunchGameRequest,
-  LoadoutProfile,
-  LocalFilterDeploymentStatus,
-  ProfileApplyReport,
-  ReconcileAction,
-  ReconcileBatchItem,
-  ReconcileBatchReport,
-  RenamePreviewItem,
-  RenameRuleConfig,
-  SearchQuery,
-  SearchResponse,
-  SteamCapabilities,
-  SyncReport,
-  TrackedCollectionRecord,
-  UpsertFilterExclusionRequest,
-  UserGroup,
-  WorkshopItemRecord,
+import {
+  createDefaultGameInstanceStatus,
+  IpcError,
+  type AddonBatchReport,
+  type AddonDirType,
+  type AddonId,
+  type AddonSummary,
+  type AppConfig,
+  type BundleRecord,
+  type CoreEvent,
+  type DashboardSnapshot,
+  type DependencyCheckResult,
+  type DeployLocalFilterRequest,
+  type FilterCacheClearResult,
+  type FilterEvaluationBatchResponse,
+  type FilterEvaluationTarget,
+  type GameInstanceStatus,
+  type HotplugSyncReport,
+  type LaunchGameRequest,
+  type LoadoutProfile,
+  type LocalFilterDeploymentStatus,
+  type ProfileApplyReport,
+  type ReconcileAction,
+  type ReconcileBatchItem,
+  type ReconcileBatchReport,
+  type RenamePreviewItem,
+  type RenameRuleConfig,
+  type SearchQuery,
+  type SearchResponse,
+  type SteamCapabilities,
+  type SyncReport,
+  type TrackedCollectionRecord,
+  type UpsertFilterExclusionRequest,
+  type UserGroup,
+  type WorkshopItemRecord,
 } from './ipc';
-import { IpcError } from './ipc';
 import { computeFilterPolicySignature } from '../utils/contentFilter';
-import {
-  deletePreviewFilterExclusion,
-  PreviewFilterRuntime,
-  reconcilePreviewExclusions,
-  upsertPreviewFilterExclusion,
-} from './preview/filter';
-import { createInitialSnapshot } from './preview/fixtures';
-import { PreviewGameRuntime, type PreviewSimulatedGameOptions } from './preview/game';
-import {
-  applyPreviewProfile,
-  applyPreviewRenames,
-  buildPreviewRenames,
-  createPreviewManualBundle,
-  deletePreviewAddons,
-  movePreviewAddons,
-  resolvePreviewReconcileIssue,
-  resolvePreviewReconcileIssuesBatch,
-  safeDeletePreviewObsoleteDependency,
-  togglePreviewAddons,
-  trackPreviewCollection,
-} from './preview/operations';
-import type { PreviewDownloadToken } from './preview/workshop';
-import {
-  checkPreviewWorkshopDependencies,
-  fetchPreviewWorkshopItem,
-  getPreviewSubscribedWorkshopIds,
-  runPreviewTransfer,
-  searchPreviewWorkshop,
-  syncPreviewWorkshop,
-} from './preview/workshop';
+import { extractWorkshopIdInput, previewFilenameByRules } from '../utils/format';
+import { createInitialSnapshot, PREVIEW_CATALOG } from './preview/fixtures';
+
+type EventHandler = (ev: CoreEvent) => void;
+
+const PREVIEW_FILTER_DIR = '/home/preview/.local/share/Left4Addons/left4filters';
+const PREVIEW_CURRENT_COMMIT = {
+  sha: '7c3d02b198fe4120a55b63c89d01ee4298ab3319',
+  shortSha: '7c3d02b',
+  subject: 'perf(onnx): optimize gallery multi-image batching',
+  committedAt: '2026-11-18T09:15:00Z',
+};
+const PREVIEW_LATEST_COMMIT = {
+  sha: 'a94f18e2d3104b88c91e776201fa4b928c7d1204',
+  shortSha: 'a94f18e',
+  subject: 'feat(calibration): refine dual-head NSFW/Gore logit fusion',
+  committedAt: '2026-11-22T14:30:00Z',
+};
+
+function createInitialFilterStatus(): LocalFilterDeploymentStatus {
+  return {
+    env: {
+      gitAvailable: true,
+      gitVersion: 'git version 2.45.2 (preview)',
+      gitPath: '/usr/bin/git',
+      pythonAvailable: true,
+      pythonVersion: 'Python 3.12.3 (preview)',
+      pythonPath: '/usr/bin/python3',
+      venvAvailable: true,
+    },
+    deployed: true,
+    webGpuEnabled: false,
+    repoDir: `${PREVIEW_FILTER_DIR}/repo`,
+    venvDir: `${PREVIEW_FILTER_DIR}/venv`,
+    serviceState: 'running',
+    serviceEndpoint: 'http://127.0.0.1:18791',
+    runningPid: 48210,
+    currentCommit: structuredClone(PREVIEW_CURRENT_COMMIT),
+    remoteLatestCommit: structuredClone(PREVIEW_LATEST_COMMIT),
+    updateAvailable: true,
+    recentCommits: [structuredClone(PREVIEW_LATEST_COMMIT), structuredClone(PREVIEW_CURRENT_COMMIT)],
+    stageMessage: 'Ready (browser preview)',
+    cacheGeneration: 0,
+  };
+}
 
 class PreviewEngine {
   private state: DashboardSnapshot = createInitialSnapshot();
-  private listeners = new Set<(event: CoreEvent) => void>();
-  private activeDownloads = new Map<string, PreviewDownloadToken>();
-  private filterRuntime = new PreviewFilterRuntime();
-  private gameRuntime = new PreviewGameRuntime();
+  private filterStatus: LocalFilterDeploymentStatus = createInitialFilterStatus();
+  private gameStatus: GameInstanceStatus = createDefaultGameInstanceStatus();
+  private cacheGeneration = 0;
+  private listeners = new Set<EventHandler>();
 
   reset(): void {
     this.state = createInitialSnapshot();
-    this.activeDownloads.clear();
-    this.filterRuntime.reset();
-    this.gameRuntime.reset();
+    this.filterStatus = createInitialFilterStatus();
+    this.gameStatus = createDefaultGameInstanceStatus();
+    this.cacheGeneration = 0;
+    this.listeners.clear();
   }
 
-  private cloneSnapshot(): DashboardSnapshot {
-    reconcilePreviewExclusions(this.state);
-    this.state.filterPolicySignature = computeFilterPolicySignature(this.state.config.filter, {
-      catalogServerUrl: this.state.config.catalogServerUrl,
-      httpsOnly: this.state.config.httpsOnly,
-    });
-    this.state.cachedFilterVerdicts = this.filterRuntime.getCachedVerdictsForSnapshot(this.state);
-    this.state.filterCacheGeneration = this.filterRuntime.cacheGeneration;
-    return structuredClone(this.state);
-  }
-
-  private emit = (event: CoreEvent): void => {
-    for (const listener of this.listeners) {
-      listener(event);
-    }
-  };
-
-  subscribe(handler: (event: CoreEvent) => void): () => void {
+  subscribe(handler: EventHandler): () => void {
     this.listeners.add(handler);
     return () => {
       this.listeners.delete(handler);
     };
   }
 
+  private emit(ev: CoreEvent): void {
+    for (const h of this.listeners) {
+      h(ev);
+    }
+  }
+
   async getDashboardSnapshot(): Promise<DashboardSnapshot> {
-    return this.cloneSnapshot();
+    this.state.filterPolicySignature = computeFilterPolicySignature(this.state.config.filter, {
+      httpsOnly: this.state.config.httpsOnly,
+    });
+    this.state.filterCacheGeneration = this.cacheGeneration;
+    return structuredClone(this.state);
   }
 
   async scanWorkspace(): Promise<DashboardSnapshot> {
     this.emit({ type: 'snapshot_updated', externalChange: false });
-    return this.cloneSnapshot();
+    return this.getDashboardSnapshot();
   }
 
   async saveConfig(config: AppConfig): Promise<AppConfig> {
     this.state.config = structuredClone(config);
-    this.gameRuntime.onConfigUpdated(this.state, this.emit);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
     return structuredClone(this.state.config);
-  }
-
-  simulateGameProcess(options: PreviewSimulatedGameOptions | null): GameInstanceStatus {
-    return this.gameRuntime.simulateProcess(this.state, options, this.emit);
-  }
-
-  setSteamLaunchOptions(args: string | null): void {
-    this.gameRuntime.setSteamLaunchOptions(args);
   }
 
   async detectGameAddonsPath(): Promise<string | null> {
@@ -132,71 +133,166 @@ class PreviewEngine {
   }
 
   async getSteamCapabilities(): Promise<SteamCapabilities> {
-    const disabled = this.state.config.disableSteamworksSdk;
     return {
-      bridgeAvailable: !disabled,
-      bridgeInitialized: !disabled,
-      bridgeVersion: disabled ? null : '2.0.0-preview',
-      currentUserSteamId: disabled ? null : '76561198000000001',
-      lastError: disabled ? 'Disabled in config' : null,
+      bridgeAvailable: false,
+      bridgeInitialized: false,
+      lastError: 'Browser preview mode (desktop Tauri runtime not detected)',
     };
   }
 
   async syncWorkshop(): Promise<SyncReport> {
-    return syncPreviewWorkshop(this.state, this.emit);
+    const now = new Date().toISOString();
+    this.state.tasks.unshift({
+      id: `task-sync-${Date.now()}`,
+      kind: 'sync',
+      status: 'completed',
+      targetId: 'workshop-sync',
+      progressPercent: 100,
+      message: `${this.state.addons.length} items`,
+      createdAt: now,
+      updatedAt: now,
+    });
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return {
+      checkedItems: this.state.addons.length,
+      updatesAvailable: [],
+      removedUpstream: [],
+      dependencyDiffs: [],
+      obsoleteDependencies: [],
+      collectionDiffs: [],
+      warnings: [],
+    };
   }
 
   async searchWorkshop(query: SearchQuery): Promise<SearchResponse> {
-    return searchPreviewWorkshop(query);
+    const rawQuery = (query.query ?? '').trim();
+    const directId = extractWorkshopIdInput(rawQuery);
+    const q = rawQuery.toLowerCase();
+    const filtered = PREVIEW_CATALOG.filter((item) => {
+      if (query.fileType && item.fileType !== query.fileType) return false;
+      if (
+        !query.fileType &&
+        item.fileType === 'collection' &&
+        directId !== item.workshopId &&
+        !q.includes(item.workshopId)
+      ) {
+        return false;
+      }
+      if (query.tag && !item.tags.some((t) => t.toLowerCase() === query.tag!.toLowerCase())) {
+        return false;
+      }
+      if (!rawQuery) return true;
+      if (directId) return item.workshopId === directId;
+      return (
+        item.workshopId.includes(q) ||
+        item.title.toLowerCase().includes(q) ||
+        (item.description ?? '').toLowerCase().includes(q)
+      );
+    });
+    switch (query.sort) {
+      case 'updated':
+        filtered.sort((a, b) => (b.timeUpdated ?? 0) - (a.timeUpdated ?? 0));
+        break;
+      case 'updated_asc':
+        filtered.sort((a, b) => (a.timeUpdated ?? 0) - (b.timeUpdated ?? 0));
+        break;
+      case 'subscriptions':
+        filtered.sort((a, b) => (b.subscriptions ?? 0) - (a.subscriptions ?? 0));
+        break;
+      case 'newest':
+        filtered.sort((a, b) => (b.timeCreated ?? 0) - (a.timeCreated ?? 0));
+        break;
+      case 'title':
+        filtered.sort((a, b) => a.title.localeCompare(b.title));
+        break;
+      default:
+        break;
+    }
+    const page = Math.max(1, query.page ?? 1);
+    const pageSize = Math.max(1, query.pageSize ?? 24);
+    const start = (page - 1) * pageSize;
+    return {
+      items: structuredClone(filtered.slice(start, start + pageSize)),
+      total: filtered.length,
+      page,
+      pageSize,
+      source: 'catalog_server',
+    };
   }
 
   async fetchWorkshopItem(workshopId: string): Promise<WorkshopItemRecord> {
-    return fetchPreviewWorkshopItem(workshopId);
+    const item = PREVIEW_CATALOG.find((entry) => entry.workshopId === workshopId.trim());
+    if (!item) {
+      throw new IpcError('not_found', `Workshop item ${workshopId} not found`);
+    }
+    return structuredClone(item);
   }
 
   async checkWorkshopDependencies(workshopId: string): Promise<DependencyCheckResult> {
-    return checkPreviewWorkshopDependencies(this.state, this.emit, workshopId);
+    const item = PREVIEW_CATALOG.find((entry) => entry.workshopId === workshopId.trim());
+    return {
+      workshopId,
+      authoritative: Boolean(item),
+      dependencies: structuredClone(item?.dependencies ?? []),
+    };
   }
 
   async getSubscribedWorkshopIds(): Promise<string[]> {
-    return getPreviewSubscribedWorkshopIds(this.state);
+    return this.state.addons.map((a) => a.workshopId).filter((id): id is string => Boolean(id));
   }
 
-  async downloadWorkshopItem(workshopId: string, titleHint?: string): Promise<AddonSummary> {
-    const summary = await runPreviewTransfer(
-      this.state,
-      this.activeDownloads,
-      this.emit,
-      workshopId,
-      'install',
-      titleHint,
-    );
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return summary;
+  async downloadWorkshopItem(workshopId: string, _titleHint?: string): Promise<AddonSummary> {
+    const existingIdx = this.state.addons.findIndex((a) => a.workshopId === workshopId);
+    const existing = existingIdx >= 0 ? this.state.addons[existingIdx] : undefined;
+    if (existing && existing.installState === 'installed') {
+      return structuredClone(existing);
+    }
+    const meta = await this.fetchWorkshopItem(workshopId);
+    const fileName = `[${meta.workshopId}] ${meta.title.replace(/\s+/g, '_')}.vpk`;
+    const addon: AddonSummary = {
+      ...(existing ?? {}),
+      id: `ws:${meta.workshopId}`,
+      workshopId: meta.workshopId,
+      title: meta.title,
+      addonTitle: existing?.addonTitle ?? meta.title,
+      workshopTitle: meta.title,
+      author: meta.creatorName ?? existing?.author,
+      installState: 'installed',
+      primaryDir: 'loading',
+      enabled: true,
+      currentFileName: fileName,
+      currentPath: `${this.state.config.loadingDir}/${fileName}`,
+      fileSize: meta.fileSize ?? existing?.fileSize ?? 0,
+      filesCount: existing?.filesCount ?? 1,
+      categories: existing?.categories?.length ? existing.categories : meta.tags,
+      maps: existing?.maps ?? [],
+      dependencies: meta.dependencies,
+      hasDummyBypass: this.state.config.enableDummyBypass,
+      remoteStatus: 'active',
+      remoteTimeUpdated: meta.timeUpdated ?? existing?.remoteTimeUpdated,
+      localTimeUpdated: meta.timeUpdated ?? existing?.localTimeUpdated,
+      updateAvailable: false,
+      addonInfo: existing?.addonInfo ?? {
+        addontitle: meta.title,
+        addondescription: meta.description ?? '',
+      },
+    };
+    if (existingIdx >= 0) this.state.addons[existingIdx] = addon;
+    else this.state.addons.unshift(addon);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(addon);
   }
 
   async updateWorkshopItem(workshopId: string, titleHint?: string): Promise<AddonSummary> {
     const existing = this.state.addons.find((a) => a.workshopId === workshopId);
-    if (existing?.installState === 'installed') {
-      this.gameRuntime.assertUnhookedMutationAllowed([existing.id]);
-    }
-    const summary = await runPreviewTransfer(
-      this.state,
-      this.activeDownloads,
-      this.emit,
-      workshopId,
-      'update',
-      titleHint,
-    );
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return summary;
+    if (!existing) return this.downloadWorkshopItem(workshopId, titleHint);
+    existing.updateAvailable = false;
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(existing);
   }
 
-  async cancelDownload(workshopId: string): Promise<boolean> {
-    const active = this.activeDownloads.get(workshopId);
-    if (!active) return false;
-    active.cancelled = true;
-    return true;
+  async cancelDownload(_workshopId: string): Promise<boolean> {
+    return false;
   }
 
   async clearTask(taskId: string): Promise<boolean> {
@@ -204,15 +300,13 @@ class PreviewEngine {
     if (!trimmed) {
       throw new IpcError('invalid_input', 'Task ID cannot be empty');
     }
-    const idx = this.state.tasks.findIndex((t) => t.id === trimmed);
-    if (idx < 0) return false;
-    const task = this.state.tasks[idx];
-    if (task.status === 'queued' || task.status === 'running') {
-      throw new IpcError('conflict', 'Cannot clear an active task');
-    }
-    this.state.tasks.splice(idx, 1);
-    this.emit({ type: 'snapshot_updated', externalChange: false });
-    return true;
+    const before = this.state.tasks.length;
+    this.state.tasks = this.state.tasks.filter(
+      (t) => !(t.id === trimmed && (t.status === 'completed' || t.status === 'failed' || t.status === 'cancelled')),
+    );
+    const removed = this.state.tasks.length < before;
+    if (removed) this.emit({ type: 'snapshot_updated', externalChange: false });
+    return removed;
   }
 
   async clearFinishedTasks(): Promise<number> {
@@ -221,89 +315,156 @@ class PreviewEngine {
       (t) => t.status === 'queued' || t.status === 'running',
     );
     const removed = before - this.state.tasks.length;
-    if (removed > 0) {
-      this.emit({ type: 'snapshot_updated', externalChange: false });
-    }
+    if (removed > 0) this.emit({ type: 'snapshot_updated', externalChange: false });
     return removed;
   }
 
-  async resolveReconcileIssue(
-    issueId: string,
-    action: ReconcileAction,
-  ): Promise<DashboardSnapshot> {
-    if (action !== 'ignore' && action !== 'leave_in_workshop') {
-      const issue = this.state.openIssues.find((i) => i.id === issueId);
-      if (issue?.addonId) {
-        this.gameRuntime.assertUnhookedMutationAllowed([issue.addonId]);
+  private applyReconcileIssueAction(issueId: string, action: ReconcileAction): void {
+    const issue = this.state.openIssues.find((entry) => entry.id === issueId);
+    if (!issue) return;
+    const addon = this.state.addons.find(
+      (a) =>
+        (issue.addonId && a.id === issue.addonId) ||
+        (issue.workshopId && a.workshopId === issue.workshopId),
+    );
+    if (addon) {
+      switch (action) {
+        case 'adopt_workshop_update':
+          addon.installState = 'installed';
+          addon.primaryDir = 'loading';
+          addon.hasDummyBypass = true;
+          addon.updateAvailable = false;
+          if (addon.remoteTimeUpdated !== undefined) {
+            addon.localTimeUpdated = addon.remoteTimeUpdated;
+          }
+          break;
+        case 'keep_local_and_regenerate_dummy':
+          addon.primaryDir = 'loading';
+          addon.hasDummyBypass = true;
+          break;
+        case 'import_to_loading_and_create_dummy':
+          addon.installState = 'installed';
+          addon.primaryDir = 'loading';
+          addon.enabled = true;
+          addon.hasDummyBypass = true;
+          if (addon.currentFileName) {
+            addon.currentPath = `${this.state.config.loadingDir}/${addon.currentFileName}`;
+          }
+          break;
+        case 'keep_workshop_delete_loading':
+          addon.primaryDir = 'workshop';
+          addon.hasDummyBypass = false;
+          addon.updateAvailable = false;
+          if (issue.workshopPath) {
+            addon.currentPath = issue.workshopPath;
+          }
+          break;
+        case 'refresh_dummy':
+          addon.hasDummyBypass = true;
+          break;
+        case 'remove_orphan_dummy':
+          addon.hasDummyBypass = false;
+          break;
+        case 'enable_workshop_file':
+          addon.enabled = true;
+          break;
+        case 'leave_in_workshop':
+        case 'ignore':
+          break;
       }
     }
-    const snapshot = resolvePreviewReconcileIssue(this.state, this.emit, issueId, action);
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return snapshot;
+    this.state.openIssues = this.state.openIssues.filter((entry) => entry.id !== issueId);
+  }
+
+  async resolveReconcileIssue(issueId: string, action: ReconcileAction): Promise<DashboardSnapshot> {
+    this.applyReconcileIssueAction(issueId, action);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return this.getDashboardSnapshot();
   }
 
   async resolveReconcileIssuesBatch(items: ReconcileBatchItem[]): Promise<ReconcileBatchReport> {
-    const mutatingAddonIds: string[] = [];
     for (const item of items) {
-      if (item.action === 'ignore' || item.action === 'leave_in_workshop') {
-        continue;
-      }
-      const issue = this.state.openIssues.find((i) => i.id === item.issueId);
-      if (issue?.addonId) {
-        mutatingAddonIds.push(issue.addonId);
-      }
+      this.applyReconcileIssueAction(item.issueId, item.action);
     }
-    if (mutatingAddonIds.length > 0) {
-      this.gameRuntime.assertUnhookedMutationAllowed(mutatingAddonIds);
-    }
-    const report = resolvePreviewReconcileIssuesBatch(this.state, this.emit, items);
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return {
+      snapshot: await this.getDashboardSnapshot(),
+      items: items.map((item) => ({
+        issueId: item.issueId,
+        action: item.action,
+        ok: true,
+      })),
+    };
   }
 
-  async moveAddons(
-    addonIds: string[],
-    targetDirType: AddonDirType,
-  ): Promise<AddonBatchReport> {
-    this.gameRuntime.assertUnhookedMutationAllowed(addonIds);
-    const report = movePreviewAddons(this.state, this.emit, addonIds, targetDirType);
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+  async moveAddons(addonIds: string[], targetDirType: AddonDirType): Promise<AddonBatchReport> {
+    const items = addonIds.map((addonId) => {
+      const addon = this.state.addons.find((a) => a.id === addonId);
+      if (!addon) {
+        return {
+          addonId,
+          status: 'failed' as const,
+          error: { code: 'not_found' as const, message: 'Not found' },
+        };
+      }
+      addon.primaryDir = targetDirType;
+      return { addonId, status: 'applied' as const };
+    });
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return { items };
   }
 
   async toggleAddons(
     addonIds: string[],
     enabled: boolean,
-    allowWorkshopDir = false,
+    _allowWorkshopDir = false,
   ): Promise<AddonBatchReport> {
-    if (!enabled) {
-      const toDisable = addonIds.filter(
-        (id) => this.state.addons.find((a) => a.id === id)?.enabled,
-      );
-      this.gameRuntime.assertUnhookedMutationAllowed(toDisable, { includeDummyBypass: false });
-    }
-    const report = togglePreviewAddons(this.state, this.emit, addonIds, enabled, allowWorkshopDir);
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+    const items = addonIds.map((addonId) => {
+      const addon = this.state.addons.find((a) => a.id === addonId);
+      if (!addon) {
+        return {
+          addonId,
+          status: 'failed' as const,
+          error: { code: 'not_found' as const, message: 'Not found' },
+        };
+      }
+      if (addon.enabled === enabled) return { addonId, status: 'unchanged' as const };
+      addon.enabled = enabled;
+      return { addonId, status: 'applied' as const };
+    });
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return { items };
   }
 
-  async previewRename(
-    rules: RenameRuleConfig,
-    addonIds: string[] = [],
-  ): Promise<RenamePreviewItem[]> {
-    return buildPreviewRenames(this.state, rules, addonIds);
+  async previewRename(rules: RenameRuleConfig, addonIds?: string[]): Promise<RenamePreviewItem[]> {
+    const idSet = addonIds && addonIds.length > 0 ? new Set(addonIds) : null;
+    return this.state.addons
+      .filter((a) => a.installState === 'installed' && a.currentFileName && (!idSet || idSet.has(a.id)))
+      .map((a) => ({
+        addonId: a.id,
+        currentFileName: a.currentFileName!,
+        targetFileName: previewFilenameByRules(rules, {
+          workshopId: a.workshopId,
+          title: a.title,
+        }),
+      }));
   }
 
-  async applyRenames(
-    renames: [addonId: string, fileName: string][],
-  ): Promise<AddonBatchReport> {
-    this.gameRuntime.assertUnhookedMutationAllowed(
-      renames.map(([addonId]) => addonId),
-      { includeDummyBypass: false },
-    );
-    const report = applyPreviewRenames(this.state, this.emit, renames);
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+  async applyRenames(renames: [string, string][]): Promise<AddonBatchReport> {
+    const items = renames.map(([addonId, newName]) => {
+      const addon = this.state.addons.find((a) => a.id === addonId);
+      if (!addon) {
+        return {
+          addonId,
+          status: 'failed' as const,
+          error: { code: 'not_found' as const, message: 'Not found' },
+        };
+      }
+      addon.currentFileName = newName;
+      return { addonId, status: 'applied' as const };
+    });
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return { items };
   }
 
   async deleteAddons(
@@ -311,18 +472,42 @@ class PreviewEngine {
     deleteDiskFile: boolean,
     purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    if (deleteDiskFile || purgeKnownRecord) {
-      this.gameRuntime.assertUnhookedMutationAllowed(addonIds);
+    const purgeIds = new Set<string>();
+    const items: AddonBatchReport['items'] = addonIds.map((addonId) => {
+      const addon = this.state.addons.find((a) => a.id === addonId);
+      if (!addon) {
+        return { addonId, status: 'unchanged' as const };
+      }
+      if (purgeKnownRecord && !deleteDiskFile && addon.installState === 'installed') {
+        return {
+          addonId,
+          status: 'failed' as const,
+          error: { code: 'conflict' as const, message: `Addon ${addonId} is still installed` },
+        };
+      }
+      if (purgeKnownRecord) {
+        purgeIds.add(addonId);
+        return { addonId, status: 'applied' as const };
+      }
+      if (deleteDiskFile && addon.installState !== 'uninstalled_known') {
+        addon.installState = 'uninstalled_known';
+        addon.enabled = false;
+        addon.primaryDir = undefined;
+        addon.currentFileName = undefined;
+        addon.currentPath = undefined;
+        addon.hasDummyBypass = false;
+        addon.updateAvailable = false;
+        return { addonId, status: 'applied' as const };
+      }
+      return { addonId, status: 'unchanged' as const };
+    });
+    if (purgeIds.size > 0) {
+      this.state.addons = this.state.addons.filter((a) => !purgeIds.has(a.id));
     }
-    const report = deletePreviewAddons(
-      this.state,
-      this.emit,
-      addonIds,
-      deleteDiskFile,
-      purgeKnownRecord,
-    );
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+    if (items.some((item) => item.status === 'applied')) {
+      this.emit({ type: 'snapshot_updated', externalChange: false });
+    }
+    return { items };
   }
 
   async safeDeleteObsoleteDependency(
@@ -330,28 +515,25 @@ class PreviewEngine {
     deleteDiskFile: boolean,
     purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    const dep = this.state.addons.find((a) => a.workshopId === workshopId);
-    if (dep && (deleteDiskFile || purgeKnownRecord)) {
-      this.gameRuntime.assertUnhookedMutationAllowed([dep.id]);
-    }
-    const report = safeDeletePreviewObsoleteDependency(
-      this.state,
-      this.emit,
-      workshopId,
-      deleteDiskFile,
-      purgeKnownRecord,
-    );
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+    return this.deleteAddons([`ws:${workshopId}`], deleteDiskFile, purgeKnownRecord);
   }
 
   async rebuildBundles(): Promise<BundleRecord[]> {
-    this.emit({ type: 'snapshot_updated', externalChange: false });
     return structuredClone(this.state.bundles);
   }
 
   async createManualBundle(name: string, memberAddonIds: string[]): Promise<BundleRecord> {
-    return createPreviewManualBundle(this.state, name, memberAddonIds);
+    const bundle: BundleRecord = {
+      id: `bundle-manual-${Date.now()}`,
+      name,
+      kind: 'manual',
+      locked: true,
+      memberAddonIds: [...memberAddonIds],
+      maps: [],
+    };
+    this.state.bundles.push(bundle);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(bundle);
   }
 
   async deleteBundle(bundleId: string): Promise<void> {
@@ -360,21 +542,32 @@ class PreviewEngine {
   }
 
   async setBundleLocked(bundleId: string, locked: boolean): Promise<void> {
-    const b = this.state.bundles.find((item) => item.id === bundleId);
-    if (b) b.locked = locked;
+    const bundle = this.state.bundles.find((b) => b.id === bundleId);
+    if (bundle) bundle.locked = locked;
   }
 
   async trackCollection(
     collectionId: string,
     autoSync: boolean,
   ): Promise<TrackedCollectionRecord> {
-    return trackPreviewCollection(this.state, collectionId, autoSync);
+    const meta = PREVIEW_CATALOG.find((item) => item.workshopId === collectionId);
+    const record: TrackedCollectionRecord = {
+      collectionId,
+      title: meta?.title ?? `Collection ${collectionId}`,
+      description: meta?.description,
+      autoSync,
+      memberWorkshopIds: [...(meta?.collectionChildren ?? [])],
+      removedUpstreamIds: [],
+      lastSyncedAt: new Date().toISOString(),
+    };
+    const idx = this.state.collections.findIndex((c) => c.collectionId === collectionId);
+    if (idx >= 0) this.state.collections[idx] = record;
+    else this.state.collections.push(record);
+    return structuredClone(record);
   }
 
   async untrackCollection(collectionId: string): Promise<void> {
-    this.state.collections = this.state.collections.filter(
-      (c) => c.collectionId !== collectionId,
-    );
+    this.state.collections = this.state.collections.filter((c) => c.collectionId !== collectionId);
   }
 
   async saveUserGroup(group: UserGroup): Promise<UserGroup> {
@@ -401,22 +594,29 @@ class PreviewEngine {
 
   async applyProfile(profileId: string): Promise<ProfileApplyReport> {
     const profile = this.state.profiles.find((p) => p.id === profileId);
-    if (profile) {
-      const desired = new Set(profile.enabledAddonIds);
-      const toDisable = this.state.addons
-        .filter(
-          (a) =>
-            a.installState === 'installed' &&
-            a.primaryDir === 'loading' &&
-            a.enabled &&
-            !desired.has(a.id),
-        )
-        .map((a) => a.id);
-      this.gameRuntime.assertUnhookedMutationAllowed(toDisable, { includeDummyBypass: false });
+    const desired = new Set(profile?.enabledAddonIds ?? []);
+    let enabledCount = 0;
+    let disabledCount = 0;
+    const items: AddonBatchReport['items'] = [];
+    for (const addon of this.state.addons) {
+      if (addon.primaryDir !== 'loading') continue;
+      const shouldEnable = desired.has(addon.id);
+      if (addon.enabled !== shouldEnable) {
+        addon.enabled = shouldEnable;
+        if (shouldEnable) enabledCount += 1;
+        else disabledCount += 1;
+        items.push({ addonId: addon.id, status: 'applied' });
+      }
     }
-    const report = applyPreviewProfile(this.state, this.emit, profileId);
-    this.gameRuntime.syncAfterAddonMutation(this.state, this.emit);
-    return report;
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return {
+      profileId,
+      enabledCount,
+      disabledCount,
+      skippedWorkshopOnly: [],
+      missingAddons: [],
+      batch: { items },
+    };
   }
 
   async searchByMapCode(query: string): Promise<AddonSummary[]> {
@@ -431,105 +631,159 @@ class PreviewEngine {
     );
   }
 
-  async readCachedImage(_cacheKey: string): Promise<number[]> {
-    throw new IpcError('not_found', 'Preview mode has no local disk image cache');
-  }
-
   async openExternalUrl(url: string): Promise<void> {
     if (typeof window !== 'undefined') {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
   }
 
-  async openInFileManager(_path: string): Promise<void> {
-    // Preview mode has no local file manager.
-  }
+  async openInFileManager(_path: string): Promise<void> {}
 
   async getLocalFilterStatus(): Promise<LocalFilterDeploymentStatus> {
-    return this.filterRuntime.getStatus();
+    return structuredClone({ ...this.filterStatus, cacheGeneration: this.cacheGeneration });
   }
 
   async checkLocalFilterUpdates(): Promise<LocalFilterDeploymentStatus> {
-    return this.filterRuntime.checkUpdates(this.emit);
+    const status = await this.getLocalFilterStatus();
+    this.emit({ type: 'local_filter_status_changed', status });
+    return status;
   }
 
   async deployLocalFilter(
     request: DeployLocalFilterRequest,
   ): Promise<LocalFilterDeploymentStatus> {
-    const status = this.filterRuntime.deploy(request, this.emit);
-    const trimmedRepo = request.repoUrl?.trim();
-    if (trimmedRepo && this.state.config.filter.repoUrl !== trimmedRepo) {
-      this.state.config.filter.repoUrl = trimmedRepo;
-    }
-    if (this.state.config.filter.trackLatest !== request.trackLatest) {
-      this.state.config.filter.trackLatest = request.trackLatest;
-    }
-    const nextPinned = request.trackLatest ? null : (request.targetCommit?.trim() || null);
-    if ((this.state.config.filter.pinnedCommit ?? null) !== nextPinned) {
-      this.state.config.filter.pinnedCommit = nextPinned;
-    }
+    this.filterStatus.deployed = true;
+    this.filterStatus.webGpuEnabled = request.installWebGpu ?? this.filterStatus.webGpuEnabled;
+    this.filterStatus.currentCommit = structuredClone(PREVIEW_LATEST_COMMIT);
+    this.filterStatus.updateAvailable = false;
+    this.filterStatus.serviceState = request.startAfterDeploy ? 'running' : 'stopped';
+    this.cacheGeneration += 1;
+    const status = await this.getLocalFilterStatus();
+    this.emit({ type: 'local_filter_status_changed', status });
     this.emit({ type: 'snapshot_updated', externalChange: false });
     return status;
   }
 
   async startLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
-    return this.filterRuntime.startService(this.emit);
+    this.filterStatus.serviceState = 'running';
+    const status = await this.getLocalFilterStatus();
+    this.emit({ type: 'local_filter_status_changed', status });
+    return status;
   }
 
   async stopLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
-    return this.filterRuntime.stopService(this.emit);
-  }
-
-  async getFilterTokenStatus(): Promise<FilterTokenStatus> {
-    return this.filterRuntime.getTokenStatus(this.state.config.filter);
-  }
-
-  async setFilterLlmToken(token: string | null): Promise<FilterTokenStatus> {
-    return this.filterRuntime.setLlmToken(token, this.state.config.filter);
+    this.filterStatus.serviceState = 'stopped';
+    const status = await this.getLocalFilterStatus();
+    this.emit({ type: 'local_filter_status_changed', status });
+    return status;
   }
 
   async evaluateFilterItems(
     targets: FilterEvaluationTarget[],
-    automatic = false,
+    _automatic = false,
   ): Promise<FilterEvaluationBatchResponse> {
-    return this.filterRuntime.evaluateItems(targets, this.state.config.filter, this.emit, {
-      catalogServerUrl: this.state.config.catalogServerUrl,
+    const policySignature = computeFilterPolicySignature(this.state.config.filter, {
       httpsOnly: this.state.config.httpsOnly,
-    }, automatic);
+    });
+    const now = new Date().toISOString();
+    return {
+      policySignature,
+      cacheGeneration: this.cacheGeneration,
+      items: targets.map((target) => ({
+        targetKey: target.targetKey,
+        status: 'completed',
+        complete: true,
+        verdict: {
+          targetKey: target.targetKey,
+          revisionHint: target.revisionHint,
+          flagged: false,
+          decisionSource: 'model_safe',
+          evaluatedScore: 0.01,
+          probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
+          textSensitive: false,
+          titleSensitive: false,
+          descriptionSensitive: false,
+          imageSensitive: false,
+          evaluatedImageIndices: target.imageSources.map((_, idx) => idx),
+          sensitiveImageIndices: [],
+          complete: true,
+          evaluatedAt: now,
+        },
+      })),
+    };
   }
 
   async clearFilterCache(): Promise<FilterCacheClearResult> {
-    return this.filterRuntime.clearCache();
+    this.cacheGeneration += 1;
+    return { count: 0, cacheGeneration: this.cacheGeneration };
   }
 
   async upsertFilterExclusion(
     request: UpsertFilterExclusionRequest,
   ): Promise<DashboardSnapshot> {
-    return upsertPreviewFilterExclusion(this.state, this.emit, request);
+    const addon = this.state.addons.find((a) => a.id === request.addonId);
+    if (!addon) throw new IpcError('not_found', 'Addon not found');
+    const now = new Date().toISOString();
+    const existingIdx = this.state.filterExclusions.findIndex((e) => e.addonId === request.addonId);
+    const existing = this.state.filterExclusions[existingIdx];
+    const bindFingerprint = request.bindFingerprint ?? existing?.bindFingerprint ?? false;
+    const boundFingerprint =
+      request.bindFingerprint === undefined
+        ? existing?.boundFingerprint
+        : request.bindFingerprint
+          ? addon.contentHash
+          : undefined;
+    const next = {
+      addonId: request.addonId,
+      displayLevel: request.displayLevel,
+      bindFingerprint,
+      boundFingerprint,
+      currentFingerprint: addon.contentHash,
+      fingerprintValid: !bindFingerprint || Boolean(boundFingerprint && addon.contentHash === boundFingerprint),
+      note: request.note?.trim() || undefined,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    if (existingIdx >= 0) this.state.filterExclusions[existingIdx] = next;
+    else this.state.filterExclusions.unshift(next);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return this.getDashboardSnapshot();
   }
 
   async deleteFilterExclusion(addonId: AddonId): Promise<DashboardSnapshot> {
-    return deletePreviewFilterExclusion(this.state, this.emit, addonId);
+    this.state.filterExclusions = this.state.filterExclusions.filter((e) => e.addonId !== addonId);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return this.getDashboardSnapshot();
   }
 
   async getGameInstanceStatus(): Promise<GameInstanceStatus> {
-    return this.gameRuntime.getStatus(this.state);
+    return structuredClone(this.gameStatus);
   }
 
-  async launchGame(request: LaunchGameRequest = {}): Promise<GameInstanceStatus> {
-    return this.gameRuntime.launch(this.state, request, this.emit);
+  async launchGame(_request: LaunchGameRequest = {}): Promise<GameInstanceStatus> {
+    this.gameStatus = { ...this.gameStatus, state: 'running_secured', phase: 'main_menu', pid: 24800 };
+    this.emit({ type: 'game_instance_status_changed', status: structuredClone(this.gameStatus) });
+    return structuredClone(this.gameStatus);
   }
 
   async attachGameHook(): Promise<GameInstanceStatus> {
-    return this.gameRuntime.attachHook(this.state, this.emit);
+    return this.getGameInstanceStatus();
   }
 
   async detachGameHook(): Promise<GameInstanceStatus> {
-    return this.gameRuntime.detachHook(this.state, this.emit);
+    return this.getGameInstanceStatus();
   }
 
-  async syncGameHotplug(forceFullReload = false): Promise<HotplugSyncReport> {
-    return this.gameRuntime.syncHotplug(this.state, forceFullReload, this.emit);
+  async syncGameHotplug(_forceFullReload = false): Promise<HotplugSyncReport> {
+    return {
+      applied: false,
+      phase: this.gameStatus.phase,
+      deferredToMainMenu: false,
+      mountedVpks: [],
+      unmountedVpks: [],
+      executedCommands: [],
+      warnings: [],
+    };
   }
 }
 

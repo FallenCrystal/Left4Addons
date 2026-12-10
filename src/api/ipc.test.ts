@@ -23,7 +23,6 @@ import {
   evaluateFilterItems,
   fetchWorkshopItem,
   getDashboardSnapshot,
-  getFilterTokenStatus,
   getGameInstanceStatus,
   getLocalFilterStatus,
   getSteamCapabilities,
@@ -47,7 +46,6 @@ import {
   searchByMapCode,
   searchWorkshop,
   setBundleLocked,
-  setFilterLlmToken,
   startLocalFilterService,
   stopLocalFilterService,
   subscribeCoreEvents,
@@ -60,7 +58,6 @@ import {
   upsertFilterExclusion,
   type CoreEvent,
 } from './ipc';
-import { previewEngine } from './previewStore';
 import { createDefaultFilterConfig } from '../utils/contentFilter';
 
 const invokeMock = vi.fn();
@@ -318,7 +315,7 @@ describe('v2 IPC client wrapper', () => {
     });
   });
 
-  it('forwards all 11 content filter, deployment, token, evaluation, and exclusion IPC commands', async () => {
+  it('forwards all 9 content filter, deployment, evaluation, and exclusion IPC commands', async () => {
     invokeMock.mockResolvedValue({});
 
     await getLocalFilterStatus();
@@ -344,19 +341,6 @@ describe('v2 IPC client wrapper', () => {
 
     await stopLocalFilterService();
     expect(invokeMock).toHaveBeenCalledWith('stop_local_filter_service');
-
-    await getFilterTokenStatus();
-    expect(invokeMock).toHaveBeenCalledWith('get_filter_token_status');
-
-    await setFilterLlmToken('sk-test-secret');
-    expect(invokeMock).toHaveBeenCalledWith('set_filter_llm_token', {
-      token: 'sk-test-secret',
-    });
-
-    await setFilterLlmToken(null);
-    expect(invokeMock).toHaveBeenCalledWith('set_filter_llm_token', {
-      token: null,
-    });
 
     const targets = [
       {
@@ -601,93 +585,6 @@ describe('v2 IPC client wrapper', () => {
     unlisten();
   });
 
-  it('simulates decoupled launch, unhooked startup VPK protection, and live hotplug in PreviewEngine', async () => {
-    previewEngine.reset();
-    const events: CoreEvent[] = [];
-    const unsubscribe = previewEngine.subscribe((ev) => events.push(ev));
-
-    const initial = await previewEngine.getGameInstanceStatus();
-    expect(initial.state).toBe('stopped');
-    expect(initial.hookDllStaged).toBe(true);
-
-    // 1. Default master switch is OFF: launch runs unhooked and locks startup-enabled VPKs
-    const unhookedLaunch = await previewEngine.launchGame();
-    expect(unhookedLaunch.state).toBe('running_secured');
-    expect(unhookedLaunch.hookAttached).toBe(false);
-    expect(unhookedLaunch.canAttachHook).toBe(false);
-
-    await expect(previewEngine.toggleAddons(['ws:2814104912'], false)).rejects.toMatchObject({
-      code: 'conflict',
-      message: 'game.errors.unhookedStartupVpkLocked',
-    });
-    // Newly enabled VPKs after startup can still be toggled while unhooked
-    await previewEngine.toggleAddons(['ws:3120481120'], true);
-    await previewEngine.toggleAddons(['ws:3120481120'], false);
-
-    // 2. Enable Hotplug master switch + -insecure Steam launch options -> auto-attaches on launch
-    previewEngine.reset();
-    previewEngine.setSteamLaunchOptions('-insecure -novid -console');
-    const snap = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({ ...snap.config, enableHotplug: true });
-
-    const launched = await previewEngine.launchGame({ map: 'c1m1_hotel' });
-    expect(launched.state).toBe('hook_ready');
-    expect(launched.phase).toBe('in_game');
-    expect(launched.currentMap).toBe('c1m1_hotel');
-    expect(launched.insecureMode).toBe(true);
-    expect(launched.mountedVpkCount).toBe(6);
-
-    await previewEngine.toggleAddons(['ws:3120481120'], true);
-    const afterEnable = await previewEngine.getGameInstanceStatus();
-    expect(afterEnable.mountedVpkCount).toBe(7);
-    expect(afterEnable.pendingMainMenuSync).toBe(true);
-
-    const hotplugEvents = events.filter((e) => e.type === 'addon_hotplug_applied');
-    expect(hotplugEvents.length).toBeGreaterThan(0);
-    expect(
-      hotplugEvents[hotplugEvents.length - 1].type === 'addon_hotplug_applied' &&
-        hotplugEvents[hotplugEvents.length - 1].report.deferredToMainMenu,
-    ).toBe(true);
-
-    const detached = await previewEngine.detachGameHook();
-    expect(detached.state).toBe('running_insecure_unattached');
-    expect(detached.hookAttached).toBe(false);
-    expect(detached.canAttachHook).toBe(true);
-
-    const reattached = await previewEngine.attachGameHook();
-    expect(reattached.state).toBe('hook_ready');
-    expect(reattached.hookAttached).toBe(true);
-    expect(reattached.canAttachHook).toBe(false);
-    expect(reattached.mountedVpkCount).toBe(7);
-    const simulated = previewEngine.simulateGameProcess({ insecureMode: true });
-    expect(simulated.state).toBe('hook_ready');
-    expect(launched.hookProtocolVersion).toBe(9);
-    expect(reattached.hookProtocolVersion).toBe(launched.hookProtocolVersion);
-    expect(simulated.hookProtocolVersion).toBe(launched.hookProtocolVersion);
-
-    // Launching into a default Versus match enforces RestrictAddons and blocks mounting third-party addons
-    previewEngine.reset();
-    previewEngine.setSteamLaunchOptions('-insecure');
-    const snapVersus = await previewEngine.getDashboardSnapshot();
-    await previewEngine.saveConfig({ ...snapVersus.config, enableHotplug: true });
-    const versusLaunched = await previewEngine.launchGame({
-      map: 'c1m1_hotel',
-      extraArgs: '+mp_gamemode versus +sv_pure 1',
-    });
-    expect(versusLaunched.currentGameMode).toBe('versus');
-    expect(versusLaunched.serverVanillaMode).toBe(true);
-    expect(versusLaunched.svPureLevel).toBe(1);
-    expect(versusLaunched.addonsRestrictedByServer).toBe(true);
-    expect(versusLaunched.mountedVpkCount).toBe(0);
-
-    await previewEngine.toggleAddons(['ws:3120481120'], true);
-    const afterVersusToggle = await previewEngine.getGameInstanceStatus();
-    expect(afterVersusToggle.mountedVpkCount).toBe(0);
-    expect(afterVersusToggle.pendingMainMenuSync).toBe(true);
-
-    unsubscribe();
-  });
-
   it('preserves results from a partially completed batch', async () => {
     const report = {
       items: [
@@ -740,5 +637,61 @@ describe('v2 IPC client wrapper', () => {
     const result = scanWorkspace();
     await expect(result).rejects.toBeInstanceOf(IpcError);
     await expect(result).rejects.toMatchObject({ code, message });
+  });
+});
+
+describe('browser preview store behaviors', () => {
+  it('resolves workshop links/#IDs, honors sort, reinstalls uninstalled items, keeps uninstalled records, and applies reconcile actions', async () => {
+    const { previewEngine } = await import('./previewStore');
+    previewEngine.reset();
+
+    const byUrl = await previewEngine.searchWorkshop({
+      query: 'https://steamcommunity.com/sharedfiles/filedetails/?id=3499001245',
+    });
+    expect(byUrl.items.map((item) => item.workshopId)).toEqual(['3499001245']);
+
+    const byHashId = await previewEngine.searchWorkshop({ query: '#2814104912' });
+    expect(byHashId.items.map((item) => item.workshopId)).toEqual(['2814104912']);
+
+    const byTitle = await previewEngine.searchWorkshop({ sort: 'title', pageSize: 20 });
+    const titles = byTitle.items.map((item) => item.title);
+    expect(titles).toEqual([...titles].sort((a, b) => a.localeCompare(b)));
+
+    const byNewest = await previewEngine.searchWorkshop({ sort: 'newest', pageSize: 20 });
+    const created = byNewest.items.map((item) => item.timeCreated ?? 0);
+    expect(created).toEqual([...created].sort((a, b) => b - a));
+
+    const reinstalled = await previewEngine.downloadWorkshopItem('3350912881');
+    expect(reinstalled.installState).toBe('installed');
+    expect(reinstalled.primaryDir).toBe('loading');
+
+    const uninstallOnly = await previewEngine.deleteAddons(['ws:2814105100'], true, false);
+    expect(uninstallOnly.items[0]?.status).toBe('applied');
+    const afterUninstall = await previewEngine.getDashboardSnapshot();
+    expect(afterUninstall.addons.find((a) => a.id === 'ws:2814105100')?.installState).toBe(
+      'uninstalled_known',
+    );
+
+    const conflictPurge = await previewEngine.deleteAddons(['ws:2814104912'], false, true);
+    expect(conflictPurge.items[0]?.status).toBe('failed');
+
+    const afterSingle = await previewEngine.resolveReconcileIssue(
+      'overwritten_2814104912@preview1',
+      'adopt_workshop_update',
+    );
+    expect(afterSingle.addons.find((a) => a.id === 'ws:2814104912')?.updateAvailable).toBe(false);
+    expect(afterSingle.openIssues.some((i) => i.id === 'overwritten_2814104912@preview1')).toBe(
+      false,
+    );
+
+    const batchReport = await previewEngine.resolveReconcileIssuesBatch([
+      {
+        issueId: 'new_ws_3209812304@preview2',
+        action: 'import_to_loading_and_create_dummy',
+      },
+    ]);
+    const imported = batchReport.snapshot.addons.find((a) => a.id === 'ws:3209812304');
+    expect(imported?.primaryDir).toBe('loading');
+    expect(imported?.hasDummyBypass).toBe(true);
   });
 });

@@ -36,7 +36,6 @@ struct Cli {
 
 struct RuntimeHandles {
     worker_token: CancellationToken,
-    filter_service: Arc<l4a_server::filter::CatalogFilterService>,
 }
 
 fn default_log_dir(config: &Path) -> PathBuf {
@@ -48,7 +47,6 @@ fn default_log_dir(config: &Path) -> PathBuf {
 }
 
 fn main() -> anyhow::Result<()> {
-    l4a_server::init_filter_image_worker();
     serve()
 }
 
@@ -210,21 +208,16 @@ async fn serve() -> anyhow::Result<()> {
                 Arc::new(l4a_server::upstream::SteamCmClient::new(store.clone()));
             let state = ServerState::with_components_and_auth(store, repo, auth, upstream);
             if shutdown.is_cancelled() {
-                state.filter.shutdown().await;
                 return Ok(None);
             }
             let worker_token = state.sync.spawn_background_workers();
-            let filter_service = state.filter.clone();
             bootstrap.mark_ready(state);
             tracing::info!(
                 bind = %bind_for_log,
                 db = %db_path_for_open.display(),
                 "l4a-server (SteamKit CM Catalog) database ready"
             );
-            Ok::<_, anyhow::Error>(Some(RuntimeHandles {
-                worker_token,
-                filter_service,
-            }))
+            Ok::<_, anyhow::Error>(Some(RuntimeHandles { worker_token }))
         })
     };
 
@@ -247,7 +240,6 @@ async fn serve() -> anyhow::Result<()> {
     let init_err = match init_outcome {
         Ok(Some(runtime)) => {
             runtime.worker_token.cancel();
-            runtime.filter_service.shutdown().await;
             None
         }
         Ok(None) => None,
@@ -293,5 +285,5 @@ async fn shutdown_signal() {
         _ = ctrl_c => {}
         _ = terminate => {}
     }
-    tracing::info!("Shutdown signal received; gracefully stopping l4a-server and managed filter child process...");
+    tracing::info!("Shutdown signal received; gracefully stopping l4a-server...");
 }

@@ -63,7 +63,7 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 如果网络不佳无法访问 Steam, 请使用或部署一个 Catalog 服务器, 并使用加速器或代理软件.
 
 内容过滤器需要在自己的计算机上部署. 使用自动部署需要 Python 3.14 (+venv) 和 Git.  
-如果需要使用这项功能, 请在 Catalog 服务器上部署或先完整安装 Python 和 Git.  
+如果需要使用这项功能, 请先完整安装 Python 和 Git（或接入自定义过滤端点）.  
 这会吃掉大约 300 MiB 的空间, 如果您第一次在电脑上安装 Git 和 Python, 需要的空间可能会更多.
 
 Dummy Bypass 和 Hotplug 默认关闭, 因为这些功能是实验性的或可能干扰游戏或其它模组管理器的行为.  
@@ -140,7 +140,7 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 
 - **Hotplug 边界**：仅支持 Windows 上带 `-insecure` 参数运行的最新未修改 L4D2 与 DXVK，绝不触碰受 VAC 保护的正常对局；热插拔瞬间窗口会短暂冻结数秒（不接受叠加 L4N、Skeeto 等第三方 Hook 时的崩溃反馈）。
 - **Steamworks SDK 与 VAC**：启用本地 SDK 时启动游戏会导致短暂不被 VAC 信任（退出本软件后重启游戏即恢复）；推荐接入自托管 `l4a-server` 并在设置中关闭本地 SDK。
-- **内容过滤依赖**：本地推理依赖 [Left4Filters](https://github.com/FallenCrystal/Left4Filters)（系统需预先具备 Git 与 Python 3 + venv），亦可直接切换至 Catalog 服务端或自定义端点。
+- **内容过滤依赖**：本地推理依赖 [Left4Filters](https://github.com/FallenCrystal/Left4Filters)（系统需预先具备 Git 与 Python 3 + venv），亦可切换至自定义推理端点。
 
 基于 [MIT License](LICENSE) 开源。
 

@@ -2,17 +2,17 @@ use super::L4aEngine;
 use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::lifecycle::{source_provides_dependencies, sync_lifecycle};
+use crate::mirror::MirrorRouter;
+use crate::steam::{BridgeError, SteamBridge};
 use crate::tasks::{create_task, update_task};
-use l4a_mirror::MirrorRouter;
+use crate::workshop::{
+    CatalogBackendProvider, SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider,
+    WorkshopError, WorkshopProvider, WorkshopResolver,
+};
 use l4a_protocol::{
     AppConfig, CoreEvent, DependencyCheckResult, SearchQuery, SearchResponse, SyncReport, TaskKind,
     TaskStatus, WorkshopDependency, WorkshopFetchOutcome, WorkshopFileType, WorkshopId,
     WorkshopItemRecord, WorkshopItemStatus,
-};
-use l4a_steam::{BridgeError, SteamBridge};
-use l4a_workshop::{
-    CatalogBackendProvider, SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider,
-    WebScraperPlaceholderProvider, WorkshopError, WorkshopProvider, WorkshopResolver,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -351,9 +351,6 @@ pub(super) fn build_resolver_from_config(
             }
             "steam-web-api" => {
                 providers.push(Arc::new(SteamWebApiProvider::new(mirror.clone())));
-            }
-            "web-scraper" => {
-                providers.push(Arc::new(WebScraperPlaceholderProvider::placeholder()));
             }
             _ => {}
         }

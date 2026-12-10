@@ -1,12 +1,12 @@
 use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::ops::toggle_addons_checked;
+use crate::workshop::WorkshopResolver;
 use chrono::Utc;
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, GroupId, InstallState,
     LoadoutProfile, ProfileApplyReport, ProfileId, TrackedCollectionRecord, UserGroup, WorkshopId,
 };
-use l4a_workshop::WorkshopResolver;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 

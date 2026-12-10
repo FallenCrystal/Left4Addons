@@ -9,7 +9,6 @@ import type {
   FilterEvaluationTarget,
   FilterExclusionRecord,
   FilterItemVerdict,
-  FilterTokenStatus,
   LocalFilterDeploymentStatus,
   UpsertFilterExclusionRequest,
   WorkshopItemRecord,
@@ -209,32 +208,20 @@ export function useContentFilter({
 }: UseContentFilterParams) {
   const defaultConfig = useMemo(() => createDefaultFilterConfig(), []);
   const filterConfig: ClientFilterConfig = snapshot?.config.filter ?? defaultConfig;
-  const catalogServerUrl = snapshot?.config.catalogServerUrl;
   const httpsOnly = snapshot?.config.httpsOnly;
 
   const computedPolicySignature = useMemo(
     () =>
       computeFilterPolicySignature(filterConfig, {
-        catalogServerUrl,
         httpsOnly,
       }),
-    [filterConfig, catalogServerUrl, httpsOnly],
+    [filterConfig, httpsOnly],
   );
-  const basePolicySignature = snapshot?.filterPolicySignature?.trim() || computedPolicySignature;
+  const policySignature = snapshot?.filterPolicySignature?.trim() || computedPolicySignature;
   const [cacheGenerationFloor, setCacheGenerationFloor] = useState(0);
   const [verdictsExpiredThrough, setVerdictsExpiredThrough] = useState(() => Date.now());
   const snapshotCacheGeneration = snapshot?.filterCacheGeneration ?? 0;
   const cacheGeneration = Math.max(cacheGenerationFloor, snapshotCacheGeneration);
-
-  const [runtimePolicyOverride, setRuntimePolicyOverride] = useState<{
-    baseSig: string;
-    sig: string;
-  } | null>(null);
-
-  const policySignature =
-    runtimePolicyOverride && runtimePolicyOverride.baseSig === basePolicySignature
-      ? runtimePolicyOverride.sig
-      : basePolicySignature;
 
   const [verdictStore, setVerdictStore] = useState<{
     policySig: string;
@@ -252,7 +239,6 @@ export function useContentFilter({
     null,
   );
   const [filterStatusBusy, setFilterStatusBusy] = useState(false);
-  const [filterTokenStatus, setFilterTokenStatus] = useState<FilterTokenStatus | null>(null);
   const [filterEvaluationLog, setFilterEvaluationLog] = useState<FilterEvaluationLogEntry[]>([]);
   const evaluationLogId = useRef(0);
   const [revealedStore, setRevealedStore] = useState<FilterTargetKeys>(
@@ -311,7 +297,7 @@ export function useContentFilter({
     }
 
     const cached =
-      basePolicySignature === policySignature && snapshotCacheGeneration === cacheGeneration
+      snapshotCacheGeneration === cacheGeneration
         ? snapshot?.cachedFilterVerdicts ?? []
         : [];
 
@@ -395,7 +381,6 @@ export function useContentFilter({
   }, [snapshot?.filterExclusions]);
 
   const latestSnapshotRef = useRef<DashboardSnapshot | null>(snapshot);
-  const basePolicySigRef = useRef(basePolicySignature);
   const policySigRef = useRef(policySignature);
   const filterConfigRef = useRef(filterConfig);
   const cacheGenerationRef = useRef(cacheGeneration);
@@ -449,12 +434,11 @@ export function useContentFilter({
 
   useLayoutEffect(() => {
     latestSnapshotRef.current = snapshot;
-    basePolicySigRef.current = basePolicySignature;
     filterConfigRef.current = filterConfig;
     if (snapshot?.config) {
       latestConfigRef.current = snapshot.config;
     }
-  }, [snapshot, basePolicySignature, filterConfig]);
+  }, [snapshot, filterConfig]);
 
   useLayoutEffect(() => {
     const prevMap = currentRevByKeyRef.current;
@@ -525,25 +509,6 @@ export function useContentFilter({
         flushTimerRef.current = null;
       }
     };
-  }, []);
-
-  const adoptRuntimePolicySignature = useCallback((nextSig: string) => {
-    if (!nextSig || nextSig === policySigRef.current) return;
-    policySigRef.current = nextSig;
-    priorityTargetsRef.current.clear();
-    pendingTargetsRef.current.clear();
-    failedSigsRef.current.clear();
-    evaluatedRevisionsRef.current = {};
-    filterVerdictsRef.current = {};
-    setRuntimePolicyOverride({ baseSig: basePolicySigRef.current, sig: nextSig });
-    setVerdictStore({
-      policySig: nextSig,
-      cacheGeneration: cacheGenerationRef.current,
-      map: {},
-      revisions: {},
-    });
-    setRevealedStore({ policySig: nextSig, keys: new Set() });
-    setFailedStore({ policySig: nextSig, keys: new Set() });
   }, []);
 
   const retryFailedEvaluations = useCallback(() => {
@@ -745,20 +710,14 @@ export function useContentFilter({
               return;
             }
             if (dispatchSig !== policySigRef.current) {
-              if (
-                filterConfigRef.current.mode !== 'catalog' ||
-                !response.policySignature ||
-                response.policySignature !== policySigRef.current
-              ) {
-                requeueUnderCurrentPolicy = true;
-                return;
-              }
-            } else if (
+              requeueUnderCurrentPolicy = true;
+              return;
+            }
+            if (
               response.policySignature &&
               response.policySignature !== policySigRef.current
             ) {
-              if (filterConfigRef.current.mode !== 'catalog') return;
-              adoptRuntimePolicySignature(response.policySignature);
+              return;
             }
             const sig = policySigRef.current;
 
@@ -871,7 +830,7 @@ export function useContentFilter({
 
     pump();
   }, [
-    adoptRuntimePolicySignature, client, isCurrentEvaluation, isTargetInFlight, mergeVerdicts,
+    client, isCurrentEvaluation, isTargetInFlight, mergeVerdicts,
     targetStillEligible, updateFailedTargets,
   ]);
 
@@ -1334,38 +1293,6 @@ export function useContentFilter({
     }
   }, [client, notify, tRef]);
 
-  const refreshFilterTokenStatus = useCallback(async () => {
-    try {
-      const status = await client.getFilterTokenStatus();
-      setFilterTokenStatus(status);
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    }
-  }, [client, notify]);
-
-  const setFilterLlmToken = useCallback(
-    async (token: string | null) => {
-      setBusy(true);
-      try {
-        const status = await client.setFilterLlmToken(token);
-        setFilterTokenStatus(status);
-        resetLocalVerdicts(status.cacheGeneration);
-        notify(
-          token ? tRef.current('filter.toastTokenSaved') : tRef.current('filter.toastTokenCleared'),
-        );
-        return status;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, notify, resetLocalVerdicts, setBusy, tRef],
-  );
-
   const clearFilterCache = useCallback(async () => {
     setBusy(true);
     try {
@@ -1454,7 +1381,6 @@ export function useContentFilter({
     exclusionsByAddonId,
     localFilterStatus,
     filterStatusBusy,
-    filterTokenStatus,
     filterEvaluationLog,
     revealedCardIds,
     failedTargetKeys,
@@ -1469,8 +1395,6 @@ export function useContentFilter({
     deployLocalFilter,
     startLocalFilterService,
     stopLocalFilterService,
-    refreshFilterTokenStatus,
-    setFilterLlmToken,
     clearFilterCache,
     evaluateSandboxTarget,
     upsertFilterExclusion,

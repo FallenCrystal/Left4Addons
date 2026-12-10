@@ -508,7 +508,6 @@ export function App() {
             exclusions={ctrl.snapshot.filterExclusions}
             localFilterStatus={ctrl.localFilterStatus}
             filterStatusBusy={ctrl.filterStatusBusy}
-            filterTokenStatus={ctrl.filterTokenStatus}
             filterEvaluationLog={ctrl.filterEvaluationLog}
             onSaveConfig={ctrl.saveConfig}
             onDetectPath={ctrl.detectGamePath}
@@ -522,8 +521,6 @@ export function App() {
             onDeployLocalFilter={ctrl.deployLocalFilter}
             onStartLocalFilterService={ctrl.startLocalFilterService}
             onStopLocalFilterService={ctrl.stopLocalFilterService}
-            onRefreshFilterTokenStatus={ctrl.refreshFilterTokenStatus}
-            onSetFilterLlmToken={ctrl.setFilterLlmToken}
             onClearFilterCache={ctrl.clearFilterCache}
             onRetryFailedEvaluations={ctrl.retryFailedEvaluations}
             onEvaluateSandboxTarget={ctrl.evaluateSandboxTarget}

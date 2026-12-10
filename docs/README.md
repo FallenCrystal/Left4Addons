@@ -7,7 +7,7 @@
 ### 1. 核心架构与领域设计 (`docs/architecture/`)
 1. [01-overview.md](./architecture/01-overview.md) — 总体分层、Hexagonal 端口与适配器、Crate 依赖 DAG 与 v1/v2 问题对照表
 2. [02-domain-model.md](./architecture/02-domain-model.md) — 核心领域实体（逻辑 Addon 与物理文件分离）与本地 SQLite ER 图
-3. [03-workshop-sources.md](./architecture/03-workshop-sources.md) — 创意工坊多源管道、优先级路由与 Web Scraper 占位符契约
+3. [03-workshop-sources.md](./architecture/03-workshop-sources.md) — 创意工坊多源管道与优先级路由
 4. [04-dummy-bypass-v2.md](./architecture/04-dummy-bypass-v2.md) — Dummy Bypass v2 对账状态机（解决游戏更新覆写 Dummy 与游戏自动下载新组件）
 5. [05-lifecycle-sync.md](./architecture/05-lifecycle-sync.md) — 远程生命周期同步（更新、下架/私密 Tombstone、多父依赖淘汰提示与合集 Diff）
 6. [06-grouping-model.md](./architecture/06-grouping-model.md) — 新四层分组模型（Bundles / Tracked Collections / User Groups / Loadout Profiles）

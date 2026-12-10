@@ -1,14 +1,10 @@
 // @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
-  DEFAULT_FILTER_PARAMS,
-  detectFilterPreset,
   formatBytes,
   getAdminSession,
-  getPresetFilterParams,
   parseWorkshopIdsInput,
-  testFilterPredict,
-  updateFilterConfig,
+  updateSyncConfig,
 } from './api';
 
 afterEach(() => {
@@ -35,22 +31,8 @@ describe('catalog web console helpers', () => {
     expect(formatBytes(486_539_264)).toBe('464.0 MB');
   });
 
-  it('maps and detects filter model parameter presets', () => {
-    expect(detectFilterPreset(DEFAULT_FILTER_PARAMS)).toBe('recommended');
-    const nsfwOnly = getPresetFilterParams('nsfw_only');
-    expect(nsfwOnly.goreWeight).toBe(0);
-    expect(nsfwOnly.nsfwWeight).toBe(1);
-    expect(detectFilterPreset(nsfwOnly)).toBe('nsfw_only');
-    expect(
-      detectFilterPreset({
-        ...DEFAULT_FILTER_PARAMS,
-        temperature: 1.75,
-      }),
-    ).toBe('custom');
-  });
-
-  it('sends CSRF token on filter config PATCH and sandbox test POST', async () => {
-    const calls: Array<{ path: string; method?: string; csrf: string | null; body?: unknown }> = [];
+  it('sends CSRF token on admin config PATCH requests', async () => {
+    const calls: Array<{ path: string; method?: string; csrf: string | null }> = [];
     vi.stubGlobal(
       'fetch',
       vi.fn(async (path: string, init?: RequestInit) => {
@@ -59,33 +41,27 @@ describe('catalog web console helpers', () => {
           path,
           method: init?.method,
           csrf: headers.get('X-L4A-CSRF'),
-          body: typeof init?.body === 'string' ? JSON.parse(init.body) : undefined,
         });
         if (path.endsWith('/auth/me')) {
-          return Response.json({ authenticated: true, username: 'admin', csrfToken: 'csrf-filter' });
+          return Response.json({ authenticated: true, username: 'admin', csrfToken: 'csrf-sync' });
         }
-        if (path.endsWith('/admin/config/filter')) {
+        if (path.endsWith('/admin/config/sync')) {
           return Response.json({
             config: {
-              enabled: true,
-              backend: 'upstream_http',
-              upstreamUrl: 'http://127.0.0.1:8090',
-              cacheTtlSecs: 1800,
-              params: getPresetFilterParams('nsfw_only'),
+              enableReadThrough: true,
+              itemTtlSecs: 900,
+              listingRecheckTtlSecs: 86_400,
+              enableIncrementalSync: true,
+              incrementalIntervalSecs: 180,
+              incrementalPagesPerTick: 2,
+              enableBackfill: false,
+              backfillIntervalSecs: 15,
+              backfillBatchSize: 50,
             },
-            ready: true,
-            totalRequests: 0,
-            cacheHits: 0,
-            failedRequests: 0,
-          });
-        }
-        if (path.endsWith('/admin/filter/test')) {
-          return Response.json({
-            prob: 0.85,
-            goreProb: 0.0,
-            nsfwProb: 0.85,
-            textProb: 0.85,
-            scoringRevision: '0123456789abcdef',
+            incrementalRunning: false,
+            lastIncrementalUpserted: 0,
+            backfillRunning: false,
+            backfillSyncedTotal: 0,
           });
         }
         throw new Error(`Unexpected request ${path}`);
@@ -93,29 +69,22 @@ describe('catalog web console helpers', () => {
     );
 
     await getAdminSession();
-    const updated = await updateFilterConfig({
-      enabled: true,
-      backend: 'upstream_http',
-      upstreamUrl: 'http://127.0.0.1:8090',
-      cacheTtlSecs: 1800,
-      params: getPresetFilterParams('nsfw_only'),
+    await updateSyncConfig({
+      enableReadThrough: true,
+      itemTtlSecs: 900,
+      listingRecheckTtlSecs: 86_400,
+      enableIncrementalSync: true,
+      incrementalIntervalSecs: 180,
+      incrementalPagesPerTick: 2,
+      enableBackfill: false,
+      backfillIntervalSecs: 15,
+      backfillBatchSize: 50,
     });
-    expect(updated.ready).toBe(true);
-
-    const probs = await testFilterPredict({ title: 'Test Mod' });
-    expect(probs.prob).toBeCloseTo(0.85);
-    expect(probs.scoringRevision).toBe('0123456789abcdef');
 
     expect(calls[1]).toMatchObject({
-      path: '/api/v1/admin/config/filter',
+      path: '/api/v1/admin/config/sync',
       method: 'PATCH',
-      csrf: 'csrf-filter',
-    });
-    expect(calls[2]).toMatchObject({
-      path: '/api/v1/admin/filter/test',
-      method: 'POST',
-      csrf: 'csrf-filter',
-      body: { title: 'Test Mod' },
+      csrf: 'csrf-sync',
     });
   });
 });

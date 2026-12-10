@@ -1,4 +1,5 @@
 mod config;
+mod image;
 mod oauth;
 mod page;
 mod tools;
@@ -7,7 +8,6 @@ pub use config::{McpConfig, TokenConfig};
 
 use crate::{
     config::{CatalogConfigStore, ConfigUpdateError},
-    filter::CatalogFilterService,
     hybrid_search::HybridSearchService,
 };
 use anyhow::{ensure, Result};
@@ -54,7 +54,7 @@ struct McpRuntimeSlot {
 pub struct McpService {
     config_store: Arc<CatalogConfigStore>,
     search: Arc<HybridSearchService>,
-    filter: Arc<CatalogFilterService>,
+    image_fetcher: Arc<image::McpImageFetcher>,
     image_slots: Semaphore,
     slot: RwLock<McpRuntimeSlot>,
 }
@@ -63,12 +63,11 @@ impl McpService {
     pub fn new(
         config_store: Arc<CatalogConfigStore>,
         search: Arc<HybridSearchService>,
-        filter: Arc<CatalogFilterService>,
     ) -> Arc<Self> {
         let svc = Arc::new(Self {
             config_store,
             search,
-            filter,
+            image_fetcher: Arc::new(image::McpImageFetcher::new()),
             image_slots: Semaphore::new(4),
             slot: RwLock::new(McpRuntimeSlot::default()),
         });
@@ -77,6 +76,10 @@ impl McpService {
             svc.reconfigure_slot(&mut slot, svc.config_store.get().mcp);
         }
         svc
+    }
+
+    pub fn set_allow_loopback_image_urls_for_testing(&self, allow: bool) {
+        self.image_fetcher.set_allow_loopback_for_testing(allow);
     }
 
     pub async fn update_config(
@@ -119,7 +122,7 @@ impl McpService {
                 let tools = tools::CatalogTools::new(
                     Arc::clone(&self.config_store),
                     Arc::clone(&self.search),
-                    Arc::clone(&self.filter),
+                    Arc::clone(&self.image_fetcher),
                     oauth.origin.clone(),
                     image_max_bytes,
                     server_name,

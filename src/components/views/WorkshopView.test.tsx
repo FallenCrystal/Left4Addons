@@ -347,41 +347,6 @@ describe('WorkshopView', () => {
     expect(calls.at(-1)?.fileType).toBeUndefined();
   });
 
-  it('discovers collections by name when fileType=collection in preview Workshop search and honors title-only numeric queries', async () => {
-    const { searchPreviewWorkshop } = await import('../../api/preview/workshop');
-
-    // Default (no fileType) excludes collections on name search, while fileType=collection finds them
-    const defaultRes = searchPreviewWorkshop({ query: 'Friday Coop' });
-    expect(defaultRes.items.map((i) => i.workshopId)).toEqual([]);
-
-    const collectionRes = searchPreviewWorkshop({
-      query: 'Friday Coop',
-      fileType: 'collection',
-    });
-    expect(collectionRes.items.map((i) => i.workshopId)).toEqual(['3499001245']);
-
-    // Bare 6+ digit collection ID remains searchable without explicit fileType, unless fileType=item
-    expect(searchPreviewWorkshop({ query: '3499001245' }).items.map((i) => i.workshopId)).toEqual([
-      '3499001245',
-    ]);
-    expect(
-      searchPreviewWorkshop({ query: '3499001245', fileType: 'item' }).items.map(
-        (i) => i.workshopId,
-      ),
-    ).toEqual([]);
-
-    // Title-only numeric search does not match by Workshop ID when title lacks the number, while direct URL still works
-    expect(
-      searchPreviewWorkshop({ query: '2814104912', searchTarget: 'title' }).items,
-    ).toHaveLength(0);
-    expect(
-      searchPreviewWorkshop({
-        query: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2814104912',
-        searchTarget: 'title',
-      }).items.map((i) => i.workshopId),
-    ).toEqual(['2814104912']);
-  });
-
   it('checks and displays item dependencies inside the Workshop card detail sheet', async () => {
     const onCheckDependencies = vi.fn(async (workshopId: string) => ({
       workshopId,

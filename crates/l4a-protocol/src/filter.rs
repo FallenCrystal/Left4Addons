@@ -4,13 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_FILTER_REPO_URL: &str = "https://github.com/FallenCrystal/Left4Filters.git";
 pub const CATALOG_FILTER_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
-pub const CATALOG_FILTER_IMAGE_FETCH_FAILED: &str = "image_fetch_failed";
 pub const FILTER_REMOTE_VERDICT_MAX_AGE_SECS: i64 = 3_600;
-pub const DEFAULT_LLM_ENDPOINT: &str = "https://api.openai.com/v1";
-pub const DEFAULT_LLM_MODEL: &str = "gpt-4o-mini";
-pub const DEFAULT_LLM_TOKEN_ENV_VAR: &str = "L4A_LLM_API_KEY";
-pub const LEGACY_LLM_SYSTEM_PROMPT: &str = "You are a strict content moderation reviewer for Left 4 Dead 2 Steam Workshop addons. Flag items that contain explicit NSFW/sexualized content (nudity, lingerie/bikini fetishes, explicit sexual poses, R18 adult mods) or extreme/graphic gore closeup imagery/text beyond ordinary L4D2 gameplay UI, red fonts, maps, scripts, or standard clothed anime/survivor skins.";
-pub const DEFAULT_LLM_SYSTEM_PROMPT: &str = "You are a strict content moderation reviewer for Left 4 Dead 2 Steam Workshop addons. Flag items that contain explicit NSFW/sexualized content (nudity, lingerie/bikini fetishes, explicit sexual poses, R18 adult mods) or extreme/graphic gore closeup imagery/text beyond ordinary L4D2 gameplay UI, red fonts, maps, scripts, or standard clothed anime/survivor skins. Also flag clearly visible corpses or piles of bodies in preview images, including corpses without visible blood.";
 
 // Stock Left4Filters 1.1 reports corpse scores and the routed overall score.
 // Its default thresholds are needed when it supplies no separate routing metadata.
@@ -38,36 +32,12 @@ fn default_flag_threshold() -> f32 {
     0.72
 }
 
-fn default_llm_threshold() -> f32 {
-    0.20
-}
-
 fn default_modality_threshold() -> f32 {
     0.30
 }
 
 fn default_repo_url() -> String {
     DEFAULT_FILTER_REPO_URL.to_string()
-}
-
-fn default_llm_endpoint() -> String {
-    DEFAULT_LLM_ENDPOINT.to_string()
-}
-
-fn default_llm_model() -> String {
-    DEFAULT_LLM_MODEL.to_string()
-}
-
-fn default_llm_env_var() -> String {
-    DEFAULT_LLM_TOKEN_ENV_VAR.to_string()
-}
-
-fn default_llm_system_prompt() -> String {
-    DEFAULT_LLM_SYSTEM_PROMPT.to_string()
-}
-
-fn default_catalog_filter_cache_ttl() -> u64 {
-    3600
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -135,17 +105,9 @@ impl FilterPresetId {
             },
         }
     }
-
-    pub fn recommended_thresholds(self) -> (f32, f32) {
-        match self {
-            Self::Strict => (0.15, 0.55),
-            Self::Relaxed => (0.30, 0.82),
-            _ => (0.20, 0.72),
-        }
-    }
 }
 
-/// Model runtime & calibration parameters shared by Client Local Deployment and Catalog Server.
+/// Model runtime & calibration parameters for Client Local Deployment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterModelParams {
@@ -364,7 +326,7 @@ fn round6(v: f32) -> f32 {
 }
 
 /// Pure calibrated sensitivity probabilities in `[0, 1]` (with optional unimodal breakdown).
-/// Returned by both `Left4Filters` runner and Catalog Server `/api/v1/filter/predict`.
+/// Returned by the local `Left4Filters` runner or custom prediction endpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterProbabilities {
@@ -604,8 +566,7 @@ impl FilterProbabilities {
     }
 }
 
-/// Public request contract for Catalog `/api/v1/filter/predict` (and admin test endpoint).
-/// Intentionally contains NO model parameter overrides — parameters are strictly server-controlled.
+/// Request contract for custom JSON prediction endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterPredictRequest {
@@ -650,91 +611,16 @@ pub struct RawFilterPredictRequest {
     pub images_base64: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFilterPublicInfo {
-    pub enabled: bool,
-    pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_version: Option<String>,
-    pub max_images: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub scoring_revision: Option<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum CatalogFilterBackendKind {
-    #[default]
-    ManagedPython,
-    UpstreamHttp,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFilterConfigDto {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub backend: CatalogFilterBackendKind,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deploy_dir: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub python_bin: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub upstream_url: Option<String>,
-    #[serde(default = "default_catalog_filter_cache_ttl")]
-    pub cache_ttl_secs: u64,
-    #[serde(default)]
-    pub params: FilterModelParams,
-}
-
-impl Default for CatalogFilterConfigDto {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            backend: CatalogFilterBackendKind::ManagedPython,
-            deploy_dir: None,
-            python_bin: None,
-            upstream_url: None,
-            cache_ttl_secs: default_catalog_filter_cache_ttl(),
-            params: FilterModelParams::default(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct CatalogFilterStatus {
-    pub config: CatalogFilterConfigDto,
-    pub ready: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub running_pid: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_endpoint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_version: Option<String>,
-    pub total_requests: u64,
-    pub cache_hits: u64,
-    pub failed_requests: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub last_error: Option<String>,
-}
-
 // ============================================================================
-// Desktop Client Filter Configuration, Deployment, LLM Escalation & Exclusions
+// Desktop Client Filter Configuration, Deployment & Exclusions
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientFilterSourceMode {
     #[default]
+    #[serde(alias = "catalog")]
     Local,
-    Catalog,
     CustomEndpoint,
 }
 
@@ -746,14 +632,6 @@ pub enum FilterScoreTarget {
     Gore,
     Nsfw,
     MaxCategory,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum LlmTokenSource {
-    #[default]
-    EnvVar,
-    EncryptedLocal,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -814,29 +692,13 @@ pub struct ClientFilterConfig {
     #[serde(default)]
     pub local_params: FilterModelParams,
 
-    // Thresholds & OpenAI Chat Completions LLM judge settings
+    // Threshold routing
     #[serde(default)]
     pub score_target: FilterScoreTarget,
     #[serde(default = "default_true")]
     pub enable_direct_flag: bool,
     #[serde(default = "default_flag_threshold")]
     pub flag_threshold: f32,
-    #[serde(default)]
-    pub llm_enabled: bool,
-    #[serde(default = "default_llm_threshold")]
-    pub llm_threshold: f32,
-    #[serde(default = "default_llm_endpoint")]
-    pub llm_endpoint: String,
-    #[serde(default = "default_llm_model")]
-    pub llm_model: String,
-    #[serde(default = "default_true")]
-    pub llm_send_images: bool,
-    #[serde(default = "default_llm_system_prompt")]
-    pub llm_system_prompt: String,
-    #[serde(default)]
-    pub llm_token_source: LlmTokenSource,
-    #[serde(default = "default_llm_env_var")]
-    pub llm_token_env_var: String,
 
     // Flagged UI actions & unimodal subdivision
     #[serde(default)]
@@ -866,30 +728,12 @@ impl Default for ClientFilterConfig {
             score_target: FilterScoreTarget::Overall,
             enable_direct_flag: true,
             flag_threshold: default_flag_threshold(),
-            llm_enabled: false,
-            llm_threshold: default_llm_threshold(),
-            llm_endpoint: default_llm_endpoint(),
-            llm_model: default_llm_model(),
-            llm_send_images: true,
-            llm_system_prompt: default_llm_system_prompt(),
-            llm_token_source: LlmTokenSource::EnvVar,
-            llm_token_env_var: default_llm_env_var(),
             flagged_action: FlaggedItemAction::BlurCard,
             failure_display: FilterFailureDisplay::default(),
             subdivide_modalities: true,
             modality_threshold: default_modality_threshold(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilterTokenStatus {
-    pub has_encrypted_token: bool,
-    pub env_var_name: String,
-    pub env_var_present: bool,
-    #[serde(default)]
-    pub cache_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1014,8 +858,6 @@ pub struct UpsertFilterExclusionRequest {
 pub enum FilterDecisionSource {
     ModelSafe,
     ModelDirectFlag,
-    LlmFlaggedTrue,
-    LlmFlaggedFalse,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1103,12 +945,7 @@ pub struct FilterEvaluationBatchResponse {
 
 impl ClientFilterConfig {
     /// Canonical deterministic policy identifier shared across native engine, IPC events, and UI.
-    pub fn canonical_policy_signature(
-        &self,
-        catalog_server_url: Option<&str>,
-        https_only: bool,
-        catalog_scoring_revision: Option<&str>,
-    ) -> String {
+    pub fn canonical_policy_signature(&self, https_only: bool) -> String {
         let p = self.local_params.sanitized();
         let mode_part = match self.mode {
             ClientFilterSourceMode::Local => format!(
@@ -1127,15 +964,6 @@ impl ClientFilterConfig {
                     self.pinned_commit.as_deref().unwrap_or("latest")
                 }
             ),
-            ClientFilterSourceMode::Catalog => format!(
-                "catalog:url={}:https={}:rev={}",
-                catalog_server_url
-                    .unwrap_or("")
-                    .trim()
-                    .trim_end_matches('/'),
-                https_only,
-                catalog_scoring_revision.unwrap_or("unverified")
-            ),
             ClientFilterSourceMode::CustomEndpoint => format!(
                 "custom:url={}:https={}:max={}",
                 self.custom_endpoint_url
@@ -1147,29 +975,8 @@ impl ClientFilterConfig {
                 p.max_images
             ),
         };
-        let llm_part = if self.llm_enabled {
-            format!(
-                "1:t={:.4}:ep={}:m={}:img={}:sys={}:token={}:env={}",
-                self.llm_threshold,
-                self.llm_endpoint.trim().trim_end_matches('/'),
-                self.llm_model.trim(),
-                self.llm_send_images,
-                fnv1a_hex(self.llm_system_prompt.trim().as_bytes()),
-                match self.llm_token_source {
-                    LlmTokenSource::EnvVar => "env_var",
-                    LlmTokenSource::EncryptedLocal => "encrypted_local",
-                },
-                if self.llm_token_source == LlmTokenSource::EnvVar {
-                    self.llm_token_env_var.trim()
-                } else {
-                    ""
-                }
-            )
-        } else {
-            "0".to_string()
-        };
         let raw = format!(
-            "v4|{mode_part}|st={:?}|df={}:{:.4}|llm={llm_part}|sub={}:{:.4}",
+            "v5|{mode_part}|st={:?}|df={}:{:.4}|sub={}:{:.4}",
             self.score_target,
             self.enable_direct_flag,
             self.flag_threshold,
@@ -1326,25 +1133,19 @@ mod tests {
     }
 
     #[test]
-    fn canonical_policy_signature_tracks_catalog_scoring_revision() {
-        let cfg = ClientFilterConfig {
-            enabled: true,
-            mode: ClientFilterSourceMode::Catalog,
-            ..Default::default()
-        };
-        let sig_a = cfg.canonical_policy_signature(Some("https://cat.example"), true, Some("r1"));
-        let sig_b = cfg.canonical_policy_signature(Some("https://cat.example"), true, Some("r2"));
-        assert_ne!(sig_a, sig_b);
+    fn legacy_catalog_filter_mode_deserializes_to_local() {
+        let parsed: ClientFilterSourceMode = serde_json::from_str("\"catalog\"").unwrap();
+        assert_eq!(parsed, ClientFilterSourceMode::Local);
     }
 
     #[test]
     fn failure_display_defaults_to_notice_and_does_not_change_the_policy() {
         let mut cfg: ClientFilterConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(cfg.failure_display, FilterFailureDisplay::Notice);
-        let signature = cfg.canonical_policy_signature(None, true, None);
+        let signature = cfg.canonical_policy_signature(true);
 
         cfg.failure_display = FilterFailureDisplay::AsFlagged;
-        assert_eq!(cfg.canonical_policy_signature(None, true, None), signature);
+        assert_eq!(cfg.canonical_policy_signature(true), signature);
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["failureDisplay"],
             "as_flagged"
@@ -1370,12 +1171,12 @@ mod tests {
             ..base.clone()
         };
         assert_eq!(
-            base.canonical_policy_signature(None, true, None),
-            with_stale_pin.canonical_policy_signature(None, true, None)
+            base.canonical_policy_signature(true),
+            with_stale_pin.canonical_policy_signature(true)
         );
         assert_ne!(
-            base.canonical_policy_signature(None, true, None),
-            pinned.canonical_policy_signature(None, true, None)
+            base.canonical_policy_signature(true),
+            pinned.canonical_policy_signature(true)
         );
     }
 }

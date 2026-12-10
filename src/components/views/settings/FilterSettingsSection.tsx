@@ -3,23 +3,18 @@ import { useTranslation } from 'react-i18next';
 import {
   AlertCircle,
   AlertTriangle,
-  CheckCircle2,
-  Cpu,
   Download,
   Eye,
   EyeOff,
   FlaskConical,
   GitBranch,
-  KeyRound,
   Play,
   RefreshCw,
-  RotateCcw,
   ShieldAlert,
   Square,
   Trash2,
 } from 'lucide-react';
 import {
-  DEFAULT_LLM_SYSTEM_PROMPT,
   type AddonId,
   type AddonNamePreference,
   type AddonSummary,
@@ -36,9 +31,7 @@ import {
   type FilterModelParams,
   type FilterPresetId,
   type FilterScoreTarget,
-  type FilterTokenStatus,
   type FlaggedItemAction,
-  type LlmTokenSource,
   type LocalFilterDeploymentStatus,
   type UpsertFilterExclusionRequest,
 } from '../../../api/ipc';
@@ -66,7 +59,6 @@ export interface FilterSettingsSectionProps {
   busy: boolean;
   filterStatusBusy: boolean;
   localStatus: LocalFilterDeploymentStatus | null;
-  tokenStatus: FilterTokenStatus | null;
   evaluationLog: readonly FilterEvaluationLogEntry[];
   addons: AddonSummary[];
   namePreference: AddonNamePreference;
@@ -80,8 +72,6 @@ export interface FilterSettingsSectionProps {
   ) => Promise<LocalFilterDeploymentStatus | null>;
   onStartLocalService: () => Promise<LocalFilterDeploymentStatus | null>;
   onStopLocalService: () => Promise<LocalFilterDeploymentStatus | null>;
-  onRefreshTokenStatus: () => Promise<FilterTokenStatus | null>;
-  onSetLlmToken: (token: string | null) => Promise<FilterTokenStatus | null>;
   onClearFilterCache: () => Promise<number | null>;
   onRetryFailedEvaluations: () => void;
   onEvaluateSandbox: (target: FilterEvaluationTarget) => Promise<FilterItemVerdict | null>;
@@ -232,7 +222,6 @@ export function FilterSettingsSection({
   busy,
   filterStatusBusy,
   localStatus,
-  tokenStatus,
   evaluationLog,
   addons,
   namePreference,
@@ -244,8 +233,6 @@ export function FilterSettingsSection({
   onDeployLocalFilter,
   onStartLocalService,
   onStopLocalService,
-  onRefreshTokenStatus,
-  onSetLlmToken,
   onClearFilterCache,
   onRetryFailedEvaluations,
   onEvaluateSandbox,
@@ -255,7 +242,6 @@ export function FilterSettingsSection({
 }: FilterSettingsSectionProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const systemPromptId = useId();
   const sandboxDescId = useId();
 
   const filter = effectiveConfig.filter;
@@ -268,7 +254,6 @@ export function FilterSettingsSection({
   }, [filter]);
 
   const [applyPresetThresholds, setApplyPresetThresholds] = useState(true);
-  const [tokenInput, setTokenInput] = useState('');
   const [installWebGpu, setInstallWebGpu] = useState<boolean>();
   const [revealedExclusionIds, setRevealedExclusionIds] = useState<Set<string>>(new Set());
 
@@ -280,8 +265,7 @@ export function FilterSettingsSection({
 
   useEffect(() => {
     void onRefreshLocalStatus();
-    void onRefreshTokenStatus();
-  }, [onRefreshLocalStatus, onRefreshTokenStatus]);
+  }, [onRefreshLocalStatus]);
 
   const addonsById = useMemo(() => {
     const map = new Map<string, AddonSummary>();
@@ -311,7 +295,6 @@ export function FilterSettingsSection({
         ...curr,
         preset: nextPreset,
         localParams: nextParams,
-        llmThreshold: recommended.llmThreshold,
         flagThreshold: recommended.flagThreshold,
       };
     });
@@ -320,7 +303,6 @@ export function FilterSettingsSection({
   const serviceRunning = localStatus?.serviceState === 'running';
   const serviceTransitioning =
     localStatus?.serviceState === 'deploying' || localStatus?.serviceState === 'starting';
-  const catalogParamsLocked = filter.mode === 'catalog';
   const customEndpoint = filter.mode === 'custom_endpoint';
   const missingPinnedCommit = !filter.trackLatest && !filter.pinnedCommit?.trim();
 
@@ -357,14 +339,6 @@ export function FilterSettingsSection({
       if (!saved) return;
     }
     await onStartLocalService();
-  };
-
-  const handleRefreshTokenStatus = async () => {
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-    }
-    await onRefreshTokenStatus();
   };
 
   const toggleRevealExclusionTitle = (addonId: string) => {
@@ -445,7 +419,6 @@ export function FilterSettingsSection({
             onChange={(next) => onUpdateFilter((curr) => ({ ...curr, mode: next }))}
             options={[
               { value: 'local', label: t('filter.settings.modes.local') },
-              { value: 'catalog', label: t('filter.settings.modes.catalog') },
               { value: 'custom_endpoint', label: t('filter.settings.modes.custom_endpoint') },
             ]}
           />
@@ -463,17 +436,6 @@ export function FilterSettingsSection({
               }))
             }
           />
-        )}
-
-        {filter.mode === 'catalog' && (
-          <div className="l4a-callout">
-            <Cpu size={15} style={{ flexShrink: 0, marginTop: 2 }} />
-            <span className="md-body-small">
-              {effectiveConfig.catalogServerUrl?.trim()
-                ? `${t('filter.settings.catalogUrlHint')} (${effectiveConfig.catalogServerUrl})`
-                : t('filter.settings.catalogUrlMissing')}
-            </span>
-          </div>
         )}
 
         <div className="l4a-divider" />
@@ -780,16 +742,6 @@ export function FilterSettingsSection({
       <section className="l4a-section-card">
         <span className="md-title-medium">{t('filter.settings.paramsTitle')}</span>
 
-        {catalogParamsLocked && (
-          <div className="l4a-callout">
-            <AlertTriangle
-              size={16}
-              style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-            />
-            <span className="md-body-small">{t('filter.settings.catalogParamsBanner')}</span>
-          </div>
-        )}
-
         {!customEndpoint && (
           <>
             <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
@@ -797,7 +749,6 @@ export function FilterSettingsSection({
               <Select<FilterPresetId>
                 ariaLabel={t('filter.settings.preset')}
                 value={filter.preset}
-                disabled={catalogParamsLocked}
                 onChange={handleSelectPreset}
                 options={PRESET_OPTIONS.map((p) => ({
                   value: p,
@@ -811,7 +762,6 @@ export function FilterSettingsSection({
               <Switch
                 compact
                 checked={applyPresetThresholds}
-                disabled={catalogParamsLocked}
                 label={t('filter.settings.applyPresetThresholds')}
                 onChange={setApplyPresetThresholds}
               />
@@ -823,7 +773,6 @@ export function FilterSettingsSection({
               <span className="md-title-small">{t('filter.settings.enableText')}</span>
               <Switch
                 checked={filter.localParams.enableText}
-                disabled={catalogParamsLocked}
                 label={t('filter.settings.enableText')}
                 onChange={(next) => updateParams((p) => ({ ...p, enableText: next }))}
               />
@@ -833,7 +782,6 @@ export function FilterSettingsSection({
               <span className="md-title-small">{t('filter.settings.enableImage')}</span>
               <Switch
                 checked={filter.localParams.enableImage}
-                disabled={catalogParamsLocked}
                 label={t('filter.settings.enableImage')}
                 onChange={(next) => updateParams((p) => ({ ...p, enableImage: next }))}
               />
@@ -849,17 +797,14 @@ export function FilterSettingsSection({
                   {
                     value: 'max',
                     label: t('filter.settings.aggregations.max'),
-                    disabled: catalogParamsLocked,
                   },
                   {
                     value: 'top2_mean',
                     label: t('filter.settings.aggregations.top2_mean'),
-                    disabled: catalogParamsLocked,
                   },
                   {
                     value: 'mean',
                     label: t('filter.settings.aggregations.mean'),
-                    disabled: catalogParamsLocked,
                   },
                 ]}
               />
@@ -877,7 +822,6 @@ export function FilterSettingsSection({
               min={1}
               max={16}
               integer
-              disabled={catalogParamsLocked}
               value={filter.localParams.threads}
               onCommit={(threads) => updateParams((p) => ({ ...p, threads }))}
             />
@@ -887,7 +831,6 @@ export function FilterSettingsSection({
             min={1}
             max={8}
             integer
-            disabled={catalogParamsLocked}
             value={filter.localParams.maxImages}
             onCommit={(maxImages) => updateParams((p) => ({ ...p, maxImages }))}
           />
@@ -897,7 +840,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.goreWeight')}
                 min={0}
                 max={3}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.goreWeight}
                 onCommit={(goreWeight) => updateParams((p) => ({ ...p, goreWeight }))}
               />
@@ -905,7 +847,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.nsfwWeight')}
                 min={0}
                 max={3}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.nsfwWeight}
                 onCommit={(nsfwWeight) => updateParams((p) => ({ ...p, nsfwWeight }))}
               />
@@ -913,7 +854,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.temperature')}
                 min={0.25}
                 max={4}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.temperature}
                 onCommit={(temperature) => updateParams((p) => ({ ...p, temperature }))}
               />
@@ -921,7 +861,6 @@ export function FilterSettingsSection({
                 label={t('filter.settings.bias')}
                 min={-5}
                 max={5}
-                disabled={catalogParamsLocked}
                 value={filter.localParams.bias}
                 onCommit={(bias) => updateParams((p) => ({ ...p, bias }))}
               />
@@ -930,9 +869,9 @@ export function FilterSettingsSection({
         </div>
       </section>
 
-      {/* 4. Threshold Routing & External OpenAI LLM Judge */}
+      {/* 4. Score Target & Flagging Threshold */}
       <section className="l4a-section-card">
-        <span className="md-title-medium">{t('filter.settings.llmTitle')}</span>
+        <span className="md-title-medium">{t('filter.settings.routingTitle')}</span>
 
         <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
           <span className="md-title-small">{t('filter.settings.scoreTarget')}</span>
@@ -947,52 +886,28 @@ export function FilterSettingsSection({
           />
         </div>
 
-        <div className="l4a-filter-param-grid">
-          <div className="l4a-filter-box">
-            <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-              <span className="md-title-small">{t('filter.settings.enableDirectFlag')}</span>
-              <Switch
-                compact
-                checked={filter.enableDirectFlag}
-                label={t('filter.settings.enableDirectFlag')}
-                onChange={(next) =>
-                  onUpdateFilter((curr) => ({ ...curr, enableDirectFlag: next }))
-                }
-              />
-            </div>
-            <NumericTextField
-              label={t('filter.settings.flagThreshold')}
-              min={0.01}
-              max={1}
-              disabled={!filter.enableDirectFlag}
-              value={filter.flagThreshold}
-              onCommit={(flagThreshold) =>
-                onUpdateFilter((curr) => ({ ...curr, flagThreshold }))
+        <div className="l4a-filter-box">
+          <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+            <span className="md-title-small">{t('filter.settings.enableDirectFlag')}</span>
+            <Switch
+              compact
+              checked={filter.enableDirectFlag}
+              label={t('filter.settings.enableDirectFlag')}
+              onChange={(next) =>
+                onUpdateFilter((curr) => ({ ...curr, enableDirectFlag: next }))
               }
             />
           </div>
-
-          <div className="l4a-filter-box">
-            <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-              <span className="md-title-small">{t('filter.settings.llmEnabled')}</span>
-              <Switch
-                compact
-                checked={filter.llmEnabled}
-                label={t('filter.settings.llmEnabled')}
-                onChange={(next) => onUpdateFilter((curr) => ({ ...curr, llmEnabled: next }))}
-              />
-            </div>
-            <NumericTextField
-              label={t('filter.settings.llmThreshold')}
-              min={0}
-              max={1}
-              disabled={!filter.llmEnabled}
-              value={filter.llmThreshold}
-              onCommit={(llmThreshold) =>
-                onUpdateFilter((curr) => ({ ...curr, llmThreshold }))
-              }
-            />
-          </div>
+          <NumericTextField
+            label={t('filter.settings.flagThreshold')}
+            min={0.01}
+            max={1}
+            disabled={!filter.enableDirectFlag}
+            value={filter.flagThreshold}
+            onCommit={(flagThreshold) =>
+              onUpdateFilter((curr) => ({ ...curr, flagThreshold }))
+            }
+          />
         </div>
 
         <span
@@ -1002,203 +917,17 @@ export function FilterSettingsSection({
           {t('filter.settings.routingHint')}
         </span>
 
-        {filter.enableDirectFlag &&
-          filter.llmEnabled &&
-          filter.llmThreshold >= filter.flagThreshold && (
-            <div className="l4a-callout">
-              <AlertTriangle
-                size={15}
-                style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-              />
-              <span className="md-body-small">
-                {t('filter.settings.routingThresholdOverlapWarning')}
-              </span>
-            </div>
-          )}
-
-        {!filter.enableDirectFlag && !filter.llmEnabled && (
+        {!filter.enableDirectFlag && (
           <div className="l4a-callout">
             <AlertTriangle
               size={15}
               style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
             />
             <span className="md-body-small">
-              {t('filter.settings.routingBothDisabledWarning')}
+              {t('filter.settings.routingDisabledWarning')}
             </span>
           </div>
         )}
-
-        <div className="l4a-divider" />
-
-        <div className="l4a-filter-param-grid">
-          <TextField
-            label={t('filter.settings.llmEndpoint')}
-            placeholder="https://api.openai.com/v1"
-            value={filter.llmEndpoint}
-            onChange={(e) => onUpdateFilter((curr) => ({ ...curr, llmEndpoint: e.target.value }))}
-          />
-          <TextField
-            label={t('filter.settings.llmModel')}
-            placeholder="gpt-4o-mini"
-            value={filter.llmModel}
-            onChange={(e) => onUpdateFilter((curr) => ({ ...curr, llmModel: e.target.value }))}
-          />
-        </div>
-
-        <div className="l4a-setting-row">
-          <span className="md-title-small">{t('filter.settings.llmSendImages')}</span>
-          <Switch
-            checked={filter.llmSendImages}
-            label={t('filter.settings.llmSendImages')}
-            onChange={(next) => onUpdateFilter((curr) => ({ ...curr, llmSendImages: next }))}
-          />
-        </div>
-
-        <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-          <span className="md-title-small">{t('filter.settings.llmTokenSource')}</span>
-          <SegmentedButton<LlmTokenSource>
-            ariaLabel={t('filter.settings.llmTokenSource')}
-            value={filter.llmTokenSource}
-            onChange={(next) => onUpdateFilter((curr) => ({ ...curr, llmTokenSource: next }))}
-            options={[
-              { value: 'env_var', label: t('filter.settings.tokenSources.env_var') },
-              {
-                value: 'encrypted_local',
-                label: t('filter.settings.tokenSources.encrypted_local'),
-              },
-            ]}
-          />
-        </div>
-
-        {filter.llmTokenSource === 'env_var' ? (
-          <div className="l4a-filter-box">
-            <TextField
-              label={t('filter.settings.llmTokenEnvVar')}
-              placeholder="L4A_LLM_API_KEY"
-              value={filter.llmTokenEnvVar}
-              onChange={(e) =>
-                onUpdateFilter((curr) => ({ ...curr, llmTokenEnvVar: e.target.value }))
-              }
-              trailing={
-                <Button
-                  variant="text"
-                  size="sm"
-                  disabled={busy || filterStatusBusy}
-                  icon={<RefreshCw size={13} />}
-                  onClick={() => void handleRefreshTokenStatus()}
-                >
-                  {t('settings.refreshSdk')}
-                </Button>
-              }
-            />
-            <div className="l4a-row-wrap">
-              <span
-                className="md-pill"
-                data-tone={tokenStatus?.envVarPresent ? 'primary' : 'surface'}
-              >
-                {tokenStatus?.envVarPresent ? (
-                  <CheckCircle2 size={12} />
-                ) : (
-                  <KeyRound size={12} />
-                )}
-                {tokenStatus?.envVarPresent
-                  ? t('filter.settings.envVarPresent')
-                  : t('filter.settings.envVarMissing')}
-              </span>
-            </div>
-          </div>
-        ) : (
-          <div className="l4a-filter-box">
-            <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-              <span
-                className="md-pill"
-                data-tone={tokenStatus?.hasEncryptedToken ? 'primary' : 'surface'}
-              >
-                <KeyRound size={12} />
-                {tokenStatus?.hasEncryptedToken
-                  ? t('filter.settings.tokenStoredPill')
-                  : t('filter.settings.tokenEmptyPill')}
-              </span>
-            </div>
-            <TextField
-              type="password"
-              autoComplete="off"
-              label={t('filter.settings.encryptedTokenInput')}
-              placeholder={t('filter.settings.encryptedTokenPlaceholder')}
-              value={tokenInput}
-              onChange={(e) => setTokenInput(e.target.value)}
-            />
-            <div className="l4a-row-wrap">
-              <Button
-                variant="tonal"
-                size="sm"
-                disabled={busy || filterStatusBusy || !tokenInput.trim()}
-                icon={<KeyRound size={14} />}
-                onClick={async () => {
-                  const res = await onSetLlmToken(tokenInput.trim());
-                  if (res) setTokenInput('');
-                }}
-              >
-                {t('filter.settings.saveTokenBtn')}
-              </Button>
-              {tokenStatus?.hasEncryptedToken && (
-                <Button
-                  variant="text"
-                  tone="error"
-                  size="sm"
-                  disabled={busy || filterStatusBusy}
-                  icon={<Trash2 size={14} />}
-                  onClick={() => void onSetLlmToken(null)}
-                >
-                  {t('filter.settings.clearTokenBtn')}
-                </Button>
-              )}
-            </div>
-            <span
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
-              {t('filter.settings.encryptedTokenNote')}
-            </span>
-          </div>
-        )}
-
-        <div className="md-field">
-          <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-            <label htmlFor={systemPromptId} className="md-field-label">
-              {t('filter.settings.llmSystemPrompt')}
-            </label>
-            <Button
-              variant="text"
-              size="sm"
-              icon={<RotateCcw size={13} />}
-              onClick={() =>
-                onUpdateFilter((curr) => ({
-                  ...curr,
-                  llmSystemPrompt: DEFAULT_LLM_SYSTEM_PROMPT,
-                }))
-              }
-            >
-              {t('filter.settings.resetSystemPrompt')}
-            </Button>
-          </div>
-          <textarea
-            id={systemPromptId}
-            className="md-field-textarea"
-            rows={4}
-            value={filter.llmSystemPrompt}
-            onChange={(e) =>
-              onUpdateFilter((curr) => ({ ...curr, llmSystemPrompt: e.target.value }))
-            }
-          />
-        </div>
-
-        <span
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
-          {t('filter.settings.builtinUserPromptNote')}
-        </span>
       </section>
 
       {/* 5. Flagged Actions, Modality Subdivision, Sandbox & Exclusions Overview */}

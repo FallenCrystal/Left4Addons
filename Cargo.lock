@@ -2523,30 +2523,33 @@ dependencies = [
 name = "l4a-core"
 version = "2.0.0-alpha.1"
 dependencies = [
+ "async-trait",
  "axum",
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "h2",
  "hex",
+ "http",
  "image",
  "l4a-logging",
- "l4a-mirror",
  "l4a-protocol",
- "l4a-steam",
  "l4a-vpk",
- "l4a-workshop",
  "libc",
+ "libloading 0.8.9",
  "notify",
  "regex",
  "reqwest 0.12.28",
- "ring",
  "rusqlite",
+ "rustls",
+ "rustls-pki-types",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "toml 0.8.2",
  "tracing",
@@ -2554,7 +2557,7 @@ dependencies = [
  "uuid",
  "vtf",
  "windows-sys 0.61.2",
- "zeroize",
+ "winreg 0.52.0",
 ]
 
 [[package]]
@@ -2578,28 +2581,6 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
- "url",
-]
-
-[[package]]
-name = "l4a-mirror"
-version = "2.0.0-alpha.1"
-dependencies = [
- "futures-util",
- "h2",
- "http",
- "regex",
- "reqwest 0.12.28",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-rustls",
- "tracing",
  "url",
 ]
 
@@ -2629,10 +2610,9 @@ dependencies = [
  "hex",
  "http-body-util",
  "image",
+ "l4a-core",
  "l4a-logging",
- "l4a-mirror",
  "l4a-protocol",
- "l4a-workshop",
  "libc",
  "pinyin",
  "qrcode",
@@ -2656,24 +2636,6 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "l4a-steam"
-version = "2.0.0-alpha.1"
-dependencies = [
- "async-trait",
- "chrono",
- "l4a-protocol",
- "libloading 0.8.9",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "winreg 0.52.0",
 ]
 
 [[package]]
@@ -2692,7 +2654,6 @@ dependencies = [
  "l4a-core",
  "l4a-logging",
  "l4a-protocol",
- "l4a-steam",
  "serde",
  "serde_json",
  "tauri",
@@ -2718,29 +2679,6 @@ dependencies = [
  "thiserror 2.0.21",
  "vtf",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "l4a-workshop"
-version = "2.0.0-alpha.1"
-dependencies = [
- "async-trait",
- "axum",
- "chrono",
- "futures-util",
- "l4a-logging",
- "l4a-mirror",
- "l4a-protocol",
- "l4a-steam",
- "reqwest 0.12.28",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
 ]
 
 [[package]]

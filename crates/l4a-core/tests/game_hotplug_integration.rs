@@ -1,17 +1,15 @@
 use l4a_core::db::LocalDb;
 use l4a_core::game::mock::{MockGameHookBridge, MockHookCall};
 use l4a_core::game::DiscoveredGameProcess;
+use l4a_core::mirror::MirrorRouter;
+use l4a_core::steam::MockSteamBridge;
+use l4a_core::workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
 use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine};
-use l4a_mirror::MirrorRouter;
 use l4a_protocol::{
     AddonOperationOutcome, AppConfig, CoreEvent, GameInstanceState, GameSessionPhase,
     HotplugVpkScope, LaunchGameRequest, LoadoutProfile, ProfileId, ReconcileAction, WorkshopId,
 };
-use l4a_steam::MockSteamBridge;
 use l4a_vpk::{generate_dummy_vpk, write_vpk, AddonListFile, DummySpec, VpkFileToWrite};
-use l4a_workshop::{
-    SourceRoutingPolicy, SteamBridgeProvider, WebScraperPlaceholderProvider, WorkshopResolver,
-};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -126,10 +124,7 @@ fn make_engine_with_hook(
     let mirror = Arc::new(MirrorRouter::empty());
     let steam_bridge = Arc::new(MockSteamBridge::new(false));
     let resolver = Arc::new(WorkshopResolver::new(
-        vec![
-            Arc::new(WebScraperPlaceholderProvider::placeholder()),
-            Arc::new(SteamBridgeProvider::new(steam_bridge.clone())),
-        ],
+        vec![Arc::new(SteamBridgeProvider::new(steam_bridge.clone()))],
         SourceRoutingPolicy::default(),
     ));
     L4aEngine::with_dependencies_and_game_hook(

@@ -1,6 +1,6 @@
 use super::*;
-use l4a_steam::MockSteamBridge;
-use l4a_workshop::{SourceRoutingPolicy, WorkshopResolver};
+use crate::steam::MockSteamBridge;
+use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
 use std::sync::atomic::AtomicUsize;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -127,13 +127,13 @@ async fn filter_preview_image_blocks_cross_origin_ssrf_redirects_and_path_escape
         let filtered = crate::filter::evaluator::load_single_image(&engine, cover_url)
             .await
             .expect("same-origin redirect on configured mirror should succeed");
-        assert_eq!(filtered.mime, "image/jpeg");
+        assert!(filtered.starts_with("/9j/"));
         assert_eq!(images_served.load(Ordering::SeqCst), 2);
     }
 
     // 3. Direct Steam CDN hop escaping cloud.steampowered.com `/ugc/` path or downgrading to HTTP is rejected.
     let bad_path = url::Url::parse("https://cloud.steampowered.com/other/secret.jpg").unwrap();
-    let bad_resolved = l4a_mirror::ResolvedRequest {
+    let bad_resolved = crate::mirror::ResolvedRequest {
         url: bad_path.to_string(),
         original_host: None,
         headers: HashMap::new(),
@@ -141,7 +141,7 @@ async fn filter_preview_image_blocks_cross_origin_ssrf_redirects_and_path_escape
         matched_rule: false,
     };
     assert!(
-        crate::filter::evaluator::validate_filter_image_redirect_hop(&l4a_mirror::RedirectHop {
+        crate::filter::evaluator::validate_filter_image_redirect_hop(&crate::mirror::RedirectHop {
             hop: 1,
             url: &bad_path,
             same_origin: true,

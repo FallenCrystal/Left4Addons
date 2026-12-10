@@ -13,7 +13,6 @@ import type {
   DeployLocalFilterRequest,
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
-  FilterTokenStatus,
   GameInstanceStatus,
   HotplugSyncReport,
   LaunchGameRequest,
@@ -154,8 +153,6 @@ export interface DesktopClient {
   deployLocalFilter: (request: DeployLocalFilterRequest) => Promise<LocalFilterDeploymentStatus>;
   startLocalFilterService: () => Promise<LocalFilterDeploymentStatus>;
   stopLocalFilterService: () => Promise<LocalFilterDeploymentStatus>;
-  getFilterTokenStatus: () => Promise<FilterTokenStatus>;
-  setFilterLlmToken: (token: string | null) => Promise<FilterTokenStatus>;
   evaluateFilterItems: (
     targets: FilterEvaluationTarget[],
     automatic?: boolean,
@@ -216,8 +213,6 @@ export function getClient(tauri: boolean): DesktopClient {
       deployLocalFilter: ipc.deployLocalFilter,
       startLocalFilterService: ipc.startLocalFilterService,
       stopLocalFilterService: ipc.stopLocalFilterService,
-      getFilterTokenStatus: ipc.getFilterTokenStatus,
-      setFilterLlmToken: ipc.setFilterLlmToken,
       evaluateFilterItems: ipc.evaluateFilterItems,
       clearFilterCache: ipc.clearFilterCache,
       upsertFilterExclusion: ipc.upsertFilterExclusion,
@@ -274,8 +269,6 @@ export function getClient(tauri: boolean): DesktopClient {
     deployLocalFilter: (req) => previewEngine.deployLocalFilter(req),
     startLocalFilterService: () => previewEngine.startLocalFilterService(),
     stopLocalFilterService: () => previewEngine.stopLocalFilterService(),
-    getFilterTokenStatus: () => previewEngine.getFilterTokenStatus(),
-    setFilterLlmToken: (tok) => previewEngine.setFilterLlmToken(tok),
     evaluateFilterItems: (targets, automatic) => previewEngine.evaluateFilterItems(targets, automatic),
     clearFilterCache: () => previewEngine.clearFilterCache(),
     upsertFilterExclusion: (req) => previewEngine.upsertFilterExclusion(req),
