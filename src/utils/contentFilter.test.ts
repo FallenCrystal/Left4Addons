@@ -11,8 +11,6 @@ import { en } from '../i18n/en';
 import { zh } from '../i18n/zh';
 import {
   addonFilterKey,
-  adjustProbabilities,
-  adjustTriplet,
   buildAddonFilterTarget,
   buildAddonRevisionHint,
   buildWorkshopFilterTarget,
@@ -22,7 +20,6 @@ import {
   formatDiagnosticVerdictBadge,
   getAddonSearchRedaction,
   getFilteredAddonFallbackCover,
-  getPresetDefaultParams,
   isAddonTitleRedacted,
   isLinkedWorkshopTitleRedacted,
   isWorkshopKeyTitleRedacted,
@@ -661,24 +658,7 @@ describe('contentFilter pure resolution & calibration logic', () => {
     expect(getFilteredAddonFallbackCover(withFallback, coverCtx)).toBe(withFallback.localCoverImage);
   });
 
-  it('matches Rust FilterPresetId calibration math, deduplicates Workshop gallery URLs, and computes canonical pol_<32hex> policy signatures', () => {
-    const identity = getPresetDefaultParams('recommended');
-    const raw = {
-      prob: 0.721234,
-      goreProb: 0.013712,
-      nsfwProb: 0.718001,
-      perImageProbs: [0.719, 0.018],
-      scoringRevision: 'rev1',
-    };
-    expect(adjustProbabilities(identity, raw)).toEqual(raw);
-
-    const nsfwOnly = getPresetDefaultParams('nsfw_only');
-    const [ov, g, n] = adjustTriplet(nsfwOnly, 0.95, 0.94, 0.002);
-    expect(g).toBe(0);
-    expect(ov).toBeLessThan(0.01);
-    expect(Math.abs(ov - n)).toBeLessThan(1e-5);
-    expect(adjustProbabilities(nsfwOnly, raw).scoringRevision).toBe('rev1');
-
+  it('deduplicates Workshop gallery URLs and computes canonical pol_<32hex> policy signatures', () => {
     const workshopTarget = {
       workshopId: '1',
       fileType: 'item' as const,

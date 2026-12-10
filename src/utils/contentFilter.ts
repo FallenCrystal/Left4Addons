@@ -12,7 +12,6 @@ import {
   type FilterItemVerdict,
   type FilterModelParams,
   type FilterPresetId,
-  type FilterProbabilities,
   type FilterScoreTarget,
   type FlaggedItemAction,
   type MapEntry,
@@ -192,28 +191,6 @@ export function createDefaultFilterConfig(): ClientFilterConfig {
   };
 }
 
-function clampProb(p: number): number {
-  if (!Number.isFinite(p)) return 1e-6;
-  return Math.min(1 - 1e-6, Math.max(1e-6, p));
-}
-
-function toLogit(p: number): number {
-  const c = clampProb(p);
-  return Math.log(c / (1 - c));
-}
-
-function fromLogit(x: number): number {
-  if (x >= 40) return 1;
-  if (x <= -40) return 0;
-  return 1 / (1 + Math.exp(-x));
-}
-
-function round6(v: number): number {
-  if (!Number.isFinite(v)) return 0;
-  const clamped = Math.min(1, Math.max(0, v));
-  return Math.round(clamped * 1_000_000) / 1_000_000;
-}
-
 export function sanitizeModelParams(params: FilterModelParams): FilterModelParams {
   return {
     threads: Number.isFinite(params.threads)
@@ -236,147 +213,6 @@ export function sanitizeModelParams(params: FilterModelParams): FilterModelParam
       : 1,
     bias: Number.isFinite(params.bias) ? Math.min(5, Math.max(-5, params.bias)) : 0,
   };
-}
-
-export function isIdentityCalibration(params: FilterModelParams): boolean {
-  const s = sanitizeModelParams(params);
-  return (
-    Math.abs(s.goreWeight - 1) < 1e-5 &&
-    Math.abs(s.nsfwWeight - 1) < 1e-5 &&
-    Math.abs(s.temperature - 1) < 1e-5 &&
-    Math.abs(s.bias) < 1e-5
-  );
-}
-
-export function adjustTriplet(
-  params: FilterModelParams,
-  ov: number,
-  gore: number,
-  nsfw: number,
-): [number, number, number] {
-  const s = sanitizeModelParams(params);
-  if (isIdentityCalibration(s)) {
-    return [round6(ov), round6(gore), round6(nsfw)];
-  }
-  const gw = s.goreWeight;
-  const nw = s.nsfwWeight;
-  const temp = s.temperature;
-  const bias = s.bias;
-
-  const adjSingle = (p: number, w: number): number => {
-    if (w <= 1e-6) return 0;
-    return fromLogit((toLogit(p) + Math.log(w)) / temp + bias);
-  };
-
-  const gAdj = adjSingle(gore, gw);
-  const nAdj = adjSingle(nsfw, nw);
-
-  let ovAdj: number;
-  if (gw <= 1e-6 && nw <= 1e-6) {
-    ovAdj = 0;
-  } else if (gw <= 1e-6) {
-    ovAdj = nAdj;
-  } else if (nw <= 1e-6) {
-    ovAdj = gAdj;
-  } else if (Math.abs(gw - 1) < 1e-5 && Math.abs(nw - 1) < 1e-5) {
-    ovAdj = fromLogit(toLogit(ov) / temp + bias);
-  } else {
-    const gW = fromLogit(toLogit(gore) + Math.log(gw));
-    const nW = fromLogit(toLogit(nsfw) + Math.log(nw));
-    const origOr = clampProb(1 - (1 - clampProb(gore)) * (1 - clampProb(nsfw)));
-    const newOr = clampProb(1 - (1 - gW) * (1 - nW));
-    const deltaScale = Math.min(gw, nw) / Math.max(gw, nw, 1);
-    const deltaLogit = (toLogit(ov) - toLogit(origOr)) * deltaScale;
-    ovAdj = fromLogit((toLogit(newOr) + deltaLogit) / temp + bias);
-  }
-
-  return [round6(ovAdj), round6(gAdj), round6(nAdj)];
-}
-
-export function adjustScalar(params: FilterModelParams, p: number): number {
-  const s = sanitizeModelParams(params);
-  const maxW = Math.max(s.goreWeight, s.nsfwWeight);
-  if (maxW <= 1e-6) return 0;
-  if (isIdentityCalibration(s)) return round6(p);
-  return round6(fromLogit((toLogit(p) + Math.log(maxW)) / s.temperature + s.bias));
-}
-
-export function adjustProbabilities(
-  params: FilterModelParams,
-  raw: FilterProbabilities,
-): FilterProbabilities {
-  if (isIdentityCalibration(params)) {
-    return structuredClone(raw);
-  }
-  const rawFusion = raw.fusionProb ?? (
-    raw.corpseReviewFloor !== undefined && raw.prob <= raw.corpseReviewFloor ? 0 : raw.prob
-  );
-  const [fusion, goreProb, nsfwProb] = adjustTriplet(params, rawFusion, raw.goreProb, raw.nsfwProb);
-  const corpseEnabled = sanitizeModelParams(params).goreWeight > 1e-6;
-  const corpseReviewFloor = corpseEnabled ? raw.corpseReviewFloor : undefined;
-  const prob = Math.max(fusion, corpseReviewFloor ?? 0);
-
-  let textProb = raw.textProb;
-  let textGoreProb = raw.textGoreProb;
-  let textNsfwProb = raw.textNsfwProb;
-  if (textProb !== undefined && textGoreProb !== undefined && textNsfwProb !== undefined) {
-    [textProb, textGoreProb, textNsfwProb] = adjustTriplet(
-      params,
-      textProb,
-      textGoreProb,
-      textNsfwProb,
-    );
-  } else if (textProb !== undefined) {
-    textProb = adjustScalar(params, textProb);
-  }
-
-  let imageProb = raw.imageProb;
-  let imageGoreProb = raw.imageGoreProb;
-  let imageNsfwProb = raw.imageNsfwProb;
-  if (imageProb !== undefined && imageGoreProb !== undefined && imageNsfwProb !== undefined) {
-    [imageProb, imageGoreProb, imageNsfwProb] = adjustTriplet(
-      params,
-      imageProb,
-      imageGoreProb,
-      imageNsfwProb,
-    );
-  } else if (imageProb !== undefined) {
-    imageProb = adjustScalar(params, imageProb);
-  }
-
-  return {
-    ...raw,
-    prob,
-    goreProb,
-    nsfwProb,
-    fusionProb: corpseReviewFloor !== undefined && fusion <= corpseReviewFloor ? fusion : undefined,
-    corpseReviewFloor,
-    corpseImageIndices: corpseEnabled ? raw.corpseImageIndices : undefined,
-    textProb,
-    textGoreProb,
-    textNsfwProb,
-    titleProb: raw.titleProb !== undefined ? adjustScalar(params, raw.titleProb) : undefined,
-    descriptionProb:
-      raw.descriptionProb !== undefined ? adjustScalar(params, raw.descriptionProb) : undefined,
-    imageProb,
-    imageGoreProb,
-    imageNsfwProb,
-    perImageProbs: raw.perImageProbs?.map((v) => adjustScalar(params, v)),
-  };
-}
-
-export function scoreForTarget(probs: FilterProbabilities, target: FilterScoreTarget): number {
-  switch (target) {
-    case 'gore':
-      return probs.goreProb;
-    case 'nsfw':
-      return probs.nsfwProb;
-    case 'max_category':
-      return Math.max(probs.goreProb, probs.nsfwProb);
-    case 'overall':
-    default:
-      return probs.prob;
-  }
 }
 
 export function addonFilterKey(addonId: string): string {

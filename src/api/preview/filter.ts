@@ -17,13 +17,11 @@ import {
   type UpsertFilterExclusionRequest,
 } from '../ipc';
 import {
-  adjustProbabilities,
   computeFilterPolicySignature,
   createDefaultModelParams,
   filterVerdictExpiresAt,
   isAutomaticFilterTargetEnabled,
   sanitizeModelParams,
-  scoreForTarget,
   type FilterPolicySignatureOptions,
 } from '../../utils/contentFilter';
 import type { PreviewEmit } from './workshop';
@@ -466,9 +464,15 @@ export class PreviewFilterRuntime {
         perImageProbs: evaluatedSlots.length > 0 ? perImageProbs : undefined,
       };
 
-      const probabilities =
-        config.mode === 'local' ? adjustProbabilities(params, rawProbs) : rawProbs;
-      const evaluatedScore = scoreForTarget(probabilities, config.scoreTarget);
+      const probabilities = rawProbs;
+      const evaluatedScore =
+        config.scoreTarget === 'gore'
+          ? probabilities.goreProb
+          : config.scoreTarget === 'nsfw'
+            ? probabilities.nsfwProb
+            : config.scoreTarget === 'max_category'
+              ? Math.max(probabilities.goreProb, probabilities.nsfwProb)
+              : probabilities.prob;
 
       let flagged = false;
       let decisionSource: FilterDecisionSource = 'model_safe';
