@@ -3222,3 +3222,246 @@ async fn utf8_malformed_redirect_legacy_token_ids_and_in_progress_oauth_flows_su
 
     task.abort();
 }
+
+#[tokio::test]
+async fn detail_returns_default_image_urls_and_get_image_fetches_steam_previews() {
+    use axum::routing::get;
+    use base64::engine::general_purpose::STANDARD as BASE64_STD;
+
+    // Tiny valid 1x1 PNG (67 bytes) and 1x1 GIF for distinct cover vs gallery payloads.
+    let cover_png: Vec<u8> = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(1, 1, image::Rgba([20, 140, 220, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let gallery_png: Vec<u8> = {
+        let mut buf = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 1, image::Rgba([240, 80, 40, 255]));
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let cover_resp = cover_png.clone();
+    let gallery_resp = gallery_png.clone();
+
+    let img_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let img_base = format!(
+        "http://127.0.0.1:{}",
+        img_listener.local_addr().unwrap().port()
+    );
+    let img_app = axum::Router::new()
+        .route(
+            "/ugc/cover.png",
+            get(move || {
+                let body = cover_resp.clone();
+                async move { ([(header::CONTENT_TYPE, "image/png")], body) }
+            }),
+        )
+        .route(
+            "/ugc/gallery-1.png",
+            get(move || {
+                let body = gallery_resp.clone();
+                async move { ([(header::CONTENT_TYPE, "image/png")], body) }
+            }),
+        );
+    let img_task = tokio::spawn(async move {
+        axum::serve(img_listener, img_app).await.unwrap();
+    });
+
+    let token_hash = hex::encode(Sha256::digest(SECRET));
+    let config: CatalogConfig = toml::from_str(&format!(
+        r#"
+        [admin]
+        password = "{FIXTURE_ADMIN}"
+        [mcp]
+        enabled = true
+        origin = "{ORIGIN}"
+        [mcp.public]
+        enabled = true
+        quotas = [{{window_secs = 60, limit = 10}}]
+        [mcp.clients.test]
+        redirect_uris = ["http://127.0.0.1/callback"]
+        [mcp.tokens.test]
+        token_sha256 = "{token_hash}"
+        allow_images = true
+        allow_hybrid = true
+        allow_direct_bearer = true
+        quotas = [{{window_secs = 60, limit = 20}}]
+    "#
+    ))
+    .unwrap();
+
+    let upstream = Arc::new(MockWorkshopUpstream::new());
+    let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
+
+    // 1. Locally indexed item with Steam CDN preview + gallery URLs (plus a duplicate and untrusted URL).
+    let indexed_item = serde_json::from_value(json!({
+        "workshopId": "8100001",
+        "title": "Indexed campaign",
+        "status": "active",
+        "source": "steam_kit",
+        "previewUrl": "http://images.steamusercontent.com/ugc/8100001/COVER/",
+        "previews": [
+            {"url": "https://images.steamusercontent.com/ugc/8100001/COVER/", "previewType": 0},
+            {"url": "http://images.steamusercontent.com/ugc/8100001/SHOT1/", "previewType": 0},
+            {"url": "https://invalid.example/untrusted.png", "previewType": 0},
+            {"url": "https://images.steamusercontent.com/ugc/8100001/YT/", "previewType": 1}
+        ],
+        "fetchedAt": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    repo.upsert_item(&indexed_item, false, true).unwrap();
+
+    // 2. Unindexed item with untrusted previewUrl only -> previewUrl must be null, galleryUrls [].
+    let untrusted_item = serde_json::from_value(json!({
+        "workshopId": "8100002",
+        "title": "Untrusted preview item",
+        "status": "active",
+        "source": "steam_kit",
+        "previewUrl": "https://invalid.example/private",
+        "fetchedAt": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    repo.upsert_item(&untrusted_item, false, true).unwrap();
+
+    // 3. Unindexed Steam-only item (only in MockWorkshopUpstream, served by local mock image server).
+    let cover_url = format!("{img_base}/ugc/cover.png");
+    let gallery_url = format!("{img_base}/ugc/gallery-1.png");
+    let steam_only_item = serde_json::from_value(json!({
+        "workshopId": "8100003",
+        "title": "Steam live item",
+        "status": "active",
+        "source": "steam_kit",
+        "previewUrl": cover_url,
+        "previews": [
+            {"url": cover_url, "previewType": 0},
+            {"url": gallery_url, "previewType": 0}
+        ],
+        "fetchedAt": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    upstream.insert_outcome(
+        WorkshopId(8100003),
+        WorkshopFetchOutcome::Found {
+            item: steam_only_item,
+        },
+    );
+
+    let state = ServerState::with_components(
+        Arc::new(CatalogConfigStore::new(None, config)),
+        Arc::clone(&repo),
+        upstream.clone(),
+    );
+    state.filter.set_allow_loopback_image_urls_for_testing(true);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server_task = tokio::spawn(async move {
+        axum::serve(
+            listener,
+            build_router(state).into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await
+        .unwrap();
+    });
+
+    let fixture = Fixture {
+        client: Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap(),
+        base,
+        task: server_task,
+        peers: Arc::new(Mutex::new(Vec::new())),
+        upstream,
+        repo,
+    };
+
+    // Public grant (allow_images = false) still receives previewUrl + galleryUrls by default in catalog_get_item.
+    let public = fixture.grant("public").await;
+    let pub_detail = fixture
+        .tool(
+            &public,
+            "catalog_get_item",
+            json!({"workshopId": "8100001"}),
+        )
+        .await;
+    let pub_sc = &pub_detail["result"]["structuredContent"];
+    assert_eq!(
+        pub_sc["previewUrl"],
+        "https://images.steamusercontent.com/ugc/8100001/COVER/"
+    );
+    assert_eq!(
+        pub_sc["galleryUrls"],
+        json!(["https://images.steamusercontent.com/ugc/8100001/SHOT1/"])
+    );
+    assert!(pub_sc.get("previewCount").is_none());
+
+    let pub_untrusted = fixture
+        .tool(
+            &public,
+            "catalog_get_item",
+            json!({"workshopId": "8100002"}),
+        )
+        .await;
+    assert!(pub_untrusted["result"]["structuredContent"]["previewUrl"].is_null());
+    assert_eq!(
+        pub_untrusted["result"]["structuredContent"]["galleryUrls"],
+        json!([])
+    );
+
+    // Dedicated grant (allow_images = true, allow_hybrid = true) fetches unindexed item from Steam,
+    // gets previewUrl + galleryUrls + previewCount = 2, and fetches actual images via catalog_get_image.
+    let dedicated = json!({"access_token": SECRET});
+    let hybrid_detail = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_item",
+            json!({"workshopId": "8100003"}),
+        )
+        .await;
+    let hybrid_sc = &hybrid_detail["result"]["structuredContent"];
+    assert_eq!(hybrid_sc["previewUrl"], cover_url);
+    assert_eq!(hybrid_sc["galleryUrls"], json!([gallery_url]));
+    assert_eq!(hybrid_sc["previewCount"], 2);
+
+    // Fetch cover via workshopId + imageIndex = 0 on unindexed hybrid item -> returns MCP image ContentBlock.
+    let img_by_id = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_image",
+            json!({"workshopId": "8100003", "imageIndex": 0}),
+        )
+        .await;
+    let block0 = &img_by_id["result"]["content"][0];
+    assert_eq!(block0["type"], "image");
+    assert_eq!(block0["mimeType"], "image/png");
+    assert_eq!(block0["data"], BASE64_STD.encode(&cover_png));
+
+    // Fetch gallery image directly via Steam image URL returned by catalog_get_item -> returns MCP image ContentBlock.
+    let img_by_url = fixture
+        .tool(&dedicated, "catalog_get_image", json!({"url": gallery_url}))
+        .await;
+    let block1 = &img_by_url["result"]["content"][0];
+    assert_eq!(block1["type"], "image");
+    assert_eq!(block1["mimeType"], "image/png");
+    assert_eq!(block1["data"], BASE64_STD.encode(&gallery_png));
+
+    // Untrusted URL in catalog_get_image is rejected with invalid_arguments.
+    let rejected_url = fixture
+        .tool(
+            &dedicated,
+            "catalog_get_image",
+            json!({"url": "https://invalid.example/ssrf.png"}),
+        )
+        .await;
+    assert_eq!(
+        rejected_url["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+
+    img_task.abort();
+}

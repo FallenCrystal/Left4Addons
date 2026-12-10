@@ -282,6 +282,10 @@ impl CatalogFilterService {
             .store(allow, Ordering::Release);
     }
 
+    pub(crate) fn allow_loopback_image_urls(&self) -> bool {
+        self.allow_loopback_image_urls.load(Ordering::Acquire)
+    }
+
     pub async fn public_info(&self) -> CatalogFilterPublicInfo {
         let cfg = self.current_filter_section();
         let params = cfg.params();
@@ -1667,10 +1671,11 @@ impl CatalogFilterService {
         url: &Url,
         max_bytes: usize,
     ) -> Result<Vec<u8>, FilterServiceError> {
-        let url = validate_allowed_image_url(url.as_str(), false)?;
+        let allow_loopback = self.allow_loopback_image_urls();
+        let url = validate_allowed_image_url(url.as_str(), allow_loopback)?;
         tokio::time::timeout(
             IMAGE_FETCH_TIMEOUT,
-            self.download_preview(&url, false, max_bytes, "mcp.image.fetch"),
+            self.download_preview(&url, allow_loopback, max_bytes, "mcp.image.fetch"),
         )
         .await
         .map_err(|_| FilterServiceError::BadRequest("读取预览图超时 (8s)".to_string()))?

@@ -29,10 +29,10 @@ pub const DEFAULT_SEARCH_TOOL_DESCRIPTION: &str = "\
 Search or verify public Left 4 Dead 2 Steam Workshop add-ons and collections. Best used with specific English/Chinese keywords, exact #ID, or a Workshop link—avoid empty-query page-1 browsing for recommendations because all-time top subscriptions are dominated by old classics and multi-part campaign splits (Part 1..N). Workshop tags are noisy exact English strings; prefer query keywords (or searchTarget=\"title\" / fileType=\"collection\") and inspect descriptionSnippet and fileSize to filter mistagged items. Paginated; calls count toward a shared quota.";
 
 pub const DEFAULT_DETAIL_TOOL_DESCRIPTION: &str = "\
-Read full public details of one Workshop add-on or collection by workshopId, including description, creator, fileSize, favorites, dependencies (useful for multi-part campaigns), and collectionChildren (for curated collections). Calls count toward a shared quota.";
+Read full public details of one Workshop add-on or collection by workshopId, including description, creator, fileSize, favorites, previewUrl, galleryUrls, dependencies (useful for multi-part campaigns), and collectionChildren (for curated collections). Calls count toward a shared quota.";
 
 pub const DEFAULT_IMAGE_TOOL_DESCRIPTION: &str = "\
-Return one preview image from an indexed public Workshop item (imageIndex starts at 0; check previewCount from catalog_get_item). Helpful for visually verifying skins, maps, or UI mods when titles/tags are unclear. Calls count toward a shared quota.";
+Fetch one Workshop preview or gallery image from Steam and return its image content via MCP (pass a trusted Steam CDN url from catalog_get_item's previewUrl/galleryUrls, or workshopId with 0-based imageIndex; check previewCount from catalog_get_item). Helpful for visually verifying skins, maps, or UI mods when titles/tags are unclear. Calls count toward a shared quota.";
 
 const MAX_DISPLAY_NAME_CHARS: usize = 80;
 const MAX_IDENTIFIER_CHARS: usize = 128;

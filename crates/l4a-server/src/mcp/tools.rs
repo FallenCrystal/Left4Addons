@@ -23,6 +23,8 @@ const SEARCH: &str = "catalog_search";
 const DETAIL: &str = "catalog_get_item";
 const IMAGE: &str = "catalog_get_image";
 const PREVIEW_LIMIT: usize = 16;
+const GALLERY_LIMIT: usize = 32;
+const MAX_IMAGE_URL_LEN: usize = 2048;
 
 #[derive(Clone)]
 pub(super) struct CatalogTools {
@@ -57,9 +59,9 @@ struct DetailArgs {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ImageArgs {
-    workshop_id: String,
-    #[serde(default)]
-    image_index: usize,
+    workshop_id: Option<String>,
+    image_index: Option<usize>,
+    url: Option<String>,
 }
 
 fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
@@ -92,8 +94,10 @@ fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
             IMAGE,
             spec.image_description.as_str(),
             json!({
-                "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{
-                    "workshopId":id,"imageIndex":{"type":"integer","minimum":0,"maximum":PREVIEW_LIMIT-1,"default":0}
+                "type":"object","additionalProperties":false,"properties":{
+                    "workshopId":{"type":"string","pattern":"^[0-9]{1,20}$","description":"Steam Workshop ID (provide either url or workshopId)."},
+                    "imageIndex":{"type":"integer","minimum":0,"maximum":PREVIEW_LIMIT-1,"default":0,"description":"0-based image index when fetching by workshopId (0 is previewUrl when present, followed by galleryUrls)."},
+                    "url":{"type":"string","maxLength":MAX_IMAGE_URL_LEN,"description":"Trusted Steam CDN image URL (for example previewUrl or an entry from galleryUrls returned by catalog_get_item)."}
                 }
             }),
         ),
@@ -304,6 +308,98 @@ fn summary(item: &WorkshopItemRecord, include_snippet: bool) -> Value {
         obj["collectionChildCount"] = json!(item.collection_children.len());
     }
     obj
+}
+
+fn item_image_urls(
+    item: &WorkshopItemRecord,
+    gallery_limit: usize,
+    allow_loopback: bool,
+) -> (Option<String>, Vec<String>) {
+    let mut seen = std::collections::HashSet::new();
+    let preview_url = item
+        .preview_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| filter::validate_allowed_image_url(raw, allow_loopback).ok())
+        .map(|valid| {
+            let url = valid.to_string();
+            seen.insert(url.clone());
+            url
+        });
+
+    let mut gallery_urls = Vec::new();
+    if gallery_limit > 0 {
+        for raw in item
+            .previews
+            .iter()
+            .filter(|p| p.preview_type == 0)
+            .filter_map(|p| p.url.as_deref())
+        {
+            if gallery_urls.len() >= gallery_limit {
+                break;
+            }
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(valid) = filter::validate_allowed_image_url(trimmed, allow_loopback) {
+                let url = valid.to_string();
+                if seen.insert(url.clone()) {
+                    gallery_urls.push(url);
+                }
+            }
+        }
+    }
+    (preview_url, gallery_urls)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ImageTarget {
+    DirectUrl(url::Url),
+    ByWorkshopId { id: WorkshopId, index: usize },
+}
+
+fn parse_image_target(
+    args: &ImageArgs,
+    allow_loopback: bool,
+) -> Result<ImageTarget, CallToolResult> {
+    let invalid = || {
+        tool_error(
+            "invalid_arguments",
+            "Specify a trusted Steam CDN image URL, or a positive Workshop ID and an imageIndex from 0 to 15.",
+        )
+    };
+    match args.url.as_deref() {
+        Some(raw_url) => {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_IMAGE_URL_LEN
+                || args.image_index.is_some_and(|idx| idx != 0)
+                || args
+                    .workshop_id
+                    .as_deref()
+                    .is_some_and(|raw_id| workshop_id(raw_id).is_none())
+            {
+                return Err(invalid());
+            }
+            let parsed = filter::validate_allowed_image_url(trimmed, allow_loopback)
+                .map_err(|_| invalid())?;
+            Ok(ImageTarget::DirectUrl(parsed))
+        }
+        None => {
+            let id = args
+                .workshop_id
+                .as_deref()
+                .and_then(workshop_id)
+                .ok_or_else(invalid)?;
+            let index = args.image_index.unwrap_or(0);
+            if index >= PREVIEW_LIMIT {
+                return Err(invalid());
+            }
+            Ok(ImageTarget::ByWorkshopId { id, index })
+        }
+    }
 }
 
 fn preview_mime(bytes: &[u8]) -> Option<&'static str> {
@@ -551,27 +647,18 @@ impl CatalogTools {
         if let Err(error) = Self::charge(auth, DETAIL).await {
             return error;
         }
-        let mut item = match self.exact(id, false).await {
-            Ok(item) => item,
+        let item = match self.exact(id, principal.policy.allow_hybrid).await {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                return tool_error("not_found", "No public Workshop entry found for this ID.");
+            }
             Err(error) => return error,
         };
-        // catalog_get_image only serves locally indexed items, so unindexed hybrid hits report 0.
-        let preview_count = if principal.policy.allow_images {
-            item.as_ref().map_or(0, |item| {
-                filter::collect_item_preview_urls(item, PREVIEW_LIMIT, false).len()
-            })
-        } else {
-            0
-        };
-        if item.is_none() && principal.policy.allow_hybrid {
-            item = match self.exact(id, true).await {
-                Ok(item) => item,
-                Err(error) => return error,
-            };
-        }
-        let Some(item) = item else {
-            return tool_error("not_found", "No public Workshop entry found for this ID.");
-        };
+        let allow_loopback = self.filter.allow_loopback_image_urls();
+        let (preview_url, gallery_urls) = item_image_urls(&item, GALLERY_LIMIT, allow_loopback);
+        let preview_count =
+            (usize::from(preview_url.is_some()) + gallery_urls.len()).min(PREVIEW_LIMIT);
+
         let mut result = summary(&item, false);
         result["description"] = json!(item
             .description
@@ -581,6 +668,8 @@ impl CatalogTools {
             .creator_name
             .as_deref()
             .map(|value| shorten(value, 256)));
+        result["previewUrl"] = json!(preview_url);
+        result["galleryUrls"] = json!(gallery_urls);
         if !item.dependencies.is_empty() {
             result["dependencies"] = json!(item
                 .dependencies
@@ -613,12 +702,10 @@ impl CatalogTools {
     }
 
     async fn image(&self, args: ImageArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
-        let Some(id) = workshop_id(&args.workshop_id).filter(|_| args.image_index < PREVIEW_LIMIT)
-        else {
-            return tool_error(
-                "invalid_arguments",
-                "Specify a positive Workshop ID and an imageIndex from 0 to 15.",
-            );
+        let allow_loopback = self.filter.allow_loopback_image_urls();
+        let target = match parse_image_target(&args, allow_loopback) {
+            Ok(target) => target,
+            Err(error) => return error,
         };
         let Ok(_slot) = auth.request_auth.mcp.image_slots.try_acquire() else {
             return tool_error("image_busy", "Image downloads are busy. Try again later.");
@@ -626,21 +713,31 @@ impl CatalogTools {
         if let Err(error) = Self::charge(auth, IMAGE).await {
             return error;
         }
-        let item = match self.exact(id, false).await {
-            Ok(Some(item)) => item,
-            Ok(None) => {
-                return tool_error("not_found", "No public Workshop entry found for this ID.")
+        let url = match target {
+            ImageTarget::DirectUrl(url) => url,
+            ImageTarget::ByWorkshopId { id, index } => {
+                let item = match self.exact(id, auth.principal.policy.allow_hybrid).await {
+                    Ok(Some(item)) => item,
+                    Ok(None) => {
+                        return tool_error(
+                            "not_found",
+                            "No public Workshop entry found for this ID.",
+                        )
+                    }
+                    Err(error) => return error,
+                };
+                let Some(url) =
+                    filter::collect_item_preview_urls(&item, PREVIEW_LIMIT, allow_loopback)
+                        .into_iter()
+                        .nth(index)
+                else {
+                    return tool_error(
+                        "image_not_found",
+                        "There is no approved image at this index.",
+                    );
+                };
+                url
             }
-            Err(error) => return error,
-        };
-        let Some(url) = filter::collect_item_preview_urls(&item, PREVIEW_LIMIT, false)
-            .into_iter()
-            .nth(args.image_index)
-        else {
-            return tool_error(
-                "image_not_found",
-                "There is no approved image at this index.",
-            );
         };
         let bytes = match self
             .filter
@@ -774,5 +871,114 @@ mod tests {
             description_snippet(Some(&pathological), 10).as_deref(),
             Some("[[[[[[[[[[…")
         );
+    }
+
+    #[test]
+    fn item_image_urls_filters_untrusted_hosts_upgrades_https_and_deduplicates_gallery() {
+        let item: WorkshopItemRecord = serde_json::from_value(json!({
+            "workshopId": "5123457",
+            "title": "Gallery fixture",
+            "status": "active",
+            "source": "steam_kit",
+            "previewUrl": "http://images.steamusercontent.com/ugc/100/COVER/",
+            "previews": [
+                {"url": "https://images.steamusercontent.com/ugc/100/COVER/", "previewType": 0},
+                {"url": "http://images.steamusercontent.com/ugc/101/SHOT1/", "previewType": 0},
+                {"url": "https://images.steamusercontent.com/ugc/101/SHOT1/", "previewType": 0},
+                {"url": "https://images.steamusercontent.com/ugc/102/VIDEO_THUMB/", "youtubeVideoId": "abc", "previewType": 1},
+                {"url": "https://evil.example/ssrf.png", "previewType": 0},
+                {"url": "https://steamuserimages-a.akamaihd.net/ugc/103/SHOT2.jpg", "previewType": 0}
+            ],
+            "fetchedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+
+        let (preview, gallery) = item_image_urls(&item, GALLERY_LIMIT, false);
+        assert_eq!(
+            preview.as_deref(),
+            Some("https://images.steamusercontent.com/ugc/100/COVER/")
+        );
+        assert_eq!(
+            gallery,
+            vec![
+                "https://images.steamusercontent.com/ugc/101/SHOT1/",
+                "https://steamuserimages-a.akamaihd.net/ugc/103/SHOT2.jpg",
+            ]
+        );
+
+        let untrusted_cover: WorkshopItemRecord = serde_json::from_value(json!({
+            "workshopId": "5123458",
+            "title": "Untrusted cover",
+            "status": "active",
+            "source": "steam_kit",
+            "previewUrl": "https://invalid.example/private.png",
+            "fetchedAt": "2026-01-01T00:00:00Z"
+        }))
+        .unwrap();
+        let (preview, gallery) = item_image_urls(&untrusted_cover, GALLERY_LIMIT, false);
+        assert_eq!(preview, None);
+        assert!(gallery.is_empty());
+    }
+
+    #[test]
+    fn parse_image_target_accepts_workshop_id_or_trusted_steam_url() {
+        assert_eq!(
+            parse_image_target(
+                &ImageArgs {
+                    workshop_id: Some("42".into()),
+                    image_index: None,
+                    url: None,
+                },
+                false,
+            )
+            .unwrap(),
+            ImageTarget::ByWorkshopId {
+                id: WorkshopId(42),
+                index: 0,
+            }
+        );
+        assert_eq!(
+            parse_image_target(
+                &ImageArgs {
+                    workshop_id: Some("42".into()),
+                    image_index: Some(0),
+                    url: Some("http://images.steamusercontent.com/ugc/42/ABC/".into()),
+                },
+                false,
+            )
+            .unwrap(),
+            ImageTarget::DirectUrl(
+                url::Url::parse("https://images.steamusercontent.com/ugc/42/ABC/").unwrap()
+            )
+        );
+        for bad in [
+            ImageArgs {
+                workshop_id: None,
+                image_index: None,
+                url: None,
+            },
+            ImageArgs {
+                workshop_id: None,
+                image_index: None,
+                url: Some("https://invalid.example/private.png".into()),
+            },
+            ImageArgs {
+                workshop_id: Some("42".into()),
+                image_index: Some(2),
+                url: Some("https://images.steamusercontent.com/ugc/42/ABC/".into()),
+            },
+            ImageArgs {
+                workshop_id: Some("not-a-number".into()),
+                image_index: None,
+                url: Some("https://images.steamusercontent.com/ugc/42/ABC/".into()),
+            },
+            ImageArgs {
+                workshop_id: Some("42".into()),
+                image_index: Some(PREVIEW_LIMIT),
+                url: None,
+            },
+        ] {
+            assert!(parse_image_target(&bad, false).is_err());
+        }
     }
 }

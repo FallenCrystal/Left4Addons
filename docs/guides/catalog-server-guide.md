@@ -221,7 +221,7 @@ catalog.example.com {
 - `quotas` 支持多个滚动窗口，所有窗口同时有余额才会执行工具，超额返回 `retryAfterSeconds`。三种工具共享额度：Public 每次重新授权独立计数；专用 Token（含其 OAuth 会话与静态 Bearer 直连）共用同一额度。
 - Access token 有效期 1 小时，轮换 refresh token 最长 7 天（最多轮换 256 次，间隔不少于 60 秒）。在控制台修改非破坏性配置会自动保留仍有效的会话；轮换/删除 Token、关闭 Public 或点击「吊销全部会话」会立即吊销对应授权。
 - DCR 注册端点 `/mcp/oauth/register` 与授权会话均受单源 IP 频控和有界 LRU 池保护（每来源最多 16 个动态客户端 / 16 个待确认授权位，300 秒内最多 10 次 DCR 注册），仅接受 `token_endpoint_auth_method = "none"` 与 HTTPS/回环回调地址。 客户端省略 `grant_types` 时仅启用 `authorization_code`，需显式请求 `refresh_token` 才会签发刷新令牌。
-- `catalog_search` 与 `catalog_get_item` 默认查询本地公开目录；`trend` 与 `toprated` 排序依赖 Steam 实时排名，未启用或不可用时返回 `sort_unavailable`。显式打开 `allow_hybrid` 后仍受 `search.enable_hybrid_search` 和 `sync.enable_read_through` 约束。`catalog_get_image` 仅对启用图片权限的专用 Token 开放，默认单图上限 2 MiB。
+- `catalog_search` 与 `catalog_get_item` 默认查询本地公开目录（`catalog_get_item` 默认返回受信任的 Steam CDN 封面 `previewUrl` 与画廊 `galleryUrls`）；`trend` 与 `toprated` 排序依赖 Steam 实时排名，未启用或不可用时返回 `sort_unavailable`。显式打开 `allow_hybrid` 后仍受 `search.enable_hybrid_search` 和 `sync.enable_read_through` 约束。`catalog_get_image` 仅对启用图片权限的专用 Token 开放（支持按 `workshopId` + `imageIndex` 或直接传 Steam CDN `url` 从 Steam 请求图片并通过工具调用返回图片内容），默认单图上限 2 MiB。
 
 ---
 
