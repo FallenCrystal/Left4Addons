@@ -78,15 +78,63 @@ pub(crate) fn normalize_filter_preset_params(cfg: &mut l4a_protocol::ClientFilte
     }
 }
 
-pub fn load_config(path: &Path) -> Result<AppConfig, CoreError> {
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LegacyFilterMigration {
+    pub(crate) legacy_catalog_mode: bool,
+    pub(crate) legacy_llm_only_routing: bool,
+}
+
+impl LegacyFilterMigration {
+    pub(crate) fn any(self) -> bool {
+        self.legacy_catalog_mode || self.legacy_llm_only_routing
+    }
+}
+
+pub(crate) fn load_config_with_migration(
+    path: &Path,
+) -> Result<(AppConfig, LegacyFilterMigration), CoreError> {
     if !path.exists() {
-        return Ok(AppConfig::default());
+        return Ok((AppConfig::default(), LegacyFilterMigration::default()));
     }
     let content = fs::read_to_string(path)?;
     let mut cfg =
         toml::from_str::<AppConfig>(&content).map_err(|e| CoreError::Config(e.to_string()))?;
+    let mut migration = LegacyFilterMigration::default();
+    if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
+        if let Some(filter_tbl) = raw.get("filter").and_then(toml::Value::as_table) {
+            let was_enabled = cfg.filter.enabled;
+            let legacy_catalog = filter_tbl
+                .get("mode")
+                .and_then(toml::Value::as_str)
+                .is_some_and(|mode| mode == "catalog");
+            let legacy_llm_enabled = filter_tbl
+                .get("llmEnabled")
+                .or_else(|| filter_tbl.get("llm_enabled"))
+                .and_then(toml::Value::as_bool)
+                .unwrap_or(false);
+
+            if was_enabled && legacy_catalog {
+                cfg.filter.enabled = false;
+                migration.legacy_catalog_mode = true;
+                tracing::warn!(
+                    "Legacy filter mode = \"catalog\" was removed; pausing content filtering until a Local or Custom Endpoint backend is configured"
+                );
+            }
+            if was_enabled && legacy_llm_enabled && !cfg.filter.enable_direct_flag {
+                cfg.filter.enabled = false;
+                migration.legacy_llm_only_routing = true;
+                tracing::warn!(
+                    "Legacy LLM-only filter routing (llmEnabled = true, enableDirectFlag = false) was removed; pausing content filtering until direct flagging is configured"
+                );
+            }
+        }
+    }
     normalize_filter_preset_params(&mut cfg.filter);
-    Ok(cfg)
+    Ok((cfg, migration))
+}
+
+pub fn load_config(path: &Path) -> Result<AppConfig, CoreError> {
+    Ok(load_config_with_migration(path)?.0)
 }
 
 pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), CoreError> {
@@ -98,4 +146,75 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), CoreError> {
     let encoded = toml::to_string_pretty(config).map_err(|e| CoreError::Config(e.to_string()))?;
     fs::write(path, encoded)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use l4a_protocol::ClientFilterSourceMode;
+    use tempfile::tempdir;
+
+    #[test]
+    fn load_config_pauses_legacy_llm_only_and_catalog_filter_profiles() {
+        let dir = tempdir().unwrap();
+
+        let llm_only = dir.path().join("llm_only.toml");
+        fs::write(
+            &llm_only,
+            r#"
+loadingDir = ""
+workshopDir = ""
+
+[filter]
+enabled = true
+mode = "local"
+enableDirectFlag = false
+llmEnabled = true
+"#,
+        )
+        .unwrap();
+        let (cfg, mig) = load_config_with_migration(&llm_only).unwrap();
+        assert!(!cfg.filter.enabled);
+        assert!(!cfg.filter.enable_direct_flag);
+        assert!(mig.legacy_llm_only_routing);
+        assert!(!mig.legacy_catalog_mode);
+
+        let catalog_mode = dir.path().join("catalog.toml");
+        fs::write(
+            &catalog_mode,
+            r#"
+loadingDir = ""
+workshopDir = ""
+
+[filter]
+enabled = true
+mode = "catalog"
+"#,
+        )
+        .unwrap();
+        let (cfg, mig) = load_config_with_migration(&catalog_mode).unwrap();
+        assert!(!cfg.filter.enabled);
+        assert_eq!(cfg.filter.mode, ClientFilterSourceMode::Local);
+        assert!(mig.legacy_catalog_mode);
+        assert!(!mig.legacy_llm_only_routing);
+
+        // Current local config with direct flagging enabled must remain untouched.
+        let normal = dir.path().join("normal.toml");
+        fs::write(
+            &normal,
+            r#"
+loadingDir = ""
+workshopDir = ""
+
+[filter]
+enabled = true
+mode = "local"
+enableDirectFlag = true
+"#,
+        )
+        .unwrap();
+        let (cfg, mig) = load_config_with_migration(&normal).unwrap();
+        assert!(cfg.filter.enabled);
+        assert!(!mig.any());
+    }
 }

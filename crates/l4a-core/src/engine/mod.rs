@@ -15,7 +15,7 @@ mod preview_ssrf_tests;
 #[cfg(test)]
 mod routing_tests;
 
-use crate::config::{load_config, save_config, AppPaths};
+use crate::config::{load_config_with_migration, save_config, AppPaths};
 use crate::db::LocalDb;
 use crate::download_gate::DownloadGate;
 use crate::error::CoreError;
@@ -102,9 +102,28 @@ impl L4aEngine {
         let paths = AppPaths::from_runtime_dir(runtime_dir);
         paths.ensure_dirs()?;
 
-        let mut config = load_config(&paths.settings_path)?;
+        let retired_llm_token_path = paths.config_dir.join("llm_token.sealed");
+        match fs::remove_file(&retired_llm_token_path) {
+            Ok(()) => {
+                tracing::info!(
+                    path = %retired_llm_token_path.display(),
+                    "Removed retired LLM credential file on startup"
+                );
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::warn!(
+                    path = %retired_llm_token_path.display(),
+                    error = %err,
+                    "Failed to remove retired LLM credential file"
+                );
+            }
+        }
+
+        let (mut config, filter_migration) = load_config_with_migration(&paths.settings_path)?;
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
+        let mut config_needs_save = filter_migration.any();
         if config.loading_dir.is_empty() {
             if let Some(detected) = crate::steam::detect_l4d2_addons_path() {
                 let loading = Path::new(&detected);
@@ -118,6 +137,9 @@ impl L4aEngine {
                     .into_owned();
                 config.loading_dir = default_loading.to_string_lossy().into_owned();
             }
+            config_needs_save = true;
+        }
+        if config_needs_save {
             save_config(&paths.settings_path, &config)?;
         }
 
@@ -740,5 +762,52 @@ impl L4aEngine {
         if let Ok(guard) = self.watcher.lock() {
             guard.suppress_for(duration);
         }
+    }
+}
+
+#[cfg(test)]
+mod startup_migration_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn open_default_removes_retired_llm_token_and_persists_migrated_filter_config() {
+        let dir = tempdir().unwrap();
+        let config_dir = dir.path().join("config");
+        fs::create_dir_all(&config_dir).unwrap();
+        let sealed_path = config_dir.join("llm_token.sealed");
+        fs::write(&sealed_path, b"retired-secret").unwrap();
+
+        let loading_dir = dir.path().join("addons-loading");
+        let workshop_dir = loading_dir.join("workshop");
+        fs::create_dir_all(&workshop_dir).unwrap();
+        let settings_path = config_dir.join("settings.toml");
+        fs::write(
+            &settings_path,
+            format!(
+                r#"
+loadingDir = {:?}
+workshopDir = {:?}
+disableSteamworksSdk = true
+
+[filter]
+enabled = true
+mode = "catalog"
+enableDirectFlag = false
+llmEnabled = true
+"#,
+                loading_dir.to_string_lossy(),
+                workshop_dir.to_string_lossy(),
+            ),
+        )
+        .unwrap();
+
+        let engine = L4aEngine::open_default(dir.path(), Arc::new(NullEventSink)).unwrap();
+        assert!(!sealed_path.exists());
+        assert!(!engine.config().filter.enabled);
+
+        let saved = fs::read_to_string(&settings_path).unwrap();
+        assert!(!saved.contains("llmEnabled"));
+        assert!(!saved.contains(r#"mode = "catalog""#));
     }
 }

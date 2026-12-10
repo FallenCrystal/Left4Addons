@@ -639,3 +639,59 @@ describe('v2 IPC client wrapper', () => {
     await expect(result).rejects.toMatchObject({ code, message });
   });
 });
+
+describe('browser preview store behaviors', () => {
+  it('resolves workshop links/#IDs, honors sort, reinstalls uninstalled items, keeps uninstalled records, and applies reconcile actions', async () => {
+    const { previewEngine } = await import('./previewStore');
+    previewEngine.reset();
+
+    const byUrl = await previewEngine.searchWorkshop({
+      query: 'https://steamcommunity.com/sharedfiles/filedetails/?id=3499001245',
+    });
+    expect(byUrl.items.map((item) => item.workshopId)).toEqual(['3499001245']);
+
+    const byHashId = await previewEngine.searchWorkshop({ query: '#2814104912' });
+    expect(byHashId.items.map((item) => item.workshopId)).toEqual(['2814104912']);
+
+    const byTitle = await previewEngine.searchWorkshop({ sort: 'title', pageSize: 20 });
+    const titles = byTitle.items.map((item) => item.title);
+    expect(titles).toEqual([...titles].sort((a, b) => a.localeCompare(b)));
+
+    const byNewest = await previewEngine.searchWorkshop({ sort: 'newest', pageSize: 20 });
+    const created = byNewest.items.map((item) => item.timeCreated ?? 0);
+    expect(created).toEqual([...created].sort((a, b) => b - a));
+
+    const reinstalled = await previewEngine.downloadWorkshopItem('3350912881');
+    expect(reinstalled.installState).toBe('installed');
+    expect(reinstalled.primaryDir).toBe('loading');
+
+    const uninstallOnly = await previewEngine.deleteAddons(['ws:2814105100'], true, false);
+    expect(uninstallOnly.items[0]?.status).toBe('applied');
+    const afterUninstall = await previewEngine.getDashboardSnapshot();
+    expect(afterUninstall.addons.find((a) => a.id === 'ws:2814105100')?.installState).toBe(
+      'uninstalled_known',
+    );
+
+    const conflictPurge = await previewEngine.deleteAddons(['ws:2814104912'], false, true);
+    expect(conflictPurge.items[0]?.status).toBe('failed');
+
+    const afterSingle = await previewEngine.resolveReconcileIssue(
+      'overwritten_2814104912@preview1',
+      'adopt_workshop_update',
+    );
+    expect(afterSingle.addons.find((a) => a.id === 'ws:2814104912')?.updateAvailable).toBe(false);
+    expect(afterSingle.openIssues.some((i) => i.id === 'overwritten_2814104912@preview1')).toBe(
+      false,
+    );
+
+    const batchReport = await previewEngine.resolveReconcileIssuesBatch([
+      {
+        issueId: 'new_ws_3209812304@preview2',
+        action: 'import_to_loading_and_create_dummy',
+      },
+    ]);
+    const imported = batchReport.snapshot.addons.find((a) => a.id === 'ws:3209812304');
+    expect(imported?.primaryDir).toBe('loading');
+    expect(imported?.hasDummyBypass).toBe(true);
+  });
+});

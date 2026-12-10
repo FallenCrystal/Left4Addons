@@ -35,7 +35,7 @@ import {
   type WorkshopItemRecord,
 } from './ipc';
 import { computeFilterPolicySignature } from '../utils/contentFilter';
-import { previewFilenameByRules } from '../utils/format';
+import { extractWorkshopIdInput, previewFilenameByRules } from '../utils/format';
 import { createInitialSnapshot, PREVIEW_CATALOG } from './preview/fixtures';
 
 type EventHandler = (ev: CoreEvent) => void;
@@ -165,22 +165,49 @@ class PreviewEngine {
   }
 
   async searchWorkshop(query: SearchQuery): Promise<SearchResponse> {
-    const q = (query.query ?? '').trim().toLowerCase();
+    const rawQuery = (query.query ?? '').trim();
+    const directId = extractWorkshopIdInput(rawQuery);
+    const q = rawQuery.toLowerCase();
     const filtered = PREVIEW_CATALOG.filter((item) => {
       if (query.fileType && item.fileType !== query.fileType) return false;
-      if (!query.fileType && item.fileType === 'collection' && !q.includes(item.workshopId)) {
+      if (
+        !query.fileType &&
+        item.fileType === 'collection' &&
+        directId !== item.workshopId &&
+        !q.includes(item.workshopId)
+      ) {
         return false;
       }
       if (query.tag && !item.tags.some((t) => t.toLowerCase() === query.tag!.toLowerCase())) {
         return false;
       }
-      if (!q) return true;
+      if (!rawQuery) return true;
+      if (directId) return item.workshopId === directId;
       return (
         item.workshopId.includes(q) ||
         item.title.toLowerCase().includes(q) ||
         (item.description ?? '').toLowerCase().includes(q)
       );
     });
+    switch (query.sort) {
+      case 'updated':
+        filtered.sort((a, b) => (b.timeUpdated ?? 0) - (a.timeUpdated ?? 0));
+        break;
+      case 'updated_asc':
+        filtered.sort((a, b) => (a.timeUpdated ?? 0) - (b.timeUpdated ?? 0));
+        break;
+      case 'subscriptions':
+        filtered.sort((a, b) => (b.subscriptions ?? 0) - (a.subscriptions ?? 0));
+        break;
+      case 'newest':
+        filtered.sort((a, b) => (b.timeCreated ?? 0) - (a.timeCreated ?? 0));
+        break;
+      case 'title':
+        filtered.sort((a, b) => a.title.localeCompare(b.title));
+        break;
+      default:
+        break;
+    }
     const page = Math.max(1, query.page ?? 1);
     const pageSize = Math.max(1, query.pageSize ?? 24);
     const start = (page - 1) * pageSize;
@@ -215,30 +242,43 @@ class PreviewEngine {
   }
 
   async downloadWorkshopItem(workshopId: string, _titleHint?: string): Promise<AddonSummary> {
-    const existing = this.state.addons.find((a) => a.workshopId === workshopId);
-    if (existing) return structuredClone(existing);
+    const existingIdx = this.state.addons.findIndex((a) => a.workshopId === workshopId);
+    const existing = existingIdx >= 0 ? this.state.addons[existingIdx] : undefined;
+    if (existing && existing.installState === 'installed') {
+      return structuredClone(existing);
+    }
     const meta = await this.fetchWorkshopItem(workshopId);
+    const fileName = `[${meta.workshopId}] ${meta.title.replace(/\s+/g, '_')}.vpk`;
     const addon: AddonSummary = {
+      ...(existing ?? {}),
       id: `ws:${meta.workshopId}`,
       workshopId: meta.workshopId,
       title: meta.title,
+      addonTitle: existing?.addonTitle ?? meta.title,
       workshopTitle: meta.title,
-      author: meta.creatorName,
+      author: meta.creatorName ?? existing?.author,
       installState: 'installed',
       primaryDir: 'loading',
       enabled: true,
-      currentFileName: `[${meta.workshopId}] ${meta.title.replace(/\s+/g, '_')}.vpk`,
-      fileSize: meta.fileSize ?? 0,
-      filesCount: 1,
-      categories: meta.tags,
-      maps: [],
+      currentFileName: fileName,
+      currentPath: `${this.state.config.loadingDir}/${fileName}`,
+      fileSize: meta.fileSize ?? existing?.fileSize ?? 0,
+      filesCount: existing?.filesCount ?? 1,
+      categories: existing?.categories?.length ? existing.categories : meta.tags,
+      maps: existing?.maps ?? [],
       dependencies: meta.dependencies,
       hasDummyBypass: this.state.config.enableDummyBypass,
       remoteStatus: 'active',
+      remoteTimeUpdated: meta.timeUpdated ?? existing?.remoteTimeUpdated,
+      localTimeUpdated: meta.timeUpdated ?? existing?.localTimeUpdated,
       updateAvailable: false,
-      addonInfo: { addontitle: meta.title, addondescription: meta.description ?? '' },
+      addonInfo: existing?.addonInfo ?? {
+        addontitle: meta.title,
+        addondescription: meta.description ?? '',
+      },
     };
-    this.state.addons.unshift(addon);
+    if (existingIdx >= 0) this.state.addons[existingIdx] = addon;
+    else this.state.addons.unshift(addon);
     this.emit({ type: 'snapshot_updated', externalChange: false });
     return structuredClone(addon);
   }
@@ -279,15 +319,73 @@ class PreviewEngine {
     return removed;
   }
 
-  async resolveReconcileIssue(issueId: string, _action: ReconcileAction): Promise<DashboardSnapshot> {
-    this.state.openIssues = this.state.openIssues.filter((issue) => issue.id !== issueId);
+  private applyReconcileIssueAction(issueId: string, action: ReconcileAction): void {
+    const issue = this.state.openIssues.find((entry) => entry.id === issueId);
+    if (!issue) return;
+    const addon = this.state.addons.find(
+      (a) =>
+        (issue.addonId && a.id === issue.addonId) ||
+        (issue.workshopId && a.workshopId === issue.workshopId),
+    );
+    if (addon) {
+      switch (action) {
+        case 'adopt_workshop_update':
+          addon.installState = 'installed';
+          addon.primaryDir = 'loading';
+          addon.hasDummyBypass = true;
+          addon.updateAvailable = false;
+          if (addon.remoteTimeUpdated !== undefined) {
+            addon.localTimeUpdated = addon.remoteTimeUpdated;
+          }
+          break;
+        case 'keep_local_and_regenerate_dummy':
+          addon.primaryDir = 'loading';
+          addon.hasDummyBypass = true;
+          break;
+        case 'import_to_loading_and_create_dummy':
+          addon.installState = 'installed';
+          addon.primaryDir = 'loading';
+          addon.enabled = true;
+          addon.hasDummyBypass = true;
+          if (addon.currentFileName) {
+            addon.currentPath = `${this.state.config.loadingDir}/${addon.currentFileName}`;
+          }
+          break;
+        case 'keep_workshop_delete_loading':
+          addon.primaryDir = 'workshop';
+          addon.hasDummyBypass = false;
+          addon.updateAvailable = false;
+          if (issue.workshopPath) {
+            addon.currentPath = issue.workshopPath;
+          }
+          break;
+        case 'refresh_dummy':
+          addon.hasDummyBypass = true;
+          break;
+        case 'remove_orphan_dummy':
+          addon.hasDummyBypass = false;
+          break;
+        case 'enable_workshop_file':
+          addon.enabled = true;
+          break;
+        case 'leave_in_workshop':
+        case 'ignore':
+          break;
+      }
+    }
+    this.state.openIssues = this.state.openIssues.filter((entry) => entry.id !== issueId);
+  }
+
+  async resolveReconcileIssue(issueId: string, action: ReconcileAction): Promise<DashboardSnapshot> {
+    this.applyReconcileIssueAction(issueId, action);
     this.emit({ type: 'snapshot_updated', externalChange: false });
     return this.getDashboardSnapshot();
   }
 
   async resolveReconcileIssuesBatch(items: ReconcileBatchItem[]): Promise<ReconcileBatchReport> {
-    const resolvedIds = new Set(items.map((item) => item.issueId));
-    this.state.openIssues = this.state.openIssues.filter((issue) => !resolvedIds.has(issue.id));
+    for (const item of items) {
+      this.applyReconcileIssueAction(item.issueId, item.action);
+    }
     this.emit({ type: 'snapshot_updated', externalChange: false });
     return {
       snapshot: await this.getDashboardSnapshot(),
@@ -371,13 +469,45 @@ class PreviewEngine {
 
   async deleteAddons(
     addonIds: string[],
-    _deleteDiskFile: boolean,
-    _purgeKnownRecord: boolean,
+    deleteDiskFile: boolean,
+    purgeKnownRecord: boolean,
   ): Promise<AddonBatchReport> {
-    const removed = new Set(addonIds);
-    this.state.addons = this.state.addons.filter((a) => !removed.has(a.id));
-    this.emit({ type: 'snapshot_updated', externalChange: false });
-    return { items: addonIds.map((addonId) => ({ addonId, status: 'applied' as const })) };
+    const purgeIds = new Set<string>();
+    const items: AddonBatchReport['items'] = addonIds.map((addonId) => {
+      const addon = this.state.addons.find((a) => a.id === addonId);
+      if (!addon) {
+        return { addonId, status: 'unchanged' as const };
+      }
+      if (purgeKnownRecord && !deleteDiskFile && addon.installState === 'installed') {
+        return {
+          addonId,
+          status: 'failed' as const,
+          error: { code: 'conflict' as const, message: `Addon ${addonId} is still installed` },
+        };
+      }
+      if (purgeKnownRecord) {
+        purgeIds.add(addonId);
+        return { addonId, status: 'applied' as const };
+      }
+      if (deleteDiskFile && addon.installState !== 'uninstalled_known') {
+        addon.installState = 'uninstalled_known';
+        addon.enabled = false;
+        addon.primaryDir = undefined;
+        addon.currentFileName = undefined;
+        addon.currentPath = undefined;
+        addon.hasDummyBypass = false;
+        addon.updateAvailable = false;
+        return { addonId, status: 'applied' as const };
+      }
+      return { addonId, status: 'unchanged' as const };
+    });
+    if (purgeIds.size > 0) {
+      this.state.addons = this.state.addons.filter((a) => !purgeIds.has(a.id));
+    }
+    if (items.some((item) => item.status === 'applied')) {
+      this.emit({ type: 'snapshot_updated', externalChange: false });
+    }
+    return { items };
   }
 
   async safeDeleteObsoleteDependency(

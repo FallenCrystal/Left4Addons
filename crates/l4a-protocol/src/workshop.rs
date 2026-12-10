@@ -23,7 +23,7 @@ pub enum WorkshopFileType {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataSource {
-    #[serde(alias = "user_contribution")]
+    #[serde(alias = "user_contribution", alias = "web_scraper")]
     CatalogServer,
     SteamKit,
     SteamworksSdk,
@@ -210,4 +210,21 @@ pub struct SearchResponse {
     pub page: u32,
     pub page_size: u32,
     pub source: MetadataSource,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_source_accepts_legacy_catalog_aliases() {
+        for raw in [
+            r#""catalog_server""#,
+            r#""user_contribution""#,
+            r#""web_scraper""#,
+        ] {
+            let parsed: MetadataSource = serde_json::from_str(raw).unwrap();
+            assert_eq!(parsed, MetadataSource::CatalogServer);
+        }
+    }
 }
