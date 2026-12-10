@@ -1,5 +1,5 @@
+use crate::workshop::WorkshopError;
 use l4a_protocol::{DesktopError, DesktopErrorCode};
-use l4a_workshop::WorkshopError;
 use thiserror::Error;
 
 #[derive(Debug, Error)]

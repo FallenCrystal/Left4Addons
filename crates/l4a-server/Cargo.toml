@@ -47,5 +47,4 @@ tikv-jemallocator.workspace = true
 [dev-dependencies]
 http-body-util = "0.1"
 image.workspace = true
-l4a-mirror.workspace = true
-l4a-workshop.workspace = true
+l4a-core.workspace = true

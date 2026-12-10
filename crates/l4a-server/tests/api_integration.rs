@@ -4,7 +4,8 @@ use axum::{
 };
 use chrono::Utc;
 use http_body_util::BodyExt;
-use l4a_mirror::MirrorRouter;
+use l4a_core::mirror::MirrorRouter;
+use l4a_core::workshop::{CatalogBackendProvider, WorkshopProvider};
 use l4a_protocol::{
     AdminItemDetailResponse, AdminLoginResponse, AdminSessionInfo, BatchItemsResponse,
     CatalogOverviewResponse, CatalogSyncStatus, MetadataSource, SearchQuery, SearchResponse,
@@ -25,7 +26,6 @@ use l4a_server::{
     },
     ServerState,
 };
-use l4a_workshop::{CatalogBackendProvider, WorkshopProvider};
 use serde_json::json;
 use std::sync::Arc;
 use tokio::net::TcpListener;

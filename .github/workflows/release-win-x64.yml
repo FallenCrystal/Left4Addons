@@ -109,7 +109,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) {
             throw "32-bit l4a-game-hook clippy failed with exit code $LASTEXITCODE"
           }
-          cargo test -p l4a-core -p l4a-protocol -p l4a-vpk -p l4a-steam -p l4a-logging -p l4a-mirror -p l4a-workshop --locked
+          cargo test -p l4a-core -p l4a-protocol -p l4a-vpk -p l4a-logging --locked
           if ($LASTEXITCODE -ne 0) {
             throw "Windows core crate tests failed with exit code $LASTEXITCODE"
           }

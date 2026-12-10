@@ -22,15 +22,15 @@ use crate::error::CoreError;
 use crate::filter::LocalFilterManager;
 use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
+use crate::mirror::MirrorRouter;
 use crate::reconcile::{auto_resolve_by_policy_checked, select_auto_policy_action};
 use crate::scanner::scan_workspace;
+use crate::steam::{DynamicSteamBridge, SteamBridge, SteamCapabilities};
 use crate::watcher::AddonWatcher;
+use crate::workshop::{ResilientDownloader, WorkshopResolver};
 pub(crate) use filter::FilterCacheState;
 use filter::{sanitize_filter_config, sanitize_filter_config_for_startup};
-use l4a_mirror::MirrorRouter;
 use l4a_protocol::{AppConfig, CoreEvent, DashboardSnapshot, WorkshopId};
-use l4a_steam::{DynamicSteamBridge, SteamBridge, SteamCapabilities};
-use l4a_workshop::{ResilientDownloader, WorkshopResolver};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -106,7 +106,7 @@ impl L4aEngine {
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
         if config.loading_dir.is_empty() {
-            if let Some(detected) = l4a_steam::detect_l4d2_addons_path() {
+            if let Some(detected) = crate::steam::detect_l4d2_addons_path() {
                 let loading = Path::new(&detected);
                 config.workshop_dir = loading.join("workshop").to_string_lossy().into_owned();
                 config.loading_dir = detected;

@@ -12,6 +12,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use image::{ImageBuffer, Rgb};
 use l4a_core::db::LocalDb;
+use l4a_core::mirror::MirrorRouter;
+use l4a_core::steam::MockSteamBridge;
+use l4a_core::workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
 use l4a_core::{AppPaths, EventSink, L4aEngine, NullEventSink};
 use l4a_protocol::{
     AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent, DeployLocalFilterRequest,
@@ -20,7 +23,6 @@ use l4a_protocol::{
     FilterTargetOutcome, LocalFilterServiceState, RawFilterPredictRequest,
     UpsertFilterExclusionRequest,
 };
-use l4a_steam::MockSteamBridge;
 use serde_json::{json, Value};
 use std::io::Cursor;
 use std::path::Path;

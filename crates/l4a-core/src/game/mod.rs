@@ -5,13 +5,13 @@ pub mod win32;
 
 use crate::engine::EventSink;
 use crate::error::CoreError;
+use crate::steam::{detect_steam_exe_path, resolve_l4d2_game_paths};
 use l4a_protocol::{
     head_mounted_vpks, normalize_win_vpk_path, split_command_line_tokens, strip_win_dir_prefix,
     win_vpk_match_key, win_vpk_paths_eq, AddonId, AppConfig, CoreEvent, GameInstanceState,
     GameInstanceStatus, GameSessionPhase, HookRuntimeSnapshot, HotplugApplyOptions,
     HotplugMapState, HotplugReloadHints, HotplugSyncReport, LaunchGameRequest,
 };
-use l4a_steam::{detect_steam_exe_path, resolve_l4d2_game_paths};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};

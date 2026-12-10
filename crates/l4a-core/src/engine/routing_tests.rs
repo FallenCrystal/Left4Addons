@@ -1,7 +1,7 @@
 use super::*;
+use crate::steam::MockSteamBridge;
+use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
 use l4a_logging::http::AuditedSend;
-use l4a_steam::MockSteamBridge;
-use l4a_workshop::{SourceRoutingPolicy, WorkshopResolver};
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::atomic::AtomicUsize;

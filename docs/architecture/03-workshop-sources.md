@@ -2,7 +2,7 @@
 
 ## 1. `WorkshopProvider` 抽象
 
-在 `crates/l4a-workshop/src/provider.rs` 中，所有数据源统一实现 `WorkshopProvider` Trait：
+在 `crates/l4a-core/src/workshop/provider.rs` 中，所有数据源统一实现 `WorkshopProvider` Trait：
 
 ```rust
 #[async_trait]

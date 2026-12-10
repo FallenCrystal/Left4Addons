@@ -4,9 +4,6 @@ members = [
     "crates/l4a-protocol",
     "crates/l4a-logging",
     "crates/l4a-vpk",
-    "crates/l4a-mirror",
-    "crates/l4a-steam",
-    "crates/l4a-workshop",
     "crates/l4a-core",
     "crates/l4a-server",
     "crates/l4a-steam-bridge",
@@ -17,9 +14,6 @@ default-members = [
     "crates/l4a-protocol",
     "crates/l4a-logging",
     "crates/l4a-vpk",
-    "crates/l4a-mirror",
-    "crates/l4a-steam",
-    "crates/l4a-workshop",
     "crates/l4a-core",
     "crates/l4a-server",
 ]
@@ -78,7 +72,4 @@ tikv-jemallocator = { version = "0.7", features = ["override_allocator_on_suppor
 l4a-protocol = { path = "crates/l4a-protocol" }
 l4a-logging = { path = "crates/l4a-logging" }
 l4a-vpk = { path = "crates/l4a-vpk" }
-l4a-mirror = { path = "crates/l4a-mirror" }
-l4a-steam = { path = "crates/l4a-steam" }
-l4a-workshop = { path = "crates/l4a-workshop" }
 l4a-core = { path = "crates/l4a-core" }

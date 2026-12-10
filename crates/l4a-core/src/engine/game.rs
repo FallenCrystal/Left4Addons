@@ -5,6 +5,7 @@ use crate::game::{
     StartupLockedSet,
 };
 use crate::ops::addon_path;
+use crate::steam::resolve_l4d2_game_paths;
 use l4a_protocol::{
     head_mounted_vpks, normalize_win_vpk_path, strip_win_dir_prefix, win_vpk_match_key,
     win_vpk_paths_eq, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceState,
@@ -12,7 +13,6 @@ use l4a_protocol::{
     HotplugReloadHints, HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
     ReconcileAction,
 };
-use l4a_steam::resolve_l4d2_game_paths;
 use l4a_vpk::{
     inspect_dummy_vpk, inspect_hotplug_vpk_scopes, inspect_vpk_mount_scope,
     inspect_vpk_reload_hints, is_official_valve_map, normalize_addonlist_key,
@@ -2406,13 +2406,13 @@ mod tests {
     ) -> L4aEngine {
         let paths = crate::AppPaths::from_runtime_dir(root.join("runtime"));
         let db = Arc::new(crate::db::LocalDb::open(&paths.db_path).unwrap());
-        let mirror = Arc::new(l4a_mirror::MirrorRouter::empty());
-        let steam = Arc::new(l4a_steam::MockSteamBridge::new(false));
-        let resolver = Arc::new(l4a_workshop::WorkshopResolver::new(
-            vec![Arc::new(l4a_workshop::SteamBridgeProvider::new(
+        let mirror = Arc::new(crate::mirror::MirrorRouter::empty());
+        let steam = Arc::new(crate::steam::MockSteamBridge::new(false));
+        let resolver = Arc::new(crate::workshop::WorkshopResolver::new(
+            vec![Arc::new(crate::workshop::SteamBridgeProvider::new(
                 steam.clone(),
             ))],
-            l4a_workshop::SourceRoutingPolicy::default(),
+            crate::workshop::SourceRoutingPolicy::default(),
         ));
         L4aEngine::with_dependencies_and_game_hook(
             paths, db, cfg, mirror, steam, resolver, hook, events,

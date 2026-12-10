@@ -10,7 +10,7 @@ v2 在设计每个 Crate 的第一步即把所有外部副作用抽象在可控�
 ## 2. 校验命令矩阵
 
 ```bash
-# 运行全部 7 个默认 Rust Workspace crate 单元测试与集成测试
+# 运行全部 5 个默认 Rust Workspace crate 单元测试与集成测试
 cargo test
 
 # 严格 Clippy 静态检查

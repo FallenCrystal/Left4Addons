@@ -6,8 +6,12 @@ use axum::{
 };
 use chrono::Utc;
 use l4a_core::db::LocalDb;
+use l4a_core::mirror::MirrorRouter;
+use l4a_core::steam::{MockSteamBridge, SubscribedItemInfo};
+use l4a_core::workshop::{
+    SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider, WorkshopError, WorkshopResolver,
+};
 use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine, NullEventSink};
-use l4a_mirror::MirrorRouter;
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AppConfig, BatchItemsRequest, BatchItemsResponse,
     CoreEvent, DesktopError, DesktopErrorCode, GameUpdateDummyPolicy, GroupId, InstallState,
@@ -15,10 +19,6 @@ use l4a_protocol::{
     ReconcileIssueKind, RenameRuleConfig, SearchQuery, SearchResponse, UserGroup,
     WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopId, WorkshopItemRecord,
     WorkshopItemStatus,
-};
-use l4a_steam::{MockSteamBridge, SubscribedItemInfo};
-use l4a_workshop::{
-    SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider, WorkshopError, WorkshopResolver,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -1309,7 +1309,7 @@ async fn downloads_respect_cancellation_and_files_created_during_transfer() {
             .unwrap()
             .unwrap(),
         Err(l4a_core::CoreError::Workshop(
-            l4a_workshop::WorkshopError::Cancelled
+            l4a_core::workshop::WorkshopError::Cancelled
         ))
     ));
     release.notify_one();

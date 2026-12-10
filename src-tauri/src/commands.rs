@@ -4,6 +4,7 @@ use crate::audit::{
     OP_TARGET,
 };
 use crate::TauriState;
+use l4a_core::steam::SteamCapabilities;
 use l4a_core::{validate_external_url, CoreError};
 use l4a_logging::redact::redact_url_str;
 use l4a_protocol::{
@@ -16,7 +17,6 @@ use l4a_protocol::{
     SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
     UpsertFilterExclusionRequest, UserGroup, WorkshopId, WorkshopItemRecord,
 };
-use l4a_steam::SteamCapabilities;
 use std::io;
 use std::path::{Path, PathBuf};
 use tauri::State;
@@ -271,7 +271,7 @@ pub async fn save_config(
 
 #[tauri::command]
 pub async fn detect_game_addons_path() -> Result<Option<String>, DesktopError> {
-    let detected = l4a_steam::detect_l4d2_addons_path();
+    let detected = l4a_core::steam::detect_l4d2_addons_path();
     tracing::info!(target: OP_TARGET, op = "detect_game_addons_path", result = ?detected, "Detected game addons directory");
     Ok(detected)
 }

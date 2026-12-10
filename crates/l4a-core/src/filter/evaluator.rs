@@ -980,7 +980,7 @@ fn validate_remote_filter_image_url(
 }
 
 pub(crate) fn validate_filter_image_redirect_hop(
-    hop: &l4a_mirror::RedirectHop<'_>,
+    hop: &crate::mirror::RedirectHop<'_>,
 ) -> Result<(), CoreError> {
     if !hop.url.username().is_empty() || hop.url.password().is_some() {
         return Err(CoreError::InvalidInput(
@@ -1801,9 +1801,9 @@ mod tests {
 
     #[test]
     fn preview_validation_requires_an_effective_mirror_rule() {
-        use l4a_mirror::{MirrorRouter, RedirectHop};
-        use l4a_steam::MockSteamBridge;
-        use l4a_workshop::{SourceRoutingPolicy, WorkshopResolver};
+        use crate::mirror::{MirrorRouter, RedirectHop};
+        use crate::steam::MockSteamBridge;
+        use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
         use std::sync::Arc;
 
         let mirror = Arc::new(MirrorRouter::from_rules(vec![serde_json::from_value(
