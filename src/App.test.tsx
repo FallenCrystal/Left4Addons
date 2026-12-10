@@ -101,22 +101,34 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(await workspace.findByText('Manual Addons Directory (addons)')).toBeTruthy();
   });
 
-  it('opts into WebGPU on update and switches back on redeploy', async () => {
+  it('tests local stdio command connectivity and starts/stops the local worker in Settings', async () => {
     render(<App />);
     fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Content Filter' }));
 
-    const webGpuSwitch = screen.getByRole('switch', { name: 'Install WebGPU backend (experimental)' });
-    expect(webGpuSwitch.getAttribute('aria-checked')).toBe('false');
-    fireEvent.click(webGpuSwitch);
-    fireEvent.click(await screen.findByRole('button', { name: 'Update Now' }));
-    expect(await screen.findByText('WebGPU deployed')).toBeTruthy();
-    expect((await previewEngine.getLocalFilterStatus()).webGpuEnabled).toBe(true);
+    const cmdInput = (await screen.findByLabelText('Launch Command (stdio)')) as HTMLInputElement;
+    expect(cmdInput.value).toContain('--stdio');
 
-    fireEvent.click(webGpuSwitch);
-    fireEvent.click(screen.getByRole('button', { name: 'Redeploy' }));
-    await waitFor(() => expect(screen.queryByText('WebGPU deployed')).toBeNull());
-    expect((await previewEngine.getLocalFilterStatus()).webGpuEnabled).toBe(false);
+    // Typing into Working Directory and clearing it back must not leave the Save Bar stuck dirty.
+    const cwdInput = screen.getByLabelText('Working Directory (optional)') as HTMLInputElement;
+    fireEvent.change(cwdInput, { target: { value: '/tmp/deploy' } });
+    expect(await screen.findByRole('button', { name: 'Save' })).toBeTruthy();
+    fireEvent.change(cwdInput, { target: { value: '' } });
+    await waitFor(() => expect(screen.queryByRole('button', { name: 'Save' })).toBeNull());
+
+    fireEvent.change(cmdInput, {
+      target: { value: 'python /opt/Left4Filters/deploy/l4filter.py --stdio --vision-provider cuda' },
+    });
+    fireEvent.click(screen.getByRole('button', { name: 'Test Command (Ping)' }));
+    expect(await screen.findByText(/Last ping OK/)).toBeTruthy();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Stop Local Worker' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Start Local Worker' })).toBeTruthy());
+    expect((await previewEngine.getLocalFilterStatus()).serviceState).toBe('stopped');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Start Local Worker' }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Stop Local Worker' })).toBeTruthy());
+    expect((await previewEngine.getLocalFilterStatus()).serviceState).toBe('running');
   });
 
   it('collapses campaign bundles in Library and drills down into member AddonInfo URLs', async () => {
@@ -922,10 +934,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       applyToWorkshop: true,
       flaggedAction: 'blur_card',
       subdivideModalities: true,
-      localParams: {
-        ...snapshot.config.filter.localParams,
-        maxImages: 4,
-      },
+      maxImages: 4,
     };
     const policySig = computeFilterPolicySignature(snapshot.config.filter, {
       httpsOnly: snapshot.config.httpsOnly,
@@ -1219,7 +1228,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Content Filter' }));
 
-    await screen.findByText('One-Click Local Deployment (Left4Filters)');
+    await screen.findByText('Local Command Runner (Left4Filters stdio)');
     expect(container.querySelectorAll('select').length).toBe(0);
     expect(container.querySelectorAll('[title]').length).toBe(0);
 
@@ -1273,24 +1282,15 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       }
       if (cmd === 'get_local_filter_status') {
         return {
-          env: {
-            gitAvailable: true,
-            gitVersion: '2.43.0',
-            pythonAvailable: true,
-            pythonVersion: '3.12.3',
-            venvAvailable: true,
-          },
-          deployed: false,
-          repoUrl: snapshot.config.filter.repoUrl,
-          trackLatest: snapshot.config.filter.trackLatest,
-          pinnedCommit: snapshot.config.filter.pinnedCommit,
-          recentCommits: [],
-          updateAvailable: false,
+          configured: false,
           serviceState: 'stopped',
-          serviceEndpoint: null,
           runningPid: null,
+          modelName: null,
+          modelVersion: null,
+          visionProvider: null,
           stageMessage: null,
           lastError: null,
+          cacheGeneration: 0,
         };
       }
       return snapshot;
@@ -1314,24 +1314,13 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.change(searchInput, { target: { value: '3120481120' } });
     expect(screen.getByText('Sensitive title hidden · #3120481120')).toBeTruthy();
 
-    // 3. FilterSettingsSection NumericTextField preserves intermediate '-', '-0.', '-0.2', '0.', '0.5', Backspace while focused, and clamps on blur!
+    // 3. FilterSettingsSection NumericTextField preserves intermediate '', '0.', '0.5' while focused and clamps on blur!
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Content Filter' }));
 
-    const biasInput = (await screen.findByLabelText('Logit Bias (-5–5)')) as HTMLInputElement;
-    fireEvent.focus(biasInput);
-    fireEvent.change(biasInput, { target: { value: '-' } });
-    expect(biasInput.value).toBe('-');
-    fireEvent.change(biasInput, { target: { value: '-0.' } });
-    expect(biasInput.value).toBe('-0.');
-    fireEvent.change(biasInput, { target: { value: '-0.2' } });
-    expect(biasInput.value).toBe('-0.2');
-    fireEvent.blur(biasInput);
-    expect(biasInput.value).toBe('-0.2');
-
-    const flagThresholdInput = screen.getByLabelText(
+    const flagThresholdInput = (await screen.findByLabelText(
       'Direct Flag Threshold (0–1)',
-    ) as HTMLInputElement;
+    )) as HTMLInputElement;
     fireEvent.focus(flagThresholdInput);
     fireEvent.change(flagThresholdInput, { target: { value: '' } });
     expect(flagThresholdInput.value).toBe('');
@@ -1344,23 +1333,30 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.blur(flagThresholdInput);
     expect(flagThresholdInput.value).toBe('1');
 
-    // 4. Disabling Track latest requires a manually entered commit SHA before deploying.
-    fireEvent.click(screen.getByRole('switch', { name: 'Track latest remote commit (HEAD)' }));
-    const shaInput = screen.getByRole('textbox', { name: 'Pinned Commit SHA' });
-    const deploymentSection = within(shaInput.closest('section')!);
-    expect(deploymentSection.queryByRole('combobox')).toBeNull();
-    expect(
-      screen.getByText(
-        'Enter a commit SHA to deploy when Track latest is turned off.',
-      ),
-    ).toBeTruthy();
-    const deployButton = deploymentSection.getByRole('button', {
-      name: 'Deploy Now',
-    }) as HTMLButtonElement;
-    expect(deployButton.disabled).toBe(true);
+    const maxImagesInput = screen.getByLabelText('Max Images per Item (1–8)') as HTMLInputElement;
+    fireEvent.focus(maxImagesInput);
+    fireEvent.change(maxImagesInput, { target: { value: '99' } });
+    fireEvent.blur(maxImagesInput);
+    expect(maxImagesInput.value).toBe('8');
 
-    fireEvent.change(shaInput, { target: { value: 'a94f18e' } });
-    await waitFor(() => expect(deployButton.disabled).toBe(false));
+    // 4. Clearing the launch command disables Test Command (Ping) and Start Local Worker until filled.
+    const cmdInput = screen.getByLabelText('Launch Command (stdio)') as HTMLInputElement;
+    const localSection = within(cmdInput.closest('section')!);
+    fireEvent.change(cmdInput, { target: { value: '   ' } });
+    const pingBtn = localSection.getByRole('button', {
+      name: 'Test Command (Ping)',
+    }) as HTMLButtonElement;
+    const startBtn = localSection.getByRole('button', {
+      name: 'Start Local Worker',
+    }) as HTMLButtonElement;
+    expect(pingBtn.disabled).toBe(true);
+    expect(startBtn.disabled).toBe(true);
+
+    fireEvent.change(cmdInput, { target: { value: 'python l4filter.py --stdio' } });
+    await waitFor(() => {
+      expect(pingBtn.disabled).toBe(false);
+      expect(startBtn.disabled).toBe(false);
+    });
   });
 
   it('shows evaluation progress, logs failed and incomplete checks, and rechecks them from settings', async () => {
@@ -1659,41 +1655,30 @@ describe('Left4Addons v2 Material 3 frontend', () => {
           snapshot.config = cloned;
           return cloned;
         }
-        if (cmd === 'deploy_local_filter') {
+        if (cmd === 'start_local_filter_service') {
           return {
-            env: {
-              gitAvailable: true,
-              gitVersion: '2.45.2',
-              pythonAvailable: true,
-              pythonVersion: '3.12.3',
-              venvAvailable: true,
-            },
-            deployed: true,
-            repoDir: '/tmp/left4filters/repo',
-            venvDir: '/tmp/left4filters/venv',
+            configured: true,
             serviceState: 'running',
-            serviceEndpoint: 'http://127.0.0.1:18791',
             runningPid: 12345,
-            updateAvailable: false,
-            recentCommits: [],
-            stageMessage: 'Deployed latest commit',
+            modelName: 'Left4FiltersModel',
+            modelVersion: '1.1.0',
+            visionProvider: 'CPUExecutionProvider',
+            stageMessage: 'Local filter worker running',
+            lastError: null,
+            cacheGeneration: 0,
           };
         }
         if (cmd === 'get_local_filter_status') {
           return {
-            env: {
-              gitAvailable: true,
-              gitVersion: '2.45.2',
-              pythonAvailable: true,
-              pythonVersion: '3.12.3',
-              venvAvailable: true,
-            },
-            deployed: false,
-            repoDir: '/tmp/left4filters/repo',
-            venvDir: '/tmp/left4filters/venv',
+            configured: true,
             serviceState: 'stopped',
-            updateAvailable: false,
-            recentCommits: [],
+            runningPid: null,
+            modelName: null,
+            modelVersion: null,
+            visionProvider: null,
+            stageMessage: null,
+            lastError: null,
+            cacheGeneration: 0,
           };
         }
         if (cmd === 'evaluate_filter_items') {
@@ -1739,22 +1724,22 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     });
     expect(enableSwitch.getAttribute('aria-checked')).toBe('false');
 
-    // Dirty edits: enable filter + set Direct Flag Threshold to 0.55, then immediately click Deploy Now!
+    // Dirty edits: enable filter + set Direct Flag Threshold to 0.55, then immediately click Start Local Worker!
     fireEvent.click(enableSwitch);
     const flagInput = screen.getByLabelText('Direct Flag Threshold (0–1)') as HTMLInputElement;
     fireEvent.focus(flagInput);
     fireEvent.change(flagInput, { target: { value: '0.55' } });
     fireEvent.blur(flagInput);
 
-    const deployBtn = await screen.findByRole('button', { name: 'Deploy Now' });
-    fireEvent.click(deployBtn);
+    const startBtn = await screen.findByRole('button', { name: 'Start Local Worker' });
+    fireEvent.click(startBtn);
 
-    await screen.findByText('Deployed latest commit');
+    await screen.findByText('Local filter worker running');
     expect(savedConfigs.length).toBeGreaterThanOrEqual(1);
     expect(savedConfigs[0].filter.enabled).toBe(true);
     expect(savedConfigs[0].filter.flagThreshold).toBe(0.55);
 
-    // After deploy completes, newly saved enabled=true and flagThreshold=0.55 MUST remain intact!
+    // After worker starts, newly saved enabled=true and flagThreshold=0.55 MUST remain intact!
     expect(
       screen
         .getByRole('switch', { name: 'Enable Sensitive Content Filter' })
@@ -1997,9 +1982,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Settings' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Content Filter' }));
 
-    // Preset selector is hidden in Custom Endpoint mode
     const levelSelect = await screen.findByRole('combobox', { name: 'Display Level When Excluded' });
-    expect(screen.queryByRole('combobox', { name: 'Parameter Preset' })).toBeNull();
     fireEvent.click(levelSelect);
     fireEvent.click(
       within(screen.getByRole('listbox', { name: 'Display Level When Excluded' })).getByRole(
@@ -2029,7 +2012,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(screen.queryByText(/Updated · Top Secret Sensitive Addon/)).toBeNull();
   });
 
-  it('saves only filter config on Deploy Now without flushing unsaved path edits and shields pending Direct Inspect text in WorkshopView', async () => {
+  it('saves only filter config on Start Local Worker without flushing unsaved path edits and shields pending Direct Inspect text in WorkshopView', async () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.filter.enabled = true;
@@ -2054,23 +2037,29 @@ describe('Left4Addons v2 Material 3 frontend', () => {
         snapshot.config = structuredClone(nextCfg);
         return snapshot.config;
       }
-      if (cmd === 'deploy_local_filter') {
+      if (cmd === 'start_local_filter_service') {
         return {
-          deployed: true,
+          configured: true,
           serviceState: 'running',
-          env: { gitAvailable: true, pythonAvailable: true, venvAvailable: true },
-          updateAvailable: false,
-          recentCommits: [],
+          runningPid: 4242,
+          modelName: 'Left4FiltersModel',
+          modelVersion: '1.1.0',
+          visionProvider: 'CPUExecutionProvider',
+          stageMessage: 'Running',
+          lastError: null,
           cacheGeneration: 5,
         };
       }
       if (cmd === 'get_local_filter_status') {
         return {
-          deployed: false,
-          serviceState: 'not_deployed',
-          env: { gitAvailable: true, pythonAvailable: true, venvAvailable: true },
-          updateAvailable: false,
-          recentCommits: [],
+          configured: true,
+          serviceState: 'stopped',
+          runningPid: null,
+          modelName: null,
+          modelVersion: null,
+          visionProvider: null,
+          stageMessage: null,
+          lastError: null,
           cacheGeneration: 0,
         };
       }
@@ -2139,7 +2128,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     render(<App />);
     await screen.findByText('Chernobyl: Chapter One');
 
-    // 1. Edit Loading Dir on Paths tab (unsaved), then edit a Filter setting and click Deploy Now
+    // 1. Edit Loading Dir on Paths tab (unsaved), then edit a Filter setting and click Start Local Worker
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     const loadingInput = (await screen.findByLabelText(
       'Manual Addons Directory (addons)',
@@ -2153,12 +2142,12 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.change(flagInput, { target: { value: '0.61' } });
     fireEvent.blur(flagInput);
 
-    const scanCallsBeforeDeploy = scanCalls;
-    fireEvent.click(await screen.findByRole('button', { name: 'Deploy Now' }));
+    const scanCallsBeforeStart = scanCalls;
+    fireEvent.click(await screen.findByRole('button', { name: 'Start Local Worker' }));
     await waitFor(() => expect(saveCalls.length).toBe(1));
     expect(saveCalls[0].config.filter.flagThreshold).toBe(0.61);
     expect(saveCalls[0].config.loadingDir).toBe(originalLoadingDir);
-    expect(scanCalls).toBe(scanCallsBeforeDeploy);
+    expect(scanCalls).toBe(scanCallsBeforeStart);
 
     // Switching back to Paths tab still preserves the unsaved loadingDir edit
     fireEvent.click(screen.getByRole('button', { name: 'Paths' }));

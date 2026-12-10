@@ -214,18 +214,8 @@ export type GameUpdateDummyPolicy =
   | 'auto_adopt_keep_customizations'
   | 'auto_keep_local_regenerate_dummy';
 
-export const DEFAULT_FILTER_REPO_URL = 'https://github.com/FallenCrystal/Left4Filters.git';
-
-export type FilterGalleryAggregation = 'max' | 'top2_mean' | 'mean';
-
-export type FilterPresetId =
-  | 'recommended'
-  | 'strict'
-  | 'relaxed'
-  | 'nsfw_only'
-  | 'gore_only'
-  | 'low_cpu'
-  | 'custom';
+export const LEFT4FILTERS_DOCS_URL =
+  'https://github.com/FallenCrystal/Left4Filters/blob/main/deploy/README.md';
 
 export type ClientFilterSourceMode = 'local' | 'custom_endpoint';
 export type FilterScoreTarget = 'overall' | 'gore' | 'nsfw' | 'max_category';
@@ -239,21 +229,9 @@ export type ExclusionDisplayLevel =
   | 'hide_image'
   | 'hide_text';
 
-export type LocalFilterServiceState = 'stopped' | 'deploying' | 'starting' | 'running' | 'error';
+export type LocalFilterServiceState = 'stopped' | 'starting' | 'running' | 'error';
 
 export type FilterDecisionSource = 'model_safe' | 'model_direct_flag';
-
-export interface FilterModelParams {
-  threads: number;
-  enableText: boolean;
-  enableImage: boolean;
-  maxImages: number;
-  galleryAggregation: FilterGalleryAggregation;
-  goreWeight: number;
-  nsfwWeight: number;
-  temperature: number;
-  bias: number;
-}
 
 export interface FilterProbabilities {
   prob: number;
@@ -282,12 +260,10 @@ export interface ClientFilterConfig {
   customEndpointUrl?: string | null;
   applyToWorkshop: boolean;
   applyToLibrary: boolean;
-  repoUrl: string;
-  trackLatest: boolean;
-  pinnedCommit?: string | null;
+  localCommand: string;
+  localWorkingDir?: string | null;
   autoStartLocalService: boolean;
-  preset: FilterPresetId;
-  localParams: FilterModelParams;
+  maxImages: number;
   scoreTarget: FilterScoreTarget;
   enableDirectFlag: boolean;
   flagThreshold: number;
@@ -302,47 +278,16 @@ export interface FilterCacheClearResult {
   cacheGeneration: number;
 }
 
-export interface FilterEnvReport {
-  gitAvailable: boolean;
-  gitVersion?: string;
-  gitPath?: string;
-  pythonAvailable: boolean;
-  pythonVersion?: string;
-  pythonPath?: string;
-  venvAvailable: boolean;
-}
-
-export interface FilterCommitInfo {
-  sha: string;
-  shortSha: string;
-  subject: string;
-  committedAt: string;
-}
-
-export interface LocalFilterDeploymentStatus {
-  env: FilterEnvReport;
-  deployed: boolean;
-  webGpuEnabled: boolean;
-  repoDir: string;
-  venvDir: string;
+export interface LocalFilterStatus {
+  configured: boolean;
   serviceState: LocalFilterServiceState;
-  serviceEndpoint?: string;
   runningPid?: number;
-  currentCommit?: FilterCommitInfo;
-  remoteLatestCommit?: FilterCommitInfo;
-  updateAvailable: boolean;
-  recentCommits: FilterCommitInfo[];
+  modelName?: string;
+  modelVersion?: string;
+  visionProvider?: string;
   stageMessage?: string;
   lastError?: string;
   cacheGeneration?: number;
-}
-
-export interface DeployLocalFilterRequest {
-  repoUrl?: string;
-  trackLatest: boolean;
-  targetCommit?: string;
-  startAfterDeploy: boolean;
-  installWebGpu?: boolean;
 }
 
 export interface FilterExclusionRecord {
@@ -685,7 +630,7 @@ export type CoreEvent =
         policySignature?: string | null;
         cacheGeneration?: number;
       }
-    | { type: 'local_filter_status_changed'; status: LocalFilterDeploymentStatus }
+    | { type: 'local_filter_status_changed'; status: LocalFilterStatus }
     | { type: 'game_instance_status_changed'; status: GameInstanceStatus }
     | { type: 'addon_hotplug_applied'; report: HotplugSyncReport };
 
@@ -929,26 +874,26 @@ export async function openInFileManager(path: string): Promise<void> {
   return invokeCommand<void>('open_in_file_manager', { path });
 }
 
-export async function getLocalFilterStatus(): Promise<LocalFilterDeploymentStatus> {
-  return invokeCommand<LocalFilterDeploymentStatus>('get_local_filter_status');
+export async function getLocalFilterStatus(): Promise<LocalFilterStatus> {
+  return invokeCommand<LocalFilterStatus>('get_local_filter_status');
 }
 
-export async function checkLocalFilterUpdates(): Promise<LocalFilterDeploymentStatus> {
-  return invokeCommand<LocalFilterDeploymentStatus>('check_local_filter_updates');
+export async function testLocalFilterCommand(
+  command: string,
+  workingDir?: string | null,
+): Promise<LocalFilterStatus> {
+  return invokeCommand<LocalFilterStatus>('test_local_filter_command', {
+    command,
+    workingDir: workingDir ?? null,
+  });
 }
 
-export async function deployLocalFilter(
-  request: DeployLocalFilterRequest,
-): Promise<LocalFilterDeploymentStatus> {
-  return invokeCommand<LocalFilterDeploymentStatus>('deploy_local_filter', { request });
+export async function startLocalFilterService(): Promise<LocalFilterStatus> {
+  return invokeCommand<LocalFilterStatus>('start_local_filter_service');
 }
 
-export async function startLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
-  return invokeCommand<LocalFilterDeploymentStatus>('start_local_filter_service');
-}
-
-export async function stopLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
-  return invokeCommand<LocalFilterDeploymentStatus>('stop_local_filter_service');
+export async function stopLocalFilterService(): Promise<LocalFilterStatus> {
+  return invokeCommand<LocalFilterStatus>('stop_local_filter_service');
 }
 
 export async function evaluateFilterItems(

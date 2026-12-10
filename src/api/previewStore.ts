@@ -10,7 +10,6 @@ import {
   type CoreEvent,
   type DashboardSnapshot,
   type DependencyCheckResult,
-  type DeployLocalFilterRequest,
   type FilterCacheClearResult,
   type FilterEvaluationBatchResponse,
   type FilterEvaluationTarget,
@@ -18,7 +17,7 @@ import {
   type HotplugSyncReport,
   type LaunchGameRequest,
   type LoadoutProfile,
-  type LocalFilterDeploymentStatus,
+  type LocalFilterStatus,
   type ProfileApplyReport,
   type ReconcileAction,
   type ReconcileBatchItem,
@@ -40,42 +39,14 @@ import { createInitialSnapshot, PREVIEW_CATALOG } from './preview/fixtures';
 
 type EventHandler = (ev: CoreEvent) => void;
 
-const PREVIEW_FILTER_DIR = '/home/preview/.local/share/Left4Addons/left4filters';
-const PREVIEW_CURRENT_COMMIT = {
-  sha: '7c3d02b198fe4120a55b63c89d01ee4298ab3319',
-  shortSha: '7c3d02b',
-  subject: 'perf(onnx): optimize gallery multi-image batching',
-  committedAt: '2026-11-18T09:15:00Z',
-};
-const PREVIEW_LATEST_COMMIT = {
-  sha: 'a94f18e2d3104b88c91e776201fa4b928c7d1204',
-  shortSha: 'a94f18e',
-  subject: 'feat(calibration): refine dual-head NSFW/Gore logit fusion',
-  committedAt: '2026-11-22T14:30:00Z',
-};
-
-function createInitialFilterStatus(): LocalFilterDeploymentStatus {
+function createInitialFilterStatus(): LocalFilterStatus {
   return {
-    env: {
-      gitAvailable: true,
-      gitVersion: 'git version 2.45.2 (preview)',
-      gitPath: '/usr/bin/git',
-      pythonAvailable: true,
-      pythonVersion: 'Python 3.12.3 (preview)',
-      pythonPath: '/usr/bin/python3',
-      venvAvailable: true,
-    },
-    deployed: true,
-    webGpuEnabled: false,
-    repoDir: `${PREVIEW_FILTER_DIR}/repo`,
-    venvDir: `${PREVIEW_FILTER_DIR}/venv`,
+    configured: true,
     serviceState: 'running',
-    serviceEndpoint: 'http://127.0.0.1:18791',
     runningPid: 48210,
-    currentCommit: structuredClone(PREVIEW_CURRENT_COMMIT),
-    remoteLatestCommit: structuredClone(PREVIEW_LATEST_COMMIT),
-    updateAvailable: true,
-    recentCommits: [structuredClone(PREVIEW_LATEST_COMMIT), structuredClone(PREVIEW_CURRENT_COMMIT)],
+    modelName: 'Left4FiltersModel',
+    modelVersion: '1.1.0',
+    visionProvider: 'CPUExecutionProvider',
     stageMessage: 'Ready (browser preview)',
     cacheGeneration: 0,
   };
@@ -83,7 +54,7 @@ function createInitialFilterStatus(): LocalFilterDeploymentStatus {
 
 class PreviewEngine {
   private state: DashboardSnapshot = createInitialSnapshot();
-  private filterStatus: LocalFilterDeploymentStatus = createInitialFilterStatus();
+  private filterStatus: LocalFilterStatus = createInitialFilterStatus();
   private gameStatus: GameInstanceStatus = createDefaultGameInstanceStatus();
   private cacheGeneration = 0;
   private listeners = new Set<EventHandler>();
@@ -639,40 +610,50 @@ class PreviewEngine {
 
   async openInFileManager(_path: string): Promise<void> {}
 
-  async getLocalFilterStatus(): Promise<LocalFilterDeploymentStatus> {
-    return structuredClone({ ...this.filterStatus, cacheGeneration: this.cacheGeneration });
+  async getLocalFilterStatus(): Promise<LocalFilterStatus> {
+    return structuredClone({
+      ...this.filterStatus,
+      configured: Boolean(this.state.config.filter.localCommand.trim()),
+      cacheGeneration: this.cacheGeneration,
+    });
   }
 
-  async checkLocalFilterUpdates(): Promise<LocalFilterDeploymentStatus> {
-    const status = await this.getLocalFilterStatus();
-    this.emit({ type: 'local_filter_status_changed', status });
-    return status;
+  async testLocalFilterCommand(
+    command: string,
+    workingDir?: string | null,
+  ): Promise<LocalFilterStatus> {
+    const trimmedCmd = command.trim();
+    if (!trimmedCmd) {
+      throw new IpcError('config', '未配置本地过滤启动命令');
+    }
+    const trimmedCwd = workingDir?.trim() || '';
+    const matchesRunning =
+      this.filterStatus.serviceState === 'running' &&
+      trimmedCmd === this.state.config.filter.localCommand.trim() &&
+      trimmedCwd === (this.state.config.filter.localWorkingDir?.trim() || '');
+    return {
+      configured: true,
+      serviceState: matchesRunning ? 'running' : 'stopped',
+      runningPid: matchesRunning ? this.filterStatus.runningPid : undefined,
+      modelName: 'Left4FiltersModel',
+      modelVersion: '1.1.0',
+      visionProvider: 'CPUExecutionProvider',
+      cacheGeneration: this.cacheGeneration,
+    };
   }
 
-  async deployLocalFilter(
-    request: DeployLocalFilterRequest,
-  ): Promise<LocalFilterDeploymentStatus> {
-    this.filterStatus.deployed = true;
-    this.filterStatus.webGpuEnabled = request.installWebGpu ?? this.filterStatus.webGpuEnabled;
-    this.filterStatus.currentCommit = structuredClone(PREVIEW_LATEST_COMMIT);
-    this.filterStatus.updateAvailable = false;
-    this.filterStatus.serviceState = request.startAfterDeploy ? 'running' : 'stopped';
-    this.cacheGeneration += 1;
-    const status = await this.getLocalFilterStatus();
-    this.emit({ type: 'local_filter_status_changed', status });
-    this.emit({ type: 'snapshot_updated', externalChange: false });
-    return status;
-  }
-
-  async startLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
+  async startLocalFilterService(): Promise<LocalFilterStatus> {
+    this.filterStatus.configured = true;
     this.filterStatus.serviceState = 'running';
+    this.filterStatus.runningPid = 48210;
     const status = await this.getLocalFilterStatus();
     this.emit({ type: 'local_filter_status_changed', status });
     return status;
   }
 
-  async stopLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
+  async stopLocalFilterService(): Promise<LocalFilterStatus> {
     this.filterStatus.serviceState = 'stopped';
+    this.filterStatus.runningPid = undefined;
     const status = await this.getLocalFilterStatus();
     this.emit({ type: 'local_filter_status_changed', status });
     return status;

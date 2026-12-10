@@ -1,45 +1,42 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  Activity,
   AlertCircle,
   AlertTriangle,
-  Download,
+  Check,
+  ExternalLink,
   Eye,
   EyeOff,
   FlaskConical,
-  GitBranch,
   Play,
   RefreshCw,
   ShieldAlert,
   Square,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import {
+  LEFT4FILTERS_DOCS_URL,
   type AddonId,
   type AddonNamePreference,
   type AddonSummary,
   type AppConfig,
   type ClientFilterConfig,
   type ClientFilterSourceMode,
-  type DeployLocalFilterRequest,
   type ExclusionDisplayLevel,
   type FilterEvaluationTarget,
   type FilterExclusionRecord,
   type FilterFailureDisplay,
-  type FilterGalleryAggregation,
   type FilterItemVerdict,
-  type FilterModelParams,
-  type FilterPresetId,
   type FilterScoreTarget,
   type FlaggedItemAction,
-  type LocalFilterDeploymentStatus,
+  type LocalFilterStatus,
   type UpsertFilterExclusionRequest,
 } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { FilterEvaluationLogEntry } from '../../../state/controller/useContentFilter';
 import {
-  getPresetDefaultParams,
-  getPresetRecommendedThresholds,
   isAddonTitleRedacted,
   isAutomaticFilterTargetEnabled,
 } from '../../../utils/contentFilter';
@@ -58,20 +55,21 @@ export interface FilterSettingsSectionProps {
   dirty: boolean;
   busy: boolean;
   filterStatusBusy: boolean;
-  localStatus: LocalFilterDeploymentStatus | null;
+  localStatus: LocalFilterStatus | null;
   evaluationLog: readonly FilterEvaluationLogEntry[];
   addons: AddonSummary[];
   namePreference: AddonNamePreference;
   exclusions: FilterExclusionRecord[];
   onUpdateFilter: (updater: (curr: ClientFilterConfig) => ClientFilterConfig) => void;
   onSaveDraftFirst: () => Promise<AppConfig | null>;
-  onRefreshLocalStatus: () => Promise<LocalFilterDeploymentStatus | null>;
-  onCheckLocalUpdates: () => Promise<LocalFilterDeploymentStatus | null>;
-  onDeployLocalFilter: (
-    request: DeployLocalFilterRequest,
-  ) => Promise<LocalFilterDeploymentStatus | null>;
-  onStartLocalService: () => Promise<LocalFilterDeploymentStatus | null>;
-  onStopLocalService: () => Promise<LocalFilterDeploymentStatus | null>;
+  onRefreshLocalStatus: () => Promise<LocalFilterStatus | null>;
+  onTestLocalCommand: (
+    command: string,
+    workingDir?: string | null,
+  ) => Promise<LocalFilterStatus | null>;
+  onOpenExternalUrl?: (url: string) => unknown;
+  onStartLocalService: () => Promise<LocalFilterStatus | null>;
+  onStopLocalService: () => Promise<LocalFilterStatus | null>;
   onClearFilterCache: () => Promise<number | null>;
   onRetryFailedEvaluations: () => void;
   onEvaluateSandbox: (target: FilterEvaluationTarget) => Promise<FilterItemVerdict | null>;
@@ -79,16 +77,6 @@ export interface FilterSettingsSectionProps {
   onDeleteExclusion: (addonId: AddonId) => Promise<boolean>;
   onSelectAddon?: (addon: AddonSummary) => void;
 }
-
-const PRESET_OPTIONS: FilterPresetId[] = [
-  'recommended',
-  'strict',
-  'relaxed',
-  'nsfw_only',
-  'gore_only',
-  'low_cpu',
-  'custom',
-];
 
 const SCORE_TARGET_OPTIONS: FilterScoreTarget[] = [
   'overall',
@@ -128,6 +116,11 @@ function clampNumber(
   if (integer) return Math.round(clamped);
   const rounded = Number(clamped.toFixed(4));
   return Object.is(rounded, -0) ? 0 : rounded;
+}
+
+function formatWorkerModelSummary(status: LocalFilterStatus): string | null {
+  const parts = [status.modelName, status.modelVersion, status.visionProvider].filter(Boolean);
+  return parts.length > 0 ? parts.join(' · ') : null;
 }
 
 function NumericTextField({
@@ -229,8 +222,8 @@ export function FilterSettingsSection({
   onUpdateFilter,
   onSaveDraftFirst,
   onRefreshLocalStatus,
-  onCheckLocalUpdates,
-  onDeployLocalFilter,
+  onTestLocalCommand,
+  onOpenExternalUrl,
   onStartLocalService,
   onStopLocalService,
   onClearFilterCache,
@@ -248,13 +241,12 @@ export function FilterSettingsSection({
   const hasFailedTargets = Array.from(filterCtx.failedTargetKeys).some((targetKey) =>
     isAutomaticFilterTargetEnabled(targetKey, filterCtx.filterConfig),
   );
-  const filterRef = useRef(filter);
-  useEffect(() => {
-    filterRef.current = filter;
-  }, [filter]);
 
-  const [applyPresetThresholds, setApplyPresetThresholds] = useState(true);
-  const [installWebGpu, setInstallWebGpu] = useState<boolean>();
+  const [lastPing, setLastPing] = useState<{
+    command: string;
+    workingDir: string;
+    status: LocalFilterStatus;
+  } | null>(null);
   const [revealedExclusionIds, setRevealedExclusionIds] = useState<Set<string>>(new Set());
 
   const [sandboxTitle, setSandboxTitle] = useState('');
@@ -273,72 +265,47 @@ export function FilterSettingsSection({
     return map;
   }, [addons]);
 
-  const updateParams = (updater: (curr: FilterModelParams) => FilterModelParams) => {
-    onUpdateFilter((curr) => ({
-      ...curr,
-      preset: 'custom',
-      localParams: updater(curr.localParams),
-    }));
-  };
-
-  const handleSelectPreset = (nextPreset: FilterPresetId) => {
-    onUpdateFilter((curr) => {
-      if (nextPreset === 'custom') {
-        return { ...curr, preset: 'custom' };
-      }
-      const nextParams = getPresetDefaultParams(nextPreset);
-      if (!applyPresetThresholds) {
-        return { ...curr, preset: nextPreset, localParams: nextParams };
-      }
-      const recommended = getPresetRecommendedThresholds(nextPreset);
-      return {
-        ...curr,
-        preset: nextPreset,
-        localParams: nextParams,
-        flagThreshold: recommended.flagThreshold,
-      };
-    });
-  };
-
   const serviceRunning = localStatus?.serviceState === 'running';
-  const serviceTransitioning =
-    localStatus?.serviceState === 'deploying' || localStatus?.serviceState === 'starting';
-  const customEndpoint = filter.mode === 'custom_endpoint';
-  const missingPinnedCommit = !filter.trackLatest && !filter.pinnedCommit?.trim();
+  const serviceTransitioning = localStatus?.serviceState === 'starting';
+  const hasLocalCommand = filter.localCommand.trim().length > 0;
+  const activePingSummary =
+    lastPing &&
+    lastPing.command === filter.localCommand.trim() &&
+    lastPing.workingDir === (filter.localWorkingDir?.trim() ?? '')
+      ? formatWorkerModelSummary(lastPing.status) ?? 'OK'
+      : null;
+  const statusModelSummary = localStatus ? formatWorkerModelSummary(localStatus) : null;
 
-  const handleDeploy = async (forceLatest = false) => {
-    if (!forceLatest && missingPinnedCommit) return;
-    let currentFilter = filterRef.current;
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-      currentFilter = saved.filter;
+  const handleTestCommand = async () => {
+    const command = filter.localCommand.trim();
+    if (!command) return;
+    const workingDir = filter.localWorkingDir?.trim() || null;
+    setLastPing(null);
+    const result = await onTestLocalCommand(command, workingDir);
+    if (result) {
+      setLastPing({
+        command,
+        workingDir: workingDir ?? '',
+        status: result,
+      });
     }
-    const trackLatest = forceLatest ? true : currentFilter.trackLatest;
-    const status = await onDeployLocalFilter({
-      repoUrl: currentFilter.repoUrl.trim() || undefined,
-      trackLatest,
-      targetCommit: trackLatest ? undefined : currentFilter.pinnedCommit?.trim() || undefined,
-      startAfterDeploy: currentFilter.autoStartLocalService,
-      installWebGpu,
-    });
-    if (status) setInstallWebGpu(undefined);
-  };
-
-  const handleCheckLocalUpdates = async () => {
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-    }
-    await onCheckLocalUpdates();
   };
 
   const handleStartLocalService = async () => {
+    if (!hasLocalCommand) return;
     if (dirty) {
       const saved = await onSaveDraftFirst();
       if (!saved) return;
     }
     await onStartLocalService();
+  };
+
+  const handleOpenDocs = () => {
+    if (onOpenExternalUrl) {
+      void onOpenExternalUrl(LEFT4FILTERS_DOCS_URL);
+      return;
+    }
+    window.open(LEFT4FILTERS_DOCS_URL, '_blank', 'noopener,noreferrer');
   };
 
   const toggleRevealExclusionTitle = (addonId: string) => {
@@ -474,12 +441,12 @@ export function FilterSettingsSection({
         </details>
       </section>
 
-      {/* 2. Local Model One-Click Deployment (Left4Filters) */}
+      {/* 2. Local CLI Worker (Left4Filters stdio) */}
       <section className="l4a-section-card">
         <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
           <div className="l4a-row-wrap" style={{ gap: 8 }}>
-            <GitBranch size={17} style={{ color: 'var(--md-sys-color-primary)' }} />
-            <span className="md-title-medium">{t('filter.settings.deployTitle')}</span>
+            <Terminal size={17} style={{ color: 'var(--md-sys-color-primary)' }} />
+            <span className="md-title-medium">{t('filter.settings.localCommandTitle')}</span>
           </div>
           <Button
             variant="text"
@@ -492,42 +459,11 @@ export function FilterSettingsSection({
           </Button>
         </div>
 
-        <div className="md-chip-row">
-          <span
-            className="md-pill"
-            data-tone={localStatus?.env.gitAvailable ? 'primary' : 'error'}
-          >
-            {localStatus?.env.gitAvailable
-              ? t('filter.settings.gitReady', {
-                  version: localStatus.env.gitVersion ?? 'OK',
-                })
-              : t('filter.settings.gitMissing')}
-          </span>
-          <span
-            className="md-pill"
-            data-tone={localStatus?.env.pythonAvailable ? 'primary' : 'error'}
-          >
-            {localStatus?.env.pythonAvailable
-              ? t('filter.settings.pythonReady', {
-                  version: localStatus.env.pythonVersion ?? 'OK',
-                })
-              : t('filter.settings.pythonMissing')}
-          </span>
-          <span
-            className="md-pill"
-            data-tone={localStatus?.env.venvAvailable ? 'primary' : 'error'}
-          >
-            {localStatus?.env.venvAvailable
-              ? t('filter.settings.venvReady')
-              : t('filter.settings.venvMissing')}
-          </span>
-        </div>
-
         <span
           className="md-body-small"
           style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
         >
-          {t('filter.settings.envPrereqNote')}
+          {t('filter.settings.localCommandHint')}
         </span>
 
         {localStatus && (
@@ -549,54 +485,26 @@ export function FilterSettingsSection({
                 >
                   {t(`filter.settings.serviceState.${localStatus.serviceState}`)}
                 </span>
-                {!localStatus.deployed && (
+                {!localStatus.configured && (
                   <span className="md-pill" data-tone="surface">
-                    {t('filter.settings.notDeployed')}
+                    {t('filter.settings.notConfigured')}
                   </span>
                 )}
-                {localStatus.deployed && localStatus.webGpuEnabled && (
-                  <span className="md-pill" data-tone="surface">
-                    {t('filter.settings.webGpuDeployed')}
-                  </span>
-                )}
-                {localStatus.updateAvailable && (
-                  <span className="md-pill" data-tone="tertiary">
-                    {t('filter.settings.updateAvailableBadge')}
+                {statusModelSummary && (
+                  <span className="md-pill md-mono" data-tone="secondary">
+                    {statusModelSummary}
                   </span>
                 )}
               </div>
-              {localStatus.serviceEndpoint && (
+              {localStatus.runningPid && (
                 <span
                   className="md-body-small md-mono"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                 >
-                  {localStatus.serviceEndpoint}
-                  {localStatus.runningPid ? ` (PID ${localStatus.runningPid})` : ''}
+                  PID {localStatus.runningPid}
                 </span>
               )}
             </div>
-
-            {(localStatus.currentCommit || localStatus.remoteLatestCommit) && (
-              <div className="l4a-kv-grid">
-                {localStatus.currentCommit && (
-                  <div className="l4a-kv-item">
-                    <span className="l4a-kv-label">{t('filter.settings.currentCommit')}</span>
-                    <span className="l4a-kv-value md-mono">
-                      {localStatus.currentCommit.shortSha} · {localStatus.currentCommit.subject}
-                    </span>
-                  </div>
-                )}
-                {localStatus.remoteLatestCommit && (
-                  <div className="l4a-kv-item">
-                    <span className="l4a-kv-label">{t('filter.settings.remoteLatestCommit')}</span>
-                    <span className="l4a-kv-value md-mono">
-                      {localStatus.remoteLatestCommit.shortSha} ·{' '}
-                      {localStatus.remoteLatestCommit.subject}
-                    </span>
-                  </div>
-                )}
-              </div>
-            )}
 
             {localStatus.stageMessage && (
               <span
@@ -617,23 +525,30 @@ export function FilterSettingsSection({
         )}
 
         <TextField
-          label={t('filter.settings.repoUrl')}
-          value={filter.repoUrl}
-          onChange={(e) => onUpdateFilter((curr) => ({ ...curr, repoUrl: e.target.value }))}
+          label={t('filter.settings.localCommandInput')}
+          placeholder={t('filter.settings.localCommandPlaceholder')}
+          value={filter.localCommand}
+          onChange={(e) => onUpdateFilter((curr) => ({ ...curr, localCommand: e.target.value }))}
         />
 
-        <div className="l4a-setting-row">
-          <div className="l4a-kv-item">
-            <span className="md-title-small">{t('filter.settings.installWebGpu')}</span>
-            <span className="md-body-small">{t('filter.settings.webGpuHint')}</span>
-          </div>
-          <Switch
-            checked={installWebGpu ?? localStatus?.webGpuEnabled ?? false}
-            label={t('filter.settings.installWebGpu')}
-            disabled={busy || filterStatusBusy || serviceTransitioning}
-            onChange={setInstallWebGpu}
-          />
-        </div>
+        <TextField
+          label={t('filter.settings.localWorkingDirInput')}
+          placeholder={t('filter.settings.localWorkingDirPlaceholder')}
+          value={filter.localWorkingDir ?? ''}
+          onChange={(e) =>
+            onUpdateFilter((curr) => ({
+              ...curr,
+              localWorkingDir: e.target.value || null,
+            }))
+          }
+        />
+
+        <span
+          className="md-body-small"
+          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+        >
+          {t('filter.settings.localFlagsTip')}
+        </span>
 
         <div className="l4a-setting-row">
           <span className="md-title-small">{t('filter.settings.autoStartService')}</span>
@@ -646,72 +561,28 @@ export function FilterSettingsSection({
           />
         </div>
 
-        <div className="l4a-divider" />
-
-        <div className="l4a-setting-row">
-          <span className="md-title-small">{t('filter.settings.trackLatest')}</span>
-          <Switch
-            checked={filter.trackLatest}
-            label={t('filter.settings.trackLatest')}
-            onChange={(next) => onUpdateFilter((curr) => ({ ...curr, trackLatest: next }))}
-          />
-        </div>
-
-        {!filter.trackLatest && (
-          <>
-            <TextField
-              label={t('filter.settings.pinnedCommitInput')}
-              placeholder="a94f18e..."
-              value={filter.pinnedCommit ?? ''}
-              onChange={(e) =>
-                onUpdateFilter((curr) => ({ ...curr, pinnedCommit: e.target.value || null }))
-              }
+        {activePingSummary && (
+          <div className="l4a-callout">
+            <Check
+              size={14}
+              style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0, marginTop: 2 }}
             />
-            {missingPinnedCommit && (
-              <span
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-error)' }}
-              >
-                {t('filter.settings.pinnedCommitRequiredHint')}
-              </span>
-            )}
-          </>
+            <span className="md-body-small md-mono selectable">
+              {t('filter.settings.lastPingOk', { model: activePingSummary })}
+            </span>
+          </div>
         )}
 
         <div className="l4a-row-wrap">
           <Button
             variant="filled"
             size="sm"
-            disabled={busy || filterStatusBusy || serviceTransitioning || missingPinnedCommit}
-            icon={<Download size={14} />}
-            onClick={() => void handleDeploy(false)}
+            disabled={busy || filterStatusBusy || serviceTransitioning || !hasLocalCommand}
+            icon={<Activity size={14} />}
+            onClick={() => void handleTestCommand()}
           >
-            {localStatus?.deployed
-              ? t('filter.settings.redeployBtn')
-              : t('filter.settings.deployBtn')}
+            {t('filter.settings.pingCommandBtn')}
           </Button>
-
-          <Button
-            variant="tonal"
-            size="sm"
-            disabled={busy || filterStatusBusy || serviceTransitioning}
-            icon={<RefreshCw size={14} className={filterStatusBusy ? 'md-spin' : undefined} />}
-            onClick={() => void handleCheckLocalUpdates()}
-          >
-            {t('filter.settings.checkUpdatesBtn')}
-          </Button>
-
-          {localStatus?.updateAvailable && (
-            <Button
-              variant="filled"
-              size="sm"
-              disabled={busy || filterStatusBusy || serviceTransitioning}
-              icon={<RefreshCw size={14} />}
-              onClick={() => void handleDeploy(true)}
-            >
-              {t('filter.settings.updateNowBtn')}
-            </Button>
-          )}
 
           {serviceRunning ? (
             <Button
@@ -726,150 +597,28 @@ export function FilterSettingsSection({
             </Button>
           ) : (
             <Button
-              variant="outlined"
+              variant="tonal"
               size="sm"
-              disabled={busy || filterStatusBusy || !localStatus?.deployed || serviceTransitioning}
+              disabled={busy || filterStatusBusy || serviceTransitioning || !hasLocalCommand}
               icon={<Play size={14} />}
               onClick={() => void handleStartLocalService()}
             >
               {t('filter.settings.startServiceBtn')}
             </Button>
           )}
+
+          <Button
+            variant="outlined"
+            size="sm"
+            icon={<ExternalLink size={14} />}
+            onClick={handleOpenDocs}
+          >
+            {t('filter.settings.setupDocsBtn')}
+          </Button>
         </div>
       </section>
 
-      {/* 3. Local Model Parameters & Calibration Presets */}
-      <section className="l4a-section-card">
-        <span className="md-title-medium">{t('filter.settings.paramsTitle')}</span>
-
-        {!customEndpoint && (
-          <>
-            <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-              <span className="md-title-small">{t('filter.settings.preset')}</span>
-              <Select<FilterPresetId>
-                ariaLabel={t('filter.settings.preset')}
-                value={filter.preset}
-                onChange={handleSelectPreset}
-                options={PRESET_OPTIONS.map((p) => ({
-                  value: p,
-                  label: t(`filter.settings.presets.${p}`),
-                }))}
-              />
-            </div>
-
-            <div className="l4a-setting-row">
-              <span className="md-body-medium">{t('filter.settings.applyPresetThresholds')}</span>
-              <Switch
-                compact
-                checked={applyPresetThresholds}
-                label={t('filter.settings.applyPresetThresholds')}
-                onChange={setApplyPresetThresholds}
-              />
-            </div>
-
-            <div className="l4a-divider" />
-
-            <div className="l4a-setting-row">
-              <span className="md-title-small">{t('filter.settings.enableText')}</span>
-              <Switch
-                checked={filter.localParams.enableText}
-                label={t('filter.settings.enableText')}
-                onChange={(next) => updateParams((p) => ({ ...p, enableText: next }))}
-              />
-            </div>
-
-            <div className="l4a-setting-row">
-              <span className="md-title-small">{t('filter.settings.enableImage')}</span>
-              <Switch
-                checked={filter.localParams.enableImage}
-                label={t('filter.settings.enableImage')}
-                onChange={(next) => updateParams((p) => ({ ...p, enableImage: next }))}
-              />
-            </div>
-
-            <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-              <span className="md-title-small">{t('filter.settings.galleryAggregation')}</span>
-              <SegmentedButton<FilterGalleryAggregation>
-                ariaLabel={t('filter.settings.galleryAggregation')}
-                value={filter.localParams.galleryAggregation}
-                onChange={(next) => updateParams((p) => ({ ...p, galleryAggregation: next }))}
-                options={[
-                  {
-                    value: 'max',
-                    label: t('filter.settings.aggregations.max'),
-                  },
-                  {
-                    value: 'top2_mean',
-                    label: t('filter.settings.aggregations.top2_mean'),
-                  },
-                  {
-                    value: 'mean',
-                    label: t('filter.settings.aggregations.mean'),
-                  },
-                ]}
-              />
-            </div>
-          </>
-        )}
-        {customEndpoint && (
-          <p className="md-body-small">{t('filter.settings.customEndpointParamsHint')}</p>
-        )}
-
-        <div className="l4a-filter-param-grid">
-          {!customEndpoint && (
-            <NumericTextField
-              label={t('filter.settings.threads')}
-              min={1}
-              max={16}
-              integer
-              value={filter.localParams.threads}
-              onCommit={(threads) => updateParams((p) => ({ ...p, threads }))}
-            />
-          )}
-          <NumericTextField
-            label={t('filter.settings.maxImages')}
-            min={1}
-            max={8}
-            integer
-            value={filter.localParams.maxImages}
-            onCommit={(maxImages) => updateParams((p) => ({ ...p, maxImages }))}
-          />
-          {!customEndpoint && (
-            <>
-              <NumericTextField
-                label={t('filter.settings.goreWeight')}
-                min={0}
-                max={3}
-                value={filter.localParams.goreWeight}
-                onCommit={(goreWeight) => updateParams((p) => ({ ...p, goreWeight }))}
-              />
-              <NumericTextField
-                label={t('filter.settings.nsfwWeight')}
-                min={0}
-                max={3}
-                value={filter.localParams.nsfwWeight}
-                onCommit={(nsfwWeight) => updateParams((p) => ({ ...p, nsfwWeight }))}
-              />
-              <NumericTextField
-                label={t('filter.settings.temperature')}
-                min={0.25}
-                max={4}
-                value={filter.localParams.temperature}
-                onCommit={(temperature) => updateParams((p) => ({ ...p, temperature }))}
-              />
-              <NumericTextField
-                label={t('filter.settings.bias')}
-                min={-5}
-                max={5}
-                value={filter.localParams.bias}
-                onCommit={(bias) => updateParams((p) => ({ ...p, bias }))}
-              />
-            </>
-          )}
-        </div>
-      </section>
-
-      {/* 4. Score Target & Flagging Threshold */}
+      {/* 3. Score Target, Flagging Threshold & Image Budget */}
       <section className="l4a-section-card">
         <span className="md-title-medium">{t('filter.settings.routingTitle')}</span>
 
@@ -898,16 +647,28 @@ export function FilterSettingsSection({
               }
             />
           </div>
-          <NumericTextField
-            label={t('filter.settings.flagThreshold')}
-            min={0.01}
-            max={1}
-            disabled={!filter.enableDirectFlag}
-            value={filter.flagThreshold}
-            onCommit={(flagThreshold) =>
-              onUpdateFilter((curr) => ({ ...curr, flagThreshold }))
-            }
-          />
+          <div className="l4a-filter-param-grid">
+            <NumericTextField
+              label={t('filter.settings.flagThreshold')}
+              min={0.01}
+              max={1}
+              disabled={!filter.enableDirectFlag}
+              value={filter.flagThreshold}
+              onCommit={(flagThreshold) =>
+                onUpdateFilter((curr) => ({ ...curr, flagThreshold }))
+              }
+            />
+            <NumericTextField
+              label={t('filter.settings.maxImages')}
+              min={1}
+              max={8}
+              integer
+              value={filter.maxImages}
+              onCommit={(maxImages) =>
+                onUpdateFilter((curr) => ({ ...curr, maxImages }))
+              }
+            />
+          </div>
         </div>
 
         <span

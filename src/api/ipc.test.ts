@@ -5,7 +5,6 @@ import {
   applyRenames,
   attachGameHook,
   cancelDownload,
-  checkLocalFilterUpdates,
   checkWorkshopDependencies,
   clearFilterCache,
   clearFinishedTasks,
@@ -16,7 +15,6 @@ import {
   deleteFilterExclusion,
   deleteProfile,
   deleteUserGroup,
-  deployLocalFilter,
   detachGameHook,
   detectGameAddonsPath,
   downloadWorkshopItem,
@@ -51,6 +49,7 @@ import {
   subscribeCoreEvents,
   syncGameHotplug,
   syncWorkshop,
+  testLocalFilterCommand,
   toggleAddons,
   trackCollection,
   untrackCollection,
@@ -315,25 +314,16 @@ describe('v2 IPC client wrapper', () => {
     });
   });
 
-  it('forwards all 9 content filter, deployment, evaluation, and exclusion IPC commands', async () => {
+  it('forwards all 8 content filter, command ping, evaluation, and exclusion IPC commands', async () => {
     invokeMock.mockResolvedValue({});
 
     await getLocalFilterStatus();
     expect(invokeMock).toHaveBeenCalledWith('get_local_filter_status');
 
-    await checkLocalFilterUpdates();
-    expect(invokeMock).toHaveBeenCalledWith('check_local_filter_updates');
-
-    const deployRequest = {
-      repoUrl: 'https://github.com/FallenCrystal/Left4Filters.git',
-      trackLatest: false,
-      targetCommit: 'a94f18e',
-      startAfterDeploy: true,
-      installWebGpu: true,
-    };
-    await deployLocalFilter(deployRequest);
-    expect(invokeMock).toHaveBeenCalledWith('deploy_local_filter', {
-      request: deployRequest,
+    await testLocalFilterCommand('python l4filter.py --stdio', '/opt/Left4Filters/deploy');
+    expect(invokeMock).toHaveBeenCalledWith('test_local_filter_command', {
+      command: 'python l4filter.py --stdio',
+      workingDir: '/opt/Left4Filters/deploy',
     });
 
     await startLocalFilterService();

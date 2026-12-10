@@ -1,7 +1,7 @@
 //! Audited external process execution.
 //!
 //! ```ignore
-//! let audit = CommandAudit::start("filter.deploy.git", cmd.as_std());
+//! let audit = CommandAudit::start("filter.stdio.worker", cmd.as_std());
 //! let result = cmd.output().await;
 //! audit.finish_output(&result);
 //! ```
