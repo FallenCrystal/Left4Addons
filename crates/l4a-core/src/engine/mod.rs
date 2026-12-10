@@ -30,7 +30,7 @@ use crate::watcher::AddonWatcher;
 use crate::workshop::{ResilientDownloader, WorkshopResolver};
 pub(crate) use filter::FilterCacheState;
 use filter::{sanitize_filter_config, sanitize_filter_config_for_startup};
-use l4a_protocol::{AppConfig, CoreEvent, DashboardSnapshot, WorkshopId};
+use l4a_protocol::{AppConfig, ClientFilterSourceMode, CoreEvent, DashboardSnapshot, WorkshopId};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -122,7 +122,7 @@ impl L4aEngine {
 
         let (mut config, filter_migration) = load_config_with_migration(&paths.settings_path)?;
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
-        sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
+        sanitize_filter_config_for_startup(&mut config.filter);
         let mut config_needs_save = filter_migration.any();
         if config.loading_dir.is_empty() {
             if let Some(detected) = crate::steam::detect_l4d2_addons_path() {
@@ -172,9 +172,12 @@ impl L4aEngine {
             tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
         }
         let resolver = build_resolver_from_config(&config, mirror.clone(), steam_bridge.clone());
-        let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
+        let local_filter = Arc::new(LocalFilterManager::new(events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
-        local_filter.set_desired_params(&config.filter.local_params);
+        local_filter.set_launch_config(
+            &config.filter.local_command,
+            config.filter.local_working_dir.as_deref(),
+        );
         let loopback_http_client = build_loopback_http_client();
 
         Ok(Self {
@@ -244,11 +247,14 @@ impl L4aEngine {
             tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
         }
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
-        sanitize_filter_config_for_startup(&mut config.filter, config.https_only);
+        sanitize_filter_config_for_startup(&mut config.filter);
         mirror.set_https_only(config.https_only);
-        let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
+        let local_filter = Arc::new(LocalFilterManager::new(events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
-        local_filter.set_desired_params(&config.filter.local_params);
+        local_filter.set_launch_config(
+            &config.filter.local_command,
+            config.filter.local_working_dir.as_deref(),
+        );
         let loopback_http_client = build_loopback_http_client();
         Ok(Self {
             downloader: ResilientDownloader::new(&paths.download_cache_dir, mirror.clone()),
@@ -392,12 +398,12 @@ impl L4aEngine {
                 .into_owned();
         }
         next.download_concurrency = next.download_concurrency.clamp(1, 8);
-        sanitize_filter_config(&mut next.filter, next.https_only)?;
+        sanitize_filter_config(&mut next.filter)?;
         save_config(&self.paths.settings_path, &next)?;
         let filter_cache = self.filter_cache.lock().unwrap();
         let (
             dirs_changed,
-            filter_params_changed,
+            filter_worker_changed,
             game_cfg_changed,
             should_detach_hook,
             should_enable_hotplug,
@@ -406,7 +412,10 @@ impl L4aEngine {
             self.mirror.set_https_only(next.https_only);
             let changed =
                 guard.loading_dir != next.loading_dir || guard.workshop_dir != next.workshop_dir;
-            let params_changed = guard.filter.local_params != next.filter.local_params;
+            let worker_changed = guard.filter.local_command != next.filter.local_command
+                || guard.filter.local_working_dir != next.filter.local_working_dir
+                || guard.filter.mode != next.filter.mode
+                || (guard.filter.enabled && !next.filter.enabled);
             let detach_hook = (guard.enable_hotplug && !next.enable_hotplug)
                 || (next.enable_hotplug && guard.enable_live_hotplug && !next.enable_live_hotplug);
             let enable_hotplug = next.enable_hotplug
@@ -421,14 +430,16 @@ impl L4aEngine {
             *guard = next.clone();
             (
                 changed,
-                params_changed,
+                worker_changed,
                 game_changed,
                 detach_hook,
                 enable_hotplug,
             )
         };
-        self.local_filter
-            .set_desired_params(&next.filter.local_params);
+        self.local_filter.set_launch_config(
+            &next.filter.local_command,
+            next.filter.local_working_dir.as_deref(),
+        );
 
         let active_policy_sig = self.current_filter_policy_signature(&next);
         if let Err(err) = self.db.prune_filter_verdicts_except(&active_policy_sig) {
@@ -474,18 +485,18 @@ impl L4aEngine {
                 message: format!("Failed to rebind addon directory watcher: {err}"),
             });
         }
-        Ok((next, filter_params_changed))
+        Ok((next, filter_worker_changed))
     }
 
     pub fn save_config(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
-        let (saved, filter_params_changed) = self.apply_saved_config(next)?;
-        if filter_params_changed {
+        let (saved, filter_worker_changed) = self.apply_saved_config(next)?;
+        if filter_worker_changed {
+            let keep_running =
+                saved.filter.enabled && saved.filter.mode == ClientFilterSourceMode::Local;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let lf = self.local_filter.clone();
                 handle.spawn(async move {
-                    if let Err(err) = lf.reconfigure_to_desired().await {
-                        tracing::warn!(error = %err, "Failed to hot-reload local filter runtime parameters");
-                    }
+                    lf.stop_if_launch_mismatched(keep_running).await;
                 });
             }
         }
@@ -493,11 +504,13 @@ impl L4aEngine {
     }
 
     pub async fn save_config_async(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
-        let (saved, filter_params_changed) = self.apply_saved_config(next)?;
-        if filter_params_changed {
-            if let Err(err) = self.local_filter.reconfigure_to_desired().await {
-                tracing::warn!(error = %err, "Failed to hot-reload local filter runtime parameters");
-            }
+        let (saved, filter_worker_changed) = self.apply_saved_config(next)?;
+        if filter_worker_changed {
+            let keep_running =
+                saved.filter.enabled && saved.filter.mode == ClientFilterSourceMode::Local;
+            self.local_filter
+                .stop_if_launch_mismatched(keep_running)
+                .await;
         }
         Ok(saved)
     }
@@ -507,14 +520,16 @@ impl L4aEngine {
         next: AppConfig,
     ) -> Result<AppConfig, CoreError> {
         let engine = Arc::clone(self);
-        let (saved, filter_params_changed) =
+        let (saved, filter_worker_changed) =
             tokio::task::spawn_blocking(move || engine.apply_saved_config(next))
                 .await
                 .map_err(|err| CoreError::Io(io::Error::other(err)))??;
-        if filter_params_changed {
-            if let Err(err) = self.local_filter.reconfigure_to_desired().await {
-                tracing::warn!(error = %err, "Failed to hot-reload local filter runtime parameters");
-            }
+        if filter_worker_changed {
+            let keep_running =
+                saved.filter.enabled && saved.filter.mode == ClientFilterSourceMode::Local;
+            self.local_filter
+                .stop_if_launch_mismatched(keep_running)
+                .await;
         }
         Ok(saved)
     }

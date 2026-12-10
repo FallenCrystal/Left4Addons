@@ -5,7 +5,7 @@
 
 use l4a_protocol::{
     AddonBatchReport, AddonOperationOutcome, DesktopError, FilterEvaluationBatchResponse,
-    FilterTargetOutcome, GameInstanceStatus, HotplugSyncReport, LocalFilterDeploymentStatus,
+    FilterTargetOutcome, GameInstanceStatus, HotplugSyncReport, LocalFilterStatus,
     ProfileApplyReport, ReconcileBatchReport, SearchResponse, SyncReport,
 };
 use std::future::Future;
@@ -118,19 +118,14 @@ pub(crate) fn search_summary(response: &SearchResponse) -> String {
     )
 }
 
-pub(crate) fn filter_status_summary(status: &LocalFilterDeploymentStatus) -> String {
+pub(crate) fn filter_status_summary(status: &LocalFilterStatus) -> String {
     format!(
-        "deployed={} web_gpu={} service={:?} endpoint={} pid={:?} commit={}",
-        status.deployed,
-        status.web_gpu_enabled,
+        "configured={} service={:?} pid={:?} model={} provider={}",
+        status.configured,
         status.service_state,
-        status.service_endpoint.as_deref().unwrap_or("-"),
         status.running_pid,
-        status
-            .current_commit
-            .as_ref()
-            .map(|commit| commit.sha.as_str())
-            .unwrap_or("-")
+        status.model_name.as_deref().unwrap_or("-"),
+        status.vision_provider.as_deref().unwrap_or("-")
     )
 }
 

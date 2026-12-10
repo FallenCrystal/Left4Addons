@@ -200,7 +200,10 @@ export function createInitialSnapshot(): DashboardSnapshot {
       },
       addonNamePreference: 'workshop_title',
       collapseCampaignBundles: true,
-      filter: createDefaultFilterConfig(),
+      filter: {
+        ...createDefaultFilterConfig(),
+        localCommand: 'python /opt/Left4Filters/deploy/l4filter.py --stdio',
+      },
     },
     addons: [
       {
@@ -553,8 +556,14 @@ export function createInitialSnapshot(): DashboardSnapshot {
     ],
     filterExclusions: [],
     cachedFilterVerdicts: [],
-    filterPolicySignature: computeFilterPolicySignature(createDefaultFilterConfig(), {
-      httpsOnly: true,
-    }),
+    filterPolicySignature: computeFilterPolicySignature(
+      {
+        ...createDefaultFilterConfig(),
+        localCommand: 'python /opt/Left4Filters/deploy/l4filter.py --stdio',
+      },
+      {
+        httpsOnly: true,
+      },
+    ),
   };
 }

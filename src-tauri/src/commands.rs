@@ -9,13 +9,13 @@ use l4a_core::{validate_external_url, CoreError};
 use l4a_logging::redact::redact_url_str;
 use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonId, AddonSummary, AppConfig, BundleId, BundleRecord,
-    DashboardSnapshot, DependencyCheckResult, DeployLocalFilterRequest, DesktopError,
-    DesktopErrorCode, FilterCacheClearResult, FilterEvaluationBatchResponse,
-    FilterEvaluationTarget, GameInstanceStatus, GroupId, HotplugSyncReport, IssueId,
-    LaunchGameRequest, LoadoutProfile, LocalFilterDeploymentStatus, ProfileApplyReport, ProfileId,
-    ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig,
-    SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
-    UpsertFilterExclusionRequest, UserGroup, WorkshopId, WorkshopItemRecord,
+    DashboardSnapshot, DependencyCheckResult, DesktopError, DesktopErrorCode,
+    FilterCacheClearResult, FilterEvaluationBatchResponse, FilterEvaluationTarget,
+    GameInstanceStatus, GroupId, HotplugSyncReport, IssueId, LaunchGameRequest, LoadoutProfile,
+    LocalFilterStatus, ProfileApplyReport, ProfileId, ReconcileAction, ReconcileBatchItem,
+    ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig, SearchQuery, SearchResponse,
+    SyncReport, TaskId, TrackedCollectionRecord, UpsertFilterExclusionRequest, UserGroup,
+    WorkshopId, WorkshopItemRecord,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -756,7 +756,7 @@ pub async fn search_by_map_code(
 #[tauri::command]
 pub async fn get_local_filter_status(
     state: State<'_, TauriState>,
-) -> Result<LocalFilterDeploymentStatus, DesktopError> {
+) -> Result<LocalFilterStatus, DesktopError> {
     state
         .engine
         .get_local_filter_status()
@@ -765,35 +765,19 @@ pub async fn get_local_filter_status(
 }
 
 #[tauri::command]
-pub async fn check_local_filter_updates(
+pub async fn test_local_filter_command(
+    command: String,
+    working_dir: Option<String>,
     state: State<'_, TauriState>,
-) -> Result<LocalFilterDeploymentStatus, DesktopError> {
+) -> Result<LocalFilterStatus, DesktopError> {
     audited(
-        "check_local_filter_updates",
-        String::new(),
-        filter_status_summary,
-        state.engine.check_local_filter_updates(),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn deploy_local_filter(
-    request: DeployLocalFilterRequest,
-    state: State<'_, TauriState>,
-) -> Result<LocalFilterDeploymentStatus, DesktopError> {
-    audited(
-        "deploy_local_filter",
+        "test_local_filter_command",
         format!(
-            "repo_url={:?} track_latest={} target_commit={:?} start_after_deploy={} install_web_gpu={:?}",
-            request.repo_url.as_deref().map(redact_url_str),
-            request.track_latest,
-            request.target_commit,
-            request.start_after_deploy,
-            request.install_web_gpu
+            "has_cwd={}",
+            working_dir.as_deref().is_some_and(|s| !s.trim().is_empty())
         ),
         filter_status_summary,
-        state.engine.deploy_local_filter(request),
+        state.engine.test_local_filter_command(command, working_dir),
     )
     .await
 }
@@ -801,7 +785,7 @@ pub async fn deploy_local_filter(
 #[tauri::command]
 pub async fn start_local_filter_service(
     state: State<'_, TauriState>,
-) -> Result<LocalFilterDeploymentStatus, DesktopError> {
+) -> Result<LocalFilterStatus, DesktopError> {
     audited(
         "start_local_filter_service",
         String::new(),
@@ -814,7 +798,7 @@ pub async fn start_local_filter_service(
 #[tauri::command]
 pub async fn stop_local_filter_service(
     state: State<'_, TauriState>,
-) -> Result<LocalFilterDeploymentStatus, DesktopError> {
+) -> Result<LocalFilterStatus, DesktopError> {
     audited(
         "stop_local_filter_service",
         String::new(),

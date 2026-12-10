@@ -31,14 +31,14 @@
 
 | Target | 内容 | 级别 |
 | --- | --- | --- |
-| `l4a::op` | 桌面端 IPC 操作：扫描、保存配置、下载/更新、移动/启停/重命名/删除模组、整合包、合集、分组、预设、部署/启停本地过滤服务、过滤评估、排除规则等。记录参数摘要、耗时与结果摘要（成功/失败/未变更计数等）。 | INFO / 失败 WARN |
-| `l4a::net` | 所有出站 HTTP（Steam Web API、目录服务器、镜像下载、封面、过滤推理、本地推理服务）：方法、脱敏后的 URL、状态码、响应头耗时、大小；Steam CM 连接与 GetDetails / QueryFiles / search_files 调用的耗时与条目数。封面、本地推理、健康探测等高频请求成功时为 DEBUG。 | INFO / DEBUG / 失败或 4xx·5xx WARN |
-| `l4a::process` | 部署与探测执行的外部命令（`git`、`python -m venv`、`pip install`、推理守护进程等）：完整命令行、工作目录、注入的环境变量**名称**、退出码、耗时、失败时的 stderr/stdout 尾部；超时与取消。Python/Git 环境探测为 DEBUG。 | INFO / 失败 WARN |
-| `l4a::filter_runner` | 本地 Python 推理守护进程的 stderr 逐行转发。 | INFO |
+| `l4a::op` | 桌面端 IPC 操作：扫描、保存配置、下载/更新、移动/启停/重命名/删除模组、整合包、合集、分组、预设、测试/启停本地过滤进程、过滤评估、排除规则等。记录参数摘要、耗时与结果摘要（成功/失败/未变更计数等）。 | INFO / 失败 WARN |
+| `l4a::net` | 所有出站 HTTP（Steam Web API、目录服务器、镜像下载、封面、自定义过滤推理端点）：方法、脱敏后的 URL、状态码、响应头耗时、大小；Steam CM 连接与 GetDetails / QueryFiles / search_files 调用的耗时与条目数。封面、过滤推理等高频请求成功时为 DEBUG。 | INFO / DEBUG / 失败或 4xx·5xx WARN |
+| `l4a::process` | 本地内容过滤 stdio 子进程（`filter.stdio.worker` / `filter.stdio.probe`）与游戏启动等外部命令：完整命令行、工作目录、注入的环境变量**名称**、退出码、耗时、失败时的 stderr 尾部；超时与取消。 | INFO / 失败 WARN |
+| `l4a::filter_worker` | 本地内容过滤 stdio 子进程的 stderr 逐行转发。 | INFO |
 | `l4a::steam` | Steamworks bridge 库加载与每次 SDK 调用的耗时（下载进度轮询为 DEBUG）。 | INFO / 失败 WARN |
 | `tower_http::trace::on_response`（`http{method path client}` span） | `l4a-server` HTTP 访问日志：方法、路径（不含查询串）、客户端地址、状态码与耗时。 | INFO / 失败 WARN |
 | `l4a_core::filter::evaluator` | 内容过滤：每项的判定（flagged、决策来源、分数、图片数、是否完整）与耗时；每批次的命中缓存数、实际评估数、标记/安全/失败计数与总耗时。 | INFO |
-| `l4a_core::filter::deploy` | 本地过滤部署的开始参数、各阶段切换、最终 commit 与总耗时。 | INFO / 失败 WARN |
+| `l4a_core::filter::stdio` | 本地 stdio 过滤子进程的拉起、就绪握手、健康探测与崩溃冷却重连状态。 | INFO / 失败 WARN |
 
 ## 敏感信息处理
 
@@ -57,7 +57,7 @@ use l4a_logging::process::CommandAudit;
 let resp = client.get(url).send_audited("catalog.search").await?;
 
 // 外部命令
-let audit = CommandAudit::start("filter.deploy", cmd.as_std());
+let audit = CommandAudit::start("filter.stdio.worker", cmd.as_std());
 let result = cmd.output().await;
 audit.finish_output(&result);
 ```

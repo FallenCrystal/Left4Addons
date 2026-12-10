@@ -10,14 +10,13 @@ import type {
   CoreEvent,
   DashboardSnapshot,
   DependencyCheckResult,
-  DeployLocalFilterRequest,
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
   GameInstanceStatus,
   HotplugSyncReport,
   LaunchGameRequest,
   LoadoutProfile,
-  LocalFilterDeploymentStatus,
+  LocalFilterStatus,
   ProfileApplyReport,
   ReconcileAction,
   ReconcileBatchItem,
@@ -148,11 +147,13 @@ export interface DesktopClient {
   searchByMapCode: (query: string) => Promise<AddonSummary[]>;
   openExternalUrl: (url: string) => Promise<void>;
   openInFileManager: (path: string) => Promise<void>;
-  getLocalFilterStatus: () => Promise<LocalFilterDeploymentStatus>;
-  checkLocalFilterUpdates: () => Promise<LocalFilterDeploymentStatus>;
-  deployLocalFilter: (request: DeployLocalFilterRequest) => Promise<LocalFilterDeploymentStatus>;
-  startLocalFilterService: () => Promise<LocalFilterDeploymentStatus>;
-  stopLocalFilterService: () => Promise<LocalFilterDeploymentStatus>;
+  getLocalFilterStatus: () => Promise<LocalFilterStatus>;
+  testLocalFilterCommand: (
+    command: string,
+    workingDir?: string | null,
+  ) => Promise<LocalFilterStatus>;
+  startLocalFilterService: () => Promise<LocalFilterStatus>;
+  stopLocalFilterService: () => Promise<LocalFilterStatus>;
   evaluateFilterItems: (
     targets: FilterEvaluationTarget[],
     automatic?: boolean,
@@ -209,8 +210,7 @@ export function getClient(tauri: boolean): DesktopClient {
       openExternalUrl: ipc.openExternalUrl,
       openInFileManager: ipc.openInFileManager,
       getLocalFilterStatus: ipc.getLocalFilterStatus,
-      checkLocalFilterUpdates: ipc.checkLocalFilterUpdates,
-      deployLocalFilter: ipc.deployLocalFilter,
+      testLocalFilterCommand: ipc.testLocalFilterCommand,
       startLocalFilterService: ipc.startLocalFilterService,
       stopLocalFilterService: ipc.stopLocalFilterService,
       evaluateFilterItems: ipc.evaluateFilterItems,
@@ -265,8 +265,7 @@ export function getClient(tauri: boolean): DesktopClient {
     openExternalUrl: (u) => previewEngine.openExternalUrl(u),
     openInFileManager: (p) => previewEngine.openInFileManager(p),
     getLocalFilterStatus: () => previewEngine.getLocalFilterStatus(),
-    checkLocalFilterUpdates: () => previewEngine.checkLocalFilterUpdates(),
-    deployLocalFilter: (req) => previewEngine.deployLocalFilter(req),
+    testLocalFilterCommand: (cmd, cwd) => previewEngine.testLocalFilterCommand(cmd, cwd),
     startLocalFilterService: () => previewEngine.startLocalFilterService(),
     stopLocalFilterService: () => previewEngine.stopLocalFilterService(),
     evaluateFilterItems: (targets, automatic) => previewEngine.evaluateFilterItems(targets, automatic),

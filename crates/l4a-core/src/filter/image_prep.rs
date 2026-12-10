@@ -1,9 +1,8 @@
 //! Shrinks oversized preview images before they are sent to a content filter backend.
 //!
-//! Applies the same limits as `filter_runner.py` in this directory. The runner (and Pillow
-//! behind it) rejects anything larger than `MAX_IMAGE_DIMENSION` / `MAX_IMAGE_PIXELS` as a
-//! potential decompression bomb, which used to make legitimate Workshop items with very large
-//! screenshots fail evaluation entirely.
+//! Applies conservative dimension/pixel/size caps before handing images to Left4Filters
+//! (and Pillow behind it), avoiding decompression-bomb rejections on legitimate Workshop
+//! items with very large screenshots.
 
 use image::codecs::jpeg::JpegEncoder;
 use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbImage};
@@ -17,11 +16,11 @@ mod webp_worker;
 
 pub use webp_worker::init_filter_image_worker;
 
-/// Largest edge accepted by `filter_runner.py` (`MAX_IMAGE_DIMENSION`).
+/// Largest edge sent to a content filter backend (`MAX_IMAGE_DIMENSION`).
 pub const FILTER_MAX_IMAGE_DIMENSION: u32 = 4_096;
-/// Largest pixel count accepted by `filter_runner.py` (`MAX_IMAGE_PIXELS`).
+/// Largest pixel count sent to a content filter backend (`MAX_IMAGE_PIXELS`).
 pub const FILTER_MAX_IMAGE_PIXELS: u64 = 16_777_216;
-/// Largest encoded image accepted by `filter_runner.py` (`MAX_SINGLE_IMAGE_BYTES`).
+/// Largest encoded image sent to a content filter backend (`MAX_SINGLE_IMAGE_BYTES`).
 pub const FILTER_MAX_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 /// Largest source image that will be decoded in order to shrink it (~134 MP).
 const MAX_SHRINK_SOURCE_PIXELS: u64 = 1 << 27;

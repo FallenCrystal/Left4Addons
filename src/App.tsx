@@ -517,10 +517,10 @@ export function App() {
             onChangeLanguage={setAppLanguage}
             onNotify={(msg, tone) => ctrl.notify(msg, { tone })}
             onRefreshLocalFilterStatus={ctrl.refreshLocalFilterStatus}
-            onCheckLocalFilterUpdates={ctrl.checkLocalFilterUpdates}
-            onDeployLocalFilter={ctrl.deployLocalFilter}
+            onTestLocalFilterCommand={ctrl.testLocalFilterCommand}
             onStartLocalFilterService={ctrl.startLocalFilterService}
             onStopLocalFilterService={ctrl.stopLocalFilterService}
+            onOpenExternalUrl={ctrl.openExternalUrl}
             onClearFilterCache={ctrl.clearFilterCache}
             onRetryFailedEvaluations={ctrl.retryFailedEvaluations}
             onEvaluateSandboxTarget={ctrl.evaluateSandboxTarget}

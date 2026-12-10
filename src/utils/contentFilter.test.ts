@@ -926,7 +926,7 @@ describe('contentFilter pure resolution & calibration logic', () => {
     expect(failedHideImage.redactDescription).toBe(true);
   });
 
-  it('shields pending/failed detail text, rejects stale library verdict revisions, redacts mixed/hidden sensitive bundle titles, and ignores pinnedCommit when trackLatest is true', () => {
+  it('shields pending/failed detail text, rejects stale library verdict revisions, redacts mixed/hidden sensitive bundle titles, and computes deterministic v6 policy signatures', () => {
     const cfgBlur = makeEnabledConfig({ flaggedAction: 'blur_card', subdivideModalities: true });
     const cfgHideImage = makeEnabledConfig({ flaggedAction: 'hide_image', subdivideModalities: true });
     const cfgHideCard = makeEnabledConfig({ flaggedAction: 'hide_card', subdivideModalities: true });
@@ -1066,18 +1066,69 @@ describe('contentFilter pure resolution & calibration logic', () => {
     );
     expect(safeBundleNamePres.redactTitle).toBe(false);
 
-    // 4. trackLatest=true must ignore stale pinnedCommit in computeFilterPolicySignature
-    const sigLatestNoPin = computeFilterPolicySignature(
-      makeEnabledConfig({ mode: 'local', trackLatest: true, pinnedCommit: undefined }),
+    // 4. localCommand / localWorkingDir trimming and maxImages changes affect computeFilterPolicySignature
+    const sigBase = computeFilterPolicySignature(
+      makeEnabledConfig({
+        mode: 'local',
+        localCommand: 'python l4filter.py --stdio',
+        localWorkingDir: null,
+        maxImages: 2,
+      }),
     );
-    const sigLatestWithStalePin = computeFilterPolicySignature(
-      makeEnabledConfig({ mode: 'local', trackLatest: true, pinnedCommit: 'abc1234567' }),
+    const sigWhitespace = computeFilterPolicySignature(
+      makeEnabledConfig({
+        mode: 'local',
+        localCommand: '  python l4filter.py --stdio  ',
+        localWorkingDir: '   ',
+        maxImages: 2,
+      }),
     );
-    const sigPinned = computeFilterPolicySignature(
-      makeEnabledConfig({ mode: 'local', trackLatest: false, pinnedCommit: 'abc1234567' }),
+    const sigDifferentCmd = computeFilterPolicySignature(
+      makeEnabledConfig({
+        mode: 'local',
+        localCommand: 'python l4filter.py --stdio --vision-provider cuda',
+        localWorkingDir: null,
+        maxImages: 2,
+      }),
     );
-    expect(sigLatestWithStalePin).toBe(sigLatestNoPin);
-    expect(sigPinned).not.toBe(sigLatestNoPin);
+    const sigDifferentCwd = computeFilterPolicySignature(
+      makeEnabledConfig({
+        mode: 'local',
+        localCommand: 'python l4filter.py --stdio',
+        localWorkingDir: '/opt/Left4Filters/deploy',
+        maxImages: 2,
+      }),
+    );
+    const sigDifferentMaxImages = computeFilterPolicySignature(
+      makeEnabledConfig({
+        mode: 'local',
+        localCommand: 'python l4filter.py --stdio',
+        localWorkingDir: null,
+        maxImages: 4,
+      }),
+    );
+    expect(sigWhitespace).toBe(sigBase);
+    expect(sigDifferentCmd).not.toBe(sigBase);
+    expect(sigDifferentCwd).not.toBe(sigBase);
+    expect(sigDifferentMaxImages).not.toBe(sigBase);
+
+    // Cross-language golden parity with Rust ClientFilterConfig::canonical_policy_signature
+    expect(
+      computeFilterPolicySignature(
+        makeEnabledConfig({
+          mode: 'local',
+          localCommand: '"C:\\工具\\Left4Filters\\python.exe" "C:\\数据\\l4filter.py" --stdio',
+          localWorkingDir: 'C:\\工具\\Left4Filters\\deploy',
+          maxImages: 4,
+          scoreTarget: 'max_category',
+          enableDirectFlag: true,
+          flagThreshold: 0.65,
+          subdivideModalities: true,
+          modalityThreshold: 0.45,
+        }),
+        { httpsOnly: true },
+      ),
+    ).toBe('pol_45337b612a6f65a08ca286c5c447ea32');
 
     // 5. Pending hide_image addon must also redact metadata/author in getAddonSearchRedaction
     const pendingHideImageRedaction = getAddonSearchRedaction(updatedAddon, {

@@ -5,7 +5,7 @@ import type {
   FilterItemVerdict,
   GameInstanceStatus,
   HotplugSyncReport,
-  LocalFilterDeploymentStatus,
+  LocalFilterStatus,
   WorkshopDependency,
 } from '../../api/ipc';
 import { IpcError } from '../../api/ipc';
@@ -42,7 +42,7 @@ export interface UseLiveDownloadsParams {
     policySignature?: string,
     cacheGeneration?: number,
   ) => void;
-  onLocalFilterStatusChanged?: (status: LocalFilterDeploymentStatus) => void;
+  onLocalFilterStatusChanged?: (status: LocalFilterStatus) => void;
   onGameInstanceStatusChanged?: (status: GameInstanceStatus) => void;
   onAddonHotplugApplied?: (report: HotplugSyncReport) => void;
   onCoreEventsSubscribed?: () => void;

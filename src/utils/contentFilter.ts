@@ -1,5 +1,4 @@
 import {
-  DEFAULT_FILTER_REPO_URL,
   type AddonNamePreference,
   type AddonSummary,
   type BundleRecord,
@@ -8,10 +7,7 @@ import {
   type FilterEvaluationTarget,
   type FilterExclusionRecord,
   type FilterFailureDisplay,
-  type FilterGalleryAggregation,
   type FilterItemVerdict,
-  type FilterModelParams,
-  type FilterPresetId,
   type FilterScoreTarget,
   type FlaggedItemAction,
   type MapEntry,
@@ -89,85 +85,6 @@ export interface DetailFilterState extends EffectiveModalities, FilterEvaluation
   imageModeAt: (index: number) => CoverFilterMode;
 }
 
-export function createDefaultModelParams(): FilterModelParams {
-  return {
-    threads: 4,
-    enableText: true,
-    enableImage: true,
-    maxImages: 2,
-    galleryAggregation: 'max',
-    goreWeight: 1.0,
-    nsfwWeight: 1.0,
-    temperature: 1.0,
-    bias: 0.0,
-  };
-}
-
-export function getPresetDefaultParams(preset: FilterPresetId): FilterModelParams {
-  const base = createDefaultModelParams();
-  switch (preset) {
-    case 'strict':
-      return {
-        threads: 4,
-        enableText: true,
-        enableImage: true,
-        maxImages: 4,
-        galleryAggregation: 'max',
-        goreWeight: 1.15,
-        nsfwWeight: 1.15,
-        temperature: 0.9,
-        bias: 0.35,
-      };
-    case 'relaxed':
-      return {
-        threads: 4,
-        enableText: true,
-        enableImage: true,
-        maxImages: 1,
-        galleryAggregation: 'max',
-        goreWeight: 0.9,
-        nsfwWeight: 0.9,
-        temperature: 1.15,
-        bias: -0.3,
-      };
-    case 'nsfw_only':
-      return {
-        ...base,
-        goreWeight: 0.0,
-        nsfwWeight: 1.0,
-      };
-    case 'gore_only':
-      return {
-        ...base,
-        goreWeight: 1.0,
-        nsfwWeight: 0.0,
-      };
-    case 'low_cpu':
-      return {
-        ...base,
-        threads: 2,
-        maxImages: 1,
-      };
-    case 'recommended':
-    case 'custom':
-    default:
-      return base;
-  }
-}
-
-export function getPresetRecommendedThresholds(preset: FilterPresetId): {
-  flagThreshold: number;
-} {
-  switch (preset) {
-    case 'strict':
-      return { flagThreshold: 0.55 };
-    case 'relaxed':
-      return { flagThreshold: 0.82 };
-    default:
-      return { flagThreshold: 0.72 };
-  }
-}
-
 export function createDefaultFilterConfig(): ClientFilterConfig {
   return {
     enabled: false,
@@ -175,12 +92,10 @@ export function createDefaultFilterConfig(): ClientFilterConfig {
     customEndpointUrl: null,
     applyToWorkshop: true,
     applyToLibrary: true,
-    repoUrl: DEFAULT_FILTER_REPO_URL,
-    trackLatest: true,
-    pinnedCommit: null,
+    localCommand: '',
+    localWorkingDir: null,
     autoStartLocalService: true,
-    preset: 'recommended',
-    localParams: createDefaultModelParams(),
+    maxImages: 2,
     scoreTarget: 'overall',
     enableDirectFlag: true,
     flagThreshold: 0.72,
@@ -188,30 +103,6 @@ export function createDefaultFilterConfig(): ClientFilterConfig {
     failureDisplay: 'notice',
     subdivideModalities: true,
     modalityThreshold: 0.3,
-  };
-}
-
-export function sanitizeModelParams(params: FilterModelParams): FilterModelParams {
-  return {
-    threads: Number.isFinite(params.threads)
-      ? Math.min(16, Math.max(1, Math.round(params.threads)))
-      : 4,
-    enableText: Boolean(params.enableText),
-    enableImage: Boolean(params.enableImage),
-    maxImages: Number.isFinite(params.maxImages)
-      ? Math.min(8, Math.max(1, Math.round(params.maxImages)))
-      : 2,
-    galleryAggregation: params.galleryAggregation ?? 'max',
-    goreWeight: Number.isFinite(params.goreWeight)
-      ? Math.min(3, Math.max(0, params.goreWeight))
-      : 1,
-    nsfwWeight: Number.isFinite(params.nsfwWeight)
-      ? Math.min(3, Math.max(0, params.nsfwWeight))
-      : 1,
-    temperature: Number.isFinite(params.temperature)
-      ? Math.min(4, Math.max(0.25, params.temperature))
-      : 1,
-    bias: Number.isFinite(params.bias) ? Math.min(5, Math.max(-5, params.bias)) : 0,
   };
 }
 
@@ -368,18 +259,6 @@ function trimTrailingSlashes(s: string): string {
   return s.trim().replace(/\/+$/, '');
 }
 
-function rustDebugGalleryAgg(agg: FilterGalleryAggregation): string {
-  switch (agg) {
-    case 'top2_mean':
-      return 'Top2Mean';
-    case 'mean':
-      return 'Mean';
-    case 'max':
-    default:
-      return 'Max';
-  }
-}
-
 function rustDebugScoreTarget(target: FilterScoreTarget): string {
   switch (target) {
     case 'gore':
@@ -402,21 +281,23 @@ export function computeFilterPolicySignature(
   filter: ClientFilterConfig,
   options?: FilterPolicySignatureOptions,
 ): string {
-  const p = sanitizeModelParams(filter.localParams);
+  const maxImages = Number.isFinite(filter.maxImages)
+    ? Math.min(8, Math.max(1, Math.round(filter.maxImages)))
+    : 2;
   const httpsOnly = options?.httpsOnly ?? true;
 
   let modePart: string;
   switch (filter.mode) {
     case 'custom_endpoint':
-      modePart = `custom:url=${trimTrailingSlashes(filter.customEndpointUrl ?? '')}:https=${httpsOnly}:max=${p.maxImages}`;
+      modePart = `custom:url=${trimTrailingSlashes(filter.customEndpointUrl ?? '')}:https=${httpsOnly}:max=${maxImages}`;
       break;
     case 'local':
     default:
-      modePart = `local:txt=${p.enableText}:img=${p.enableImage}:max=${p.maxImages}:agg=${rustDebugGalleryAgg(p.galleryAggregation)}:gw=${fmtF32Fixed4(p.goreWeight)}:nw=${fmtF32Fixed4(p.nsfwWeight)}:t=${fmtF32Fixed4(p.temperature)}:b=${fmtF32Fixed4(p.bias)}:commit=${filter.trackLatest ? 'latest' : (filter.pinnedCommit ?? 'latest')}`;
+      modePart = `local:cmd=${fnv1aHex((filter.localCommand ?? '').trim())}:cwd=${fnv1aHex((filter.localWorkingDir ?? '').trim())}:max=${maxImages}`;
       break;
   }
 
-  const raw = `v5|${modePart}|st=${rustDebugScoreTarget(filter.scoreTarget)}|df=${filter.enableDirectFlag}:${fmtF32Fixed4(filter.flagThreshold)}|sub=${filter.subdivideModalities}:${fmtF32Fixed4(filter.modalityThreshold)}`;
+  const raw = `v6|${modePart}|st=${rustDebugScoreTarget(filter.scoreTarget)}|df=${filter.enableDirectFlag}:${fmtF32Fixed4(filter.flagThreshold)}|sub=${filter.subdivideModalities}:${fmtF32Fixed4(filter.modalityThreshold)}`;
   return `pol_${fnv1aHex(raw)}`;
 }
 

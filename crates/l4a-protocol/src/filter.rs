@@ -2,7 +2,6 @@ use crate::ids::{AddonId, WorkshopId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_FILTER_REPO_URL: &str = "https://github.com/FallenCrystal/Left4Filters.git";
 pub const CATALOG_FILTER_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
 pub const FILTER_REMOTE_VERDICT_MAX_AGE_SECS: i64 = 3_600;
 
@@ -16,16 +15,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_threads() -> u32 {
-    4
-}
-
 fn default_max_images() -> u32 {
     2
-}
-
-fn default_unit_weight() -> f32 {
-    1.0
 }
 
 fn default_flag_threshold() -> f32 {
@@ -36,297 +27,8 @@ fn default_modality_threshold() -> f32 {
     0.30
 }
 
-fn default_repo_url() -> String {
-    DEFAULT_FILTER_REPO_URL.to_string()
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum FilterGalleryAggregation {
-    #[default]
-    Max,
-    Top2Mean,
-    Mean,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum FilterPresetId {
-    #[default]
-    Recommended,
-    Strict,
-    Relaxed,
-    NsfwOnly,
-    GoreOnly,
-    LowCpu,
-    Custom,
-}
-
-impl FilterPresetId {
-    pub fn default_params(self) -> FilterModelParams {
-        match self {
-            Self::Recommended | Self::Custom => FilterModelParams::default(),
-            Self::Strict => FilterModelParams {
-                threads: 4,
-                enable_text: true,
-                enable_image: true,
-                max_images: 4,
-                gallery_aggregation: FilterGalleryAggregation::Max,
-                gore_weight: 1.15,
-                nsfw_weight: 1.15,
-                temperature: 0.90,
-                bias: 0.35,
-            },
-            Self::Relaxed => FilterModelParams {
-                threads: 4,
-                enable_text: true,
-                enable_image: true,
-                max_images: 1,
-                gallery_aggregation: FilterGalleryAggregation::Max,
-                gore_weight: 0.90,
-                nsfw_weight: 0.90,
-                temperature: 1.15,
-                bias: -0.30,
-            },
-            Self::NsfwOnly => FilterModelParams {
-                gore_weight: 0.0,
-                nsfw_weight: 1.0,
-                ..FilterModelParams::default()
-            },
-            Self::GoreOnly => FilterModelParams {
-                gore_weight: 1.0,
-                nsfw_weight: 0.0,
-                ..FilterModelParams::default()
-            },
-            Self::LowCpu => FilterModelParams {
-                threads: 2,
-                max_images: 1,
-                ..FilterModelParams::default()
-            },
-        }
-    }
-}
-
-/// Model runtime & calibration parameters for Client Local Deployment.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilterModelParams {
-    #[serde(default = "default_threads")]
-    pub threads: u32,
-    #[serde(default = "default_true")]
-    pub enable_text: bool,
-    #[serde(default = "default_true")]
-    pub enable_image: bool,
-    #[serde(default = "default_max_images")]
-    pub max_images: u32,
-    #[serde(default)]
-    pub gallery_aggregation: FilterGalleryAggregation,
-    #[serde(default = "default_unit_weight")]
-    pub gore_weight: f32,
-    #[serde(default = "default_unit_weight")]
-    pub nsfw_weight: f32,
-    #[serde(default = "default_unit_weight")]
-    pub temperature: f32,
-    #[serde(default)]
-    pub bias: f32,
-}
-
-impl Default for FilterModelParams {
-    fn default() -> Self {
-        Self {
-            threads: default_threads(),
-            enable_text: true,
-            enable_image: true,
-            max_images: default_max_images(),
-            gallery_aggregation: FilterGalleryAggregation::Max,
-            gore_weight: 1.0,
-            nsfw_weight: 1.0,
-            temperature: 1.0,
-            bias: 0.0,
-        }
-    }
-}
-
-impl FilterModelParams {
-    pub fn sanitized(&self) -> Self {
-        Self {
-            threads: self.threads.clamp(1, 16),
-            enable_text: self.enable_text,
-            enable_image: self.enable_image,
-            max_images: self.max_images.clamp(1, 8),
-            gallery_aggregation: self.gallery_aggregation,
-            gore_weight: if self.gore_weight.is_finite() {
-                self.gore_weight.clamp(0.0, 3.0)
-            } else {
-                1.0
-            },
-            nsfw_weight: if self.nsfw_weight.is_finite() {
-                self.nsfw_weight.clamp(0.0, 3.0)
-            } else {
-                1.0
-            },
-            temperature: if self.temperature.is_finite() {
-                self.temperature.clamp(0.25, 4.0)
-            } else {
-                1.0
-            },
-            bias: if self.bias.is_finite() {
-                self.bias.clamp(-5.0, 5.0)
-            } else {
-                0.0
-            },
-        }
-    }
-
-    pub fn is_identity_calibration(&self) -> bool {
-        let s = self.sanitized();
-        (s.gore_weight - 1.0).abs() < 1e-5
-            && (s.nsfw_weight - 1.0).abs() < 1e-5
-            && (s.temperature - 1.0).abs() < 1e-5
-            && s.bias.abs() < 1e-5
-    }
-
-    pub fn adjust_triplet(&self, ov: f32, gore: f32, nsfw: f32) -> (f32, f32, f32) {
-        let s = self.sanitized();
-        if s.is_identity_calibration() {
-            return (round6(ov), round6(gore), round6(nsfw));
-        }
-        let gw = s.gore_weight;
-        let nw = s.nsfw_weight;
-        let temp = s.temperature;
-        let bias = s.bias;
-
-        let adj_single = |p: f32, w: f32| -> f32 {
-            if w <= 1e-6 {
-                0.0
-            } else {
-                from_logit((to_logit(p) + w.ln()) / temp + bias)
-            }
-        };
-
-        let g_adj = adj_single(gore, gw);
-        let n_adj = adj_single(nsfw, nw);
-
-        let ov_adj = if gw <= 1e-6 && nw <= 1e-6 {
-            0.0
-        } else if gw <= 1e-6 {
-            n_adj
-        } else if nw <= 1e-6 {
-            g_adj
-        } else if (gw - 1.0).abs() < 1e-5 && (nw - 1.0).abs() < 1e-5 {
-            from_logit(to_logit(ov) / temp + bias)
-        } else {
-            let g_w = from_logit(to_logit(gore) + gw.ln());
-            let n_w = from_logit(to_logit(nsfw) + nw.ln());
-            let orig_or = clamp_prob(1.0 - (1.0 - clamp_prob(gore)) * (1.0 - clamp_prob(nsfw)));
-            let new_or = clamp_prob(1.0 - (1.0 - g_w) * (1.0 - n_w));
-            let delta_scale = gw.min(nw) / gw.max(nw).max(1.0);
-            let delta_logit = (to_logit(ov) - to_logit(orig_or)) * delta_scale;
-            from_logit((to_logit(new_or) + delta_logit) / temp + bias)
-        };
-
-        (round6(ov_adj), round6(g_adj), round6(n_adj))
-    }
-
-    pub fn adjust_scalar(&self, p: f32) -> f32 {
-        let s = self.sanitized();
-        let max_w = s.gore_weight.max(s.nsfw_weight);
-        if max_w <= 1e-6 {
-            return 0.0;
-        }
-        if s.is_identity_calibration() {
-            return round6(p);
-        }
-        round6(from_logit(
-            (to_logit(p) + max_w.ln()) / s.temperature + s.bias,
-        ))
-    }
-
-    pub fn adjust_probabilities(&self, raw: &FilterProbabilities) -> FilterProbabilities {
-        if self.is_identity_calibration() {
-            return raw.clone();
-        }
-        let (fusion_prob, gore_prob, nsfw_prob) =
-            self.adjust_triplet(raw.fusion_score(), raw.gore_prob, raw.nsfw_prob);
-
-        let (text_prob, text_gore_prob, text_nsfw_prob) =
-            match (raw.text_prob, raw.text_gore_prob, raw.text_nsfw_prob) {
-                (Some(tp), Some(tg), Some(tn)) => {
-                    let (a, b, c) = self.adjust_triplet(tp, tg, tn);
-                    (Some(a), Some(b), Some(c))
-                }
-                (Some(tp), tg, tn) => (Some(self.adjust_scalar(tp)), tg, tn),
-                _ => (None, None, None),
-            };
-
-        let (image_prob, image_gore_prob, image_nsfw_prob) =
-            match (raw.image_prob, raw.image_gore_prob, raw.image_nsfw_prob) {
-                (Some(ip), Some(ig), Some(in_)) => {
-                    let (a, b, c) = self.adjust_triplet(ip, ig, in_);
-                    (Some(a), Some(b), Some(c))
-                }
-                (Some(ip), ig, in_) => (Some(self.adjust_scalar(ip)), ig, in_),
-                _ => (None, None, None),
-            };
-
-        let mut adjusted = FilterProbabilities {
-            gore_prob,
-            nsfw_prob,
-            text_prob,
-            text_gore_prob,
-            text_nsfw_prob,
-            title_prob: raw.title_prob.map(|v| self.adjust_scalar(v)),
-            description_prob: raw.description_prob.map(|v| self.adjust_scalar(v)),
-            image_prob,
-            image_gore_prob,
-            image_nsfw_prob,
-            per_image_probs: raw
-                .per_image_probs
-                .iter()
-                .map(|v| self.adjust_scalar(*v))
-                .collect(),
-            ..raw.clone()
-        };
-        if self.sanitized().gore_weight <= 1e-6 {
-            adjusted.corpse_review_floor = None;
-            adjusted.corpse_image_indices.clear();
-        }
-        adjusted.set_fusion_score(fusion_prob);
-        adjusted
-    }
-}
-
-fn clamp_prob(p: f32) -> f32 {
-    if !p.is_finite() {
-        return 1e-6;
-    }
-    p.clamp(1e-6, 1.0 - 1e-6)
-}
-
-fn to_logit(p: f32) -> f32 {
-    let c = clamp_prob(p);
-    (c / (1.0 - c)).ln()
-}
-
-fn from_logit(x: f32) -> f32 {
-    if x >= 40.0 {
-        1.0
-    } else if x <= -40.0 {
-        0.0
-    } else {
-        1.0 / (1.0 + (-x).exp())
-    }
-}
-
-fn round6(v: f32) -> f32 {
-    if !v.is_finite() {
-        return 0.0;
-    }
-    ((v.clamp(0.0, 1.0) as f64) * 1_000_000.0).round() as f32 / 1_000_000.0
-}
-
-/// Pure calibrated sensitivity probabilities in `[0, 1]` (with optional unimodal breakdown).
-/// Returned by the local `Left4Filters` runner or custom prediction endpoints.
+/// Sensitivity probabilities in `[0, 1]` (with optional unimodal breakdown).
+/// Returned by a local `Left4Filters` stdio worker or custom HTTP prediction endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterProbabilities {
@@ -413,80 +115,6 @@ pub struct FilterProbabilities {
         skip_serializing_if = "Option::is_none"
     )]
     pub scoring_revision: Option<String>,
-}
-
-/// Private scoring response from the managed runner. Raw rows are used only to
-/// combine byte-budget subbatches and never serialized by the public Catalog API.
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ManagedFilterPrediction {
-    #[serde(flatten)]
-    pub probabilities: FilterProbabilities,
-    #[serde(default)]
-    pub image_rows: Vec<[f32; 3]>,
-    #[serde(default)]
-    pub joint_rows: Vec<[f32; 3]>,
-}
-
-pub fn aggregate_gallery_triplets(rows: &[[f32; 3]], mode: FilterGalleryAggregation) -> [f32; 3] {
-    if rows.is_empty() {
-        return [0.0; 3];
-    }
-    std::array::from_fn(|col| match mode {
-        FilterGalleryAggregation::Max => rows.iter().map(|r| r[col]).fold(0.0, f32::max),
-        FilterGalleryAggregation::Mean => {
-            rows.iter().map(|r| r[col]).sum::<f32>() / rows.len() as f32
-        }
-        FilterGalleryAggregation::Top2Mean => {
-            let mut values: Vec<_> = rows.iter().map(|r| r[col]).collect();
-            values.sort_unstable_by(|a, b| b.total_cmp(a));
-            let top = &values[..values.len().min(2)];
-            top.iter().sum::<f32>() / top.len() as f32
-        }
-    })
-}
-
-pub fn merge_managed_predictions(
-    mut parts: Vec<(usize, ManagedFilterPrediction)>,
-    params: &FilterModelParams,
-) -> Option<FilterProbabilities> {
-    let has_missing_rows = parts
-        .iter()
-        .any(|(count, part)| part.image_rows.len() != *count || part.joint_rows.len() != *count);
-    if has_missing_rows && parts.len() > 1 {
-        return None;
-    }
-    let (first_count, first) = parts.first_mut()?;
-    let first_count = *first_count;
-    let mut probabilities = std::mem::take(&mut first.probabilities);
-    probabilities
-        .corpse_image_indices
-        .retain(|&index| index < first_count);
-    if parts.len() == 1 && (first_count == 0 || has_missing_rows) {
-        return Some(probabilities);
-    }
-    let mut image_rows = Vec::new();
-    let mut joint_rows = Vec::new();
-    for (count, part) in parts {
-        probabilities.merge_corpse_scores(&part.probabilities, image_rows.len(), count);
-        image_rows.extend(part.image_rows);
-        joint_rows.extend(part.joint_rows);
-    }
-    let [ov, g, n] = aggregate_gallery_triplets(&joint_rows, params.gallery_aggregation);
-    let (fusion_prob, gore_prob, nsfw_prob) = params.adjust_triplet(ov, g, n);
-    probabilities.gore_prob = gore_prob;
-    probabilities.nsfw_prob = nsfw_prob;
-    probabilities.set_fusion_score(fusion_prob);
-    let [ov, g, n] = aggregate_gallery_triplets(&image_rows, params.gallery_aggregation);
-    let (ov, g, n) = params.adjust_triplet(ov, g, n);
-    probabilities.image_prob = Some(ov);
-    probabilities.image_gore_prob = Some(g);
-    probabilities.image_nsfw_prob = Some(n);
-    probabilities.per_image_probs = image_rows
-        .into_iter()
-        .map(|[ov, g, n]| params.adjust_triplet(ov, g, n).0)
-        .collect();
-    Some(probabilities)
 }
 
 impl FilterProbabilities {
@@ -594,7 +222,7 @@ pub struct FilterPredictRequest {
     pub image_urls: Vec<String>,
 }
 
-/// Wire request DTO for raw `Left4Filters` `/predict` endpoints (`deploy/server.py` & `filter_runner.py`),
+/// Wire request DTO for raw `Left4Filters` endpoints (`deploy/server.py` & `deploy/jsonl_api.py`),
 /// which expect `snake_case` image fields (`image_base64`, `images_base64`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -612,7 +240,7 @@ pub struct RawFilterPredictRequest {
 }
 
 // ============================================================================
-// Desktop Client Filter Configuration, Deployment & Exclusions
+// Desktop Client Filter Configuration, Local Stdio Worker & Exclusions
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -678,19 +306,15 @@ pub struct ClientFilterConfig {
     #[serde(default = "default_true")]
     pub apply_to_library: bool,
 
-    // Local Git + venv deployment settings
-    #[serde(default = "default_repo_url")]
-    pub repo_url: String,
-    #[serde(default = "default_true")]
-    pub track_latest: bool,
+    // Local stdio command settings (Left4Filters `l4filter.py --stdio` / `jsonl_api.py`)
+    #[serde(default)]
+    pub local_command: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pinned_commit: Option<String>,
+    pub local_working_dir: Option<String>,
     #[serde(default = "default_true")]
     pub auto_start_local_service: bool,
-    #[serde(default)]
-    pub preset: FilterPresetId,
-    #[serde(default)]
-    pub local_params: FilterModelParams,
+    #[serde(default = "default_max_images")]
+    pub max_images: u32,
 
     // Threshold routing
     #[serde(default)]
@@ -719,12 +343,10 @@ impl Default for ClientFilterConfig {
             custom_endpoint_url: None,
             apply_to_workshop: true,
             apply_to_library: true,
-            repo_url: default_repo_url(),
-            track_latest: true,
-            pinned_commit: None,
+            local_command: String::new(),
+            local_working_dir: None,
             auto_start_local_service: true,
-            preset: FilterPresetId::Recommended,
-            local_params: FilterModelParams::default(),
+            max_images: default_max_images(),
             score_target: FilterScoreTarget::Overall,
             enable_direct_flag: true,
             flag_threshold: default_flag_threshold(),
@@ -743,37 +365,11 @@ pub struct FilterCacheClearResult {
     pub cache_generation: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct FilterEnvReport {
-    pub git_available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub git_path: Option<String>,
-    pub python_available: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub python_version: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub python_path: Option<String>,
-    pub venv_available: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilterCommitInfo {
-    pub sha: String,
-    pub short_sha: String,
-    pub subject: String,
-    pub committed_at: String,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum LocalFilterServiceState {
     #[default]
     Stopped,
-    Deploying,
     Starting,
     Running,
     Error,
@@ -781,47 +377,23 @@ pub enum LocalFilterServiceState {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct LocalFilterDeploymentStatus {
-    pub env: FilterEnvReport,
-    pub deployed: bool,
-    #[serde(default)]
-    pub web_gpu_enabled: bool,
-    pub repo_dir: String,
-    pub venv_dir: String,
+pub struct LocalFilterStatus {
+    pub configured: bool,
     pub service_state: LocalFilterServiceState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub service_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub running_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub current_commit: Option<FilterCommitInfo>,
+    pub model_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub remote_latest_commit: Option<FilterCommitInfo>,
-    pub update_available: bool,
-    #[serde(default)]
-    pub recent_commits: Vec<FilterCommitInfo>,
+    pub model_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_message: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_generation: Option<u64>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct DeployLocalFilterRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub repo_url: Option<String>,
-    #[serde(default = "default_true")]
-    pub track_latest: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_commit: Option<String>,
-    #[serde(default = "default_true")]
-    pub start_after_deploy: bool,
-    /// Omission keeps the currently deployed backend (CPU on a fresh install).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub install_web_gpu: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -946,23 +518,19 @@ pub struct FilterEvaluationBatchResponse {
 impl ClientFilterConfig {
     /// Canonical deterministic policy identifier shared across native engine, IPC events, and UI.
     pub fn canonical_policy_signature(&self, https_only: bool) -> String {
-        let p = self.local_params.sanitized();
+        let max_images = self.max_images.clamp(1, 8);
         let mode_part = match self.mode {
             ClientFilterSourceMode::Local => format!(
-                "local:txt={}:img={}:max={}:agg={:?}:gw={:.4}:nw={:.4}:t={:.4}:b={:.4}:commit={}",
-                p.enable_text,
-                p.enable_image,
-                p.max_images,
-                p.gallery_aggregation,
-                p.gore_weight,
-                p.nsfw_weight,
-                p.temperature,
-                p.bias,
-                if self.track_latest {
-                    "latest"
-                } else {
-                    self.pinned_commit.as_deref().unwrap_or("latest")
-                }
+                "local:cmd={}:cwd={}:max={}",
+                fnv1a_hex(self.local_command.trim().as_bytes()),
+                fnv1a_hex(
+                    self.local_working_dir
+                        .as_deref()
+                        .unwrap_or("")
+                        .trim()
+                        .as_bytes()
+                ),
+                max_images
             ),
             ClientFilterSourceMode::CustomEndpoint => format!(
                 "custom:url={}:https={}:max={}",
@@ -972,11 +540,11 @@ impl ClientFilterConfig {
                     .trim()
                     .trim_end_matches('/'),
                 https_only,
-                p.max_images
+                max_images
             ),
         };
         let raw = format!(
-            "v5|{mode_part}|st={:?}|df={}:{:.4}|sub={}:{:.4}",
+            "v6|{mode_part}|st={:?}|df={}:{:.4}|sub={}:{:.4}",
             self.score_target,
             self.enable_direct_flag,
             self.flag_threshold,
@@ -1004,91 +572,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn identity_params_preserve_probabilities() {
-        let params = FilterModelParams::default();
-        assert!(params.is_identity_calibration());
-        let raw = FilterProbabilities {
-            prob: 0.721234,
-            gore_prob: 0.013712,
-            nsfw_prob: 0.718001,
-            text_prob: Some(0.025),
-            text_gore_prob: Some(0.01),
-            text_nsfw_prob: Some(0.015),
-            title_prob: Some(0.02),
-            description_prob: Some(0.03),
-            image_prob: Some(0.719),
-            image_gore_prob: Some(0.012),
-            image_nsfw_prob: Some(0.715),
-            per_image_probs: vec![0.719, 0.018],
-            scoring_revision: Some("rev1".into()),
-            ..Default::default()
-        };
-        let adj = params.adjust_probabilities(&raw);
-        assert_eq!(adj, raw);
-    }
-
-    #[test]
-    fn nsfw_only_preset_zeroes_gore_and_tracks_nsfw() {
-        let params = FilterPresetId::NsfwOnly.default_params();
-        let (ov, g, n) = params.adjust_triplet(0.95, 0.94, 0.002);
-        assert_eq!(g, 0.0);
-        assert!(
-            ov < 0.01,
-            "pure gore item should drop to safe in NsfwOnly: {ov}"
-        );
-        assert!((ov - n).abs() < 1e-5);
-
-        let (ov2, g2, n2) = params.adjust_triplet(0.88, 0.01, 0.87);
-        assert_eq!(g2, 0.0);
-        assert!(n2 > 0.85);
-        assert_eq!(ov2, n2);
-    }
-
-    #[test]
-    fn managed_gallery_preserves_corpse_gate_and_remaps_hit_across_batches() {
-        let params = FilterModelParams {
-            gallery_aggregation: FilterGalleryAggregation::Mean,
-            bias: -1.0,
-            ..Default::default()
-        };
-        let first = ManagedFilterPrediction {
-            probabilities: FilterProbabilities {
-                corpse_prob: Some(0.10),
-                corpse_pile_prob: Some(0.09),
-                corpse_image_indices: vec![1],
-                ..Default::default()
-            },
-            image_rows: vec![[0.01, 0.02, 0.01]],
-            joint_rows: vec![[0.01, 0.02, 0.01]],
-        };
-        let second = ManagedFilterPrediction {
-            probabilities: FilterProbabilities {
-                prob: 0.20,
-                corpse_prob: Some(0.42),
-                corpse_pile_prob: Some(0.04),
-                corpse_review_floor: Some(0.20),
-                corpse_image_indices: vec![0],
-                ..Default::default()
-            },
-            image_rows: vec![[0.03, 0.03, 0.01]],
-            joint_rows: vec![[0.03, 0.03, 0.01]],
-        };
-
-        let mut merged = merge_managed_predictions(vec![(1, first), (1, second)], &params).unwrap();
-        assert_eq!(merged.prob, 0.20);
-        assert_eq!(
-            merged.fusion_prob,
-            Some(params.adjust_triplet(0.02, 0.025, 0.01).0)
-        );
-        assert_eq!(merged.corpse_prob, Some(0.42));
-        assert_eq!(merged.corpse_pile_prob, Some(0.09));
-        assert_eq!(merged.corpse_image_indices, vec![1]);
-        merged.set_fusion_score(0.20);
-        assert_eq!(merged.fusion_score(), 0.20);
-    }
-
-    #[test]
-    fn stock_corpse_floor_is_kept_out_of_fusion_calibration() {
+    fn stock_corpse_floor_is_inferred_without_raising_fusion_score() {
         let mut raw: FilterProbabilities = serde_json::from_value(serde_json::json!({
             "prob": 0.20,
             "gore_prob": 0.01,
@@ -1098,22 +582,9 @@ mod tests {
         }))
         .unwrap();
         raw.infer_stock_corpse_review(1);
-        let params = FilterModelParams {
-            bias: 3.0,
-            ..Default::default()
-        };
-        let adjusted = params.adjust_probabilities(&raw);
-        assert_eq!(adjusted.prob, 0.20);
-        assert!(adjusted.fusion_score() < 0.001);
-        assert_eq!(adjusted.corpse_image_indices, vec![0]);
-
-        let nsfw_only = FilterPresetId::NsfwOnly
-            .default_params()
-            .adjust_probabilities(&raw);
-        assert_eq!(nsfw_only.corpse_review_floor, None);
-        assert!(nsfw_only.corpse_image_indices.is_empty());
-        assert_eq!(nsfw_only.corpse_pile_prob, Some(0.21));
-        assert_eq!(nsfw_only.prob, 0.02);
+        assert_eq!(raw.corpse_review_floor, Some(0.20));
+        assert_eq!(raw.fusion_score(), 0.0);
+        assert_eq!(raw.corpse_image_indices, vec![0]);
     }
 
     #[test]
@@ -1153,30 +624,58 @@ mod tests {
     }
 
     #[test]
-    fn canonical_policy_signature_ignores_pinned_commit_when_track_latest_true() {
+    fn canonical_policy_signature_tracks_local_command_cwd_and_max_images() {
         let base = ClientFilterConfig {
             enabled: true,
             mode: ClientFilterSourceMode::Local,
-            track_latest: true,
-            pinned_commit: None,
+            local_command: "python deploy/l4filter.py --stdio".into(),
+            local_working_dir: Some("/opt/l4f".into()),
+            max_images: 2,
             ..Default::default()
         };
-        let with_stale_pin = ClientFilterConfig {
-            pinned_commit: Some("deadbeef1234".into()),
+        let diff_cmd = ClientFilterConfig {
+            local_command: "python deploy/l4filter.py --stdio --vision-provider cuda".into(),
             ..base.clone()
         };
-        let pinned = ClientFilterConfig {
-            track_latest: false,
-            pinned_commit: Some("deadbeef1234".into()),
+        let diff_cwd = ClientFilterConfig {
+            local_working_dir: Some("/opt/l4f-v2".into()),
             ..base.clone()
         };
-        assert_eq!(
+        let diff_max = ClientFilterConfig {
+            max_images: 4,
+            ..base.clone()
+        };
+
+        assert_ne!(
             base.canonical_policy_signature(true),
-            with_stale_pin.canonical_policy_signature(true)
+            diff_cmd.canonical_policy_signature(true)
         );
         assert_ne!(
             base.canonical_policy_signature(true),
-            pinned.canonical_policy_signature(true)
+            diff_cwd.canonical_policy_signature(true)
+        );
+        assert_ne!(
+            base.canonical_policy_signature(true),
+            diff_max.canonical_policy_signature(true)
+        );
+
+        let golden = ClientFilterConfig {
+            enabled: true,
+            mode: ClientFilterSourceMode::Local,
+            local_command: r#""C:\工具\Left4Filters\python.exe" "C:\数据\l4filter.py" --stdio"#
+                .into(),
+            local_working_dir: Some(r"C:\工具\Left4Filters\deploy".into()),
+            max_images: 4,
+            score_target: FilterScoreTarget::MaxCategory,
+            enable_direct_flag: true,
+            flag_threshold: 0.65,
+            subdivide_modalities: true,
+            modality_threshold: 0.45,
+            ..Default::default()
+        };
+        assert_eq!(
+            golden.canonical_policy_signature(true),
+            "pol_45337b612a6f65a08ca286c5c447ea32"
         );
     }
 }

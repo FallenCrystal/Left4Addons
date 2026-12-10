@@ -4,11 +4,11 @@ use crate::db::repo::{
 };
 use crate::engine::{FilterCacheState, L4aEngine};
 use crate::error::CoreError;
-use crate::filter::deploy::{
-    merge_raw_max, split_images_by_raw_budget, MAX_RAW_PREDICT_IMAGE_BATCH_BYTES,
-};
 use crate::filter::image_prep::{
     self, PreparedImage, FILTER_MAX_IMAGE_BYTES as MAX_INLINE_IMAGE_BYTES,
+};
+use crate::filter::stdio::{
+    merge_raw_max, split_images_by_raw_budget, MAX_RAW_PREDICT_IMAGE_BATCH_BYTES,
 };
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
@@ -465,15 +465,11 @@ async fn evaluate_on_policy(
 
     if !miss_groups.is_empty() {
         let prestart_err = if cfg.mode == ClientFilterSourceMode::Local
-            && engine.local_filter().active_endpoint().is_none()
+            && !engine.local_filter().is_running()
             && cfg.auto_start_local_service
-            && engine.local_filter().is_deployed()
+            && engine.local_filter().is_configured()
         {
-            engine
-                .local_filter()
-                .ensure_started_endpoint(&cfg.local_params.sanitized())
-                .await
-                .err()
+            engine.local_filter().ensure_started().await.err()
         } else {
             None
         };
@@ -718,11 +714,7 @@ fn persist_and_emit_verdict_if_still_valid(
 }
 
 fn effective_max_images(cfg: &ClientFilterConfig) -> usize {
-    let sanitized = cfg.local_params.sanitized();
-    if cfg.mode == ClientFilterSourceMode::Local && !sanitized.enable_image {
-        return 0;
-    }
-    sanitized.max_images.clamp(1, 8) as usize
+    cfg.max_images.clamp(1, 8) as usize
 }
 
 #[derive(Debug, Clone)]
@@ -736,6 +728,12 @@ enum ValidatedRemoteImage {
 struct CustomEndpointUsed {
     url: String,
     is_raw_predict: bool,
+}
+
+#[derive(Debug, Clone)]
+enum BackendPredictor {
+    LocalStdio { auto_start: bool },
+    CustomEndpoint(CustomEndpointUsed),
 }
 
 async fn evaluate_single_target(
@@ -752,8 +750,7 @@ async fn evaluate_single_target(
     let submitted_slot_indices: Vec<usize> = imgs.iter().map(|(idx, _)| *idx).collect();
     let images_b64: Vec<String> = imgs.into_iter().map(|(_, b64)| b64).collect();
     policy.check_target(engine, target)?;
-    let (mut probs, custom_endpoint) =
-        fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
+    let (mut probs, backend) = fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
 
     let evaluated_score = probs.score_for(cfg.score_target);
     let direct_flag_score = match cfg.score_target {
@@ -773,17 +770,14 @@ async fn evaluate_single_target(
         (false, FilterDecisionSource::ModelSafe)
     };
 
-    // If CustomEndpoint returned raw Left4Filters output without unimodal breakdown,
-    // issue follow-up unimodal /predict calls when flagged & subdivide_modalities is true.
+    // If the backend returned raw Left4Filters output without unimodal breakdown,
+    // issue follow-up unimodal predict calls when flagged & subdivide_modalities is true.
     if flagged && cfg.subdivide_modalities {
-        if let Some(ref ep) = custom_endpoint {
-            policy.check_target(engine, target)?;
-            populate_missing_unimodal_scores(engine, ep, target, &images_b64, &mut probs).await;
-        }
+        policy.check_target(engine, target)?;
+        populate_missing_unimodal_scores(engine, &backend, target, &images_b64, &mut probs).await;
     }
 
-    let evaluated_image_indices =
-        compute_evaluated_image_indices(cfg, &submitted_slot_indices, &probs);
+    let evaluated_image_indices = compute_evaluated_image_indices(&submitted_slot_indices, &probs);
 
     let (
         text_sensitive,
@@ -812,13 +806,10 @@ async fn evaluate_single_target(
 }
 
 fn compute_evaluated_image_indices(
-    cfg: &ClientFilterConfig,
     submitted_slot_indices: &[usize],
     probs: &FilterProbabilities,
 ) -> Vec<usize> {
-    if submitted_slot_indices.is_empty()
-        || (cfg.mode == ClientFilterSourceMode::Local && !cfg.local_params.sanitized().enable_image)
-    {
+    if submitted_slot_indices.is_empty() {
         Vec::new()
     } else if !probs.per_image_probs.is_empty() {
         let count = probs
@@ -1176,11 +1167,10 @@ async fn fetch_probabilities(
     app_cfg: &AppConfig,
     target: &FilterEvaluationTarget,
     images_b64: &[String],
-) -> Result<(FilterProbabilities, Option<CustomEndpointUsed>), CoreError> {
+) -> Result<(FilterProbabilities, BackendPredictor), CoreError> {
     let cfg = &app_cfg.filter;
     match cfg.mode {
         ClientFilterSourceMode::Local => {
-            let sanitized_params = cfg.local_params.sanitized();
             let probs = engine
                 .local_filter()
                 .predict_local(
@@ -1189,10 +1179,14 @@ async fn fetch_probabilities(
                     &target.tags,
                     images_b64,
                     cfg.auto_start_local_service,
-                    &sanitized_params,
                 )
                 .await?;
-            Ok((probs, None))
+            Ok((
+                probs,
+                BackendPredictor::LocalStdio {
+                    auto_start: cfg.auto_start_local_service,
+                },
+            ))
         }
         ClientFilterSourceMode::CustomEndpoint => {
             let base = cfg
@@ -1229,7 +1223,7 @@ async fn fetch_probabilities(
                     .map_err(|err| err.into_core_error(&direct_catalog_url))?;
                 return Ok((
                     probs,
-                    Some(CustomEndpointUsed {
+                    BackendPredictor::CustomEndpoint(CustomEndpointUsed {
                         url: direct_catalog_url,
                         is_raw_predict: false,
                     }),
@@ -1244,7 +1238,7 @@ async fn fetch_probabilities(
                         .await?;
                 return Ok((
                     probs,
-                    Some(CustomEndpointUsed {
+                    BackendPredictor::CustomEndpoint(CustomEndpointUsed {
                         url: direct_raw_url,
                         is_raw_predict: true,
                     }),
@@ -1269,7 +1263,7 @@ async fn fetch_probabilities(
             match post_catalog_predict(engine, &catalog_style_url, &catalog_req).await {
                 Ok(probs) => Ok((
                     probs,
-                    Some(CustomEndpointUsed {
+                    BackendPredictor::CustomEndpoint(CustomEndpointUsed {
                         url: catalog_style_url,
                         is_raw_predict: false,
                     }),
@@ -1282,7 +1276,7 @@ async fn fetch_probabilities(
                             .await?;
                     Ok((
                         probs,
-                        Some(CustomEndpointUsed {
+                        BackendPredictor::CustomEndpoint(CustomEndpointUsed {
                             url: raw_predict_url,
                             is_raw_predict: true,
                         }),
@@ -1296,7 +1290,7 @@ async fn fetch_probabilities(
                     {
                         Ok(probs) => Ok((
                             probs,
-                            Some(CustomEndpointUsed {
+                            BackendPredictor::CustomEndpoint(CustomEndpointUsed {
                                 url: raw_predict_url,
                                 is_raw_predict: true,
                             }),
@@ -1422,40 +1416,54 @@ async fn post_predict_request<T: Serialize + ?Sized>(
 
 async fn post_unimodal_predict(
     engine: &L4aEngine,
-    ep: &CustomEndpointUsed,
+    backend: &BackendPredictor,
     title: Option<String>,
     description: Option<String>,
     tags: Vec<String>,
     images_base64: Vec<String>,
 ) -> Result<FilterProbabilities, CoreError> {
-    if ep.is_raw_predict {
-        let req = RawFilterPredictRequest {
-            title,
-            description,
-            tags,
-            image_base64: None,
-            images_base64,
-        };
-        let mut probs = post_predict_request(engine, &ep.url, &req).await?;
-        probs.infer_stock_corpse_review(req.images_base64.len());
-        Ok(probs)
-    } else {
-        let req = FilterPredictRequest {
-            workshop_id: None,
-            title,
-            description,
-            tags,
-            image_base64: None,
-            images_base64,
-            image_urls: Vec::new(),
-        };
-        post_predict_request(engine, &ep.url, &req).await
+    match backend {
+        BackendPredictor::LocalStdio { auto_start } => {
+            let req = RawFilterPredictRequest {
+                title,
+                description,
+                tags,
+                image_base64: None,
+                images_base64,
+            };
+            engine.local_filter().predict_raw(&req, *auto_start).await
+        }
+        BackendPredictor::CustomEndpoint(ep) => {
+            if ep.is_raw_predict {
+                let req = RawFilterPredictRequest {
+                    title,
+                    description,
+                    tags,
+                    image_base64: None,
+                    images_base64,
+                };
+                let mut probs = post_predict_request(engine, &ep.url, &req).await?;
+                probs.infer_stock_corpse_review(req.images_base64.len());
+                Ok(probs)
+            } else {
+                let req = FilterPredictRequest {
+                    workshop_id: None,
+                    title,
+                    description,
+                    tags,
+                    image_base64: None,
+                    images_base64,
+                    image_urls: Vec::new(),
+                };
+                post_predict_request(engine, &ep.url, &req).await
+            }
+        }
     }
 }
 
 async fn populate_missing_unimodal_scores(
     engine: &L4aEngine,
-    ep: &CustomEndpointUsed,
+    backend: &BackendPredictor,
     target: &FilterEvaluationTarget,
     images_b64: &[String],
     probs: &mut FilterProbabilities,
@@ -1487,7 +1495,7 @@ async fn populate_missing_unimodal_scores(
     if has_text && probs.text_prob.is_none() && !server_omitted_text_scores {
         if let Ok(tp) = post_unimodal_predict(
             engine,
-            ep,
+            backend,
             Some(target.title.clone()),
             target.description.clone(),
             target.tags.clone(),
@@ -1505,7 +1513,7 @@ async fn populate_missing_unimodal_scores(
                 probs.title_prob = probs.text_prob;
             } else if let Ok(tr) = post_unimodal_predict(
                 engine,
-                ep,
+                backend,
                 Some(target.title.clone()),
                 None,
                 target.tags.clone(),
@@ -1522,7 +1530,7 @@ async fn populate_missing_unimodal_scores(
                 probs.description_prob = probs.text_prob;
             } else if let Ok(dr) = post_unimodal_predict(
                 engine,
-                ep,
+                backend,
                 None,
                 target.description.clone(),
                 Vec::new(),
@@ -1547,7 +1555,8 @@ async fn populate_missing_unimodal_scores(
         let mut corpse_indices = Vec::new();
         let mut all_ok = true;
         for (index, b64) in images_b64.iter().enumerate() {
-            match post_unimodal_predict(engine, ep, None, None, Vec::new(), vec![b64.clone()]).await
+            match post_unimodal_predict(engine, backend, None, None, Vec::new(), vec![b64.clone()])
+                .await
             {
                 Ok(ir) => {
                     let score = ir.fusion_score();

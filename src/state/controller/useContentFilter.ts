@@ -2,14 +2,12 @@ import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
   AddonId,
-  AppConfig,
   ClientFilterConfig,
   DashboardSnapshot,
-  DeployLocalFilterRequest,
   FilterEvaluationTarget,
   FilterExclusionRecord,
   FilterItemVerdict,
-  LocalFilterDeploymentStatus,
+  LocalFilterStatus,
   UpsertFilterExclusionRequest,
   WorkshopItemRecord,
 } from '../../api/ipc';
@@ -185,7 +183,6 @@ export interface UseContentFilterParams {
   snapshotRef?: RefObject<DashboardSnapshot | null>;
   tRef: RefObject<TranslateFn>;
   commitSnapshot: (seq: number, next: DashboardSnapshot) => boolean;
-  commitSavedConfig: (config: AppConfig) => void;
   nextSnapshotSeq: () => number;
   notify: NotifyFn;
   setBusy: Dispatch<SetStateAction<boolean>>;
@@ -201,7 +198,6 @@ export function useContentFilter({
   snapshotRef,
   tRef,
   commitSnapshot,
-  commitSavedConfig,
   nextSnapshotSeq,
   notify,
   setBusy,
@@ -235,9 +231,7 @@ export function useContentFilter({
     revisions: {},
   }));
 
-  const [localFilterStatus, setLocalFilterStatus] = useState<LocalFilterDeploymentStatus | null>(
-    null,
-  );
+  const [localFilterStatus, setLocalFilterStatus] = useState<LocalFilterStatus | null>(null);
   const [filterStatusBusy, setFilterStatusBusy] = useState(false);
   const [filterEvaluationLog, setFilterEvaluationLog] = useState<FilterEvaluationLogEntry[]>([]);
   const evaluationLogId = useRef(0);
@@ -384,7 +378,6 @@ export function useContentFilter({
   const policySigRef = useRef(policySignature);
   const filterConfigRef = useRef(filterConfig);
   const cacheGenerationRef = useRef(cacheGeneration);
-  const latestConfigRef = useRef<AppConfig | null>(snapshot?.config ?? null);
   const currentRevByKeyRef = useRef<Map<string, string>>(new Map());
   const prevEnabledRef = useRef(filterConfig.enabled);
   const evalEpochRef = useRef(0);
@@ -435,9 +428,6 @@ export function useContentFilter({
   useLayoutEffect(() => {
     latestSnapshotRef.current = snapshot;
     filterConfigRef.current = filterConfig;
-    if (snapshot?.config) {
-      latestConfigRef.current = snapshot.config;
-    }
   }, [snapshot, filterConfig]);
 
   useLayoutEffect(() => {
@@ -1143,7 +1133,7 @@ export function useContentFilter({
   );
 
   const handleLocalFilterStatusChanged = useCallback(
-    (status: LocalFilterDeploymentStatus) => {
+    (status: LocalFilterStatus) => {
       const prev = prevServiceStateRef.current;
       prevServiceStateRef.current = status.serviceState;
       setLocalFilterStatus(status);
@@ -1202,53 +1192,20 @@ export function useContentFilter({
     }
   }, [client, notify]);
 
-  const checkLocalFilterUpdates = useCallback(async () => {
-    setFilterStatusBusy(true);
-    try {
-      const status = await client.checkLocalFilterUpdates();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      notify(
-        status.updateAvailable
-          ? tRef.current('filter.toastUpdateFound', {
-              sha: status.remoteLatestCommit?.shortSha ?? '',
-            })
-          : tRef.current('filter.toastUpToDate'),
-      );
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setFilterStatusBusy(false);
-    }
-  }, [client, notify, tRef]);
-
-  const deployLocalFilter = useCallback(
-    async (request: DeployLocalFilterRequest) => {
+  const testLocalFilterCommand = useCallback(
+    async (command: string, workingDir?: string | null) => {
       setFilterStatusBusy(true);
       try {
-        const status = await client.deployLocalFilter(request);
-        prevServiceStateRef.current = status.serviceState;
-        setLocalFilterStatus(status);
-        const latestConfig = snapshotRef?.current?.config ?? latestConfigRef.current;
-        if (latestConfig) {
-          const nextPinned = request.trackLatest ? null : (request.targetCommit?.trim() || null);
-          const nextRepoUrl = request.repoUrl?.trim() || latestConfig.filter.repoUrl;
-          const mergedConfig: AppConfig = {
-            ...latestConfig,
-            filter: {
-              ...latestConfig.filter,
-              repoUrl: nextRepoUrl,
-              trackLatest: request.trackLatest,
-              pinnedCommit: nextPinned,
-            },
-          };
-          latestConfigRef.current = mergedConfig;
-          commitSavedConfig(mergedConfig);
+        const status = await client.testLocalFilterCommand(command, workingDir);
+        if (status.serviceState === 'running') {
+          prevServiceStateRef.current = status.serviceState;
+          setLocalFilterStatus(status);
         }
-        resetLocalVerdicts(status.cacheGeneration);
-        notify(tRef.current('filter.toastDeployed'));
+        const modelSummary =
+          [status.modelName, status.modelVersion, status.visionProvider]
+            .filter(Boolean)
+            .join(' · ') || 'OK';
+        notify(tRef.current('filter.toastPingSuccess', { model: modelSummary }));
         return status;
       } catch (err) {
         notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
@@ -1257,7 +1214,7 @@ export function useContentFilter({
         setFilterStatusBusy(false);
       }
     },
-    [client, commitSavedConfig, notify, resetLocalVerdicts, snapshotRef, tRef],
+    [client, notify, tRef],
   );
 
   const startLocalFilterService = useCallback(async () => {
@@ -1391,8 +1348,7 @@ export function useContentFilter({
     handleFilterVerdictsUpdated,
     handleLocalFilterStatusChanged,
     refreshLocalFilterStatus,
-    checkLocalFilterUpdates,
-    deployLocalFilter,
+    testLocalFilterCommand,
     startLocalFilterService,
     stopLocalFilterService,
     clearFilterCache,

@@ -17,15 +17,13 @@ use l4a_core::steam::MockSteamBridge;
 use l4a_core::workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
 use l4a_core::{AppPaths, EventSink, L4aEngine, NullEventSink};
 use l4a_protocol::{
-    AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent, DeployLocalFilterRequest,
-    ExclusionDisplayLevel, FilterDecisionSource, FilterEvaluationBatchResponse,
-    FilterEvaluationTarget, FilterItemVerdict, FilterPredictRequest, FilterProbabilities,
-    FilterTargetOutcome, LocalFilterServiceState, RawFilterPredictRequest,
-    UpsertFilterExclusionRequest,
+    AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent, ExclusionDisplayLevel,
+    FilterDecisionSource, FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict,
+    FilterPredictRequest, FilterProbabilities, FilterTargetOutcome, LocalFilterServiceState,
+    RawFilterPredictRequest, UpsertFilterExclusionRequest,
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
-use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -33,6 +31,19 @@ use tempfile::tempdir;
 use tokio::net::TcpListener;
 
 use support::{create_test_vpk, make_engine, make_engine_with_events, RecordedEvents};
+
+fn python_executable() -> &'static str {
+    for candidate in ["python3", "python"] {
+        if Command::new(candidate)
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return candidate;
+        }
+    }
+    panic!("python3 or python is required for stdio filter integration tests")
+}
 
 fn unwrap_verdicts(batch: FilterEvaluationBatchResponse) -> Vec<FilterItemVerdict> {
     assert!(
@@ -63,385 +74,6 @@ fn make_tiny_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
     let mut cursor = Cursor::new(Vec::new());
     img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
     cursor.into_inner()
-}
-
-fn run_git(cwd: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .current_dir(cwd)
-        .args(args)
-        .env("GIT_AUTHOR_NAME", "Test Bot")
-        .env("GIT_AUTHOR_EMAIL", "bot@example.com")
-        .env("GIT_COMMITTER_NAME", "Test Bot")
-        .env("GIT_COMMITTER_EMAIL", "bot@example.com")
-        .output()
-        .expect("git should execute");
-    assert!(
-        out.status.success(),
-        "git {:?} failed: {}",
-        args,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
-}
-
-fn write_mock_left4filters_deploy(repo_dir: &Path, version: &str, fixed_prob: f32) {
-    let deploy_dir = repo_dir.join("deploy");
-    std::fs::create_dir_all(&deploy_dir).unwrap();
-    let py = format!(
-        r#"class Left4Filter:
-    def __init__(self, deploy_dir, num_threads=4):
-        self.config = {{"model_name": "MockLeft4Filters", "version": "{version}"}}
-        self.num_threads = num_threads
-
-    def predict(self, title="", description="", tags=None, image=None, images=None):
-        p = {fixed_prob}
-        if "nsfw" in (title or "").lower():
-            p = 0.88
-        return {{"prob": p, "gore_prob": 0.02, "nsfw_prob": p}}
-"#
-    );
-    std::fs::write(deploy_dir.join("l4filter.py"), py).unwrap();
-    std::fs::write(deploy_dir.join("vision_encoder.onnx"), b"mock-vis-onnx").unwrap();
-    std::fs::write(deploy_dir.join("fusion_head.onnx"), b"mock-head-onnx").unwrap();
-    std::fs::write(deploy_dir.join("text_vocab.json"), r#"{"vocab":{}}"#).unwrap();
-    // Empty requirements.txt avoids network pip calls in offline integration tests
-    std::fs::write(deploy_dir.join("requirements.txt"), "# mock offline test\n").unwrap();
-}
-
-fn install_offline_runner_shims(venv_dir: &Path) {
-    let venv_py = if cfg!(windows) {
-        venv_dir.join("Scripts").join("python.exe")
-    } else {
-        venv_dir.join("bin").join("python")
-    };
-    let site_out = Command::new(&venv_py)
-        .args(["-c", "import site; print(site.getsitepackages()[0])"])
-        .output()
-        .unwrap();
-    assert!(site_out.status.success());
-    let site_dir = Path::new(String::from_utf8_lossy(&site_out.stdout).trim()).to_path_buf();
-    write_offline_runner_shims(&site_dir);
-}
-
-fn write_offline_runner_shims(site_dir: &Path) {
-    std::fs::write(site_dir.join("onnxruntime.py"), "").unwrap();
-    std::fs::write(
-        site_dir.join("numpy.py"),
-        r#"float32 = float
-class ndarray:
-    def __init__(self, rows):
-        self._rows = [list(r) for r in rows]
-        self.shape = (len(self._rows), len(self._rows[0]) if self._rows else 0)
-    def __getitem__(self, idx):
-        return self._rows[idx]
-    def max(self, axis=0):
-        cols = self.shape[1]
-        return [max(r[c] for r in self._rows) for c in range(cols)]
-    def mean(self, axis=0):
-        cols = self.shape[1]
-        n = max(1, len(self._rows))
-        return [sum(r[c] for r in self._rows) / n for c in range(cols)]
-def asarray(rows, dtype=None):
-    return ndarray(rows)
-def sort(arr, axis=0):
-    cols = arr.shape[1]
-    sorted_cols = [sorted(r[c] for r in arr._rows) for c in range(cols)]
-    return ndarray([[sorted_cols[c][r] for c in range(cols)] for r in range(arr.shape[0])])
-"#,
-    )
-    .unwrap();
-    let pil_dir = site_dir.join("PIL");
-    std::fs::create_dir_all(&pil_dir).unwrap();
-    std::fs::write(pil_dir.join("__init__.py"), "from . import Image\n").unwrap();
-    std::fs::write(
-        pil_dir.join("Image.py"),
-        r#"MAX_IMAGE_PIXELS = 16777216
-
-class ImageHeader:
-    size = (4, 4)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *exc):
-        return False
-
-def open(_stream):
-    return ImageHeader()
-"#,
-    )
-    .unwrap();
-}
-
-#[tokio::test]
-async fn local_git_repo_deployment_pinning_and_update_tracking() {
-    let dir = tempdir().unwrap();
-    let upstream_repo = dir.path().join("upstream-left4filters");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    write_mock_left4filters_deploy(&upstream_repo, "1.0.0", 0.12);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(&upstream_repo, &["commit", "-m", "feat: initial model v1"]);
-    let commit1 = run_git(&upstream_repo, &["rev-parse", "HEAD"]);
-
-    // Ensure distinct commit timestamp / second commit
-    write_mock_left4filters_deploy(&upstream_repo, "2.0.0", 0.18);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(
-        &upstream_repo,
-        &["commit", "-m", "feat: recalibrated model v2"],
-    );
-    let commit2 = run_git(&upstream_repo, &["rev-parse", "HEAD"]);
-    assert_ne!(commit1, commit2);
-
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let events = Arc::new(RecordedEvents::default());
-    let cfg = AppConfig {
-        loading_dir: loading_dir.to_str().unwrap().into(),
-        https_only: false,
-        filter: ClientFilterConfig {
-            repo_url: upstream_repo.to_str().unwrap().into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let engine = make_engine_with_events(
-        dir.path(),
-        cfg,
-        Arc::new(MockSteamBridge::new(false)),
-        events.clone(),
-    );
-
-    let initial_status = engine.get_local_filter_status().await.unwrap();
-    assert!(initial_status.env.git_available);
-    assert!(initial_status.env.python_available);
-    assert!(!initial_status.deployed);
-
-    // 1. Deploy pinned to commit1
-    let deployed_v1 = engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: false,
-            target_commit: Some(commit1.clone()),
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-
-    assert!(deployed_v1.deployed);
-    assert_eq!(deployed_v1.service_state, LocalFilterServiceState::Stopped);
-    assert_eq!(
-        deployed_v1.current_commit.as_ref().map(|c| c.sha.as_str()),
-        Some(commit1.as_str())
-    );
-    assert!(engine.paths().filter_runner_path.is_file());
-    // Verify git working tree inside Left4Filters is 100% clean
-    let porcelain = run_git(&engine.paths().filter_repo_dir, &["status", "--porcelain"]);
-    assert!(porcelain.is_empty(), "expected clean repo, got {porcelain}");
-
-    // 2. Check updates should detect commit2 and list both commits
-    let update_status = engine.check_local_filter_updates().await.unwrap();
-    assert!(update_status.update_available);
-    assert_eq!(
-        update_status
-            .current_commit
-            .as_ref()
-            .map(|c| c.sha.as_str()),
-        Some(commit1.as_str())
-    );
-    assert_eq!(
-        update_status
-            .remote_latest_commit
-            .as_ref()
-            .map(|c| c.sha.as_str()),
-        Some(commit2.as_str())
-    );
-    assert_eq!(update_status.recent_commits.len(), 2);
-
-    // 3. One-click update to latest (commit2)
-    let deployed_v2 = engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: None,
-            track_latest: true,
-            target_commit: None,
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-
-    assert!(deployed_v2.deployed);
-    assert!(!deployed_v2.update_available);
-    assert_eq!(
-        deployed_v2.current_commit.as_ref().map(|c| c.sha.as_str()),
-        Some(commit2.as_str())
-    );
-
-    let recorded = events.drain();
-    assert!(recorded
-        .iter()
-        .any(|ev| matches!(ev, CoreEvent::LocalFilterStatusChanged { .. })));
-
-    engine.shutdown().await;
-}
-
-#[tokio::test]
-async fn webgpu_deployment_is_optional_and_persists_the_installed_backend() {
-    let dir = tempdir().unwrap();
-    let upstream_repo = dir.path().join("upstream");
-    std::fs::create_dir(&upstream_repo).unwrap();
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    write_mock_left4filters_deploy(&upstream_repo, "1.0.0", 0.1);
-    run_git(&upstream_repo, &["add", "deploy"]);
-    run_git(&upstream_repo, &["commit", "-m", "CPU model"]);
-
-    let config = AppConfig {
-        filter: ClientFilterConfig {
-            repo_url: upstream_repo.to_str().unwrap().into(),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    let engine = make_engine(
-        dir.path(),
-        config.clone(),
-        Arc::new(MockSteamBridge::new(false)),
-    );
-    let request: DeployLocalFilterRequest =
-        serde_json::from_value(json!({"startAfterDeploy": false})).unwrap();
-    let cpu = engine.deploy_local_filter(request.clone()).await.unwrap();
-    assert!(cpu.deployed);
-    assert!(!cpu.web_gpu_enabled);
-
-    let webgpu_request = DeployLocalFilterRequest {
-        install_web_gpu: Some(true),
-        ..request.clone()
-    };
-    let missing = engine
-        .deploy_local_filter(webgpu_request.clone())
-        .await
-        .unwrap_err();
-    assert!(missing.to_string().contains("requirements-webgpu.txt"));
-    assert!(!engine.paths().filter_webgpu_venv_dir.exists());
-
-    let deploy_dir = upstream_repo.join("deploy");
-    let webgpu_requirements = deploy_dir.join("requirements-webgpu.txt");
-    std::fs::write(&webgpu_requirements, "--no-index\n-r requirements.txt\n").unwrap();
-    std::fs::write(
-        deploy_dir.join("l4filter.py"),
-        r#"import os
-from pathlib import Path
-
-class Left4Filter:
-    def __init__(self, deploy_dir, num_threads=4):
-        gpu = os.getenv("LEFT4FILTERS_VISION_PROVIDER", "").strip().lower() == "webgpu"
-        if gpu and (Path(deploy_dir).parent.parent / "mock-no-webgpu").exists():
-            raise RuntimeError("mock WebGPU adapter unavailable")
-        self.vision_provider = "WebGpuExecutionProvider" if gpu else "CPUExecutionProvider"
-"#,
-    )
-    .unwrap();
-    run_git(&upstream_repo, &["add", "deploy"]);
-    run_git(&upstream_repo, &["commit", "-m", "Add WebGPU support"]);
-
-    write_offline_runner_shims(&engine.paths().filters_dir);
-    engine.start_local_filter_service().await.unwrap();
-
-    #[cfg(unix)]
-    let stale_venv = {
-        use std::os::unix::fs::PermissionsExt;
-
-        let venv = &engine.paths().filter_webgpu_venv_dir;
-        let python = venv.join("bin/python");
-        std::fs::create_dir_all(python.parent().unwrap()).unwrap();
-        std::fs::write(
-            &python,
-            "#!/bin/sh\n[ \"$1\" = '-m' ] && [ \"$2\" = 'pip' ] && exit 0\nexit 2\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(python, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let stale_venv = venv.join("old-python-3.10");
-        std::fs::write(&stale_venv, "").unwrap();
-        stale_venv
-    };
-
-    let adapter_blocker = engine.paths().filters_dir.join("mock-no-webgpu");
-    std::fs::write(&adapter_blocker, "").unwrap();
-    let start_webgpu = DeployLocalFilterRequest {
-        start_after_deploy: true,
-        ..webgpu_request
-    };
-    let webgpu_err = engine
-        .deploy_local_filter(start_webgpu.clone())
-        .await
-        .unwrap_err()
-        .to_string();
-    assert!(
-        webgpu_err.contains("mock WebGPU adapter unavailable"),
-        "expected WebGPU startup failure details in error, got: {webgpu_err}"
-    );
-    assert!(
-        !webgpu_err.contains("Fatal Python error") && !webgpu_err.contains("_enter_buffered_busy"),
-        "startup failure must not trigger Python buffered-I/O fatal error: {webgpu_err}"
-    );
-
-    #[cfg(unix)]
-    assert!(!stale_venv.exists());
-    let recovered = engine.get_local_filter_status().await.unwrap();
-    assert!(recovered.deployed);
-    assert!(!recovered.web_gpu_enabled);
-    assert_eq!(recovered.current_commit, cpu.current_commit);
-    assert_eq!(recovered.service_state, LocalFilterServiceState::Running);
-    assert!(recovered.last_error.is_some());
-    assert!(!engine.paths().filters_dir.join("webgpu-enabled").exists());
-
-    std::fs::remove_file(&adapter_blocker).unwrap();
-    let webgpu = engine.deploy_local_filter(start_webgpu).await.unwrap();
-    assert!(webgpu.deployed && webgpu.web_gpu_enabled);
-    assert_eq!(webgpu.service_state, LocalFilterServiceState::Running);
-    assert_ne!(webgpu.venv_dir, cpu.venv_dir);
-    assert!(engine.paths().filter_venv_dir.is_dir());
-    install_offline_runner_shims(&engine.paths().filter_webgpu_venv_dir);
-    engine.shutdown().await;
-    drop(engine);
-
-    let engine = make_engine(dir.path(), config, Arc::new(MockSteamBridge::new(false)));
-    let started = engine.start_local_filter_service().await.unwrap();
-    assert!(started.web_gpu_enabled);
-    assert_eq!(started.service_state, LocalFilterServiceState::Running);
-
-    std::fs::write(&webgpu_requirements, "--no-index\nonnxruntime-ep-webgpu\n").unwrap();
-    run_git(&upstream_repo, &["add", "deploy"]);
-    run_git(
-        &upstream_repo,
-        &["commit", "-m", "Require an unavailable WebGPU package"],
-    );
-    let failure = engine
-        .deploy_local_filter(request.clone())
-        .await
-        .unwrap_err();
-    assert!(failure.to_string().contains("WebGPU Python"));
-    let status = engine.get_local_filter_status().await.unwrap();
-    assert!(status.deployed && status.web_gpu_enabled);
-    assert_eq!(status.current_commit, webgpu.current_commit);
-
-    std::fs::write(adapter_blocker, "").unwrap();
-    let cpu_again = engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            install_web_gpu: Some(false),
-            start_after_deploy: true,
-            ..request
-        })
-        .await
-        .unwrap();
-    assert!(cpu_again.deployed);
-    assert!(!cpu_again.web_gpu_enabled);
-    assert_eq!(cpu_again.service_state, LocalFilterServiceState::Running);
-    assert_eq!(cpu_again.venv_dir, cpu.venv_dir);
-    engine.shutdown().await;
 }
 
 #[derive(Default)]
@@ -989,126 +621,6 @@ async fn oversized_preview_images_are_downscaled_before_reaching_the_filter() {
 }
 
 #[tokio::test]
-async fn local_python_runner_daemon_lifecycle_and_live_reconfigure() {
-    let dir = tempdir().unwrap();
-    let upstream_repo = dir.path().join("upstream-runner-repo");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    write_mock_left4filters_deploy(&upstream_repo, "1.2.0", 0.15);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(&upstream_repo, &["commit", "-m", "feat: runner test repo"]);
-
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::Local,
-                repo_url: upstream_repo.to_str().unwrap().into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: true,
-            target_commit: None,
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-
-    install_offline_runner_shims(&engine.paths().filter_venv_dir);
-
-    let started = engine.start_local_filter_service().await.unwrap();
-    assert_eq!(started.service_state, LocalFilterServiceState::Running);
-    assert!(started.running_pid.is_some());
-    assert!(started
-        .service_endpoint
-        .as_deref()
-        .is_some_and(|u| u.starts_with("http://127.0.0.1:")));
-
-    // Evaluate against the live Python runner
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![
-                FilterEvaluationTarget {
-                    target_key: "ws:5001".into(),
-                    addon_id: None,
-                    workshop_id: None,
-                    title: "Safe Weapon Skin".into(),
-                    description: Some("Standard rifle".into()),
-                    tags: vec!["Weapons".into()],
-                    image_sources: vec![],
-                    revision_hint: None,
-                    bypass_cache: false,
-                },
-                FilterEvaluationTarget {
-                    target_key: "ws:5002".into(),
-                    addon_id: None,
-                    workshop_id: None,
-                    title: "Explicit NSFW Skin".into(),
-                    description: Some("Adult mod".into()),
-                    tags: vec!["Survivors".into()],
-                    image_sources: vec![],
-                    revision_hint: None,
-                    bypass_cache: false,
-                },
-            ])
-            .await
-            .unwrap(),
-    );
-    assert!(!verdicts[0].flagged);
-    assert!(verdicts[1].flagged);
-    assert_eq!(
-        verdicts[1].decision_source,
-        FilterDecisionSource::ModelDirectFlag
-    );
-
-    // Live reconfigure via save_config (NsfwOnly -> GoreOnly zeroes out nsfw_prob!)
-    let mut next_cfg = engine.config();
-    next_cfg.filter.local_params.nsfw_weight = 0.0;
-    next_cfg.filter.local_params.gore_weight = 1.0;
-    engine.save_config(next_cfg).unwrap();
-
-    let reevaluated = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:5002".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Explicit NSFW Skin".into(),
-                description: Some("Adult mod".into()),
-                tags: vec!["Survivors".into()],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false, // policy_sig changed automatically, so cache invalidates!
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(
-        !reevaluated[0].flagged,
-        "after live /configure with nsfw_weight=0.0, pure NSFW item must drop to safe"
-    );
-
-    let stopped = engine.stop_local_filter_service().await.unwrap();
-    assert_eq!(stopped.service_state, LocalFilterServiceState::Stopped);
-    assert!(stopped.running_pid.is_none());
-    engine.shutdown().await;
-}
-
-#[tokio::test]
 async fn direct_flag_disabled_returns_model_safe() {
     let app = Router::new().route(
         "/api/v1/filter/predict",
@@ -1461,146 +973,6 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     assert_eq!(engine.clear_filter_cache().unwrap().count, 1);
 }
 
-#[tokio::test]
-async fn local_filter_crash_auto_recovery_and_unc_or_empty_commit_guards() {
-    let dir = tempdir().unwrap();
-    let upstream_repo = dir.path().join("upstream-crash-repo");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    write_mock_left4filters_deploy(&upstream_repo, "1.0.0", 0.15);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(
-        &upstream_repo,
-        &["commit", "-m", "feat: crash recovery repo"],
-    );
-
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::Local,
-                auto_start_local_service: true,
-                repo_url: upstream_repo.to_str().unwrap().into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    // Reject `!track_latest` with empty/whitespace `target_commit`
-    let bad_deploy = engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: false,
-            target_commit: Some("   ".into()),
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await;
-    assert!(bad_deploy.is_err());
-
-    // Reject UNC repo_url in save_config
-    let mut bad_cfg = engine.config();
-    bad_cfg.filter.repo_url = r"\\attacker.example.com\share\repo".into();
-    assert!(engine.save_config(bad_cfg).is_err());
-
-    // Deploy cleanly
-    engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: true,
-            target_commit: None,
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-
-    install_offline_runner_shims(&engine.paths().filter_venv_dir);
-
-    let started = engine.start_local_filter_service().await.unwrap();
-    let pid1 = started.running_pid.expect("runner PID present");
-
-    // Kill the Python runner process externally to simulate an unexpected crash
-    #[cfg(unix)]
-    {
-        let status = Command::new("kill")
-            .args(["-9", &pid1.to_string()])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    #[cfg(windows)]
-    {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/PID", &pid1.to_string()])
-            .status();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        // Wait until the killed child is terminated (gone or zombie ready for `try_wait`)
-        // without calling into `engine`, so `evaluate_filter_items` still exercises reaping.
-        let stat_path = format!("/proc/{pid1}/stat");
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            match std::fs::read_to_string(&stat_path) {
-                Ok(stat) => {
-                    let exited = stat
-                        .rsplit_once(") ")
-                        .and_then(|(_, rest)| rest.chars().next())
-                        .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x'));
-                    if exited {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
-
-    // Evaluating a new uncached item must automatically reap dead runner, restart once, and succeed!
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:7777".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Explicit NSFW After Crash".into(),
-                description: Some("Recovered evaluation".into()),
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: true,
-            }])
-            .await
-            .unwrap(),
-    );
-    assert_eq!(verdicts.len(), 1);
-    assert!(verdicts[0].flagged);
-
-    let after_recovery = engine.get_local_filter_status().await.unwrap();
-    assert_eq!(
-        after_recovery.service_state,
-        LocalFilterServiceState::Running
-    );
-    let pid2 = after_recovery.running_pid.expect("restarted runner PID");
-    assert_ne!(pid1, pid2, "crash recovery must spawn a new runner PID");
-
-    engine.shutdown().await;
-}
-
 #[test]
 fn local_non_workshop_vpk_in_place_edit_migrates_unbound_and_bound_exclusions() {
     let dir = tempdir().unwrap();
@@ -1744,8 +1116,8 @@ fn local_non_workshop_vpk_in_place_edit_migrates_unbound_and_bound_exclusions() 
 }
 
 #[tokio::test]
-async fn ssrf_loopback_blocked_by_default_and_preset_params_applied_on_toml_load() {
-    // 1. Verify settings.toml with `preset = "strict"` and omitted localParams applies Strict defaults
+async fn ssrf_loopback_blocked_by_default_and_max_images_clamped_on_toml_load() {
+    // 1. Verify settings.toml clamps maxImages and ignores removed legacy preset/localParams fields
     let dir = tempdir().unwrap();
     let settings_path = dir.path().join("settings.toml");
     std::fs::write(
@@ -1756,16 +1128,15 @@ workshopDir = ""
 
 [filter]
 enabled = true
+localCommand = "python l4filter.py --stdio"
+maxImages = 99
 preset = "strict"
 "#,
     )
     .unwrap();
     let loaded = l4a_core::load_config(&settings_path).unwrap();
-    assert_eq!(loaded.filter.preset, l4a_protocol::FilterPresetId::Strict);
-    assert_eq!(
-        loaded.filter.local_params,
-        l4a_protocol::FilterPresetId::Strict.default_params()
-    );
+    assert!(loaded.filter.enabled);
+    assert_eq!(loaded.filter.max_images, 8);
 
     // 2. Verify loopback image URLs are NOT fetched in production mode (default allow_loopback = false)
     let loopback_img_hits = Arc::new(AtomicUsize::new(0));
@@ -1961,63 +1332,43 @@ async fn raw_predict_snake_case_wire_format_in_local_and_custom_endpoint_modes()
     // Joint + 2 per-image unimodal calls all carried `images_base64`
     assert!(saw_snake_images.load(Ordering::SeqCst) >= 3);
 
-    // 2. Local mode: replace `filter_runner_path` with a strict Python `/predict` runner that
-    //    returns 400 if `imagesBase64` / `imageBase64` is sent, and requires `images_base64`!
-    let upstream_repo = dir.path().join("upstream-local-snake");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    let deploy_dir = upstream_repo.join("deploy");
-    std::fs::create_dir_all(&deploy_dir).unwrap();
-    let py_model = format!(
-        r#"import base64
-NSFW_BYTES = base64.b64decode("{nsfw_b64}")
-
-class Left4Filter:
-    def __init__(self, deploy_dir, num_threads=4):
-        self.config = {{"model_name": "MockSnakeModel", "version": "1.0.0"}}
-
-    def predict(self, title="", description="", tags=None, image=None, images=None):
-        has_nsfw = False
-        if image is not None and image == NSFW_BYTES:
-            has_nsfw = True
-        if images is not None and any(im == NSFW_BYTES for im in images):
-            has_nsfw = True
-        p = 0.93 if has_nsfw else 0.02
-        return {{"prob": p, "gore_prob": 0.01, "nsfw_prob": p}}
+    // 2. Local mode: spawn a strict Python JSONL stdio worker that errors if `imagesBase64` /
+    //    `imageBase64` is sent, requires `images_base64`, and verifies slot 1 identification.
+    let py = python_executable();
+    let worker_py = dir.path().join("strict_snake_stdio.py");
+    let py_script = format!(
+        r#"import json, sys
+NSFW_B64 = "{nsfw_b64}"
+print(json.dumps({{"event": "ready", "model": "MockSnakeModel", "version": "1.0.0", "vision_provider": "CPUExecutionProvider"}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    op = req.get("op", "predict")
+    if op == "health":
+        print(json.dumps({{"id": req_id, "status": "ok"}}), flush=True)
+        continue
+    if op == "shutdown":
+        print(json.dumps({{"id": req_id, "status": "shutting_down"}}), flush=True)
+        break
+    if "imagesBase64" in req or "imageBase64" in req:
+        print(json.dumps({{"id": req_id, "error": "camelCase image field rejected"}}), flush=True)
+        continue
+    imgs = req.get("images_base64") or []
+    p = 0.93 if NSFW_B64 in imgs else 0.02
+    print(json.dumps({{"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}}), flush=True)
 "#
     );
-    std::fs::write(deploy_dir.join("l4filter.py"), py_model).unwrap();
-    std::fs::write(deploy_dir.join("vision_encoder.onnx"), b"vis").unwrap();
-    std::fs::write(deploy_dir.join("fusion_head.onnx"), b"head").unwrap();
-    std::fs::write(deploy_dir.join("text_vocab.json"), r#"{"vocab":{}}"#).unwrap();
-    std::fs::write(deploy_dir.join("requirements.txt"), "# offline\n").unwrap();
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(
-        &upstream_repo,
-        &["commit", "-m", "feat: snake_case image model"],
-    );
+    std::fs::write(&worker_py, py_script).unwrap();
 
     let mut local_cfg = engine.config();
     local_cfg.filter.mode = ClientFilterSourceMode::Local;
-    local_cfg.filter.repo_url = upstream_repo.to_str().unwrap().into();
-    local_cfg.filter.local_params.max_images = 4;
+    local_cfg.filter.local_command = format!("\"{py}\" \"{}\"", worker_py.display());
+    local_cfg.filter.max_images = 4;
     engine.save_config_async(local_cfg).await.unwrap();
 
-    engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: true,
-            target_commit: None,
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-    install_offline_runner_shims(&engine.paths().filter_venv_dir);
-
-    // Also verify LocalFilterManager sends `images_base64` (never `imagesBase64`) by wrapping
-    // a strict HTTP proxy in front or verifying with `filter_runner.py`: first start runner and
-    // assert multi-image evaluation via `images_base64` identifies image slot 1!
     engine.start_local_filter_service().await.unwrap();
     let local_verdicts = unwrap_verdicts(
         engine
@@ -2427,131 +1778,6 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
 }
 
 #[tokio::test]
-async fn configure_failure_restarts_local_runner_instead_of_predicting_with_stale_params() {
-    let dir = tempdir().unwrap();
-    let upstream_repo = dir.path().join("upstream-reconfig-fail-repo");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    let deploy_dir = upstream_repo.join("deploy");
-    std::fs::create_dir_all(&deploy_dir).unwrap();
-    // Mock Left4Filter that fails if re-instantiated on `threads` change inside the SAME process
-    // (`POST /configure` returns HTTP 400), while succeeding on a fresh process spawn!
-    let py = r#"_INIT_CALLS = 0
-
-class Left4Filter:
-    def __init__(self, deploy_dir, num_threads=4):
-        global _INIT_CALLS
-        _INIT_CALLS += 1
-        if _INIT_CALLS > 1:
-            raise RuntimeError("simulated /configure reinit failure")
-        self.config = {"model_name": "MockStrictSync", "version": "1.0.0"}
-        self.num_threads = num_threads
-
-    def predict(self, title="", description="", tags=None, image=None, images=None):
-        p = 0.88 if "nsfw" in (title or "").lower() else 0.05
-        return {"prob": p, "gore_prob": 0.01, "nsfw_prob": p}
-"#;
-    std::fs::write(deploy_dir.join("l4filter.py"), py).unwrap();
-    std::fs::write(deploy_dir.join("vision_encoder.onnx"), b"vis").unwrap();
-    std::fs::write(deploy_dir.join("fusion_head.onnx"), b"head").unwrap();
-    std::fs::write(deploy_dir.join("text_vocab.json"), r#"{"vocab":{}}"#).unwrap();
-    std::fs::write(deploy_dir.join("requirements.txt"), "# offline\n").unwrap();
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(&upstream_repo, &["commit", "-m", "feat: strict sync model"]);
-
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::Local,
-                auto_start_local_service: false, // Even with auto_start=false, failed /configure on running service must restart cleanly!
-                repo_url: upstream_repo.to_str().unwrap().into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: true,
-            target_commit: None,
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-    install_offline_runner_shims(&engine.paths().filter_venv_dir);
-
-    let started = engine.start_local_filter_service().await.unwrap();
-    let pid1 = started.running_pid.expect("initial runner PID");
-
-    let initial_eval = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:sync-test".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Explicit NSFW Outfit".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(initial_eval[0].flagged);
-
-    // Change both `threads` (4 -> 2, triggering `POST /configure` HTTP 400 in PID 1!) AND
-    // `nsfw_weight` (1.0 -> 0.0, so stale PID 1 would return 0.88 flagged while fresh PID 2 returns 0.0 safe!).
-    let mut updated = engine.config();
-    updated.filter.local_params.threads = 2;
-    updated.filter.local_params.nsfw_weight = 0.0;
-    updated.filter.local_params.gore_weight = 1.0;
-    engine.save_config_async(updated).await.unwrap();
-
-    let after_reconfig = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:sync-test".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Explicit NSFW Outfit".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(
-        !after_reconfig[0].flagged,
-        "must never predict with stale nsfw_weight=1.0 after /configure failure"
-    );
-
-    let status_after = engine.get_local_filter_status().await.unwrap();
-    let pid2 = status_after.running_pid.expect("restarted runner PID");
-    assert_ne!(
-        pid1, pid2,
-        "failed /configure must stop old runner and spawn a fresh runner with updated params"
-    );
-
-    engine.shutdown().await;
-}
-
-#[tokio::test]
 async fn remote_endpoint_verdicts_expire_after_max_age_ttl() {
     let predict_hits = Arc::new(AtomicUsize::new(0));
     let hits_pred = predict_hits.clone();
@@ -2783,102 +2009,6 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
 }
 
 #[tokio::test]
-async fn deploy_resolves_remote_only_branch_names_for_detached_checkout() {
-    let dir = tempdir().unwrap();
-    let upstream_repo = dir.path().join("upstream-branch-repo");
-    std::fs::create_dir_all(&upstream_repo).unwrap();
-
-    run_git(&upstream_repo, &["init", "-b", "main"]);
-    write_mock_left4filters_deploy(&upstream_repo, "1.0.0", 0.10);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(&upstream_repo, &["commit", "-m", "feat: main branch model"]);
-    let main_sha = run_git(&upstream_repo, &["rev-parse", "HEAD"]);
-
-    run_git(&upstream_repo, &["checkout", "-b", "feature/test-branch"]);
-    write_mock_left4filters_deploy(&upstream_repo, "2.1.0-branch", 0.25);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(
-        &upstream_repo,
-        &["commit", "-m", "feat: experimental branch model"],
-    );
-    let branch_sha = run_git(&upstream_repo, &["rev-parse", "HEAD"]);
-    // Switch upstream HEAD back to `main` so `feature/test-branch` is a non-default remote branch
-    run_git(&upstream_repo, &["checkout", "main"]);
-    assert_ne!(main_sha, branch_sha);
-
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                repo_url: upstream_repo.to_str().unwrap().into(),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    let deployed = engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: false,
-            target_commit: Some("feature/test-branch".into()),
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-
-    assert!(deployed.deployed);
-    assert_eq!(
-        deployed.current_commit.as_ref().map(|c| c.sha.as_str()),
-        Some(branch_sha.as_str()),
-        "remote-only branch name must resolve to exact commit SHA in detached HEAD"
-    );
-
-    // Also test a branch created in upstream AFTER clone with single-ref `FETCH_HEAD` resolution
-    run_git(&upstream_repo, &["checkout", "-b", "exp/fetch-head-branch"]);
-    write_mock_left4filters_deploy(&upstream_repo, "3.0.0-exp", 0.35);
-    run_git(&upstream_repo, &["add", "."]);
-    run_git(&upstream_repo, &["commit", "-m", "feat: fetch-head branch"]);
-    let exp_sha = run_git(&upstream_repo, &["rev-parse", "HEAD"]);
-    run_git(&upstream_repo, &["checkout", "main"]);
-
-    // Restrict remote.origin.fetch to main only so `git fetch --all` won't create `refs/remotes/origin/exp/...`,
-    // forcing `git fetch origin exp/fetch-head-branch` + `FETCH_HEAD^{commit}` resolution!
-    run_git(
-        &engine.paths().filter_repo_dir,
-        &[
-            "config",
-            "remote.origin.fetch",
-            "+refs/heads/main:refs/remotes/origin/main",
-        ],
-    );
-
-    let deployed_exp = engine
-        .deploy_local_filter(DeployLocalFilterRequest {
-            repo_url: Some(upstream_repo.to_str().unwrap().into()),
-            track_latest: false,
-            target_commit: Some("exp/fetch-head-branch".into()),
-            start_after_deploy: false,
-            install_web_gpu: None,
-        })
-        .await
-        .unwrap();
-    assert_eq!(
-        deployed_exp.current_commit.as_ref().map(|c| c.sha.as_str()),
-        Some(exp_sha.as_str()),
-        "FETCH_HEAD^{{commit}} fallback must resolve fetched branch SHA cleanly"
-    );
-
-    engine.shutdown().await;
-}
-
-#[tokio::test]
 async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are_bounded() {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let peak_in_flight = Arc::new(AtomicUsize::new(0));
@@ -3086,28 +2216,13 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let paths = engine.paths();
-        let deploy_dir = paths.filter_repo_dir.join("deploy");
-        std::fs::create_dir_all(paths.filter_repo_dir.join(".git")).unwrap();
-        std::fs::create_dir_all(&deploy_dir).unwrap();
-        for f in [
-            "l4filter.py",
-            "vision_encoder.onnx",
-            "fusion_head.onnx",
-            "text_vocab.json",
-            "requirements.txt",
-        ] {
-            std::fs::write(deploy_dir.join(f), "stub").unwrap();
-        }
-        let venv_bin = paths.filter_venv_dir.join("bin");
-        std::fs::create_dir_all(&venv_bin).unwrap();
-        let failing_py = venv_bin.join("python");
-        std::fs::write(&failing_py, "#!/usr/bin/env sh\necho 'boom' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&failing_py, std::fs::Permissions::from_mode(0o700)).unwrap();
-        std::fs::write(&paths.filter_runner_path, "# stub runner\n").unwrap();
+        let failing_cmd = dir.path().join("failing_filter.sh");
+        std::fs::write(&failing_cmd, "#!/usr/bin/env sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&failing_cmd, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let mut local_cfg = engine.config();
         local_cfg.filter.mode = ClientFilterSourceMode::Local;
+        local_cfg.filter.local_command = format!("\"{}\"", failing_cmd.display());
         local_cfg.filter.auto_start_local_service = true;
         engine.save_config_async(local_cfg).await.unwrap();
 
@@ -3130,10 +2245,10 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
             FilterTargetOutcome::Failed { error } => {
                 assert!(
                     error.contains("boom"),
-                    "expected failing runner stderr 'boom', got: {error}"
+                    "expected failing worker stderr 'boom', got: {error}"
                 );
             }
-            other => panic!("expected Failed outcome on broken runner boot, got {other:?}"),
+            other => panic!("expected Failed outcome on broken worker boot, got {other:?}"),
         }
         let status = engine.get_local_filter_status().await.unwrap();
         assert_eq!(
@@ -3665,155 +2780,308 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
     server_handle.abort();
 }
 
-#[test]
-fn watch_stdin_runner_exits_cleanly_without_buffered_lock_crash_on_startup_error() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::Stdio;
-
-    let env_report = l4a_core::filter::deploy::probe_environment();
-    assert!(env_report.python_available, "Python 3 must be available");
-    let python_bin = env_report.python_path.expect("python_path present");
-    let runner_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/filter/filter_runner.py")
-        .canonicalize()
-        .unwrap();
-
+#[tokio::test]
+async fn local_stdio_worker_ping_lifecycle_and_config_switch() {
+    let py = python_executable();
     let dir = tempdir().unwrap();
-    write_offline_runner_shims(dir.path());
-    let deploy_dir = dir.path().join("deploy");
-    std::fs::create_dir_all(&deploy_dir).unwrap();
+
+    let worker_a = dir.path().join("mock_l4f_a.py");
     std::fs::write(
-        deploy_dir.join("l4filter.py"),
-        r#"import os
-class Left4Filter:
-    def __init__(self, deploy_dir, num_threads=4):
-        if os.environ.get("L4A_FAIL_INIT") == "1":
-            raise RuntimeError("mock startup failure")
-        self.config = {"model_name": "MockWatchdog", "version": "1.0.0"}
+        &worker_a,
+        r#"import json, sys
+print(json.dumps({"event": "ready", "model": "MockL4F-A", "version": "1.1.0", "vision_provider": "CPUExecutionProvider"}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    op = req.get("op", "predict")
+    if op == "health":
+        print(json.dumps({"id": req_id, "status": "ok", "model": "MockL4F-A", "version": "1.1.0", "vision_provider": "CPUExecutionProvider"}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"id": req_id, "status": "shutting_down"}), flush=True)
+        break
+    elif op == "predict":
+        title = (req.get("title") or "").lower()
+        p = 0.91 if "nsfw" in title else 0.04
+        print(json.dumps({"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}), flush=True)
+    else:
+        print(json.dumps({"id": req_id, "error": f"unknown op: {op}"}), flush=True)
 "#,
     )
     .unwrap();
 
-    let run_while_keeping_stdin_open = |args: &[&str], fail_init: bool| {
-        let mut cmd = Command::new(&python_bin);
-        cmd.args(args)
-            .env("PYTHONPATH", dir.path())
-            .env("PYTHONUNBUFFERED", "1")
-            .env("PYTHONIOENCODING", "utf-8")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if fail_init {
-            cmd.env("L4A_FAIL_INIT", "1");
-        }
-        let mut child = cmd.spawn().expect("python runner should spawn");
-        // Keep `stdin` open until after the child exits so the watchdog thread is still blocked.
-        let stdin_keepalive = child.stdin.take().unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let out_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        });
-        let err_thread = std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        });
-        let status = child.wait().unwrap();
-        drop(stdin_keepalive);
-        let stdout = String::from_utf8_lossy(&out_thread.join().unwrap()).into_owned();
-        let stderr = String::from_utf8_lossy(&err_thread.join().unwrap()).into_owned();
-        (status, stdout, stderr)
-    };
+    let worker_b = dir.path().join("mock_l4f_b.py");
+    std::fs::write(
+        &worker_b,
+        r#"import json, sys
+print(json.dumps({"event": "ready", "model": "MockL4F-B", "version": "2.0.0", "vision_provider": "CUDAExecutionProvider"}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    op = req.get("op", "predict")
+    if op == "health":
+        print(json.dumps({"id": req_id, "status": "ok", "model": "MockL4F-B", "version": "2.0.0", "vision_provider": "CUDAExecutionProvider"}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"id": req_id, "status": "shutting_down"}), flush=True)
+        break
+    elif op == "predict":
+        print(json.dumps({"id": req_id, "prob": 0.03, "gore_prob": 0.01, "nsfw_prob": 0.02}), flush=True)
+"#,
+    )
+    .unwrap();
 
-    let runner_str = runner_path.to_str().unwrap();
-    let dir_str = dir.path().to_str().unwrap();
+    let cmd_a = format!("\"{py}\" \"{}\"", worker_a.display());
+    let cmd_b = format!("\"{py}\" \"{}\"", worker_b.display());
 
-    // 1. Failing CLI `--watch-stdin` exits cleanly with code 1 and never hits buffered shutdown crash.
-    for _ in 0..5 {
-        let (status, _stdout, stderr) = run_while_keeping_stdin_open(
-            &[runner_str, "--deploy-dir", dir_str, "--watch-stdin"],
-            true,
-        );
-        assert_eq!(
-            status.code(),
-            Some(1),
-            "expected clean exit code 1, got {status:?}; stderr:\n{stderr}"
-        );
-        assert!(
-            stderr.contains("mock startup failure"),
-            "expected startup traceback in stderr, got:\n{stderr}"
-        );
-        assert!(
-            !stderr.contains("Fatal Python error") && !stderr.contains("_enter_buffered_busy"),
-            "must not hit Python buffered-I/O fatal shutdown error:\n{stderr}"
-        );
-    }
-
-    // 2. Even if `start_stdin_watchdog()` runs inside a normal Python finalization (`Py_FinalizeEx`),
-    //    closing `sys.stdin` must not contend with the watchdog thread.
-    let direct_script = r#"import importlib.util, sys, time
-spec = importlib.util.spec_from_file_location("filter_runner", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-mod.start_stdin_watchdog()
-time.sleep(0.01)
-raise RuntimeError("direct finalize test")
-"#;
-    for _ in 0..5 {
-        let (status, _stdout, stderr) =
-            run_while_keeping_stdin_open(&["-c", direct_script, runner_str], false);
-        assert_eq!(
-            status.code(),
-            Some(1),
-            "expected clean exit code 1 during Py_FinalizeEx, got {status:?}; stderr:\n{stderr}"
-        );
-        assert!(stderr.contains("direct finalize test"), "stderr:\n{stderr}");
-        assert!(
-            !stderr.contains("Fatal Python error") && !stderr.contains("_enter_buffered_busy"),
-            "Py_FinalizeEx must not contend on stdin buffer lock:\n{stderr}"
-        );
-    }
-
-    // 3. Normal `--watch-stdin` execution still exits immediately with code 0 when stdin closes.
-    let mut child = Command::new(&python_bin)
-        .args([
-            runner_str,
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--deploy-dir",
-            dir_str,
-            "--watch-stdin",
-        ])
-        .env("PYTHONPATH", dir.path())
-        .env("PYTHONUNBUFFERED", "1")
-        .env("PYTHONIOENCODING", "utf-8")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdin_pipe = child.stdin.take().unwrap();
-    let mut stdout_reader = BufReader::new(child.stdout.take().unwrap());
-    let mut line = String::new();
-    let mut saw_ready = false;
-    while stdout_reader.read_line(&mut line).unwrap() > 0 {
-        if line.trim_start().starts_with("L4A_FILTER_READY ") {
-            saw_ready = true;
-            break;
-        }
-        line.clear();
-    }
-    assert!(saw_ready, "runner must print L4A_FILTER_READY");
-    drop(stdin_pipe);
-    let status = child.wait().unwrap();
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "watchdog EOF exit must return code 0, got {status:?}"
+    let engine = make_engine(
+        dir.path(),
+        AppConfig {
+            loading_dir: dir.path().join("loading").to_string_lossy().into_owned(),
+            workshop_dir: dir
+                .path()
+                .join("loading/workshop")
+                .to_string_lossy()
+                .into_owned(),
+            filter: ClientFilterConfig {
+                enabled: true,
+                mode: ClientFilterSourceMode::Local,
+                local_command: cmd_a.clone(),
+                local_working_dir: Some(dir.path().to_string_lossy().into_owned()),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(MockSteamBridge::default()),
     );
+
+    // 1. Ephemeral Ping on unsaved draft command B succeeds without starting the saved worker.
+    let ping_b = engine
+        .test_local_filter_command(
+            cmd_b.clone(),
+            Some(dir.path().to_string_lossy().into_owned()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(ping_b.model_name.as_deref(), Some("MockL4F-B"));
+    assert_eq!(ping_b.model_version.as_deref(), Some("2.0.0"));
+    assert_eq!(
+        ping_b.vision_provider.as_deref(),
+        Some("CUDAExecutionProvider")
+    );
+    assert_eq!(
+        engine
+            .get_local_filter_status()
+            .await
+            .unwrap()
+            .service_state,
+        LocalFilterServiceState::Stopped
+    );
+
+    // 2. Start configured worker A and evaluate a flagged item (verifies unimodal follow-up too).
+    let started = engine.start_local_filter_service().await.unwrap();
+    assert_eq!(started.service_state, LocalFilterServiceState::Running);
+    assert_eq!(started.model_name.as_deref(), Some("MockL4F-A"));
+    let pid_a = started.running_pid.expect("pid for worker A");
+
+    let target = FilterEvaluationTarget {
+        target_key: "ws:stdio-1".into(),
+        addon_id: None,
+        workshop_id: None,
+        title: "NSFW Skin Pack".into(),
+        description: Some("Clean description".into()),
+        tags: vec![],
+        image_sources: vec![],
+        revision_hint: Some("r1".into()),
+        bypass_cache: false,
+    };
+    let v1 = unwrap_verdicts(
+        engine
+            .evaluate_filter_items(vec![target.clone()])
+            .await
+            .unwrap(),
+    );
+    assert!(v1[0].flagged);
+    assert!(v1[0].title_sensitive);
+    assert!(!v1[0].description_sensitive);
+
+    // 3. Updating local_command stops worker A automatically; next eval spawns worker B.
+    let mut updated = engine.config();
+    updated.filter.local_command = cmd_b;
+    engine.save_config_async(updated).await.unwrap();
+    assert_eq!(
+        engine
+            .get_local_filter_status()
+            .await
+            .unwrap()
+            .service_state,
+        LocalFilterServiceState::Stopped
+    );
+
+    let v2 = unwrap_verdicts(engine.evaluate_filter_items(vec![target]).await.unwrap());
+    assert!(!v2[0].flagged);
+    let after_switch = engine.get_local_filter_status().await.unwrap();
+    assert_eq!(after_switch.service_state, LocalFilterServiceState::Running);
+    assert_eq!(after_switch.model_name.as_deref(), Some("MockL4F-B"));
+    assert_ne!(after_switch.running_pid, Some(pid_a));
+
+    let stopped = engine.stop_local_filter_service().await.unwrap();
+    assert_eq!(stopped.service_state, LocalFilterServiceState::Stopped);
+    assert_eq!(stopped.running_pid, None);
+
+    engine.shutdown().await;
+}
+
+#[tokio::test]
+async fn local_stdio_worker_crash_auto_recovery_and_noise_isolation() {
+    let py = python_executable();
+    let dir = tempdir().unwrap();
+    let crash_marker = dir.path().join("crashed_once.marker");
+    let worker_py = dir.path().join("flaky_l4f.py");
+    std::fs::write(
+        &worker_py,
+        format!(
+            r#"import json, os, sys
+MARKER = {marker:?}
+print("non-json startup warning from third-party runtime", flush=True)
+print(json.dumps({{"event": "ready", "model": "FlakyMock", "version": "1.0.0", "vision_provider": "CPUExecutionProvider"}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    op = req.get("op", "predict")
+    if op == "shutdown":
+        print(json.dumps({{"id": req_id, "status": "shutting_down"}}), flush=True)
+        break
+    if op == "predict":
+        if not os.path.exists(MARKER):
+            with open(MARKER, "w") as f:
+                f.write("1")
+            sys.stderr.write("simulated sudden crash\n")
+            sys.stderr.flush()
+            os._exit(1)
+        print("stray warning line before json response", flush=True)
+        print(json.dumps({{"id": req_id, "prob": 0.88, "gore_prob": 0.02, "nsfw_prob": 0.88}}), flush=True)
+"#,
+            marker = crash_marker.to_string_lossy(),
+        ),
+    )
+    .unwrap();
+
+    let engine = make_engine(
+        dir.path(),
+        AppConfig {
+            loading_dir: dir.path().join("loading").to_string_lossy().into_owned(),
+            workshop_dir: dir
+                .path()
+                .join("loading/workshop")
+                .to_string_lossy()
+                .into_owned(),
+            filter: ClientFilterConfig {
+                enabled: true,
+                mode: ClientFilterSourceMode::Local,
+                local_command: format!("\"{py}\" \"{}\"", worker_py.display()),
+                auto_start_local_service: true,
+                subdivide_modalities: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        Arc::new(MockSteamBridge::default()),
+    );
+
+    let first_status = engine.start_local_filter_service().await.unwrap();
+    let first_pid = first_status.running_pid.expect("initial pid");
+
+    // First predict crashes worker once, then auto-recovery respawns a fresh worker and succeeds.
+    let verdicts = unwrap_verdicts(
+        engine
+            .evaluate_filter_items(vec![FilterEvaluationTarget {
+                target_key: "ws:crash-recover".into(),
+                addon_id: None,
+                workshop_id: None,
+                title: "Crash Recovery Target".into(),
+                description: None,
+                tags: vec![],
+                image_sources: vec![],
+                revision_hint: Some("r1".into()),
+                bypass_cache: true,
+            }])
+            .await
+            .unwrap(),
+    );
+    assert!(verdicts[0].flagged);
+    assert!((verdicts[0].probabilities.prob - 0.88).abs() < 1e-4);
+
+    let recovered = engine.get_local_filter_status().await.unwrap();
+    assert_eq!(recovered.service_state, LocalFilterServiceState::Running);
+    assert_ne!(recovered.running_pid, Some(first_pid));
+
+    // Saving a new valid command immediately after a broken command fails must clear error state
+    // and bypass the 3s crash cooldown so evaluation succeeds right away.
+    let mut broken_cfg = engine.snapshot().unwrap().config;
+    broken_cfg.filter.local_command = format!("\"{py}\" -c \"import sys; sys.exit(1)\"");
+    engine.save_config_async(broken_cfg).await.unwrap();
+    let failed_batch = engine
+        .evaluate_filter_items(vec![FilterEvaluationTarget {
+            target_key: "ws:broken-cmd".into(),
+            addon_id: None,
+            workshop_id: None,
+            title: "Broken Command Target".into(),
+            description: None,
+            tags: vec![],
+            image_sources: vec![],
+            revision_hint: Some("r1".into()),
+            bypass_cache: true,
+        }])
+        .await
+        .unwrap();
+    assert!(matches!(
+        failed_batch.items[0].outcome,
+        FilterTargetOutcome::Failed { .. }
+    ));
+    assert_eq!(
+        engine
+            .get_local_filter_status()
+            .await
+            .unwrap()
+            .service_state,
+        LocalFilterServiceState::Error
+    );
+
+    let mut fixed_cfg = engine.snapshot().unwrap().config;
+    fixed_cfg.filter.local_command = format!("\"{py}\" \"{}\"", worker_py.display());
+    engine.save_config_async(fixed_cfg).await.unwrap();
+    let cleared_status = engine.get_local_filter_status().await.unwrap();
+    assert_eq!(
+        cleared_status.service_state,
+        LocalFilterServiceState::Stopped
+    );
+    assert!(cleared_status.last_error.is_none());
+
+    let immediate = unwrap_verdicts(
+        engine
+            .evaluate_filter_items(vec![FilterEvaluationTarget {
+                target_key: "ws:fixed-cmd-immediate".into(),
+                addon_id: None,
+                workshop_id: None,
+                title: "Immediate After Fix".into(),
+                description: None,
+                tags: vec![],
+                image_sources: vec![],
+                revision_hint: Some("r2".into()),
+                bypass_cache: true,
+            }])
+            .await
+            .unwrap(),
+    );
+    assert!(immediate[0].flagged);
+
+    engine.shutdown().await;
 }

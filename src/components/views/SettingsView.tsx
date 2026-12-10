@@ -21,7 +21,6 @@ import {
   type AddonId,
   type AddonSummary,
   type AppConfig,
-  type DeployLocalFilterRequest,
   type FilterEvaluationTarget,
   type FilterExclusionRecord,
   type FilterItemVerdict,
@@ -30,7 +29,7 @@ import {
   type HotplugSyncReport,
   type InvalidCharReplace,
   type LaunchGameRequest,
-  type LocalFilterDeploymentStatus,
+  type LocalFilterStatus,
   type SteamCapabilities,
   type UpsertFilterExclusionRequest,
 } from '../../api/ipc';
@@ -68,23 +67,24 @@ export interface SettingsViewProps {
   language: 'zh' | 'en';
   addons?: AddonSummary[];
   exclusions?: FilterExclusionRecord[];
-  localFilterStatus?: LocalFilterDeploymentStatus | null;
+  localFilterStatus?: LocalFilterStatus | null;
   filterStatusBusy?: boolean;
   filterEvaluationLog?: readonly FilterEvaluationLogEntry[];
   onSaveConfig: (next: AppConfig, forceRescan?: boolean) => Promise<AppConfig | null>;
   onDetectPath: () => Promise<string | null>;
   onOpenInFileManager: (path: string) => void;
+  onOpenExternalUrl?: (url: string) => unknown;
   onRefreshSteamCaps: () => void;
   onChangeTheme: (pref: ThemePreference) => void;
   onChangeLanguage: (lang: 'zh' | 'en') => void;
   onNotify: (msg: string, tone?: 'default' | 'error') => void;
-  onRefreshLocalFilterStatus?: () => Promise<LocalFilterDeploymentStatus | null>;
-  onCheckLocalFilterUpdates?: () => Promise<LocalFilterDeploymentStatus | null>;
-  onDeployLocalFilter?: (
-    request: DeployLocalFilterRequest,
-  ) => Promise<LocalFilterDeploymentStatus | null>;
-  onStartLocalFilterService?: () => Promise<LocalFilterDeploymentStatus | null>;
-  onStopLocalFilterService?: () => Promise<LocalFilterDeploymentStatus | null>;
+  onRefreshLocalFilterStatus?: () => Promise<LocalFilterStatus | null>;
+  onTestLocalFilterCommand?: (
+    command: string,
+    workingDir?: string | null,
+  ) => Promise<LocalFilterStatus | null>;
+  onStartLocalFilterService?: () => Promise<LocalFilterStatus | null>;
+  onStopLocalFilterService?: () => Promise<LocalFilterStatus | null>;
   onClearFilterCache?: () => Promise<number | null>;
   onRetryFailedEvaluations?: () => void;
   onEvaluateSandboxTarget?: (
@@ -127,13 +127,13 @@ export function SettingsView({
   onSaveConfig,
   onDetectPath,
   onOpenInFileManager,
+  onOpenExternalUrl,
   onRefreshSteamCaps,
   onChangeTheme,
   onChangeLanguage,
   onNotify,
   onRefreshLocalFilterStatus = NOOP_ASYNC_NULL,
-  onCheckLocalFilterUpdates = NOOP_ASYNC_NULL,
-  onDeployLocalFilter = NOOP_ASYNC_NULL,
+  onTestLocalFilterCommand = NOOP_ASYNC_NULL,
   onStartLocalFilterService = NOOP_ASYNC_NULL,
   onStopLocalFilterService = NOOP_ASYNC_NULL,
   onClearFilterCache = NOOP_ASYNC_NULL,
@@ -181,12 +181,26 @@ export function SettingsView({
     { id: 'appearance', label: t('settings.sections.appearance'), icon: Palette },
   ];
 
-function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
-  return {
-    ...cfg,
-    gameExePath: cfg.gameExePath ?? null,
+  const normalizeFilterConfigForDirtyCheck = (
+    f: AppConfig['filter'],
+  ): AppConfig['filter'] => {
+    const { localWorkingDir, customEndpointUrl, ...rest } = f;
+    return {
+      ...rest,
+      localWorkingDir: localWorkingDir ?? null,
+      customEndpointUrl: customEndpointUrl ?? null,
+    };
   };
-}
+
+  const normalizeConfigForDirtyCheck = (cfg: AppConfig): AppConfig => {
+    const { gameExePath, catalogServerUrl, filter, ...rest } = cfg;
+    return {
+      ...rest,
+      gameExePath: gameExePath ?? null,
+      catalogServerUrl: catalogServerUrl ?? null,
+      filter: normalizeFilterConfigForDirtyCheck(filter),
+    };
+  };
 
   const updateDraft = (updater: (curr: AppConfig) => AppConfig) => {
     setDraft((prev) => updater(prev ?? config));
@@ -464,7 +478,10 @@ function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
                     gameExePath: saved.gameExePath,
                     gameLaunchArgs: saved.gameLaunchArgs,
                   };
-                  return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
+                  return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
+                    JSON.stringify(normalizeConfigForDirtyCheck(saved))
+                    ? null
+                    : merged;
                 });
                 return true;
               }}
@@ -742,7 +759,9 @@ function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
             <FilterSettingsSection
               effectiveConfig={effective}
               dirty={
-                draft !== null && JSON.stringify(draft.filter) !== JSON.stringify(config.filter)
+                draft !== null &&
+                JSON.stringify(normalizeFilterConfigForDirtyCheck(draft.filter)) !==
+                  JSON.stringify(normalizeFilterConfigForDirtyCheck(config.filter))
               }
               busy={busy}
               filterStatusBusy={filterStatusBusy}
@@ -757,7 +776,10 @@ function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
               onSaveDraftFirst={async () => {
                 if (busy || filterStatusBusy) return null;
                 if (!draft) return config;
-                if (JSON.stringify(draft.filter) === JSON.stringify(config.filter)) {
+                if (
+                  JSON.stringify(normalizeFilterConfigForDirtyCheck(draft.filter)) ===
+                  JSON.stringify(normalizeFilterConfigForDirtyCheck(config.filter))
+                ) {
                   return config;
                 }
                 const savedFilterDraft = draft.filter;
@@ -772,35 +794,17 @@ function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
                       ...curr,
                       filter: curr.filter === savedFilterDraft ? saved.filter : curr.filter,
                     };
-                    return JSON.stringify(merged) === JSON.stringify(saved) ? null : merged;
+                    return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
+                      JSON.stringify(normalizeConfigForDirtyCheck(saved))
+                      ? null
+                      : merged;
                   });
                 }
                 return saved;
               }}
               onRefreshLocalStatus={onRefreshLocalFilterStatus}
-              onCheckLocalUpdates={onCheckLocalFilterUpdates}
-              onDeployLocalFilter={async (request) => {
-                const status = await onDeployLocalFilter(request);
-                if (status) {
-                  const nextPinned = request.trackLatest
-                    ? null
-                    : (request.targetCommit?.trim() || null);
-                  setDraft((curr) =>
-                    curr
-                      ? {
-                          ...curr,
-                          filter: {
-                            ...curr.filter,
-                            repoUrl: request.repoUrl?.trim() || curr.filter.repoUrl,
-                            trackLatest: request.trackLatest,
-                            pinnedCommit: nextPinned,
-                          },
-                        }
-                      : null,
-                  );
-                }
-                return status;
-              }}
+              onTestLocalCommand={onTestLocalFilterCommand}
+              onOpenExternalUrl={onOpenExternalUrl}
               onStartLocalService={onStartLocalFilterService}
               onStopLocalService={onStopLocalFilterService}
               onClearFilterCache={onClearFilterCache}

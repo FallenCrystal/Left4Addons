@@ -1,12 +1,11 @@
 use super::L4aEngine;
-use crate::config::{normalize_filter_preset_params, save_config};
 use crate::error::CoreError;
-use crate::filter::deploy::{validate_repo_url, validate_target_commit};
 use crate::filter::evaluate_targets;
+use crate::filter::stdio::parse_command_line;
 use l4a_protocol::{
-    AddonId, ClientFilterConfig, CoreEvent, DashboardSnapshot, DeployLocalFilterRequest,
-    FilterCacheClearResult, FilterEvaluationBatchResponse, FilterEvaluationTarget,
-    LocalFilterDeploymentStatus, UpsertFilterExclusionRequest, DEFAULT_FILTER_REPO_URL,
+    AddonId, ClientFilterConfig, CoreEvent, DashboardSnapshot, FilterCacheClearResult,
+    FilterEvaluationBatchResponse, FilterEvaluationTarget, LocalFilterStatus,
+    UpsertFilterExclusionRequest,
 };
 
 #[derive(Default)]
@@ -15,8 +14,7 @@ pub(crate) struct FilterCacheState {
 }
 
 fn sanitize_filter_basics(cfg: &mut ClientFilterConfig) {
-    normalize_filter_preset_params(cfg);
-
+    cfg.max_images = cfg.max_images.clamp(1, 8);
     cfg.flag_threshold = if cfg.flag_threshold.is_finite() {
         cfg.flag_threshold.clamp(0.0, 1.0)
     } else {
@@ -28,12 +26,13 @@ fn sanitize_filter_basics(cfg: &mut ClientFilterConfig) {
         0.30
     };
 
-    let trimmed_repo = cfg.repo_url.trim();
-    cfg.repo_url = if trimmed_repo.is_empty() {
-        DEFAULT_FILTER_REPO_URL.to_string()
-    } else {
-        trimmed_repo.to_string()
-    };
+    cfg.local_command = cfg.local_command.trim().to_string();
+    cfg.local_working_dir = cfg
+        .local_working_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
 
     cfg.custom_endpoint_url = cfg
         .custom_endpoint_url
@@ -43,155 +42,65 @@ fn sanitize_filter_basics(cfg: &mut ClientFilterConfig) {
         .map(str::to_owned);
 }
 
-pub(crate) fn sanitize_filter_config(
-    cfg: &mut ClientFilterConfig,
-    https_only: bool,
-) -> Result<(), CoreError> {
+pub(crate) fn sanitize_filter_config(cfg: &mut ClientFilterConfig) -> Result<(), CoreError> {
     sanitize_filter_basics(cfg);
 
-    cfg.repo_url = validate_repo_url(&cfg.repo_url, https_only)?;
-
-    cfg.pinned_commit = match cfg
-        .pinned_commit
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(commit) => Some(validate_target_commit(commit)?),
-        None => None,
-    };
+    if !cfg.local_command.is_empty() {
+        let _ = parse_command_line(&cfg.local_command)?;
+    }
+    if let Some(ref cwd) = cfg.local_working_dir {
+        if cwd.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+            return Err(CoreError::InvalidInput(
+                "工作目录路径不得包含换行或控制字符".into(),
+            ));
+        }
+    }
 
     Ok(())
 }
 
-pub(crate) fn sanitize_filter_config_for_startup(cfg: &mut ClientFilterConfig, https_only: bool) {
+pub(crate) fn sanitize_filter_config_for_startup(cfg: &mut ClientFilterConfig) {
     sanitize_filter_basics(cfg);
-
-    match validate_repo_url(&cfg.repo_url, https_only) {
-        Ok(valid) => cfg.repo_url = valid,
-        Err(_) => cfg.repo_url = DEFAULT_FILTER_REPO_URL.to_string(),
+    if !cfg.local_command.is_empty() && parse_command_line(&cfg.local_command).is_err() {
+        cfg.local_command.clear();
+        cfg.enabled = false;
     }
-
-    cfg.pinned_commit = cfg
-        .pinned_commit
+    if cfg
+        .local_working_dir
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(|c| validate_target_commit(c).ok());
+        .is_some_and(|cwd| cwd.chars().any(|c| c == '\0' || c == '\r' || c == '\n'))
+    {
+        cfg.local_working_dir = None;
+    }
 }
 
 impl L4aEngine {
-    pub async fn get_local_filter_status(&self) -> Result<LocalFilterDeploymentStatus, CoreError> {
+    pub async fn get_local_filter_status(&self) -> Result<LocalFilterStatus, CoreError> {
         let mut status = self.local_filter.status().await;
         status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
         Ok(status)
     }
 
-    pub async fn check_local_filter_updates(
+    pub async fn test_local_filter_command(
         &self,
-    ) -> Result<LocalFilterDeploymentStatus, CoreError> {
-        let cfg = self.config();
+        command: String,
+        working_dir: Option<String>,
+    ) -> Result<LocalFilterStatus, CoreError> {
         let mut status = self
             .local_filter
-            .check_updates(&cfg.filter.repo_url, cfg.https_only)
+            .test_command(&command, working_dir.as_deref())
             .await?;
         status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
         Ok(status)
     }
 
-    pub async fn deploy_local_filter(
-        &self,
-        request: DeployLocalFilterRequest,
-    ) -> Result<LocalFilterDeploymentStatus, CoreError> {
-        let cfg = self.config();
-        let head_before = self.local_filter.current_repo_head_sha().await;
-        let mut outcome = match self
-            .local_filter
-            .deploy(&request, &cfg.filter.repo_url, cfg.https_only)
-            .await
-        {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                let head_after = self.local_filter.current_repo_head_sha().await;
-                if head_after != head_before {
-                    if let Ok(_workspace) = self.lock_workspace() {
-                        let mut cache = self.filter_cache.lock().unwrap();
-                        let _ = self.db.clear_filter_verdicts();
-                        cache.generation += 1;
-                    }
-                    self.emit_workspace_update();
-                }
-                return Err(err);
-            }
-        };
-
-        // Persist deployment settings and clear prior verdicts for retained installations.
-        let workspace = self.lock_workspace()?;
-        let mut updated_cfg = self.config();
-        let mut changed = false;
-        let requested_repo_url = request
-            .repo_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if requested_repo_url.is_some() {
-            if let Ok(canonical_url) =
-                validate_repo_url(&outcome.validated_repo_url, updated_cfg.https_only)
-            {
-                if updated_cfg.filter.repo_url != canonical_url {
-                    updated_cfg.filter.repo_url = canonical_url;
-                    changed = true;
-                }
-            }
-        }
-        if updated_cfg.filter.track_latest != request.track_latest {
-            updated_cfg.filter.track_latest = request.track_latest;
-            changed = true;
-        }
-        let next_pinned = if request.track_latest {
-            None
-        } else {
-            request
-                .target_commit
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-        };
-        if updated_cfg.filter.pinned_commit != next_pinned {
-            updated_cfg.filter.pinned_commit = next_pinned;
-            changed = true;
-        }
-        let mut cache = self.filter_cache.lock().unwrap();
-        if changed {
-            save_config(&self.paths.settings_path, &updated_cfg)?;
-            *self.config.write().unwrap() = updated_cfg;
-        }
-        self.db.clear_filter_verdicts()?;
-        cache.generation += 1;
-        let next_generation = cache.generation;
-        drop(cache);
-        drop(workspace);
-        self.emit_workspace_update();
-
-        if let Some(start_err) = outcome.start_error {
-            return Err(start_err);
-        }
-        outcome.status.cache_generation = Some(next_generation);
-        Ok(outcome.status)
-    }
-
-    pub async fn start_local_filter_service(
-        &self,
-    ) -> Result<LocalFilterDeploymentStatus, CoreError> {
+    pub async fn start_local_filter_service(&self) -> Result<LocalFilterStatus, CoreError> {
         let mut status = self.local_filter.start_service().await?;
         status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
         Ok(status)
     }
 
-    pub async fn stop_local_filter_service(
-        &self,
-    ) -> Result<LocalFilterDeploymentStatus, CoreError> {
+    pub async fn stop_local_filter_service(&self) -> Result<LocalFilterStatus, CoreError> {
         let mut status = self.local_filter.stop_service().await?;
         status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
         Ok(status)

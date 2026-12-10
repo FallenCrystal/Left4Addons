@@ -1,5 +1,5 @@
 use crate::filter::{
-    ClientFilterConfig, FilterExclusionRecord, FilterItemVerdict, LocalFilterDeploymentStatus,
+    ClientFilterConfig, FilterExclusionRecord, FilterItemVerdict, LocalFilterStatus,
 };
 use crate::game::{GameInstanceStatus, HotplugSyncReport};
 use crate::ids::{AddonId, BundleId, GroupId, IssueId, ProfileId, TaskId, WorkshopId};
@@ -662,7 +662,7 @@ pub enum CoreEvent {
         cache_generation: u64,
     },
     LocalFilterStatusChanged {
-        status: LocalFilterDeploymentStatus,
+        status: LocalFilterStatus,
     },
     GameInstanceStatusChanged {
         status: GameInstanceStatus,

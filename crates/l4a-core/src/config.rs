@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use l4a_protocol::AppConfig;
+use l4a_protocol::{AppConfig, ClientFilterSourceMode};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -15,11 +15,6 @@ pub struct AppPaths {
     pub image_cache_dir: PathBuf,
     pub download_cache_dir: PathBuf,
     pub hook_cache_dir: PathBuf,
-    pub filters_dir: PathBuf,
-    pub filter_repo_dir: PathBuf,
-    pub filter_venv_dir: PathBuf,
-    pub filter_webgpu_venv_dir: PathBuf,
-    pub filter_runner_path: PathBuf,
 }
 
 impl AppPaths {
@@ -28,23 +23,17 @@ impl AppPaths {
         let hooks_dir = root.join("hooks");
         let config_dir = root.join("config");
         let cache_dir = root.join("cache");
-        let filters_dir = root.join("filters");
         Self {
-            runtime_dir: root.clone(),
+            runtime_dir: root,
             hooks_dir,
             settings_path: config_dir.join("settings.toml"),
             mirrors_path: config_dir.join("mirrors.json"),
-            db_path: root.join("l4a_v2.db"),
+            db_path: cache_dir.parent().unwrap().join("l4a_v2.db"),
             image_cache_dir: cache_dir.join("images"),
             download_cache_dir: cache_dir.join("downloading"),
             hook_cache_dir: cache_dir.join("hook"),
-            filter_repo_dir: filters_dir.join("Left4Filters"),
-            filter_venv_dir: filters_dir.join("venv"),
-            filter_webgpu_venv_dir: filters_dir.join("venv-webgpu"),
-            filter_runner_path: filters_dir.join("l4a_filter_runner.py"),
             config_dir,
             cache_dir,
-            filters_dir,
         }
     }
 
@@ -56,25 +45,7 @@ impl AppPaths {
         fs::create_dir_all(&self.image_cache_dir)?;
         fs::create_dir_all(&self.download_cache_dir)?;
         fs::create_dir_all(&self.hook_cache_dir)?;
-        fs::create_dir_all(&self.filters_dir)?;
         Ok(())
-    }
-}
-
-pub(crate) fn normalize_filter_preset_params(cfg: &mut l4a_protocol::ClientFilterConfig) {
-    use l4a_protocol::{FilterModelParams, FilterPresetId};
-
-    cfg.local_params = cfg.local_params.sanitized();
-    if cfg.preset != FilterPresetId::Custom {
-        let preset_defaults = cfg.preset.default_params().sanitized();
-        let base_defaults = FilterModelParams::default();
-        if cfg.local_params == preset_defaults {
-            // Already matches preset defaults
-        } else if cfg.local_params == base_defaults && preset_defaults != base_defaults {
-            cfg.local_params = preset_defaults;
-        } else {
-            cfg.preset = FilterPresetId::Custom;
-        }
     }
 }
 
@@ -82,11 +53,12 @@ pub(crate) fn normalize_filter_preset_params(cfg: &mut l4a_protocol::ClientFilte
 pub(crate) struct LegacyFilterMigration {
     pub(crate) legacy_catalog_mode: bool,
     pub(crate) legacy_llm_only_routing: bool,
+    pub(crate) legacy_local_deployment: bool,
 }
 
 impl LegacyFilterMigration {
     pub(crate) fn any(self) -> bool {
-        self.legacy_catalog_mode || self.legacy_llm_only_routing
+        self.legacy_catalog_mode || self.legacy_llm_only_routing || self.legacy_local_deployment
     }
 }
 
@@ -112,12 +84,32 @@ pub(crate) fn load_config_with_migration(
                 .or_else(|| filter_tbl.get("llm_enabled"))
                 .and_then(toml::Value::as_bool)
                 .unwrap_or(false);
+            let legacy_git_deploy = filter_tbl.contains_key("repoUrl")
+                || filter_tbl.contains_key("localParams")
+                || filter_tbl.contains_key("trackLatest")
+                || filter_tbl.contains_key("pinnedCommit")
+                || filter_tbl.contains_key("preset");
+
+            let has_top_level_max_images =
+                filter_tbl.contains_key("maxImages") || filter_tbl.contains_key("max_images");
+            if !has_top_level_max_images {
+                if let Some(legacy_max) = filter_tbl
+                    .get("localParams")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|lp| lp.get("maxImages").or_else(|| lp.get("max_images")))
+                    .and_then(toml::Value::as_integer)
+                {
+                    if let Ok(parsed) = u32::try_from(legacy_max.max(1)) {
+                        cfg.filter.max_images = parsed;
+                    }
+                }
+            }
 
             if was_enabled && legacy_catalog {
                 cfg.filter.enabled = false;
                 migration.legacy_catalog_mode = true;
                 tracing::warn!(
-                    "Legacy filter mode = \"catalog\" was removed; pausing content filtering until a Local or Custom Endpoint backend is configured"
+                    "Legacy filter mode = \"catalog\" was removed; pausing content filtering until a Local command or Custom Endpoint is configured"
                 );
             }
             if was_enabled && legacy_llm_enabled && !cfg.filter.enable_direct_flag {
@@ -127,9 +119,21 @@ pub(crate) fn load_config_with_migration(
                     "Legacy LLM-only filter routing (llmEnabled = true, enableDirectFlag = false) was removed; pausing content filtering until direct flagging is configured"
                 );
             }
+            if was_enabled
+                && !legacy_catalog
+                && (legacy_git_deploy || cfg.filter.local_command.trim().is_empty())
+                && cfg.filter.mode == ClientFilterSourceMode::Local
+                && cfg.filter.local_command.trim().is_empty()
+            {
+                cfg.filter.enabled = false;
+                migration.legacy_local_deployment = true;
+                tracing::warn!(
+                    "Local content filter now launches via a configured --stdio command; pausing content filtering until localCommand is configured"
+                );
+            }
         }
     }
-    normalize_filter_preset_params(&mut cfg.filter);
+    cfg.filter.max_images = cfg.filter.max_images.clamp(1, 8);
     Ok((cfg, migration))
 }
 
@@ -151,11 +155,10 @@ pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), CoreError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use l4a_protocol::ClientFilterSourceMode;
     use tempfile::tempdir;
 
     #[test]
-    fn load_config_pauses_legacy_llm_only_and_catalog_filter_profiles() {
+    fn load_config_pauses_legacy_llm_only_catalog_and_git_deploy_profiles() {
         let dir = tempdir().unwrap();
 
         let llm_only = dir.path().join("llm_only.toml");
@@ -168,6 +171,7 @@ workshopDir = ""
 [filter]
 enabled = true
 mode = "local"
+localCommand = "python l4filter.py --stdio"
 enableDirectFlag = false
 llmEnabled = true
 "#,
@@ -178,6 +182,7 @@ llmEnabled = true
         assert!(!cfg.filter.enable_direct_flag);
         assert!(mig.legacy_llm_only_routing);
         assert!(!mig.legacy_catalog_mode);
+        assert!(!mig.legacy_local_deployment);
 
         let catalog_mode = dir.path().join("catalog.toml");
         fs::write(
@@ -196,9 +201,49 @@ mode = "catalog"
         assert!(!cfg.filter.enabled);
         assert_eq!(cfg.filter.mode, ClientFilterSourceMode::Local);
         assert!(mig.legacy_catalog_mode);
-        assert!(!mig.legacy_llm_only_routing);
 
-        // Current local config with direct flagging enabled must remain untouched.
+        let legacy_deploy = dir.path().join("legacy_deploy.toml");
+        fs::write(
+            &legacy_deploy,
+            r#"
+loadingDir = ""
+workshopDir = ""
+
+[filter]
+enabled = true
+mode = "local"
+preset = "strict"
+trackLatest = false
+pinnedCommit = "abc1234"
+
+[filter.localParams]
+maxImages = 5
+"#,
+        )
+        .unwrap();
+        let (cfg, mig) = load_config_with_migration(&legacy_deploy).unwrap();
+        assert!(!cfg.filter.enabled);
+        assert!(mig.legacy_local_deployment);
+        assert_eq!(cfg.filter.max_images, 5);
+
+        let minimal_legacy_local = dir.path().join("minimal_legacy_local.toml");
+        fs::write(
+            &minimal_legacy_local,
+            r#"
+loadingDir = ""
+workshopDir = ""
+
+[filter]
+enabled = true
+mode = "local"
+"#,
+        )
+        .unwrap();
+        let (cfg, mig) = load_config_with_migration(&minimal_legacy_local).unwrap();
+        assert!(!cfg.filter.enabled);
+        assert!(mig.legacy_local_deployment);
+
+        // Current local config with a stdio command must remain untouched.
         let normal = dir.path().join("normal.toml");
         fs::write(
             &normal,
@@ -209,6 +254,7 @@ workshopDir = ""
 [filter]
 enabled = true
 mode = "local"
+localCommand = "python deploy/l4filter.py --stdio"
 enableDirectFlag = true
 "#,
         )
