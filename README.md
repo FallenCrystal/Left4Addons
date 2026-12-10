@@ -1,96 +1,86 @@
-月宝是阿卡琳姐姐的小宠物喵..（才不是）就是怎么了  
-月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵（小孩子兼小宠物怎么了喵）
-<div style="text-align: center;">
+<div align="center">
+<sub>月宝是阿卡琳姐姐的小宠物喵.. (才不是) 就是怎么了  <br />
+月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵 (小孩子兼小宠物怎么了喵)
+</sub>
+</div>
+<br>
 
-  # Left 4 Addons v2
+<div align="center">
+<p>
+  <a href="https://github.com/FallenCrystal/Left4Addons/releases"><img src="https://img.shields.io/github/v/release/FallenCrystal/Left4Addons?include_prereleases&style=flat-square&color=246a4d&label=Download" alt="Download Release" /></a>
+  <img src="https://img.shields.io/badge/Left%204%20Dead%202-Tauri%20v2%20%2B%20Rust-1b211e?style=flat-square&logo=rust&logoColor=8fd5b2" alt="Tauri v2 + Rust" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-4d6357?style=flat-square" alt="MIT License" /></a>
+</p>
 
-  **《求生之路 2》(Left 4 Dead 2) 创意工坊模组与本地插件管理器（v2 架构重构分支）**
+<p>
+  <a href="https://github.com/FallenCrystal/Left4Addons/releases">下载便携版</a> ·
+  <a href="#quickstart">源码构建</a> ·
+  <a href="docs/guides/catalog-server-guide.md">部署 Catalog &amp; MCP</a> ·
+  <a href="docs/README.md">架构文档</a>
+</p>
 
+<img src="preview/promo-hero.png" alt="Left4Addons — 为《求生之路 2》而生的现代模组管理器：多卷聚合、建图代码、深浅双色主题" width="100%" />
+<img src="preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与四层正交组织模型" width="100%" />
+<img src="preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
+<img src="preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
+<img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 OAuth 2.0 MCP AI 搜图" width="100%" />
 </div>
 
-> 原 `v1` 代码与发行逻辑完整保留在 `main` 分支；当前 `v2` 分支专注于可长期演进的 **多 Crate Workspace + 本地 SQLite 核心引擎 + 独立信息缓存后端 (`l4a-server`) + 全链路自动化测试底座**。
-
 ---
 
-## v2 核心架构改进
+<a id="quickstart"></a>
+## 快速开始
 
-1. **清晰的职责分层（8 个 Workspace Crates + 瘦身 Tauri 壳）**
-   - `l4a-protocol`: 跨端共享的纯数据结构、强类型 ID（`WorkshopId`, `AddonId`）与事件契约。
-   - `l4a-vpk`: VPK v1/v2 读写、KeyValues 解析、SHA-256 内容指纹、地图/VTF 封面提取与 **Dummy v2 自描述元信息**。
-   - `l4a-mirror`: 无全局状态的 `MirrorRouter`，100% 兼容 `mirrors.json` 三种规则语法。
-   - `l4a-steam` & `l4a-steam-bridge`: 路径自动探测 + `SteamBridge` Trait 隔离（含 `NullSteamBridge` / `DynamicSteamBridge` / `MockSteamBridge`）。
-   - `l4a-workshop`: 多源 `WorkshopResolver`、断点续传下载器 (`ResilientDownloader`)，以及 **显式保留占位符的 `WorkshopWebScraper` Trait / `WebScraperPlaceholderProvider`**。
-   - `l4a-core`: 本地 SQLite 引擎、物理/逻辑分离扫描器、Dummy Bypass v2 对账状态机、远程生命周期同步与四层正交分组模型。
-   - `l4a-server`: 独立可自托管的创意工坊信息管理与缓存服务（Axum + SQLite + 可信玩家 Token + 冲突裁决 + 内置 `/admin` 管理页 + 服务端爬虫占位符）。
-   - `src-tauri`: 仅负责初始化 `L4aEngine` 与 IPC 转发的薄壳。
+### Windows 便携版
 
-2. **Dummy Bypass v2 显式对账**
-   - 游戏更新覆写 `workshop/<id>.vpk` 时自动检出 `DummyOverwrittenByGameUpdate`，支持 **`AdoptWorkshopUpdate`**（保留用户自定义文件名、禁用状态与分组，替换包体并重建 Dummy v2）。
-   - 游戏自动下载新组件进入 `workshop/` 时自动检出 `NewWorkshopAutoDownload`，支持一键按命名规则迁入 `loading/` 并生成 Dummy v2。
+前往 [Releases](https://github.com/FallenCrystal/Left4Addons/releases) 下载 `left4addons-*-win-x64.zip`，解压后直接运行 `l4a-tauri.exe`（需已安装 Microsoft Edge WebView2 Runtime，运行数据默认便携保存在同级 `l4a/` 目录）。
 
-3. **远程生命周期同步与多父依赖安全判定**
-   - 检测上游更新、下架/私密 Tombstone（不误删用户本地 `.vpk`）。
-   - 父模组更新移除分包时，跨全部已安装父模组计算剩余入度，仅在无其他地图依赖时标记 `can_safely_remove = true`。
+### 从源码构建
 
-4. **四层正交分组模型**
-   - `BundleRecord`（多包聚合与地图/封面跨包补全，支持 `locked` 防覆盖）
-   - `TrackedCollectionRecord`（上游合集追踪与增删 Diff）
-   - `UserGroup`（多对多自由分类与标签）
-   - `LoadoutProfile`（一键切换启用方案，仅操作 `loading/` 托管文件）
-
----
-
-## 文档蓝图
-
-完整架构设计、状态机、API 契约与 ADR 决策记录位于 [docs/README.md](docs/README.md)：
-- [01. 总体架构与 Crate 分层](docs/architecture/01-overview.md)
-- [02. 领域模型与本地 SQLite 设计](docs/architecture/02-domain-model.md)
-- [03. 创意工坊多源管道与 Web Scraper 占位符](docs/architecture/03-workshop-sources.md)
-- [04. Dummy Bypass v2 对账状态机](docs/architecture/04-dummy-bypass-v2.md)
-- [05. 远程生命周期同步与依赖淘汰检测](docs/architecture/05-lifecycle-sync.md)
-- [06. 新分组模型](docs/architecture/06-grouping-model.md)
-- [07. `l4a-server` 后端设计与管理控制台](docs/architecture/07-catalog-backend.md)
-- [08. 测试策略与校验命令](docs/architecture/08-testing-strategy.md)
-- [Catalog Server 介绍与部署指南](docs/guides/catalog-server-guide.md)
-- [Catalog Server REST API 规范](docs/api/catalog-server-api.md)
-
----
-
-## 快速验证与开发
-
-验证环境使用 Node.js 24、Rust 1.100.0 和随附的 `rustfmt`。
-
-```bash
-# 1. 检查 Rust 格式并运行默认工作区成员的测试（零外部 Steam/网络依赖）
-cargo fmt --all -- --check
-cargo test --locked
-
-# 2. 启动独立的创意工坊信息管理/缓存后端（管理页位于 http://127.0.0.1:8787/admin）
-L4A_SERVER_ADMIN_TOKEN=dev-secret cargo run -p l4a-server
-
-# 3. 安装前端依赖并运行前端校验/测试/构建
-npm ci
-npm run lint
-npm test
-npm run build
-
-# 4. Linux 上交叉检查 Windows GNU 目标的 Tauri 薄壳
-cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
-```
-
-### Windows x64 MSVC 构建
-
-在 Windows 上使用 Rust MSVC 工具链和 Visual Studio 的「使用 C++ 的桌面开发」工作负载（含 Windows SDK）。运行桌面程序需要 WebView2。参见 [Tauri 的 Windows 环境要求](https://v2.tauri.app/start/prerequisites/#windows)。
-
-在仓库根目录运行：
+需要 **Node.js 24** 与 **Rust Stable**（Windows 桌面端需 MSVC 工具链与 Windows SDK）：
 
 ```powershell
 npm ci
+cargo test --locked
 npm run tauri:build:win-msvc
 ```
 
-构建会先编译前端，再生成 `target/x86_64-pc-windows-msvc/release/l4a-tauri.exe`。项目当前关闭了安装包打包。
+<details>
+<summary>自托管 <code>l4a-server</code>（Catalog Server + MCP）与开发命令</summary>
 
-## 许可证
+```bash
+# 构建管理控制台静态产物并启动目录服务（首次运行自动生成 catalog.toml 与管理员密码）
+npm run catalog:build
+cargo run -p l4a-server -- --config ./catalog.toml
+
+# 前端校验与单测
+npm run lint && npm run typecheck && npm test
+
+# Linux 上交叉检查 Windows GNU 桌面薄壳
+npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
+```
+
+完整部署与 MCP OAuth 接入步骤参见 [Catalog Server 部署指南](docs/guides/catalog-server-guide.md)。
+
+</details>
+
+<details>
+<summary>文档与架构索引</summary>
+
+- **总览**：[docs/README.md](docs/README.md) · [01. 总体架构与 Crate 分层](docs/architecture/01-overview.md) · [02. 领域模型与 SQLite](docs/architecture/02-domain-model.md)
+- **核心机制**：[03. 多源工坊管道](docs/architecture/03-workshop-sources.md) · [04. Dummy Bypass 对账](docs/architecture/04-dummy-bypass-v2.md) · [05. 生命周期同步](docs/architecture/05-lifecycle-sync.md) · [06. 四层分组模型](docs/architecture/06-grouping-model.md) · [09. `-insecure` 热插拔 Hook](docs/architecture/09-insecure-game-hook-hotplug.md)
+- **后端与指南**：[07. Catalog 后端设计](docs/architecture/07-catalog-backend.md) · [Catalog 部署与 MCP 指南](docs/guides/catalog-server-guide.md) · [REST API 规范](docs/api/catalog-server-api.md) · [镜像代理 (`mirrors.json`)](docs/guides/mirrors-configuration.md) · [Steamworks SDK 细节](docs/guides/steamworks-sdk-details.md) · [日志与审计](docs/guides/logging.md) · [08. 测试策略](docs/architecture/08-testing-strategy.md)
+
+</details>
+
+---
+
+## 使用须知
+
+- **Hotplug 边界**：仅支持 Windows 上带 `-insecure` 参数运行的最新未修改 L4D2 与 DXVK，绝不触碰受 VAC 保护的正常对局；热插拔瞬间窗口会短暂冻结数秒（不接受叠加 L4N、Skeeto 等第三方 Hook 时的崩溃反馈）。
+- **Steamworks SDK 与 VAC**：启用本地 SDK 时启动游戏会导致短暂不被 VAC 信任（退出本软件后重启游戏即恢复）；推荐接入自托管 `l4a-server` 并在设置中关闭本地 SDK。
+- **内容过滤依赖**：本地推理依赖 [Left4Filters](https://github.com/FallenCrystal/Left4Filters)（系统需预先具备 Git 与 Python 3 + venv），亦可直接切换至 Catalog 服务端或自定义端点。
 
 基于 [MIT License](LICENSE) 开源。
+
+<br />
