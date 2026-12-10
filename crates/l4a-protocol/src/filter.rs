@@ -105,17 +105,9 @@ impl FilterPresetId {
             },
         }
     }
-
-    pub fn recommended_thresholds(self) -> (f32, f32) {
-        match self {
-            Self::Strict => (0.15, 0.55),
-            Self::Relaxed => (0.30, 0.82),
-            _ => (0.20, 0.72),
-        }
-    }
 }
 
-/// Model runtime & calibration parameters shared by Client Local Deployment and Catalog Server.
+/// Model runtime & calibration parameters for Client Local Deployment.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterModelParams {
@@ -334,7 +326,7 @@ fn round6(v: f32) -> f32 {
 }
 
 /// Pure calibrated sensitivity probabilities in `[0, 1]` (with optional unimodal breakdown).
-/// Returned by both `Left4Filters` runner and Catalog Server `/api/v1/filter/predict`.
+/// Returned by the local `Left4Filters` runner or custom prediction endpoints.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterProbabilities {
@@ -574,8 +566,7 @@ impl FilterProbabilities {
     }
 }
 
-/// Public request contract for Catalog `/api/v1/filter/predict` (and admin test endpoint).
-/// Intentionally contains NO model parameter overrides — parameters are strictly server-controlled.
+/// Request contract for custom JSON prediction endpoints.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct FilterPredictRequest {
@@ -621,7 +612,7 @@ pub struct RawFilterPredictRequest {
 }
 
 // ============================================================================
-// Desktop Client Filter Configuration, Deployment, LLM Escalation & Exclusions
+// Desktop Client Filter Configuration, Deployment & Exclusions
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

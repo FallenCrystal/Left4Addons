@@ -339,9 +339,9 @@ class PreviewEngine {
   }
 
   async previewRename(rules: RenameRuleConfig, addonIds?: string[]): Promise<RenamePreviewItem[]> {
-    const idSet = addonIds ? new Set(addonIds) : null;
+    const idSet = addonIds && addonIds.length > 0 ? new Set(addonIds) : null;
     return this.state.addons
-      .filter((a) => a.currentFileName && (!idSet || idSet.has(a.id)))
+      .filter((a) => a.installState === 'installed' && a.currentFileName && (!idSet || idSet.has(a.id)))
       .map((a) => ({
         addonId: a.id,
         currentFileName: a.currentFileName!,

@@ -1,9 +1,8 @@
 //! Shrinks oversized preview images before they are sent to a content filter backend.
 //!
-//! Shared by `l4a-core` and `l4a-server` through `#[path]` so that both sides apply the
-//! same limits as `filter_runner.py` in this directory. The runner (and Pillow behind it)
-//! rejects anything larger than `MAX_IMAGE_DIMENSION` / `MAX_IMAGE_PIXELS` as a potential
-//! decompression bomb, which used to make legitimate Workshop items with very large
+//! Applies the same limits as `filter_runner.py` in this directory. The runner (and Pillow
+//! behind it) rejects anything larger than `MAX_IMAGE_DIMENSION` / `MAX_IMAGE_PIXELS` as a
+//! potential decompression bomb, which used to make legitimate Workshop items with very large
 //! screenshots fail evaluation entirely.
 
 use image::codecs::jpeg::JpegEncoder;
@@ -29,7 +28,7 @@ const MAX_SHRINK_SOURCE_PIXELS: u64 = 1 << 27;
 /// Largest source edge that will be decoded in order to shrink it.
 const MAX_SHRINK_SOURCE_DIMENSION: u32 = 32_768;
 /// MIME type of every image produced by [`shrink_for_filter`].
-#[allow(dead_code)] // Used by `l4a-core`; `l4a-server` sniffs bytes instead.
+#[allow(dead_code)]
 pub const SHRUNK_IMAGE_MIME: &str = "image/jpeg";
 
 /// Budget for the estimated peak working set of a resize job.

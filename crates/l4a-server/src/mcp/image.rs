@@ -23,14 +23,14 @@ impl McpImageFetcher {
             .timeout(IMAGE_FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build MCP image HTTP client");
         let loopback_image_client = reqwest::Client::builder()
             .no_proxy()
             .connect_timeout(Duration::from_secs(5))
             .timeout(IMAGE_FETCH_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .expect("failed to build loopback MCP image HTTP client");
         Self {
             image_client,
             loopback_image_client,
@@ -132,7 +132,9 @@ impl McpImageFetcher {
 fn is_loopback_url(url: &Url) -> bool {
     url.scheme() == "http"
         && matches!(
-            url.host_str().map(|h| h.to_ascii_lowercase()).as_deref(),
+            url.host_str()
+                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+                .as_deref(),
             Some("127.0.0.1" | "localhost")
         )
 }
@@ -148,15 +150,18 @@ fn is_allowed_steam_image_host_and_path(host_lower: &str, path: &str) -> bool {
         return !sub.is_empty() && !sub.starts_with('.') && !sub.ends_with('.');
     }
     if let Some(sub) = host_lower.strip_suffix(".akamaihd.net") {
-        return !sub.is_empty()
-            && !sub.contains('.')
-            && (sub.starts_with("steamuserimages") || sub.starts_with("steamcdn"));
+        return !sub.contains('.')
+            && (matches!(sub, "steamuserimages" | "steamcdn")
+                || sub.starts_with("steamuserimages-")
+                || sub.starts_with("steamcdn-"));
     }
     if let Some(sub) = host_lower.strip_suffix(".steampowered.com") {
-        return !sub.is_empty()
-            && !sub.contains('.')
-            && sub.starts_with("cloud")
-            && path.starts_with("/ugc/");
+        let is_cloud_host = sub == "cloud"
+            || sub.starts_with("cloud-")
+            || sub.strip_prefix("cloud").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+            });
+        return !sub.contains('.') && is_cloud_host && path.starts_with("/ugc/");
     }
     false
 }
@@ -350,4 +355,69 @@ fn sniff_header(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
     }
 
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steam_cdn_allowlist_validates_hosts_paths_and_rejects_ssrf() {
+        assert_eq!(
+            validate_allowed_image_url("http://images.steamusercontent.com/ugc/1/cover.jpg", false)
+                .unwrap()
+                .scheme(),
+            "https"
+        );
+        assert!(validate_allowed_image_url(
+            "https://steamuserimages-a.akamaihd.net/ugc/123/img.png",
+            false
+        )
+        .is_ok());
+        assert!(validate_allowed_image_url(
+            "https://cloud-4.steampowered.com/ugc/123/img.jpg",
+            false
+        )
+        .is_ok());
+        assert!(validate_allowed_image_url(
+            "https://cloud2.steampowered.com/ugc/123/img.jpg",
+            false
+        )
+        .is_ok());
+
+        for rejected in [
+            "http://127.0.0.1:8080/secret.png",
+            "http://[::1]/secret.png",
+            "https://user:pass@images.steamusercontent.com/ugc/1/a.jpg",
+            "https://images.steamusercontent.com:8443/ugc/1/a.jpg",
+            "https://cloud-4.steampowered.com/other/secret.jpg",
+            "https://cloudfoo.steampowered.com/ugc/123/a.jpg",
+            "https://steamcdnevil.akamaihd.net/ugc/123/a.jpg",
+            "https://example.com/cover.jpg",
+        ] {
+            assert!(
+                validate_allowed_image_url(rejected, false).is_err(),
+                "expected rejection for {rejected}"
+            );
+        }
+
+        assert!(validate_allowed_image_url("http://127.0.0.1:18080/a.jpg", true).is_ok());
+        assert!(is_loopback_url(
+            &Url::parse("http://localhost.:18080/a.jpg").unwrap()
+        ));
+    }
+
+    #[test]
+    fn preview_mime_enforces_header_and_dimension_bounds() {
+        let mut png =
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10".to_vec();
+        assert_eq!(preview_mime(&png), Some("image/png"));
+
+        // Oversized 8192x8192 PNG must be rejected without decoding.
+        png[16..20].copy_from_slice(&8_192u32.to_be_bytes());
+        png[20..24].copy_from_slice(&8_192u32.to_be_bytes());
+        assert_eq!(preview_mime(&png), None);
+
+        assert_eq!(preview_mime(b"not an image"), None);
+    }
 }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Managed Left4Filters HTTP runner for Left4Addons (Desktop Client & Catalog Server).
+Managed Left4Filters HTTP runner for Left4Addons Desktop Client.
 Wraps an unmodified Left4Filters checkout (`deploy/l4filter.py`) without altering
 any tracked files in the repository, supporting:
   - Dynamic loopback port binding (`--port 0`) with structured ready banner
