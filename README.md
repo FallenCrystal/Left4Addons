@@ -1,5 +1,11 @@
 <div align="center">
+<sub>月宝是阿卡琳姐姐的小宠物喵.. (才不是) 就是怎么了  <br />
+月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵 (小孩子兼小宠物怎么了喵)
+</sub>
+</div>
+<br>
 
+<div align="center">
 <p>
   <a href="https://github.com/FallenCrystal/Left4Addons/releases"><img src="https://img.shields.io/github/v/release/FallenCrystal/Left4Addons?include_prereleases&style=flat-square&color=246a4d&label=Download" alt="Download Release" /></a>
   <img src="https://img.shields.io/badge/Left%204%20Dead%202-Tauri%20v2%20%2B%20Rust-1b211e?style=flat-square&logo=rust&logoColor=8fd5b2" alt="Tauri v2 + Rust" />
@@ -14,21 +20,9 @@
 </p>
 
 <img src="preview/promo-hero.png" alt="Left4Addons — 为《求生之路 2》而生的现代模组管理器：多卷聚合、建图代码、深浅双色主题" width="100%" />
-
-<br /><br />
-
 <img src="preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与四层正交组织模型" width="100%" />
-
-<br /><br />
-
 <img src="preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
-
-<br /><br />
-
 <img src="preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
-
-<br /><br />
-
 <img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 OAuth 2.0 MCP AI 搜图" width="100%" />
 
 </div>
@@ -91,12 +85,3 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 基于 [MIT License](LICENSE) 开源。
 
 <br />
-
----
-
-<div align="center">
-<sub>
-月宝是阿卡琳姐姐的小宠物喵..（才不是）就是怎么了  <br />
-月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵（小孩子兼小宠物怎么了喵）
-</sub>
-</div>
