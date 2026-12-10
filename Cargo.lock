@@ -2539,7 +2539,6 @@ dependencies = [
  "notify",
  "regex",
  "reqwest 0.12.28",
- "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2554,7 +2553,6 @@ dependencies = [
  "uuid",
  "vtf",
  "windows-sys 0.61.2",
- "zeroize",
 ]
 
 [[package]]

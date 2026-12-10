@@ -9,7 +9,6 @@ use l4a_protocol::{
     FilterEnvReport, FilterModelParams, FilterProbabilities, LocalFilterDeploymentStatus,
     LocalFilterServiceState, ManagedFilterPrediction, RawFilterPredictRequest,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use serde::Deserialize;
 use std::ffi::OsStr;
 use std::fs;
@@ -1913,11 +1912,11 @@ impl LocalFilterManager {
         params: &FilterModelParams,
         web_gpu_enabled: bool,
     ) -> Result<RunningRunner, CoreError> {
-        let rng = SystemRandom::new();
-        let mut token_bytes = [0u8; 32];
-        rng.fill(&mut token_bytes)
-            .map_err(|_| CoreError::Config("生成守护进程鉴权令牌失败".into()))?;
-        let runner_token = hex::encode(token_bytes);
+        let runner_token = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
 
         let boot_params = params.sanitized();
         let params_json =

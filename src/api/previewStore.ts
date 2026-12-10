@@ -12,7 +12,6 @@ import type {
   FilterCacheClearResult,
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
-  FilterTokenStatus,
   GameInstanceStatus,
   HotplugSyncReport,
   LaunchGameRequest,
@@ -477,14 +476,6 @@ class PreviewEngine {
 
   async stopLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
     return this.filterRuntime.stopService(this.emit);
-  }
-
-  async getFilterTokenStatus(): Promise<FilterTokenStatus> {
-    return this.filterRuntime.getTokenStatus(this.state.config.filter);
-  }
-
-  async setFilterLlmToken(token: string | null): Promise<FilterTokenStatus> {
-    return this.filterRuntime.setLlmToken(token, this.state.config.filter);
   }
 
   async evaluateFilterItems(

@@ -1,5 +1,4 @@
 import {
-  DEFAULT_LLM_TOKEN_ENV_VAR,
   IpcError,
   type ClientFilterConfig,
   type DashboardSnapshot,
@@ -14,7 +13,6 @@ import {
   type FilterGalleryAggregation,
   type FilterItemVerdict,
   type FilterProbabilities,
-  type FilterTokenStatus,
   type LocalFilterDeploymentStatus,
   type UpsertFilterExclusionRequest,
 } from '../ipc';
@@ -169,7 +167,6 @@ export function deletePreviewFilterExclusion(
 
 export class PreviewFilterRuntime {
   private status: LocalFilterDeploymentStatus = this.createInitialStatus();
-  private hasEncryptedToken = false;
   private cache = new Map<string, FilterItemVerdict>();
   cacheGeneration = 0;
 
@@ -201,7 +198,6 @@ export class PreviewFilterRuntime {
 
   reset(): void {
     this.status = this.createInitialStatus();
-    this.hasEncryptedToken = false;
     this.cache.clear();
     this.cacheGeneration = 0;
   }
@@ -302,26 +298,6 @@ export class PreviewFilterRuntime {
     this.status.stageMessage = 'Local filter inference service stopped';
     emit({ type: 'local_filter_status_changed', status: this.getStatus() });
     return this.getStatus();
-  }
-
-  getTokenStatus(config: ClientFilterConfig): FilterTokenStatus {
-    return {
-      hasEncryptedToken: this.hasEncryptedToken,
-      envVarName: config.llmTokenEnvVar?.trim() || DEFAULT_LLM_TOKEN_ENV_VAR,
-      envVarPresent: false,
-      cacheGeneration: this.cacheGeneration,
-    };
-  }
-
-  setLlmToken(token: string | null, config: ClientFilterConfig): FilterTokenStatus {
-    this.hasEncryptedToken = Boolean(token && token.trim().length > 0);
-    this.cacheGeneration += 1;
-    for (const [key, verdict] of this.cache) {
-      if (verdict.decisionSource === 'llm_flagged_true' || verdict.decisionSource === 'llm_flagged_false') {
-        this.cache.delete(key);
-      }
-    }
-    return this.getTokenStatus(config);
   }
 
   clearCache(): FilterCacheClearResult {
@@ -500,15 +476,6 @@ export class PreviewFilterRuntime {
       if (config.enableDirectFlag && evaluatedScore >= config.flagThreshold) {
         flagged = true;
         decisionSource = 'model_direct_flag';
-      } else if (config.llmEnabled && evaluatedScore >= config.llmThreshold) {
-        const combinedText = `${target.title} ${target.description ?? ''} ${evaluatedSlots.map((s) => s.src).join(' ')}`;
-        const llmFlag =
-          NSFW_REGEX.test(combinedText) ||
-          GORE_REGEX.test(combinedText) ||
-          BORDERLINE_NSFW_REGEX.test(combinedText) ||
-          BORDERLINE_GORE_REGEX.test(combinedText);
-        flagged = llmFlag;
-        decisionSource = llmFlag ? 'llm_flagged_true' : 'llm_flagged_false';
       }
 
       let textSensitive = false;

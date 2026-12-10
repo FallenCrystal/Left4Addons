@@ -10,7 +10,6 @@ use crate::filter::deploy::{
 use crate::filter::image_prep::{
     self, PreparedImage, FILTER_MAX_IMAGE_BYTES as MAX_INLINE_IMAGE_BYTES,
 };
-use crate::filter::llm::{is_loopback_url, judge_with_openai_llm_using_token, LoadedImage};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use chrono::{TimeDelta, Utc};
@@ -28,9 +27,19 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
 use std::time::Duration;
-use zeroize::Zeroizing;
 
 const EVAL_CONCURRENCY: usize = 4;
+
+pub(crate) fn is_loopback_url(raw: &str) -> bool {
+    url::Url::parse(raw).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.host_str().is_some_and(|h| {
+                h.eq_ignore_ascii_case("localhost") || matches!(h, "127.0.0.1" | "::1" | "[::1]")
+            })
+    })
+}
 
 pub(crate) fn remote_verdict_cache_max_age(cfg: &ClientFilterConfig) -> Option<TimeDelta> {
     match cfg.mode {
@@ -277,18 +286,12 @@ impl EvaluationPolicy {
     fn lock_current<'a>(
         &self,
         engine: &'a L4aEngine,
-        refresh_env_token: bool,
     ) -> Result<(MutexGuard<'a, FilterCacheState>, AppConfig), CoreError> {
-        let mut cache = engine.filter_cache.lock().unwrap();
+        let cache = engine.filter_cache.lock().unwrap();
         let live = engine.config();
         if cache.generation != self.cache_generation
             || self.signature != engine.current_filter_policy_signature(&live)
         {
-            return Err(CoreError::InvalidInput(POLICY_CHANGED.into()));
-        }
-        if refresh_env_token && engine.refresh_filter_env_token(&mut cache, &live.filter)? {
-            drop(cache);
-            engine.emit_workspace_update();
             return Err(CoreError::InvalidInput(POLICY_CHANGED.into()));
         }
         Ok((cache, live))
@@ -299,22 +302,11 @@ impl EvaluationPolicy {
         engine: &L4aEngine,
         target: &FilterEvaluationTarget,
     ) -> Result<(), CoreError> {
-        let (_cache, live) = self.lock_current(engine, false)?;
+        let (_cache, live) = self.lock_current(engine)?;
         if self.automatic && !is_automatic_target_enabled(&live.filter, target) {
             return Err(CoreError::InvalidInput("该范围的自动内容过滤已停用".into()));
         }
         Ok(())
-    }
-
-    fn resolve_llm_token(&self, engine: &L4aEngine) -> Result<Zeroizing<String>, CoreError> {
-        let (mut cache, live) = self.lock_current(engine, false)?;
-        let token = engine.resolve_filter_llm_token(&mut cache, &live.filter);
-        if cache.generation != self.cache_generation {
-            drop(cache);
-            engine.emit_workspace_update();
-            return Err(CoreError::InvalidInput(POLICY_CHANGED.into()));
-        }
-        token
     }
 }
 
@@ -323,15 +315,10 @@ pub async fn evaluate_targets(
     targets: Vec<FilterEvaluationTarget>,
     automatic: bool,
 ) -> Result<FilterEvaluationBatchResponse, CoreError> {
-    let (generation, app_cfg, credential_changed) = {
-        let mut cache = engine.filter_cache.lock().unwrap();
-        let cfg = engine.config();
-        let changed = engine.refresh_filter_env_token(&mut cache, &cfg.filter)?;
-        (cache.generation, cfg, changed)
+    let (generation, app_cfg) = {
+        let cache = engine.filter_cache.lock().unwrap();
+        (cache.generation, engine.config())
     };
-    if credential_changed {
-        engine.emit_workspace_update();
-    }
 
     let policy = EvaluationPolicy {
         signature: app_cfg
@@ -342,9 +329,8 @@ pub async fn evaluate_targets(
         automatic,
     };
     let items = evaluate_on_policy(engine, &app_cfg, &targets, &policy).await?;
-    let mut cache = engine.filter_cache.lock().unwrap();
+    let cache = engine.filter_cache.lock().unwrap();
     let live = engine.config();
-    let credential_changed = engine.refresh_filter_env_token(&mut cache, &live.filter)?;
     let current_policy = engine.current_filter_policy_signature(&live);
 
     if cache.generation == generation && current_policy == policy.signature {
@@ -353,11 +339,6 @@ pub async fn evaluate_targets(
             cache_generation: generation,
             items,
         });
-    }
-
-    if credential_changed {
-        drop(cache);
-        engine.emit_workspace_update();
     }
 
     Ok(FilterEvaluationBatchResponse {
@@ -664,8 +645,7 @@ fn emit_cached_verdicts_if_still_valid(
     if cached_hits.is_empty() {
         return;
     }
-    let has_llm_verdicts = cached_hits.iter().any(|hit| is_llm_verdict(&hit.verdict));
-    let Ok((_cache, live)) = policy.lock_current(engine, has_llm_verdicts) else {
+    let Ok((_cache, live)) = policy.lock_current(engine) else {
         return;
     };
     let mut seen_keys = HashSet::with_capacity(cached_hits.len());
@@ -698,7 +678,7 @@ fn persist_and_emit_verdict_if_still_valid(
     group: &DeduplicatedMiss,
     verdict: &FilterItemVerdict,
 ) {
-    let Ok((_cache, live)) = policy.lock_current(engine, is_llm_verdict(verdict)) else {
+    let Ok((_cache, live)) = policy.lock_current(engine) else {
         return;
     };
     if policy.automatic && !is_automatic_target_enabled(&live.filter, &group.target) {
@@ -737,19 +717,9 @@ fn persist_and_emit_verdict_if_still_valid(
     });
 }
 
-fn is_llm_verdict(verdict: &FilterItemVerdict) -> bool {
-    matches!(
-        verdict.decision_source,
-        FilterDecisionSource::LlmFlaggedTrue | FilterDecisionSource::LlmFlaggedFalse
-    )
-}
-
 fn effective_max_images(cfg: &ClientFilterConfig) -> usize {
     let sanitized = cfg.local_params.sanitized();
-    if cfg.mode == ClientFilterSourceMode::Local
-        && !sanitized.enable_image
-        && !(cfg.llm_enabled && cfg.llm_send_images)
-    {
+    if cfg.mode == ClientFilterSourceMode::Local && !sanitized.enable_image {
         return 0;
     }
     sanitized.max_images.clamp(1, 8) as usize
@@ -780,9 +750,7 @@ async fn evaluate_single_target(
 
     let (imgs, had_load_error) = resolve_target_images(engine, target, max_images).await;
     let submitted_slot_indices: Vec<usize> = imgs.iter().map(|(idx, _)| *idx).collect();
-    let loaded_slot_indices = submitted_slot_indices.clone();
-    let images_b64: Vec<String> = imgs.iter().map(|(_, img)| img.b64.clone()).collect();
-    let loaded_images: Vec<LoadedImage> = imgs.into_iter().map(|(_, img)| img).collect();
+    let images_b64: Vec<String> = imgs.into_iter().map(|(_, b64)| b64).collect();
     policy.check_target(engine, target)?;
     let (mut probs, custom_endpoint) =
         fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
@@ -797,32 +765,10 @@ async fn evaluate_single_target(
     } else {
         0.72
     };
-    let llm_threshold = if cfg.llm_threshold.is_finite() {
-        cfg.llm_threshold.clamp(0.0, 1.0)
-    } else {
-        0.20
-    };
 
     let direct_flag = cfg.enable_direct_flag && direct_flag_score >= flag_threshold;
     let (flagged, decision_source) = if direct_flag {
         (true, FilterDecisionSource::ModelDirectFlag)
-    } else if cfg.llm_enabled && evaluated_score >= llm_threshold {
-        policy.check_target(engine, target)?;
-        let is_sensitive = judge_with_openai_llm_using_token(
-            engine,
-            cfg,
-            || policy.resolve_llm_token(engine),
-            &target.title,
-            &target.tags,
-            target.description.as_deref(),
-            &loaded_images,
-        )
-        .await?;
-        if is_sensitive {
-            (true, FilterDecisionSource::LlmFlaggedTrue)
-        } else {
-            (false, FilterDecisionSource::LlmFlaggedFalse)
-        }
     } else {
         (false, FilterDecisionSource::ModelSafe)
     };
@@ -832,30 +778,12 @@ async fn evaluate_single_target(
     if flagged && cfg.subdivide_modalities {
         if let Some(ref ep) = custom_endpoint {
             policy.check_target(engine, target)?;
-            let images_b64: Vec<String> = loaded_images.iter().map(|img| img.b64.clone()).collect();
             populate_missing_unimodal_scores(engine, ep, target, &images_b64, &mut probs).await;
         }
     }
 
-    let llm_evaluated_image_slots: &[usize] = if matches!(
-        decision_source,
-        FilterDecisionSource::LlmFlaggedTrue | FilterDecisionSource::LlmFlaggedFalse
-    ) && cfg.llm_send_images
-        && !loaded_slot_indices.is_empty()
-    {
-        &loaded_slot_indices
-    } else {
-        &[]
-    };
-    let llm_flagged_with_images = decision_source == FilterDecisionSource::LlmFlaggedTrue
-        && !llm_evaluated_image_slots.is_empty();
-
-    let evaluated_image_indices = compute_evaluated_image_indices(
-        cfg,
-        &submitted_slot_indices,
-        &probs,
-        llm_evaluated_image_slots,
-    );
+    let evaluated_image_indices =
+        compute_evaluated_image_indices(cfg, &submitted_slot_indices, &probs);
 
     let (
         text_sensitive,
@@ -863,14 +791,7 @@ async fn evaluate_single_target(
         description_sensitive,
         image_sensitive,
         sensitive_image_indices,
-    ) = compute_modality_subdivision_inner(
-        cfg,
-        target,
-        &evaluated_image_indices,
-        &probs,
-        flagged,
-        llm_flagged_with_images,
-    );
+    ) = compute_modality_subdivision(cfg, target, &evaluated_image_indices, &probs, flagged);
 
     Ok(FilterItemVerdict {
         target_key: target.target_key.clone(),
@@ -894,9 +815,8 @@ fn compute_evaluated_image_indices(
     cfg: &ClientFilterConfig,
     submitted_slot_indices: &[usize],
     probs: &FilterProbabilities,
-    llm_evaluated_image_slots: &[usize],
 ) -> Vec<usize> {
-    let model_evaluated = if submitted_slot_indices.is_empty()
+    if submitted_slot_indices.is_empty()
         || (cfg.mode == ClientFilterSourceMode::Local && !cfg.local_params.sanitized().enable_image)
     {
         Vec::new()
@@ -912,12 +832,6 @@ fn compute_evaluated_image_indices(
         Vec::new()
     } else {
         submitted_slot_indices.to_vec()
-    };
-
-    if !model_evaluated.is_empty() {
-        model_evaluated
-    } else {
-        llm_evaluated_image_slots.to_vec()
     }
 }
 
@@ -938,7 +852,7 @@ async fn resolve_target_images(
     engine: &L4aEngine,
     target: &FilterEvaluationTarget,
     max_images: usize,
-) -> (Vec<(usize, LoadedImage)>, bool) {
+) -> (Vec<(usize, String)>, bool) {
     if max_images == 0 || target.image_sources.is_empty() {
         return (Vec::new(), false);
     }
@@ -1090,29 +1004,26 @@ pub(crate) fn validate_filter_image_redirect_hop(
 async fn fetch_validated_remote_image(
     engine: &L4aEngine,
     remote: &ValidatedRemoteImage,
-) -> Result<LoadedImage, CoreError> {
-    let (mime, bytes) = match remote {
+) -> Result<String, CoreError> {
+    let (_mime, bytes) = match remote {
         ValidatedRemoteImage::LoopbackTest(url) => fetch_loopback_image(engine, url).await?,
         ValidatedRemoteImage::SteamCdn(url) | ValidatedRemoteImage::Mirrored(url) => {
             engine.fetch_filter_preview(url).await?
         }
     };
-    finish_filter_image(mime, bytes).await
+    finish_filter_image(bytes).await
 }
 
-pub(crate) async fn load_single_image(
-    engine: &L4aEngine,
-    src: &str,
-) -> Result<LoadedImage, CoreError> {
+pub(crate) async fn load_single_image(engine: &L4aEngine, src: &str) -> Result<String, CoreError> {
     if is_valid_local_cover_key(src) {
         let bytes = engine.read_cached_image(src)?;
-        let mime = detect_image_mime(&bytes, Some(src))?;
-        return finish_filter_image(mime, bytes).await;
+        let _mime = detect_image_mime(&bytes, Some(src))?;
+        return finish_filter_image(bytes).await;
     }
 
     if has_ascii_prefix_ignore_case(src, b"data:") {
-        let (mime, bytes) = decode_data_image_url(src)?;
-        return finish_filter_image(mime, bytes).await;
+        let (_mime, bytes) = decode_data_image_url(src)?;
+        return finish_filter_image(bytes).await;
     }
 
     if is_remote_image_url(src) {
@@ -1125,12 +1036,12 @@ pub(crate) async fn load_single_image(
 
 /// Downscales images beyond the filter runner's pixel limits (which it would otherwise
 /// reject as decompression bombs) and base64-encodes the result.
-async fn finish_filter_image(mime: String, bytes: Vec<u8>) -> Result<LoadedImage, CoreError> {
-    let (mime, bytes) = match image_prep::prepare_for_filter(bytes)
+async fn finish_filter_image(bytes: Vec<u8>) -> Result<String, CoreError> {
+    let bytes = match image_prep::prepare_for_filter(bytes)
         .await
         .map_err(|err| CoreError::InvalidInput(err.to_string()))?
     {
-        PreparedImage::Original(bytes) => (mime, bytes),
+        PreparedImage::Original(bytes) => bytes,
         PreparedImage::Shrunk(shrunk) => {
             tracing::info!(
                 source_width = shrunk.source_size.0,
@@ -1139,13 +1050,10 @@ async fn finish_filter_image(mime: String, bytes: Vec<u8>) -> Result<LoadedImage
                 height = shrunk.output_size.1,
                 "Downscaled oversized preview image before content filtering"
             );
-            (image_prep::SHRUNK_IMAGE_MIME.to_string(), shrunk.bytes)
+            shrunk.bytes
         }
     };
-    Ok(LoadedImage {
-        mime,
-        b64: STANDARD.encode(&bytes),
-    })
+    Ok(STANDARD.encode(&bytes))
 }
 
 pub(crate) fn decode_data_image_url(src: &str) -> Result<(String, Vec<u8>), CoreError> {
@@ -1680,17 +1588,6 @@ pub fn compute_modality_subdivision(
     probs: &FilterProbabilities,
     flagged: bool,
 ) -> (bool, bool, bool, bool, Vec<usize>) {
-    compute_modality_subdivision_inner(cfg, target, evaluated_slot_indices, probs, flagged, false)
-}
-
-fn compute_modality_subdivision_inner(
-    cfg: &ClientFilterConfig,
-    target: &FilterEvaluationTarget,
-    evaluated_slot_indices: &[usize],
-    probs: &FilterProbabilities,
-    flagged: bool,
-    llm_flagged_with_images: bool,
-) -> (bool, bool, bool, bool, Vec<usize>) {
     if !flagged {
         return (false, false, false, false, Vec::new());
     }
@@ -1758,17 +1655,6 @@ fn compute_modality_subdivision_inner(
     let mut image_sensitive = n_imgs > 0
         && (probs.image_prob.is_some_and(|p| p >= m_t) || !sensitive_image_indices.is_empty());
 
-    // When the model did not score images (e.g., local/upstream `enable_image = false`)
-    // but the LLM reviewed the images and flagged the item, conservatively mark those
-    // images as sensitive so they remain blurred rather than leaking unblurred.
-    if llm_flagged_with_images
-        && probs.image_prob.is_none()
-        && probs.per_image_probs.is_empty()
-        && n_imgs > 0
-    {
-        image_sensitive = true;
-    }
-
     // Ensure a flagged item always identifies at least one sensitive modality
     if !text_sensitive && !image_sensitive {
         let has_any_unimodal = probs.text_prob.is_some()
@@ -1806,11 +1692,6 @@ fn compute_modality_subdivision_inner(
                 image_sensitive = true;
             } else {
                 text_sensitive = true;
-            }
-            // If neither modality crossed `m_t` on the local model and the multimodal LLM
-            // reviewed the images before flagging, conservatively blur the reviewed images too.
-            if llm_flagged_with_images {
-                image_sensitive = true;
             }
         } else {
             text_sensitive = true;
@@ -2047,14 +1928,13 @@ mod tests {
     }
 
     #[test]
-    fn modality_subdivision_honors_catalog_backfilled_description_and_llm_image_fallback() {
+    fn modality_subdivision_honors_backfilled_description() {
         let cfg = ClientFilterConfig {
             subdivide_modalities: true,
             modality_threshold: 0.30,
             ..Default::default()
         };
 
-        // 1. Catalog DB backfilled description when local target.description is None
         let target_no_local_desc = FilterEvaluationTarget {
             target_key: "addon:ws:100".into(),
             addon_id: Some(l4a_protocol::AddonId("ws:100".into())),
@@ -2075,56 +1955,19 @@ mod tests {
             description_prob: Some(0.91),
             ..Default::default()
         };
-        let (text_s, title_s, desc_s, img_s, _) = compute_modality_subdivision_inner(
+        let (text_s, title_s, desc_s, img_s, _) = compute_modality_subdivision(
             &cfg,
             &target_no_local_desc,
             &[],
             &probs_backfilled_desc,
             true,
-            false,
         );
         assert!(text_s);
         assert!(!title_s);
         assert!(
             desc_s,
-            "Catalog-backfilled description_prob >= m_t must set description_sensitive"
+            "backfilled description_prob >= m_t must set description_sensitive"
         );
         assert!(!img_s);
-
-        // 2. LLM flagged with images when neither text nor image crossed m_t on the small model
-        let target_with_img = FilterEvaluationTarget {
-            target_key: "ws:101".into(),
-            addon_id: None,
-            workshop_id: Some(l4a_protocol::WorkshopId(101)),
-            title: "Borderline Title".into(),
-            description: None,
-            tags: vec![],
-            image_sources: vec!["https://images.steamusercontent.com/ugc/1/a.jpg".into()],
-            revision_hint: None,
-            bypass_cache: false,
-        };
-        let probs_low_both = FilterProbabilities {
-            prob: 0.25,
-            gore_prob: 0.05,
-            nsfw_prob: 0.25,
-            text_prob: Some(0.22),
-            title_prob: Some(0.22),
-            image_prob: Some(0.10),
-            per_image_probs: vec![0.10],
-            ..Default::default()
-        };
-        let (text_s2, _, _, img_s2, _) = compute_modality_subdivision_inner(
-            &cfg,
-            &target_with_img,
-            &[0],
-            &probs_low_both,
-            true,
-            true,
-        );
-        assert!(text_s2);
-        assert!(
-            img_s2,
-            "LLM flagging with images when neither modality crossed m_t must conservatively mark image_sensitive"
-        );
     }
 }

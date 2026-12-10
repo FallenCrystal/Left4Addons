@@ -19,7 +19,7 @@ use crate::config::{load_config, save_config, AppPaths};
 use crate::db::LocalDb;
 use crate::download_gate::DownloadGate;
 use crate::error::CoreError;
-use crate::filter::{LocalFilterManager, TokenVault};
+use crate::filter::LocalFilterManager;
 use crate::game::{GameHookBridge, GameInstanceManager, NullGameHookBridge};
 use crate::grouping::rebuild_auto_bundles;
 use crate::reconcile::{auto_resolve_by_policy_checked, select_auto_policy_action};
@@ -87,7 +87,6 @@ pub struct L4aEngine {
     game_monitor_cancel: CancellationToken,
     game_monitor_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     deferred_hotplug: Arc<Mutex<Option<game::DeferredHotplug>>>,
-    token_vault: RwLock<TokenVault>,
     pub(crate) filter_eval_semaphore: tokio::sync::Semaphore,
     // Serialize cache invalidation with writes and verdict events from active evaluations.
     pub(crate) filter_cache: Mutex<FilterCacheState>,
@@ -154,8 +153,6 @@ impl L4aEngine {
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
-        let token_vault = TokenVault::default_for_paths(&paths);
-        let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
         let loopback_http_client = build_loopback_http_client();
 
         Ok(Self {
@@ -181,9 +178,8 @@ impl L4aEngine {
             game_monitor_cancel: CancellationToken::new(),
             game_monitor_task: Mutex::new(None),
             deferred_hotplug: Arc::new(Mutex::new(None)),
-            token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
-            filter_cache: Mutex::new(filter_cache),
+            filter_cache: Mutex::new(FilterCacheState::default()),
             allow_loopback_image_urls_for_testing: AtomicBool::new(false),
             loopback_http_client,
         })
@@ -231,8 +227,6 @@ impl L4aEngine {
         let local_filter = Arc::new(LocalFilterManager::new(paths.clone(), events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
         local_filter.set_desired_params(&config.filter.local_params);
-        let token_vault = TokenVault::default_for_paths(&paths);
-        let filter_cache = FilterCacheState::new(&db, &config.filter, &token_vault)?;
         let loopback_http_client = build_loopback_http_client();
         Ok(Self {
             downloader: ResilientDownloader::new(&paths.download_cache_dir, mirror.clone()),
@@ -257,9 +251,8 @@ impl L4aEngine {
             game_monitor_cancel: CancellationToken::new(),
             game_monitor_task: Mutex::new(None),
             deferred_hotplug: Arc::new(Mutex::new(None)),
-            token_vault: RwLock::new(token_vault),
             filter_eval_semaphore: tokio::sync::Semaphore::new(4),
-            filter_cache: Mutex::new(filter_cache),
+            filter_cache: Mutex::new(FilterCacheState::default()),
             allow_loopback_image_urls_for_testing: AtomicBool::new(false),
             loopback_http_client,
         })
@@ -285,7 +278,7 @@ impl L4aEngine {
         url: &str,
         timeout: Duration,
     ) -> Result<reqwest::RequestBuilder, CoreError> {
-        if crate::filter::llm::is_loopback_url(url) {
+        if crate::filter::evaluator::is_loopback_url(url) {
             return Ok(self.loopback_http_client.post(url).timeout(timeout));
         }
         let https_only = self.config.read().unwrap().https_only;
@@ -592,9 +585,8 @@ impl L4aEngine {
     }
 
     fn snapshot_locked(&self) -> Result<DashboardSnapshot, CoreError> {
-        let mut filter_cache = self.filter_cache.lock().unwrap();
+        let filter_cache = self.filter_cache.lock().unwrap();
         let config = self.config();
-        self.refresh_filter_env_token(&mut filter_cache, &config.filter)?;
         let addons = self.db.list_addons()?;
         let filter_policy_signature = self.current_filter_policy_signature(&config);
         let max_age = crate::filter::evaluator::remote_verdict_cache_max_age(&config.filter);

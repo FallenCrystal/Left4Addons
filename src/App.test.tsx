@@ -984,7 +984,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(safeShotImg.closest('[data-filter-mode="blur"]')).toBeNull();
   });
 
-  it('manages fingerprint-bound exclusions across updates, hide_text masking, encrypted LLM token storage, and sandbox testing', async () => {
+  it('manages fingerprint-bound exclusions across updates, hide_text masking, and sandbox testing', async () => {
     const initial = await previewEngine.getDashboardSnapshot();
     await previewEngine.saveConfig({
       ...initial.config,
@@ -1059,7 +1059,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     ).toBeGreaterThanOrEqual(2);
     fireEvent.keyDown(window, { key: 'Escape' });
 
-    // Navigate to Settings -> Content Filter: check M3 Select/no-[title] compliance, save encrypted token, and run sandbox
+    // Navigate to Settings -> Content Filter: check M3 Select/no-[title] compliance and run sandbox
     fireEvent.click(screen.getByRole('button', { name: 'Settings' }));
     fireEvent.click(await screen.findByRole('button', { name: 'Content Filter' }));
 
@@ -1067,23 +1067,11 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(container.querySelectorAll('select').length).toBe(0);
     expect(container.querySelectorAll('[title]').length).toBe(0);
 
-    const tokenGroup = screen.getByRole('group', { name: 'API Key Source' });
-    fireEvent.click(within(tokenGroup).getByRole('button', { name: 'Encrypted Local Store' }));
-
-    const keyInput = screen.getByLabelText('Enter New API Key');
-    fireEvent.change(keyInput, { target: { value: 'sk-secret-local-only' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Encrypt & Save Token' }));
-
-    expect(await screen.findByText('Encrypted token stored')).toBeTruthy();
-    // Plaintext token must NEVER appear in AppConfig!
-    const snapAfterToken = await previewEngine.getDashboardSnapshot();
-    expect(JSON.stringify(snapAfterToken.config)).not.toContain('sk-secret-local-only');
-
-    // Run Quick Test Sandbox (saving draft first automatically since llmTokenSource changed)
+    // Run Quick Test Sandbox
     fireEvent.change(screen.getByLabelText('Sample Title'), {
       target: { value: 'Explicit R18 Bikini Mod' },
     });
-    fireEvent.click(screen.getByRole('button', { name: 'Save & Test' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Run Test' }));
 
     expect(await screen.findByText('Verdict: Flagged')).toBeTruthy();
   });
@@ -1149,13 +1137,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
           lastError: null,
         };
       }
-      if (cmd === 'get_filter_token_status') {
-        return {
-          encryptedTokenStored: false,
-          envVarName: 'L4A_FILTER_OPENAI_API_KEY',
-          envVarPresent: false,
-        };
-      }
       return snapshot;
     });
 
@@ -1207,24 +1188,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.blur(flagThresholdInput);
     expect(flagThresholdInput.value).toBe('1');
 
-    // 4. Threshold overlap warning when llmThreshold >= flagThreshold
-    fireEvent.focus(flagThresholdInput);
-    fireEvent.change(flagThresholdInput, { target: { value: '0.4' } });
-    fireEvent.blur(flagThresholdInput);
-    fireEvent.click(
-      screen.getByRole('switch', { name: 'Enable External LLM Review for Borderline Scores' }),
-    );
-    const llmThresholdInput = screen.getByLabelText(
-      'LLM Escalation Threshold (0–1)',
-    ) as HTMLInputElement;
-    fireEvent.focus(llmThresholdInput);
-    fireEvent.change(llmThresholdInput, { target: { value: '0.6' } });
-    fireEvent.blur(llmThresholdInput);
-    expect(
-      screen.getByText(/Warning: LLM Escalation Threshold is greater than or equal to Direct Flag Threshold/),
-    ).toBeTruthy();
-
-    // 5. Disabling Track latest requires a manually entered commit SHA before deploying.
+    // 4. Disabling Track latest requires a manually entered commit SHA before deploying.
     fireEvent.click(screen.getByRole('switch', { name: 'Track latest remote commit (HEAD)' }));
     const shaInput = screen.getByRole('textbox', { name: 'Pinned Commit SHA' });
     const deploymentSection = within(shaInput.closest('section')!);
@@ -1330,13 +1294,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
             serviceState: 'stopped',
             updateAvailable: false,
             recentCommits: [],
-          };
-        }
-        if (cmd === 'get_filter_token_status') {
-          return {
-            hasEncryptedToken: false,
-            envVarName: 'L4A_LLM_API_KEY',
-            envVarPresent: false,
           };
         }
         if (cmd === 'evaluate_filter_items') {
@@ -1581,13 +1538,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
             serviceState: 'stopped',
             updateAvailable: false,
             recentCommits: [],
-          };
-        }
-        if (cmd === 'get_filter_token_status') {
-          return {
-            hasEncryptedToken: false,
-            envVarName: 'L4A_LLM_API_KEY',
-            envVarPresent: false,
           };
         }
         if (cmd === 'evaluate_filter_items') {
@@ -1856,14 +1806,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
           recentCommits: [],
         };
       }
-      if (cmd === 'get_filter_token_status') {
-        return {
-          hasEncryptedLocalToken: false,
-          envVarName: 'L4A_LLM_API_KEY',
-          envVarPresent: false,
-          dpapiProtected: false,
-        };
-      }
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as Array<{ targetKey: string; revisionHint?: string }>) ?? [];
         return {
@@ -1973,15 +1915,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
           env: { gitAvailable: true, pythonAvailable: true, venvAvailable: true },
           updateAvailable: false,
           recentCommits: [],
-          cacheGeneration: 0,
-        };
-      }
-      if (cmd === 'get_filter_token_status') {
-        return {
-          hasEncryptedLocalToken: false,
-          envVarName: 'L4A_LLM_API_KEY',
-          envVarPresent: false,
-          dpapiProtected: false,
           cacheGeneration: 0,
         };
       }
@@ -2486,7 +2419,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       if (cmd === 'get_dashboard_snapshot') return snapshot;
       if (cmd === 'get_steam_capabilities') return { sdkAvailable: true };
       if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
-      if (cmd === 'get_filter_token_status') return previewEngine.getFilterTokenStatus();
       if (cmd === 'check_workshop_dependencies') {
         return {
           workshopId: String(args?.workshopId),
@@ -2550,7 +2482,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       if (cmd === 'get_dashboard_snapshot') return snapshot;
       if (cmd === 'get_steam_capabilities') return { sdkAvailable: true };
       if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
-      if (cmd === 'get_filter_token_status') return previewEngine.getFilterTokenStatus();
       if (cmd === 'search_workshop') {
         return {
           items: [
@@ -2764,7 +2695,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       if (cmd === 'get_dashboard_snapshot') return snapshot;
       if (cmd === 'get_steam_capabilities') return { sdkAvailable: true };
       if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
-      if (cmd === 'get_filter_token_status') return previewEngine.getFilterTokenStatus();
       if (cmd === 'evaluate_filter_items') {
         // Keep evaluation pending so unverified Workshop titles must fail-closed (redacted)
         return new Promise(() => {});

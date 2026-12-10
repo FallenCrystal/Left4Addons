@@ -334,17 +334,6 @@ impl LocalDb {
         let removed = conn.execute("DELETE FROM filter_verdicts", [])?;
         Ok(removed as u64)
     }
-
-    pub fn clear_llm_filter_verdicts(&self) -> Result<(), CoreError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "DELETE FROM filter_verdicts
-             WHERE CASE WHEN json_valid(verdict_json) THEN json_extract(verdict_json, '$.decisionSource') END
-                   IN ('llm_flagged_true', 'llm_flagged_false')",
-            [],
-        )?;
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone)]

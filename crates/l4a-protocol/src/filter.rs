@@ -5,11 +5,6 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_FILTER_REPO_URL: &str = "https://github.com/FallenCrystal/Left4Filters.git";
 pub const CATALOG_FILTER_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
 pub const FILTER_REMOTE_VERDICT_MAX_AGE_SECS: i64 = 3_600;
-pub const DEFAULT_LLM_ENDPOINT: &str = "https://api.openai.com/v1";
-pub const DEFAULT_LLM_MODEL: &str = "gpt-4o-mini";
-pub const DEFAULT_LLM_TOKEN_ENV_VAR: &str = "L4A_LLM_API_KEY";
-pub const LEGACY_LLM_SYSTEM_PROMPT: &str = "You are a strict content moderation reviewer for Left 4 Dead 2 Steam Workshop addons. Flag items that contain explicit NSFW/sexualized content (nudity, lingerie/bikini fetishes, explicit sexual poses, R18 adult mods) or extreme/graphic gore closeup imagery/text beyond ordinary L4D2 gameplay UI, red fonts, maps, scripts, or standard clothed anime/survivor skins.";
-pub const DEFAULT_LLM_SYSTEM_PROMPT: &str = "You are a strict content moderation reviewer for Left 4 Dead 2 Steam Workshop addons. Flag items that contain explicit NSFW/sexualized content (nudity, lingerie/bikini fetishes, explicit sexual poses, R18 adult mods) or extreme/graphic gore closeup imagery/text beyond ordinary L4D2 gameplay UI, red fonts, maps, scripts, or standard clothed anime/survivor skins. Also flag clearly visible corpses or piles of bodies in preview images, including corpses without visible blood.";
 
 // Stock Left4Filters 1.1 reports corpse scores and the routed overall score.
 // Its default thresholds are needed when it supplies no separate routing metadata.
@@ -37,32 +32,12 @@ fn default_flag_threshold() -> f32 {
     0.72
 }
 
-fn default_llm_threshold() -> f32 {
-    0.20
-}
-
 fn default_modality_threshold() -> f32 {
     0.30
 }
 
 fn default_repo_url() -> String {
     DEFAULT_FILTER_REPO_URL.to_string()
-}
-
-fn default_llm_endpoint() -> String {
-    DEFAULT_LLM_ENDPOINT.to_string()
-}
-
-fn default_llm_model() -> String {
-    DEFAULT_LLM_MODEL.to_string()
-}
-
-fn default_llm_env_var() -> String {
-    DEFAULT_LLM_TOKEN_ENV_VAR.to_string()
-}
-
-fn default_llm_system_prompt() -> String {
-    DEFAULT_LLM_SYSTEM_PROMPT.to_string()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -670,14 +645,6 @@ pub enum FilterScoreTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
-pub enum LlmTokenSource {
-    #[default]
-    EnvVar,
-    EncryptedLocal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
 pub enum FlaggedItemAction {
     MarkOnly,
     HideImage,
@@ -734,29 +701,13 @@ pub struct ClientFilterConfig {
     #[serde(default)]
     pub local_params: FilterModelParams,
 
-    // Thresholds & OpenAI Chat Completions LLM judge settings
+    // Threshold routing
     #[serde(default)]
     pub score_target: FilterScoreTarget,
     #[serde(default = "default_true")]
     pub enable_direct_flag: bool,
     #[serde(default = "default_flag_threshold")]
     pub flag_threshold: f32,
-    #[serde(default)]
-    pub llm_enabled: bool,
-    #[serde(default = "default_llm_threshold")]
-    pub llm_threshold: f32,
-    #[serde(default = "default_llm_endpoint")]
-    pub llm_endpoint: String,
-    #[serde(default = "default_llm_model")]
-    pub llm_model: String,
-    #[serde(default = "default_true")]
-    pub llm_send_images: bool,
-    #[serde(default = "default_llm_system_prompt")]
-    pub llm_system_prompt: String,
-    #[serde(default)]
-    pub llm_token_source: LlmTokenSource,
-    #[serde(default = "default_llm_env_var")]
-    pub llm_token_env_var: String,
 
     // Flagged UI actions & unimodal subdivision
     #[serde(default)]
@@ -786,30 +737,12 @@ impl Default for ClientFilterConfig {
             score_target: FilterScoreTarget::Overall,
             enable_direct_flag: true,
             flag_threshold: default_flag_threshold(),
-            llm_enabled: false,
-            llm_threshold: default_llm_threshold(),
-            llm_endpoint: default_llm_endpoint(),
-            llm_model: default_llm_model(),
-            llm_send_images: true,
-            llm_system_prompt: default_llm_system_prompt(),
-            llm_token_source: LlmTokenSource::EnvVar,
-            llm_token_env_var: default_llm_env_var(),
             flagged_action: FlaggedItemAction::BlurCard,
             failure_display: FilterFailureDisplay::default(),
             subdivide_modalities: true,
             modality_threshold: default_modality_threshold(),
         }
     }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FilterTokenStatus {
-    pub has_encrypted_token: bool,
-    pub env_var_name: String,
-    pub env_var_present: bool,
-    #[serde(default)]
-    pub cache_generation: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -934,8 +867,6 @@ pub struct UpsertFilterExclusionRequest {
 pub enum FilterDecisionSource {
     ModelSafe,
     ModelDirectFlag,
-    LlmFlaggedTrue,
-    LlmFlaggedFalse,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1053,29 +984,8 @@ impl ClientFilterConfig {
                 p.max_images
             ),
         };
-        let llm_part = if self.llm_enabled {
-            format!(
-                "1:t={:.4}:ep={}:m={}:img={}:sys={}:token={}:env={}",
-                self.llm_threshold,
-                self.llm_endpoint.trim().trim_end_matches('/'),
-                self.llm_model.trim(),
-                self.llm_send_images,
-                fnv1a_hex(self.llm_system_prompt.trim().as_bytes()),
-                match self.llm_token_source {
-                    LlmTokenSource::EnvVar => "env_var",
-                    LlmTokenSource::EncryptedLocal => "encrypted_local",
-                },
-                if self.llm_token_source == LlmTokenSource::EnvVar {
-                    self.llm_token_env_var.trim()
-                } else {
-                    ""
-                }
-            )
-        } else {
-            "0".to_string()
-        };
         let raw = format!(
-            "v4|{mode_part}|st={:?}|df={}:{:.4}|llm={llm_part}|sub={}:{:.4}",
+            "v5|{mode_part}|st={:?}|df={}:{:.4}|sub={}:{:.4}",
             self.score_target,
             self.enable_direct_flag,
             self.flag_threshold,

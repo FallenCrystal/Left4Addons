@@ -215,11 +215,6 @@ export type GameUpdateDummyPolicy =
   | 'auto_keep_local_regenerate_dummy';
 
 export const DEFAULT_FILTER_REPO_URL = 'https://github.com/FallenCrystal/Left4Filters.git';
-export const DEFAULT_LLM_ENDPOINT = 'https://api.openai.com/v1';
-export const DEFAULT_LLM_MODEL = 'gpt-4o-mini';
-export const DEFAULT_LLM_TOKEN_ENV_VAR = 'L4A_LLM_API_KEY';
-export const DEFAULT_LLM_SYSTEM_PROMPT =
-  'You are a strict content moderation reviewer for Left 4 Dead 2 Steam Workshop addons. Flag items that contain explicit NSFW/sexualized content (nudity, lingerie/bikini fetishes, explicit sexual poses, R18 adult mods) or extreme/graphic gore closeup imagery/text beyond ordinary L4D2 gameplay UI, red fonts, maps, scripts, or standard clothed anime/survivor skins. Also flag clearly visible corpses or piles of bodies in preview images, including corpses without visible blood.';
 
 export type FilterGalleryAggregation = 'max' | 'top2_mean' | 'mean';
 
@@ -234,7 +229,6 @@ export type FilterPresetId =
 
 export type ClientFilterSourceMode = 'local' | 'custom_endpoint';
 export type FilterScoreTarget = 'overall' | 'gore' | 'nsfw' | 'max_category';
-export type LlmTokenSource = 'env_var' | 'encrypted_local';
 export type FlaggedItemAction = 'mark_only' | 'hide_image' | 'blur_card' | 'hide_card';
 export type FilterFailureDisplay = 'notice' | 'as_flagged';
 
@@ -247,11 +241,7 @@ export type ExclusionDisplayLevel =
 
 export type LocalFilterServiceState = 'stopped' | 'deploying' | 'starting' | 'running' | 'error';
 
-export type FilterDecisionSource =
-  | 'model_safe'
-  | 'model_direct_flag'
-  | 'llm_flagged_true'
-  | 'llm_flagged_false';
+export type FilterDecisionSource = 'model_safe' | 'model_direct_flag';
 
 export interface FilterModelParams {
   threads: number;
@@ -301,25 +291,10 @@ export interface ClientFilterConfig {
   scoreTarget: FilterScoreTarget;
   enableDirectFlag: boolean;
   flagThreshold: number;
-  llmEnabled: boolean;
-  llmThreshold: number;
-  llmEndpoint: string;
-  llmModel: string;
-  llmSendImages: boolean;
-  llmSystemPrompt: string;
-  llmTokenSource: LlmTokenSource;
-  llmTokenEnvVar: string;
   flaggedAction: FlaggedItemAction;
   failureDisplay: FilterFailureDisplay;
   subdivideModalities: boolean;
   modalityThreshold: number;
-}
-
-export interface FilterTokenStatus {
-  hasEncryptedToken: boolean;
-  envVarName: string;
-  envVarPresent: boolean;
-  cacheGeneration?: number;
 }
 
 export interface FilterCacheClearResult {
@@ -974,14 +949,6 @@ export async function startLocalFilterService(): Promise<LocalFilterDeploymentSt
 
 export async function stopLocalFilterService(): Promise<LocalFilterDeploymentStatus> {
   return invokeCommand<LocalFilterDeploymentStatus>('stop_local_filter_service');
-}
-
-export async function getFilterTokenStatus(): Promise<FilterTokenStatus> {
-  return invokeCommand<FilterTokenStatus>('get_filter_token_status');
-}
-
-export async function setFilterLlmToken(token: string | null): Promise<FilterTokenStatus> {
-  return invokeCommand<FilterTokenStatus>('set_filter_llm_token', { token });
 }
 
 export async function evaluateFilterItems(

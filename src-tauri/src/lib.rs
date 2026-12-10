@@ -222,8 +222,6 @@ pub fn run() {
             commands::deploy_local_filter,
             commands::start_local_filter_service,
             commands::stop_local_filter_service,
-            commands::get_filter_token_status,
-            commands::set_filter_llm_token,
             commands::evaluate_filter_items,
             commands::clear_filter_cache,
             commands::upsert_filter_exclusion,

@@ -25,7 +25,6 @@ import {
   type FilterEvaluationTarget,
   type FilterExclusionRecord,
   type FilterItemVerdict,
-  type FilterTokenStatus,
   type GameInstanceStatus,
   type GameUpdateDummyPolicy,
   type HotplugSyncReport,
@@ -71,7 +70,6 @@ export interface SettingsViewProps {
   exclusions?: FilterExclusionRecord[];
   localFilterStatus?: LocalFilterDeploymentStatus | null;
   filterStatusBusy?: boolean;
-  filterTokenStatus?: FilterTokenStatus | null;
   filterEvaluationLog?: readonly FilterEvaluationLogEntry[];
   onSaveConfig: (next: AppConfig, forceRescan?: boolean) => Promise<AppConfig | null>;
   onDetectPath: () => Promise<string | null>;
@@ -87,8 +85,6 @@ export interface SettingsViewProps {
   ) => Promise<LocalFilterDeploymentStatus | null>;
   onStartLocalFilterService?: () => Promise<LocalFilterDeploymentStatus | null>;
   onStopLocalFilterService?: () => Promise<LocalFilterDeploymentStatus | null>;
-  onRefreshFilterTokenStatus?: () => Promise<FilterTokenStatus | null>;
-  onSetFilterLlmToken?: (token: string | null) => Promise<FilterTokenStatus | null>;
   onClearFilterCache?: () => Promise<number | null>;
   onRetryFailedEvaluations?: () => void;
   onEvaluateSandboxTarget?: (
@@ -127,7 +123,6 @@ export function SettingsView({
   exclusions = [],
   localFilterStatus = null,
   filterStatusBusy = false,
-  filterTokenStatus = null,
   filterEvaluationLog = [],
   onSaveConfig,
   onDetectPath,
@@ -141,8 +136,6 @@ export function SettingsView({
   onDeployLocalFilter = NOOP_ASYNC_NULL,
   onStartLocalFilterService = NOOP_ASYNC_NULL,
   onStopLocalFilterService = NOOP_ASYNC_NULL,
-  onRefreshFilterTokenStatus = NOOP_ASYNC_NULL,
-  onSetFilterLlmToken = NOOP_ASYNC_NULL,
   onClearFilterCache = NOOP_ASYNC_NULL,
   onRetryFailedEvaluations = NOOP_VOID,
   onEvaluateSandboxTarget = NOOP_ASYNC_NULL,
@@ -754,7 +747,6 @@ function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
               busy={busy}
               filterStatusBusy={filterStatusBusy}
               localStatus={localFilterStatus}
-              tokenStatus={filterTokenStatus}
               evaluationLog={filterEvaluationLog}
               addons={addons}
               namePreference={effective.addonNamePreference ?? 'workshop_title'}
@@ -811,8 +803,6 @@ function normalizeConfigForDirtyCheck(cfg: AppConfig): AppConfig {
               }}
               onStartLocalService={onStartLocalFilterService}
               onStopLocalService={onStopLocalFilterService}
-              onRefreshTokenStatus={onRefreshFilterTokenStatus}
-              onSetLlmToken={onSetFilterLlmToken}
               onClearFilterCache={onClearFilterCache}
               onRetryFailedEvaluations={onRetryFailedEvaluations}
               onEvaluateSandbox={onEvaluateSandboxTarget}

@@ -9,7 +9,6 @@ import type {
   FilterEvaluationTarget,
   FilterExclusionRecord,
   FilterItemVerdict,
-  FilterTokenStatus,
   LocalFilterDeploymentStatus,
   UpsertFilterExclusionRequest,
   WorkshopItemRecord,
@@ -240,7 +239,6 @@ export function useContentFilter({
     null,
   );
   const [filterStatusBusy, setFilterStatusBusy] = useState(false);
-  const [filterTokenStatus, setFilterTokenStatus] = useState<FilterTokenStatus | null>(null);
   const [filterEvaluationLog, setFilterEvaluationLog] = useState<FilterEvaluationLogEntry[]>([]);
   const evaluationLogId = useRef(0);
   const [revealedStore, setRevealedStore] = useState<FilterTargetKeys>(
@@ -1295,38 +1293,6 @@ export function useContentFilter({
     }
   }, [client, notify, tRef]);
 
-  const refreshFilterTokenStatus = useCallback(async () => {
-    try {
-      const status = await client.getFilterTokenStatus();
-      setFilterTokenStatus(status);
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    }
-  }, [client, notify]);
-
-  const setFilterLlmToken = useCallback(
-    async (token: string | null) => {
-      setBusy(true);
-      try {
-        const status = await client.setFilterLlmToken(token);
-        setFilterTokenStatus(status);
-        resetLocalVerdicts(status.cacheGeneration);
-        notify(
-          token ? tRef.current('filter.toastTokenSaved') : tRef.current('filter.toastTokenCleared'),
-        );
-        return status;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, notify, resetLocalVerdicts, setBusy, tRef],
-  );
-
   const clearFilterCache = useCallback(async () => {
     setBusy(true);
     try {
@@ -1415,7 +1381,6 @@ export function useContentFilter({
     exclusionsByAddonId,
     localFilterStatus,
     filterStatusBusy,
-    filterTokenStatus,
     filterEvaluationLog,
     revealedCardIds,
     failedTargetKeys,
@@ -1430,8 +1395,6 @@ export function useContentFilter({
     deployLocalFilter,
     startLocalFilterService,
     stopLocalFilterService,
-    refreshFilterTokenStatus,
-    setFilterLlmToken,
     clearFilterCache,
     evaluateSandboxTarget,
     upsertFilterExclusion,

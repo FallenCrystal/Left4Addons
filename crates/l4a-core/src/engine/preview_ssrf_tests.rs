@@ -127,7 +127,7 @@ async fn filter_preview_image_blocks_cross_origin_ssrf_redirects_and_path_escape
         let filtered = crate::filter::evaluator::load_single_image(&engine, cover_url)
             .await
             .expect("same-origin redirect on configured mirror should succeed");
-        assert_eq!(filtered.mime, "image/jpeg");
+        assert!(filtered.starts_with("/9j/"));
         assert_eq!(images_served.load(Ordering::SeqCst), 2);
     }
 

@@ -10,10 +10,10 @@ use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonId, AddonSummary, AppConfig, BundleId, BundleRecord,
     DashboardSnapshot, DependencyCheckResult, DeployLocalFilterRequest, DesktopError,
     DesktopErrorCode, FilterCacheClearResult, FilterEvaluationBatchResponse,
-    FilterEvaluationTarget, FilterTokenStatus, GameInstanceStatus, GroupId, HotplugSyncReport,
-    IssueId, LaunchGameRequest, LoadoutProfile, LocalFilterDeploymentStatus, ProfileApplyReport,
-    ProfileId, ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem,
-    RenameRuleConfig, SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
+    FilterEvaluationTarget, GameInstanceStatus, GroupId, HotplugSyncReport, IssueId,
+    LaunchGameRequest, LoadoutProfile, LocalFilterDeploymentStatus, ProfileApplyReport, ProfileId,
+    ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig,
+    SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
     UpsertFilterExclusionRequest, UserGroup, WorkshopId, WorkshopItemRecord,
 };
 use l4a_steam::SteamCapabilities;
@@ -820,29 +820,6 @@ pub async fn stop_local_filter_service(
         String::new(),
         filter_status_summary,
         state.engine.stop_local_filter_service(),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn get_filter_token_status(
-    state: State<'_, TauriState>,
-) -> Result<FilterTokenStatus, DesktopError> {
-    state.engine.get_filter_token_status().map_err(Into::into)
-}
-
-#[tauri::command]
-pub async fn set_filter_llm_token(
-    token: Option<String>,
-    state: State<'_, TauriState>,
-) -> Result<FilterTokenStatus, DesktopError> {
-    // Never log the token itself, only whether one was provided.
-    let provided = token.as_deref().is_some_and(|t| !t.trim().is_empty());
-    audited(
-        "set_filter_llm_token",
-        format!("token_provided={provided}"),
-        no_summary,
-        async { state.engine.set_filter_llm_token(token) },
     )
     .await
 }

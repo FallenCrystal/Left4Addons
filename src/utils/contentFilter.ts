@@ -1,9 +1,5 @@
 import {
   DEFAULT_FILTER_REPO_URL,
-  DEFAULT_LLM_ENDPOINT,
-  DEFAULT_LLM_MODEL,
-  DEFAULT_LLM_SYSTEM_PROMPT,
-  DEFAULT_LLM_TOKEN_ENV_VAR,
   type AddonNamePreference,
   type AddonSummary,
   type BundleRecord,
@@ -161,16 +157,15 @@ export function getPresetDefaultParams(preset: FilterPresetId): FilterModelParam
 }
 
 export function getPresetRecommendedThresholds(preset: FilterPresetId): {
-  llmThreshold: number;
   flagThreshold: number;
 } {
   switch (preset) {
     case 'strict':
-      return { llmThreshold: 0.15, flagThreshold: 0.55 };
+      return { flagThreshold: 0.55 };
     case 'relaxed':
-      return { llmThreshold: 0.3, flagThreshold: 0.82 };
+      return { flagThreshold: 0.82 };
     default:
-      return { llmThreshold: 0.2, flagThreshold: 0.72 };
+      return { flagThreshold: 0.72 };
   }
 }
 
@@ -190,14 +185,6 @@ export function createDefaultFilterConfig(): ClientFilterConfig {
     scoreTarget: 'overall',
     enableDirectFlag: true,
     flagThreshold: 0.72,
-    llmEnabled: false,
-    llmThreshold: 0.2,
-    llmEndpoint: DEFAULT_LLM_ENDPOINT,
-    llmModel: DEFAULT_LLM_MODEL,
-    llmSendImages: true,
-    llmSystemPrompt: DEFAULT_LLM_SYSTEM_PROMPT,
-    llmTokenSource: 'env_var',
-    llmTokenEnvVar: DEFAULT_LLM_TOKEN_ENV_VAR,
     flaggedAction: 'blur_card',
     failureDisplay: 'notice',
     subdivideModalities: true,
@@ -593,11 +580,7 @@ export function computeFilterPolicySignature(
       break;
   }
 
-  const llmPart = filter.llmEnabled
-    ? `1:t=${fmtF32Fixed4(filter.llmThreshold)}:ep=${trimTrailingSlashes(filter.llmEndpoint)}:m=${filter.llmModel.trim()}:img=${filter.llmSendImages}:sys=${fnv1aHex(filter.llmSystemPrompt.trim())}:token=${filter.llmTokenSource}:env=${filter.llmTokenSource === 'env_var' ? filter.llmTokenEnvVar.trim() : ''}`
-    : '0';
-
-  const raw = `v4|${modePart}|st=${rustDebugScoreTarget(filter.scoreTarget)}|df=${filter.enableDirectFlag}:${fmtF32Fixed4(filter.flagThreshold)}|llm=${llmPart}|sub=${filter.subdivideModalities}:${fmtF32Fixed4(filter.modalityThreshold)}`;
+  const raw = `v5|${modePart}|st=${rustDebugScoreTarget(filter.scoreTarget)}|df=${filter.enableDirectFlag}:${fmtF32Fixed4(filter.flagThreshold)}|sub=${filter.subdivideModalities}:${fmtF32Fixed4(filter.modalityThreshold)}`;
   return `pol_${fnv1aHex(raw)}`;
 }
 

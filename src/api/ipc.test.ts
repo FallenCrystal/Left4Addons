@@ -23,7 +23,6 @@ import {
   evaluateFilterItems,
   fetchWorkshopItem,
   getDashboardSnapshot,
-  getFilterTokenStatus,
   getGameInstanceStatus,
   getLocalFilterStatus,
   getSteamCapabilities,
@@ -47,7 +46,6 @@ import {
   searchByMapCode,
   searchWorkshop,
   setBundleLocked,
-  setFilterLlmToken,
   startLocalFilterService,
   stopLocalFilterService,
   subscribeCoreEvents,
@@ -318,7 +316,7 @@ describe('v2 IPC client wrapper', () => {
     });
   });
 
-  it('forwards all 11 content filter, deployment, token, evaluation, and exclusion IPC commands', async () => {
+  it('forwards all 9 content filter, deployment, evaluation, and exclusion IPC commands', async () => {
     invokeMock.mockResolvedValue({});
 
     await getLocalFilterStatus();
@@ -344,19 +342,6 @@ describe('v2 IPC client wrapper', () => {
 
     await stopLocalFilterService();
     expect(invokeMock).toHaveBeenCalledWith('stop_local_filter_service');
-
-    await getFilterTokenStatus();
-    expect(invokeMock).toHaveBeenCalledWith('get_filter_token_status');
-
-    await setFilterLlmToken('sk-test-secret');
-    expect(invokeMock).toHaveBeenCalledWith('set_filter_llm_token', {
-      token: 'sk-test-secret',
-    });
-
-    await setFilterLlmToken(null);
-    expect(invokeMock).toHaveBeenCalledWith('set_filter_llm_token', {
-      token: null,
-    });
 
     const targets = [
       {
