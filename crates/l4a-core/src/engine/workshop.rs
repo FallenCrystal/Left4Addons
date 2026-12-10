@@ -12,7 +12,7 @@ use l4a_protocol::{
 use l4a_steam::{BridgeError, SteamBridge};
 use l4a_workshop::{
     CatalogBackendProvider, SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider,
-    WebScraperPlaceholderProvider, WorkshopError, WorkshopProvider, WorkshopResolver,
+    WorkshopError, WorkshopProvider, WorkshopResolver,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -351,9 +351,6 @@ pub(super) fn build_resolver_from_config(
             }
             "steam-web-api" => {
                 providers.push(Arc::new(SteamWebApiProvider::new(mirror.clone())));
-            }
-            "web-scraper" => {
-                providers.push(Arc::new(WebScraperPlaceholderProvider::placeholder()));
             }
             _ => {}
         }

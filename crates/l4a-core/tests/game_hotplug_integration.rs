@@ -9,9 +9,7 @@ use l4a_protocol::{
 };
 use l4a_steam::MockSteamBridge;
 use l4a_vpk::{generate_dummy_vpk, write_vpk, AddonListFile, DummySpec, VpkFileToWrite};
-use l4a_workshop::{
-    SourceRoutingPolicy, SteamBridgeProvider, WebScraperPlaceholderProvider, WorkshopResolver,
-};
+use l4a_workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -126,10 +124,7 @@ fn make_engine_with_hook(
     let mirror = Arc::new(MirrorRouter::empty());
     let steam_bridge = Arc::new(MockSteamBridge::new(false));
     let resolver = Arc::new(WorkshopResolver::new(
-        vec![
-            Arc::new(WebScraperPlaceholderProvider::placeholder()),
-            Arc::new(SteamBridgeProvider::new(steam_bridge.clone())),
-        ],
+        vec![Arc::new(SteamBridgeProvider::new(steam_bridge.clone()))],
         SourceRoutingPolicy::default(),
     ));
     L4aEngine::with_dependencies_and_game_hook(

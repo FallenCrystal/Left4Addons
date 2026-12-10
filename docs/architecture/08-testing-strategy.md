@@ -5,8 +5,7 @@
 v2 在设计每个 Crate 的第一步即把所有外部副作用抽象在可控接口之后：
 - **Steamworks SDK**：抽象为 `SteamBridge` Trait；测试注入 `MockSteamBridge`，零 Steam 进程依赖验证所有同步、依赖图与合集场景；
 - **HTTP 与 Steam Web API / 下载 CDN / Catalog Server**：全部接收可配置 Base URL 与 `MirrorRouter`；测试中使用本地 `axum` 临时监听端口或 `tower::ServiceExt::oneshot`，验证真实网络协议、`206 Partial Content` 续传、`ETag` 冲突校验、鉴权与冲突裁决；
-- **文件系统与 VPK**：使用 `tempfile::tempdir()` 与 `l4a_vpk::write_vpk()` 实时构造真实二进制 VPK（包括 Dummy v1/v2、mission 文件和损坏包），绝不依赖固定路径 fixture；
-- **Web 抓取占位符**：显式测试 `WebScraperPlaceholderProvider` 返回 `ScraperNotImplemented` 且不影响 `WorkshopResolver` 其它来源降级。
+- **文件系统与 VPK**：使用 `tempfile::tempdir()` 与 `l4a_vpk::write_vpk()` 实时构造真实二进制 VPK（包括 Dummy v1/v2、mission 文件和损坏包），绝不依赖固定路径 fixture。
 
 ## 2. 校验命令矩阵
 

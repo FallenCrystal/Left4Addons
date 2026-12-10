@@ -300,7 +300,6 @@ pub(crate) fn source_provides_dependencies(source: MetadataSource) -> bool {
         MetadataSource::SteamworksSdk
             | MetadataSource::SteamKit
             | MetadataSource::CatalogServer
-            | MetadataSource::WebScraper
             | MetadataSource::AdminOverride
     )
 }

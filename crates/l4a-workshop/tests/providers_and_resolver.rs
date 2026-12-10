@@ -15,7 +15,7 @@ use l4a_protocol::{
 use l4a_steam::MockSteamBridge;
 use l4a_workshop::{
     CatalogBackendProvider, SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider,
-    WebScraperPlaceholderProvider, WorkshopError, WorkshopProvider, WorkshopResolver,
+    WorkshopError, WorkshopProvider, WorkshopResolver,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -92,7 +92,7 @@ async fn steam_web_api_maps_active_removed_and_private_statuses() {
 }
 
 #[tokio::test]
-async fn resolver_merges_sdk_dependencies_with_web_api_file_url_and_skips_scraper_placeholder() {
+async fn resolver_merges_sdk_dependencies_with_web_api_file_url() {
     let sdk = Arc::new(MockSteamBridge::new(true));
     let id_1 = WorkshopId::new(501).unwrap();
     let dep_id = WorkshopId::new(502).unwrap();
@@ -146,16 +146,8 @@ async fn resolver_merges_sdk_dependencies_with_web_api_file_url_and_skips_scrape
     );
     let base_url = start_router(app).await;
 
-    let scraper = Arc::new(WebScraperPlaceholderProvider::placeholder());
-    assert!(matches!(
-        scraper.search(&SearchQuery::default()).await,
-        Err(WorkshopError::ScraperNotImplemented(_))
-    ));
-    assert!(!scraper.capabilities().search);
-
     let resolver = WorkshopResolver::new(
         vec![
-            scraper,
             Arc::new(SteamBridgeProvider::new(sdk)),
             Arc::new(SteamWebApiProvider::with_base_url(
                 base_url,
@@ -306,14 +298,11 @@ async fn resolver_search_preserves_provider_errors_and_uses_default_pagination()
         "expected HttpStatus 502 instead of Unsupported, got {err:?}"
     );
 
-    let unsupported_resolver = WorkshopResolver::new(
-        vec![Arc::new(WebScraperPlaceholderProvider::placeholder())],
-        SourceRoutingPolicy::default(),
-    );
+    let unsupported_resolver = WorkshopResolver::new(vec![], SourceRoutingPolicy::default());
     let err = unsupported_resolver
         .search(&SearchQuery::default())
         .await
-        .expect_err("placeholder-only resolver should be Unsupported");
+        .expect_err("resolver with no search providers should be Unsupported");
     assert!(matches!(err, WorkshopError::Unsupported(_)));
 }
 

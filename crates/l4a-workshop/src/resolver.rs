@@ -166,7 +166,6 @@ impl WorkshopResolver {
                     }
                     remaining.retain(|id| !results.contains_key(id));
                 }
-                Err(WorkshopError::ScraperNotImplemented(_)) => continue,
                 Err(err) => {
                     warnings.push(format!("{}: {err}", provider.name()));
                 }
@@ -206,7 +205,6 @@ impl WorkshopResolver {
                     }
                     return Ok((record, warnings));
                 }
-                Err(WorkshopError::ScraperNotImplemented(_)) => continue,
                 Err(err) => warnings.push(format!("{}: {err}", provider.name())),
             }
         }
@@ -227,7 +225,6 @@ impl WorkshopResolver {
             }
             match provider.fetch_collection_children(collection_id).await {
                 Ok((status, child_ids)) => return Ok((status, child_ids, warnings)),
-                Err(WorkshopError::ScraperNotImplemented(_)) => continue,
                 Err(err) => warnings.push(format!("{}: {err}", provider.name())),
             }
         }
@@ -294,7 +291,6 @@ impl WorkshopResolver {
                     }
                     return Ok((resp, warnings));
                 }
-                Err(WorkshopError::ScraperNotImplemented(_)) => continue,
                 Err(err) => {
                     attempted = true;
                     warnings.push(format!("{}: {err}", provider.name()));

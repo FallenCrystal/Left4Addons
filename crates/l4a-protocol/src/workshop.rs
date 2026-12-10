@@ -28,7 +28,6 @@ pub enum MetadataSource {
     SteamKit,
     SteamworksSdk,
     SteamWebApi,
-    WebScraper,
     LocalVpk,
     AdminOverride,
 }

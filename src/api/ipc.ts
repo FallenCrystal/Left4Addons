@@ -10,7 +10,6 @@ export type MetadataSource =
   | 'steam_kit'
   | 'steamworks_sdk'
   | 'steam_web_api'
-  | 'web_scraper'
   | 'local_vpk'
   | 'admin_override';
 export type BundleKind = 'dependency_graph' | 'campaign_parts' | 'manual';

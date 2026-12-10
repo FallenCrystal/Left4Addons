@@ -42,10 +42,9 @@ impl From<CoreError> for DesktopError {
             | CoreError::Workshop(WorkshopError::Network(_) | WorkshopError::HttpStatus { .. }) => {
                 Code::Network
             }
-            CoreError::Unsupported(_)
-            | CoreError::Workshop(
-                WorkshopError::Unsupported(_) | WorkshopError::ScraperNotImplemented(_),
-            ) => Code::Unsupported,
+            CoreError::Unsupported(_) | CoreError::Workshop(WorkshopError::Unsupported(_)) => {
+                Code::Unsupported
+            }
             CoreError::Workshop(_) => Code::Workshop,
             CoreError::NotFound(_) => Code::NotFound,
             CoreError::Conflict(_) => Code::Conflict,

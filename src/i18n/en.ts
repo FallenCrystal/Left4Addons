@@ -461,7 +461,6 @@ export const en = {
       'catalog-server': 'Catalog Server',
       'steamworks-sdk': 'Steamworks SDK',
       'steam-web-api': 'Steam Web API',
-      'web-scraper': 'Web Scraper',
     },
   },
   dialogs: {

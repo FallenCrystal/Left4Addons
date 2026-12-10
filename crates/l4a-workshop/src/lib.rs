@@ -9,8 +9,5 @@ pub use downloader::{
 };
 pub use error::WorkshopError;
 pub use provider::{ProviderCapabilities, WorkshopProvider};
-pub use providers::{
-    CatalogBackendProvider, PlaceholderWebScraper, SteamBridgeProvider, SteamWebApiProvider,
-    WebScraperPlaceholderProvider, WorkshopWebScraper,
-};
+pub use providers::{CatalogBackendProvider, SteamBridgeProvider, SteamWebApiProvider};
 pub use resolver::{normalize_workshop_url, SourceRoutingPolicy, WorkshopResolver};

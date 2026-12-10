@@ -10,8 +10,6 @@ pub enum WorkshopError {
     Parse(String),
     #[error("能力不支持: {0}")]
     Unsupported(String),
-    #[error("创意工坊 Web 抓取模块当前为占位实现，尚未接入具体抓取逻辑: {0}")]
-    ScraperNotImplemented(String),
     #[error("下载任务已被取消")]
     Cancelled,
     #[error("断点续传校验不一致: {0}")]
