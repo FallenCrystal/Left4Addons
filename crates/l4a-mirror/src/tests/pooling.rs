@@ -1,6 +1,6 @@
 use super::support::{
-    base_rule, distinct_serving_conns, serve_http_stream, start_keep_alive_server,
-    start_self_signed_tls_server, test_tls_config, RecordedRequest,
+    base_rule, distinct_serving_conns, serve_http_stream, settle_keep_alive_pool,
+    start_keep_alive_server, start_self_signed_tls_server, test_tls_config, RecordedRequest,
 };
 use crate::pool::MAX_CUSTOM_TIMEOUT_CLIENTS;
 use crate::MirrorRouter;
@@ -108,7 +108,7 @@ async fn reuses_client_and_tcp_connection_across_different_request_timeouts() {
         let resp = req.body("payload").send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "ok");
-        tokio::task::yield_now().await;
+        settle_keep_alive_pool().await;
     }
 
     assert_eq!(log.lock().unwrap().len(), 4);
@@ -132,7 +132,7 @@ async fn cloned_router_shares_cached_client_pool_and_tcp_connection() {
         .get(&format!("{base_url}/a"), Some(Duration::from_secs(10)))
         .unwrap();
     assert_eq!(req1.send().await.unwrap().text().await.unwrap(), "shared");
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
 
     let (req2, _) = cloned
         .get(&format!("{base_url}/b"), Some(Duration::from_secs(20)))
@@ -166,7 +166,7 @@ async fn streaming_client_reuses_client_and_tcp_connection() {
             .await
             .unwrap();
         assert_eq!(resp.text().await.unwrap(), "chunk-data");
-        tokio::task::yield_now().await;
+        settle_keep_alive_pool().await;
     }
 
     assert_eq!(log.lock().unwrap().len(), 2);
@@ -207,7 +207,7 @@ async fn no_redirect_get_and_post_preserve_policy_and_reuse_connection_for_insec
     let resp = get_req.send().await.unwrap();
     assert_eq!(resp.status(), StatusCode::FOUND);
     let _ = resp.bytes().await.unwrap();
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
 
     let (post_req, _) = router
         .post_no_redirect(

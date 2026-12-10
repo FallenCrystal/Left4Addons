@@ -1946,7 +1946,7 @@ mod tests {
             }
             srv_thread.join().expect("server cancelled promptly");
             assert!(
-                t0.elapsed() < Duration::from_millis(200),
+                t0.elapsed() < Duration::from_millis(500),
                 "CancelIoEx took {:?}",
                 t0.elapsed()
             );

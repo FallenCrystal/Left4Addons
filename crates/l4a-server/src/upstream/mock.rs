@@ -21,6 +21,7 @@ struct MockUpstreamState {
     fail_searches: bool,
     failed_searches: HashSet<SteamSearchRequest>,
     search_delay: Option<Duration>,
+    search_page_start_notifiers: HashMap<u32, Arc<tokio::sync::Notify>>,
     failed_details: HashSet<WorkshopId>,
     mode: SteamAuthMode,
     account_name: Option<String>,
@@ -89,6 +90,16 @@ impl MockWorkshopUpstream {
 
     pub fn set_search_delay(&self, delay: Option<Duration>) {
         self.inner.lock().unwrap().search_delay = delay;
+    }
+
+    pub fn notify_on_search_page_start(&self, page: u32) -> Arc<tokio::sync::Notify> {
+        let notify = Arc::new(tokio::sync::Notify::new());
+        self.inner
+            .lock()
+            .unwrap()
+            .search_page_start_notifiers
+            .insert(page, Arc::clone(&notify));
+        notify
     }
 
     pub fn fail_details_containing(&self, wid: WorkshopId) {
@@ -167,7 +178,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
         &self,
         request: &SteamSearchRequest,
     ) -> anyhow::Result<WorkshopQueryPage> {
-        let delay = {
+        let (delay, start_notify) = {
             let mut guard = self.inner.lock().unwrap();
             guard.total_requests += 1;
             guard.recorded_searches.push(request.clone());
@@ -175,8 +186,17 @@ impl WorkshopUpstream for MockWorkshopUpstream {
             {
                 anyhow::bail!("Simulated Steam CM search_files failure");
             }
-            guard.search_delay
+            (
+                guard.search_delay,
+                guard
+                    .search_page_start_notifiers
+                    .get(&request.page)
+                    .cloned(),
+            )
         };
+        if let Some(notify) = start_notify {
+            notify.notify_one();
+        }
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }

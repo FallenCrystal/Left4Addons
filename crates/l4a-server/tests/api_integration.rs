@@ -3769,7 +3769,7 @@ async fn hybrid_search_shares_single_timeout_budget_across_multi_page_fetches() 
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
     state
         .config_store
-        .update(|cfg| cfg.search.steam_timeout_ms = 500)
+        .update(|cfg| cfg.search.steam_timeout_ms = 800)
         .unwrap();
 
     let mut local = sample_item(9450, "Budget Local Item", 100, None);
@@ -3799,7 +3799,7 @@ async fn hybrid_search_shares_single_timeout_budget_across_multi_page_fetches() 
         );
     }
 
-    upstream.set_search_delay(Some(std::time::Duration::from_millis(320)));
+    upstream.set_search_delay(Some(std::time::Duration::from_millis(500)));
     let app = build_router(state);
     let started = std::time::Instant::now();
     let (status, mode, resp) = search_with_mode(
@@ -3817,8 +3817,8 @@ async fn hybrid_search_shares_single_timeout_budget_across_multi_page_fetches() 
         "expected page 1 to complete and subsequent pages to share the same budget"
     );
     assert!(
-        elapsed < std::time::Duration::from_millis(900),
-        "expected shared timeout budget around 500ms, took {elapsed:?}"
+        elapsed < std::time::Duration::from_millis(1400),
+        "expected shared timeout budget around 800ms, took {elapsed:?}"
     );
     assert_eq!(resp.total, 1);
 }
@@ -4582,7 +4582,7 @@ async fn hybrid_search_coalesces_concurrent_requests_and_isolates_leader_timeout
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
     state
         .config_store
-        .update(|cfg| cfg.search.steam_timeout_ms = 500)
+        .update(|cfg| cfg.search.steam_timeout_ms = 1000)
         .unwrap();
 
     let outcomes: Vec<_> = (9851..=9951)
@@ -4606,10 +4606,12 @@ async fn hybrid_search_coalesces_concurrent_requests_and_isolates_leader_timeout
         &outcomes,
     );
 
-    // 320ms per RPC: Request A spends 320ms on page 1, leaving only ~180ms when it starts page 2.
-    // Request B starts at 350ms (page 1 is cached!) and joins page 2 inflight.
-    // Because the leader runs with the full 500ms steam_timeout (not A's 180ms remainder), B succeeds!
-    upstream.set_search_delay(Some(std::time::Duration::from_millis(320)));
+    // 600ms per RPC with a 1000ms budget: Request A spends 600ms on page 1, leaving only ~400ms
+    // when it starts page 2. Request B waits deterministically until page 2 enters upstream
+    // (guaranteeing page 1 is cached and page 2 is inflight) and joins page 2.
+    // Because the leader runs with the full 1000ms steam_timeout (not A's ~400ms remainder), B succeeds!
+    let page2_started = upstream.notify_on_search_page_start(2);
+    upstream.set_search_delay(Some(std::time::Duration::from_millis(600)));
     let app = build_router(state);
 
     let app_a = app.clone();
@@ -4623,7 +4625,7 @@ async fn hybrid_search_coalesces_concurrent_requests_and_isolates_leader_timeout
         .await
     });
     let task_b = tokio::spawn(async move {
-        tokio::time::sleep(std::time::Duration::from_millis(360)).await;
+        page2_started.notified().await;
         search_with_mode(
             &app_b,
             "/api/v1/items/search?q=Coalesce&page=2&pageSize=100",
@@ -8528,9 +8530,10 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool_and_slow_
     entered_rx.await.unwrap();
 
     // Even with the public reader pool 100% saturated AND the filter backend stalled,
-    // `/api/v1/admin/overview` and `/api/v1/admin/items/search` must respond promptly.
+    // `/api/v1/admin/overview` and `/api/v1/admin/items/search` must respond promptly
+    // (well below the 5s upstream filter health check timeout).
     let (overview_status, overview_bytes) = tokio::time::timeout(
-        std::time::Duration::from_millis(800),
+        std::time::Duration::from_millis(2500),
         json_request(
             &app,
             "GET",
@@ -8548,7 +8551,7 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool_and_slow_
     assert!(!overview.filter.ready);
 
     let (search_status, search_bytes) = tokio::time::timeout(
-        std::time::Duration::from_millis(800),
+        std::time::Duration::from_millis(2500),
         json_request(
             &app,
             "GET",

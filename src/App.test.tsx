@@ -62,6 +62,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     setTauriMode(false);
     cleanup();
   });
@@ -2650,28 +2651,29 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       return snapshot;
     });
 
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
+    const card = (await screen.findByText('Silent Hill: Otherside')).closest('article')!;
+
+    // Start downloading 770001 directly in L4A
+    fireEvent.click(within(card).getByRole('button', { name: 'Download' }));
+
+    // PersistentToast pops immediately while download is still in progress
+    const alertToast = await screen.findByRole('alert');
+    expect(alertToast.textContent).toContain(
+      '3 missing dependencies for Silent Hill: Otherside',
+    );
+
+    // Finish parent download so transient Snackbar ("Downloaded · ...") also appears, then advance 10s
+    vi.useFakeTimers();
     try {
-      render(<App />);
-      await screen.findByText('Chernobyl: Chapter One');
-
-      fireEvent.click(screen.getByRole('button', { name: 'Workshop' }));
-      const card = (await screen.findByText('Silent Hill: Otherside')).closest('article')!;
-
-      // Start downloading 770001 directly in L4A
-      fireEvent.click(within(card).getByRole('button', { name: 'Download' }));
-
-      // PersistentToast pops immediately while download is still in progress
-      const alertToast = await screen.findByRole('alert');
-      expect(alertToast.textContent).toContain(
-        '3 missing dependencies for Silent Hill: Otherside',
-      );
-
-      // Finish parent download so transient Snackbar ("Downloaded · ...") also appears, then advance 10s
       await act(async () => {
         releaseParentDownload?.();
+        await Promise.resolve();
       });
-      expect(await screen.findByRole('status')).toBeTruthy();
+      expect(screen.getByRole('status')).toBeTruthy();
 
       await act(async () => {
         vi.advanceTimersByTime(10_000);
@@ -2682,72 +2684,72 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       // Transient snackbar auto-dismisses after 4.5s (+200ms exit), whereas PersistentToast MUST NOT auto-dismiss!
       expect(screen.queryByRole('status')).toBeNull();
       expect(screen.getByRole('alert')).toBeTruthy();
-
-      // Open Tasks via "Select in Tasks" action on the PersistentToast
-      fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Select in Tasks' }));
-      expect(screen.queryByRole('alert')).toBeNull();
-
-      const tasksSheet = within(await screen.findByRole('dialog', { name: 'Tasks' }));
-      expect(tasksSheet.getByText('Missing Dependencies')).toBeTruthy();
-      expect(tasksSheet.getByText('Silent Hill Textures')).toBeTruthy();
-      expect(tasksSheet.getByText('Silent Hill Audio')).toBeTruthy();
-      expect(tasksSheet.getByText('Silent Hill Models')).toBeTruthy();
-      const texturesRow = tasksSheet.getByText('Silent Hill Textures').closest('.l4a-list-row')!;
-      expect(texturesRow.closest('.l4a-list')).toBeTruthy();
-      expect(texturesRow.closest('.l4a-section-card')).toBeNull();
-
-      // Uncheck two dependencies so only Silent Hill Textures remains selected -> click "Download selected (1)"
-      fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Audio' }));
-      fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Models' }));
-      fireEvent.click(tasksSheet.getByRole('button', { name: 'Download selected (1)' }));
-
-      await waitFor(() => {
-        expect(downloadedWids).toContain('770002');
-      });
-      expect(downloadedWids).not.toContain('770003');
-      expect(downloadedWids).not.toContain('770004');
-      expect(tasksSheet.queryByText('Silent Hill Textures')).toBeNull();
-
-      // Ignore single item 770003, then Download all remaining (770004)
-      const audioRow = tasksSheet.getByText('Silent Hill Audio').closest('.l4a-list-row')!;
-      fireEvent.click(within(audioRow as HTMLElement).getByRole('button', { name: 'Ignore item' }));
-      expect(tasksSheet.queryByText('Silent Hill Audio')).toBeNull();
-
-      fireEvent.click(tasksSheet.getByRole('button', { name: 'Download all (1)' }));
-      await waitFor(() => {
-        expect(downloadedWids).toContain('770004');
-      });
-      expect(tasksSheet.queryByText('Missing Dependencies')).toBeNull();
-
-      // Also verify "Ignore" button on PersistentToast clears prompts directly
-      act(() => {
-        eventHandler?.({
-          payload: {
-            type: 'missing_dependencies_detected',
-            parentWorkshopId: '880001',
-            parentTitle: 'Another Campaign',
-            dependencies: [{ workshopId: '880002', title: 'Optional Sound Pack', required: true }],
-          },
-        });
-      });
-      const secondToast = await screen.findByRole('alert');
-      fireEvent.click(within(secondToast).getByRole('button', { name: 'Ignore' }));
-      expect(screen.queryByRole('alert')).toBeNull();
-      expect(tasksSheet.queryByText('Optional Sound Pack')).toBeNull();
-
-      // Verify cancelling/failing a parent download removes its orphaned prompt & toast automatically
-      fireEvent.keyDown(window, { key: 'Escape' });
-      const abortedCard = screen.getByText('Aborted Campaign').closest('article')!;
-      fireEvent.click(within(abortedCard).getByRole('button', { name: 'Download' }));
-      expect(await screen.findByRole('alert')).toBeTruthy();
-
-      await act(async () => {
-        rejectCancelledDownload?.({ code: 'cancelled', message: 'Cancelled' });
-      });
-      expect(screen.queryByRole('alert')).toBeNull();
     } finally {
       vi.useRealTimers();
     }
+
+    // Open Tasks via "Select in Tasks" action on the PersistentToast
+    fireEvent.click(within(screen.getByRole('alert')).getByRole('button', { name: 'Select in Tasks' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    const tasksSheet = within(await screen.findByRole('dialog', { name: 'Tasks' }));
+    expect(tasksSheet.getByText('Missing Dependencies')).toBeTruthy();
+    expect(tasksSheet.getByText('Silent Hill Textures')).toBeTruthy();
+    expect(tasksSheet.getByText('Silent Hill Audio')).toBeTruthy();
+    expect(tasksSheet.getByText('Silent Hill Models')).toBeTruthy();
+    const texturesRow = tasksSheet.getByText('Silent Hill Textures').closest('.l4a-list-row')!;
+    expect(texturesRow.closest('.l4a-list')).toBeTruthy();
+    expect(texturesRow.closest('.l4a-section-card')).toBeNull();
+
+    // Uncheck two dependencies so only Silent Hill Textures remains selected -> click "Download selected (1)"
+    fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Audio' }));
+    fireEvent.click(tasksSheet.getByRole('checkbox', { name: 'Silent Hill Models' }));
+    fireEvent.click(tasksSheet.getByRole('button', { name: 'Download selected (1)' }));
+
+    await waitFor(() => {
+      expect(downloadedWids).toContain('770002');
+    });
+    expect(downloadedWids).not.toContain('770003');
+    expect(downloadedWids).not.toContain('770004');
+    expect(tasksSheet.queryByText('Silent Hill Textures')).toBeNull();
+
+    // Ignore single item 770003, then Download all remaining (770004)
+    const audioRow = tasksSheet.getByText('Silent Hill Audio').closest('.l4a-list-row')!;
+    fireEvent.click(within(audioRow as HTMLElement).getByRole('button', { name: 'Ignore item' }));
+    expect(tasksSheet.queryByText('Silent Hill Audio')).toBeNull();
+
+    fireEvent.click(tasksSheet.getByRole('button', { name: 'Download all (1)' }));
+    await waitFor(() => {
+      expect(downloadedWids).toContain('770004');
+    });
+    expect(tasksSheet.queryByText('Missing Dependencies')).toBeNull();
+
+    // Also verify "Ignore" button on PersistentToast clears prompts directly
+    act(() => {
+      eventHandler?.({
+        payload: {
+          type: 'missing_dependencies_detected',
+          parentWorkshopId: '880001',
+          parentTitle: 'Another Campaign',
+          dependencies: [{ workshopId: '880002', title: 'Optional Sound Pack', required: true }],
+        },
+      });
+    });
+    const secondToast = await screen.findByRole('alert');
+    fireEvent.click(within(secondToast).getByRole('button', { name: 'Ignore' }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(tasksSheet.queryByText('Optional Sound Pack')).toBeNull();
+
+    // Verify cancelling/failing a parent download removes its orphaned prompt & toast automatically
+    fireEvent.keyDown(window, { key: 'Escape' });
+    const abortedCard = screen.getByText('Aborted Campaign').closest('article')!;
+    fireEvent.click(within(abortedCard).getByRole('button', { name: 'Download' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+
+    await act(async () => {
+      rejectCancelledDownload?.({ code: 'cancelled', message: 'Cancelled' });
+    });
+    expect(screen.queryByRole('alert')).toBeNull();
   });
 
   it('redacts sensitive parent and dependency titles in PersistentToast, Tasks, and Download all hints', async () => {
@@ -2860,11 +2862,11 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     const masterSwitch = screen.getByRole('switch', { name: 'Enable Hotplug Master Switch' });
     expect(masterSwitch.getAttribute('aria-checked')).toBe('false');
 
-    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.useFakeTimers();
     try {
       fireEvent.click(masterSwitch);
 
-      const dialog = await screen.findByRole('dialog', { name: 'Before You Enable Hotplug' });
+      const dialog = screen.getByRole('dialog', { name: 'Before You Enable Hotplug' });
       const countdownBtn = within(dialog).getByRole('button', { name: 'Enable (5s)' });
       expect((countdownBtn as HTMLButtonElement).disabled).toBe(true);
 
@@ -2875,7 +2877,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
 
       // Open again and wait full 5 seconds
       fireEvent.click(masterSwitch);
-      const reopened = await screen.findByRole('dialog', { name: 'Before You Enable Hotplug' });
+      const reopened = screen.getByRole('dialog', { name: 'Before You Enable Hotplug' });
       expect(within(reopened).getByText(/DXVK/)).toBeTruthy();
       expect(within(reopened).getByText(/L4N, Skeeto/)).toBeTruthy();
 

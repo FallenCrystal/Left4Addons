@@ -195,9 +195,12 @@ mod tests {
     fn suppression_window_expires() {
         let watcher = AddonWatcher::default();
         assert!(!watcher.is_suppressed());
-        watcher.suppress_for(Duration::from_millis(40));
+        watcher.suppress_for(Duration::from_millis(200));
         assert!(watcher.is_suppressed());
-        std::thread::sleep(Duration::from_millis(60));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while watcher.is_suppressed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!watcher.is_suppressed());
     }
 }

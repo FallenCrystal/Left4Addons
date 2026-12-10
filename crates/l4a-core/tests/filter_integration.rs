@@ -1998,7 +1998,32 @@ async fn local_filter_crash_auto_recovery_and_unc_or_empty_commit_guards() {
             .args(["/F", "/PID", &pid1.to_string()])
             .status();
     }
-    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    #[cfg(target_os = "linux")]
+    {
+        // Wait until the killed child is terminated (gone or zombie ready for `try_wait`)
+        // without calling into `engine`, so `evaluate_filter_items` still exercises reaping.
+        let stat_path = format!("/proc/{pid1}/stat");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while std::time::Instant::now() < deadline {
+            match std::fs::read_to_string(&stat_path) {
+                Ok(stat) => {
+                    let exited = stat
+                        .rsplit_once(") ")
+                        .and_then(|(_, rest)| rest.chars().next())
+                        .is_some_and(|state| matches!(state, 'Z' | 'X' | 'x'));
+                    if exited {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
 
     // Evaluating a new uncached item must automatically reap dead runner, restart once, and succeed!
     let verdicts = unwrap_verdicts(

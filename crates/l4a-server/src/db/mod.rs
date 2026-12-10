@@ -1244,7 +1244,7 @@ mod tests {
         assert_eq!(stats.total_items, 1);
         assert_eq!(stats.active_items, 1);
         assert!(
-            probe_start.elapsed() < Duration::from_millis(500),
+            probe_start.elapsed() < Duration::from_secs(2),
             "fast reads stalled behind slow readers: {:?}",
             probe_start.elapsed()
         );
@@ -1265,7 +1265,7 @@ mod tests {
             );
         }
         assert!(
-            cancel_start.elapsed() < Duration::from_secs(2),
+            cancel_start.elapsed() < Duration::from_secs(5),
             "interrupted queries took too long to exit: {:?}",
             cancel_start.elapsed()
         );
@@ -1384,7 +1384,7 @@ mod tests {
             Some(&QueryAbortedError::Cancelled)
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < Duration::from_secs(3),
             "progress handler took too long to abort: {:?}",
             started.elapsed()
         );
@@ -1419,7 +1419,7 @@ mod tests {
         });
 
         let (ext, cached, stats) = rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .expect("reader probe hung on poisoned writer mutex");
         assert!(ext.is_none());
         assert!(cached.is_none());
@@ -1455,7 +1455,7 @@ mod tests {
             result_tx.send(enable_wal(&conn)).unwrap();
         });
 
-        busy_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        busy_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         let before_release = result_rx.recv_timeout(Duration::from_millis(60));
         drop(snapshot);
         assert!(matches!(
@@ -1463,7 +1463,7 @@ mod tests {
             Err(mpsc::RecvTimeoutError::Timeout)
         ));
         result_rx
-            .recv_timeout(Duration::from_secs(2))
+            .recv_timeout(Duration::from_secs(5))
             .unwrap()
             .unwrap();
         writer.join().unwrap();

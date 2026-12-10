@@ -818,7 +818,7 @@ mod tests {
             let t_reconf = std::thread::spawn(move || {
                 b_reconf.wait();
                 if !reconfigure_first {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 mcp_reconf.reconfigure()
             });
@@ -826,18 +826,18 @@ mod tests {
             let mcp_revoke = Arc::clone(&mcp);
             let b_revoke = Arc::clone(&barrier);
             let t_revoke = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
                 b_revoke.wait();
                 if reconfigure_first {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
-                tokio::runtime::Builder::new_current_thread()
-                    .build()
-                    .unwrap()
-                    .block_on(mcp_revoke.revoke_sessions(false))
+                rt.block_on(mcp_revoke.revoke_sessions(false))
             });
 
             barrier.wait();
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(std::time::Duration::from_millis(60));
             drop(rt_guard);
 
             let _reconf_status = t_reconf.join().unwrap();
@@ -872,7 +872,7 @@ mod tests {
             let t_reconf = std::thread::spawn(move || {
                 b_reconf.wait();
                 if !reconfigure_first {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 mcp_reconf.reconfigure()
             });
@@ -888,19 +888,19 @@ mod tests {
                 .append_pair("code_verifier", verifier)
                 .finish();
             let t_exch = std::thread::spawn(move || {
-                b_exch.wait();
-                if reconfigure_first {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                tokio::runtime::Builder::new_current_thread()
+                let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .unwrap()
-                    .block_on(exchange_form(&mcp_exch, code_body))
+                    .unwrap();
+                b_exch.wait();
+                if reconfigure_first {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                rt.block_on(exchange_form(&mcp_exch, code_body))
             });
 
             barrier.wait();
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(std::time::Duration::from_millis(60));
             drop(rt_guard);
 
             let _ = t_reconf.join().unwrap();
@@ -933,7 +933,7 @@ mod tests {
             let t_reconf2 = std::thread::spawn(move || {
                 b_reconf2.wait();
                 if !reconfigure_first {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                 }
                 mcp_reconf2.reconfigure()
             });
@@ -948,19 +948,19 @@ mod tests {
                 .append_pair("refresh_token", &refresh1_for_rot)
                 .finish();
             let t_rot = std::thread::spawn(move || {
-                b_rot.wait();
-                if reconfigure_first {
-                    std::thread::sleep(std::time::Duration::from_millis(15));
-                }
-                tokio::runtime::Builder::new_current_thread()
+                let rt = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .unwrap()
-                    .block_on(exchange_form(&mcp_rot, refresh_body))
+                    .unwrap();
+                b_rot.wait();
+                if reconfigure_first {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                rt.block_on(exchange_form(&mcp_rot, refresh_body))
             });
 
             barrier2.wait();
-            std::thread::sleep(std::time::Duration::from_millis(30));
+            std::thread::sleep(std::time::Duration::from_millis(60));
             drop(rt_guard2);
 
             let _ = t_reconf2.join().unwrap();

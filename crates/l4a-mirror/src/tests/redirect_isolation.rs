@@ -1,6 +1,6 @@
 use super::support::{
-    base_rule, distinct_serving_conns, start_keep_alive_server, start_self_signed_tls_server,
-    RecordedRequest,
+    base_rule, distinct_serving_conns, settle_keep_alive_pool, start_keep_alive_server,
+    start_self_signed_tls_server, RecordedRequest,
 };
 use crate::{MirrorRouter, RedirectRequestOptions, RedirectSendError};
 use reqwest::{Method, StatusCode};
@@ -92,7 +92,7 @@ async fn real_tls_isolates_verified_and_insecure_pools() {
             .await
             .expect("insecure mirror route should succeed when https_only=false");
         assert_eq!(res.response.text().await.unwrap(), "ok-a");
-        tokio::task::yield_now().await;
+        settle_keep_alive_pool().await;
     }
     assert_eq!(distinct_serving_conns(&fixture.server_a_log), 1);
 
@@ -203,7 +203,7 @@ async fn redirects_preserve_mirror_headers_same_origin_and_strip_cross_origin_wi
         .await
         .unwrap();
     assert_eq!(same.response.text().await.unwrap(), "from-a");
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
 
     // 2. Cross-origin redirect drops Host and mirror headers before contacting Origin B.
     let cross = router
@@ -218,7 +218,7 @@ async fn redirects_preserve_mirror_headers_same_origin_and_strip_cross_origin_wi
         .await
         .unwrap();
     assert_eq!(cross.response.text().await.unwrap(), "from-b");
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
 
     // 3. Direct request to Origin A (without mirror rule) on the SAME pooled client sends no mirror headers.
     let direct = router

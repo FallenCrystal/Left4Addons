@@ -59,6 +59,13 @@ pub(super) fn base_rule(target: &str) -> MirrorRule {
     }
 }
 
+/// Gives hyper's background HTTP/1.1 connection driver a brief window to return an idle
+/// keep-alive socket to the pool even on contended multi-threaded Tokio schedulers.
+pub(super) async fn settle_keep_alive_pool() {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct RecordedRequest {
     pub(super) conn_id: usize,

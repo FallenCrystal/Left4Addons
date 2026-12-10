@@ -9,9 +9,15 @@ use l4a_workshop::{
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Duration;
 use support::{seed_partial_with_etag_raw, start_counting_keep_alive_server};
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
+
+async fn settle_keep_alive_pool() {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
 
 #[tokio::test]
 async fn catalog_backend_reuses_tcp_keep_alive_connections() {
@@ -73,7 +79,7 @@ async fn catalog_backend_reuses_tcp_keep_alive_connections() {
         catalog.fetch_items(&[WorkshopId(101)]).await.unwrap().len(),
         1
     );
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
     assert_eq!(
         catalog
             .fetch_collection(WorkshopId(202))
@@ -82,7 +88,7 @@ async fn catalog_backend_reuses_tcp_keep_alive_connections() {
             .collection_id,
         WorkshopId(202)
     );
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
     assert_eq!(
         catalog.search(&SearchQuery::default()).await.unwrap().total,
         0
@@ -138,7 +144,7 @@ async fn steam_web_api_reuses_tcp_keep_alive_connections() {
     let steam = SteamWebApiProvider::with_base_url(steam_url, mirror);
     let col = steam.fetch_collection(WorkshopId(300)).await.unwrap();
     assert_eq!(col.items.len(), 1);
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
     assert_eq!(
         steam.fetch_items(&[WorkshopId(301)]).await.unwrap().len(),
         2
@@ -181,7 +187,7 @@ async fn downloader_reuses_tcp_keep_alive_connections() {
             .await
             .unwrap();
         assert_eq!(res.bytes_written, 9);
-        tokio::task::yield_now().await;
+        settle_keep_alive_pool().await;
     }
 
     let conns = cdn_served.lock().unwrap();

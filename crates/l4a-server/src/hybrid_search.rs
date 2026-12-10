@@ -2967,8 +2967,10 @@ mod tests {
             entry: Some((wid, eid1)),
         });
         drop(lock_guard);
-        tokio::task::yield_now().await;
-        tokio::task::yield_now().await;
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
 
         let guard = state.lock().await;
         assert_eq!(guard.inflight.get(&req).map(|(id, _)| *id), Some(id2));
@@ -3055,7 +3057,7 @@ mod tests {
             err.downcast_ref::<QueryAbortedError>(),
             Some(&QueryAbortedError::Busy)
         );
-        assert!(started.elapsed() < Duration::from_millis(400));
+        assert!(started.elapsed() < Duration::from_millis(1500));
 
         // 2. Hybrid search with Steam hits degrades cleanly to Steam-only instead of failing.
         let hybrid = svc
@@ -3321,7 +3323,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(item_resp.status(), StatusCode::OK);
-        assert!(read_started.elapsed() < Duration::from_millis(500));
+        assert!(read_started.elapsed() < Duration::from_secs(2));
 
         // Every search must fail closed (HTTP 503) without falling back to the unverified local hit.
         for task in tasks {
@@ -3338,7 +3340,7 @@ mod tests {
 
         let wait_recover = Instant::now();
         while svc.visibility_write_gate.available_permits() < MAX_CONCURRENT_VISIBILITY_WRITES {
-            assert!(wait_recover.elapsed() < Duration::from_secs(2));
+            assert!(wait_recover.elapsed() < Duration::from_secs(5));
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(

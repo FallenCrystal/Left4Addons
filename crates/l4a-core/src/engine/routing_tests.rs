@@ -9,6 +9,11 @@ use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
+async fn settle_keep_alive_pool() {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
 async fn start_routed_keep_alive_server() -> (SocketAddr, Arc<Mutex<Vec<(String, usize)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -149,7 +154,7 @@ async fn covers_and_routed_requests_reuse_tcp_keep_alive_connections() {
             .unwrap();
         assert_eq!(mime, "image/jpeg");
         assert!(!bytes.is_empty());
-        tokio::task::yield_now().await;
+        settle_keep_alive_pool().await;
     }
     {
         let recorded = served_conns.lock().unwrap();
@@ -171,7 +176,7 @@ async fn covers_and_routed_requests_reuse_tcp_keep_alive_connections() {
         .unwrap();
     assert_eq!(resp_get.status(), reqwest::StatusCode::FOUND);
     let _ = resp_get.bytes().await.unwrap();
-    tokio::task::yield_now().await;
+    settle_keep_alive_pool().await;
 
     let resp_post = engine
         .prepare_routed_post("http://192.168.0.1/redirect/post", Duration::from_secs(5))
