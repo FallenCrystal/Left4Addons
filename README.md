@@ -28,12 +28,13 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 
 > [!TIP]
 > L4A (Left4Addons) 还处于开发早期. 可能包含错误. 欢迎贡献或打开问题! [AI 说明](#生成式-ai-声明)  
-> 我们不会提供任何官方服务器. 您可以自己[部署 Catalog 服务](docs/guides/catalog-server-guide.md). 不需要 Steam API Key, 只需一个可选的 Steam 小号即可.
+> 我们不会提供任何官方服务器 (未来可能会提供第三方公共服务器列表).  
+> 您可以自己[部署 Catalog 服务](docs/guides/catalog-server-guide.md). 不需要 Steam API Key, 只需一个可选的 Steam 小号即可.
 > 
 > 其它模组管理器如 [FireAxe](https://github.com/ktxiaok/FireAxe), [LytVPK](https://github.com/LaoYutang/lytvpk) 同样也很棒. 是否能和 L4A 共存需要测试.  
 > L4A 专注于求生之路游戏本身的 `.vpk` 模组, [Steam 创意工坊](https://steamcommunity.com/app/550/workshop/).  
 > 不会推出公共/加速下载服务, 或与组件无关的功能 (如安装DLL插件).  
-> 要使用代理, 特定CDN或使用其它 API, 请配置 [mirrors.json](docs/guides/mirrors-configuration.md)
+> 要使用代理, 特定CDN或将创意工坊请求路由到其它 HTTP API, 请配置 [mirrors.json](docs/guides/mirrors-configuration.md)
 
 > [!IMPORTANT]
 > 截至目前, L4A 不支持模组优先级选项, 且分组模型还非常简陋. 如果您恰好需要这些功能, 请打开一个问题, 之后再回来看看!
@@ -52,7 +53,7 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 - 直接使用 [Steam 创意工坊](https://steamcommunity.com/app/550/workshop/). 提供内置搜索, Tag, 合集, 下载等. 内置画廊和组件详情
 - 下载创意工坊组件时处理组件的依赖项.
 - 自动检测从创意工坊上下架的物品
-- Dummy Bypass : 保留创意工坊订阅的情况下, 生成假文件 (Dummy) 来阻止求生之路下载同版本的模组.
+- Dummy Bypass : 保留创意工坊订阅的情况下, 生成假文件 (Dummy) 来阻止游戏下载同版本的模组. 不再需要取消订阅.
 - Hotplug: 动态加载模组. 模型可以直接在游戏内生效 (无需重进服务器), 地图 / VScript 则需要在主菜单热加载才会起作用.
 - 内容过滤器: 基于 [Left4Filters 小模型](https://github.com/FallenCrystal/Left4Filters) 的不合适宜的内容过滤器.
 - 直接在启动器内启动游戏 (也可以顺带自动注入 Hotplug)
@@ -61,11 +62,15 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 不需要安装器, 直接将exe和l4a文件夹解压在空白文件夹就可以使用了.  
 如果网络不佳无法访问 Steam, 请使用或部署一个 Catalog 服务器, 并使用加速器或代理软件.
 
-内容过滤器需要自己部署. 开启它需要 Python 3.14 (+venv) 和 Git.  
-如果需要使用这项功能, 请在 Catalog 服务器上部署或先完整安装 Python 和 Git.
+内容过滤器需要在自己的计算机上部署. 使用自动部署需要 Python 3.14 (+venv) 和 Git.  
+如果需要使用这项功能, 请在 Catalog 服务器上部署或先完整安装 Python 和 Git.  
+这会吃掉大约 300 MiB 的空间, 如果您第一次在电脑上安装 Git 和 Python, 需要的空间可能会更多.
 
 Dummy Bypass 和 Hotplug 默认关闭, 因为这些功能是实验性的或可能干扰游戏或其它模组管理器的行为.  
 仅在您确认想要使用 L4A 并且您知道它会做什么的情况下在设置内开启.
+
+Hotplug 支持 DXVK, 兼容 L4N 和其它一些 Hook. 但Hook行为本身具有风险, 可能会破坏内存, 崩溃游戏, 随着游戏更新出现 Bug.  
+(但V社应该不会再更新引擎方面的内容了 还是Outbreak更的概率大一点)
 
 ---
 
@@ -127,7 +132,7 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 
 我们接受 AI 贡献. 但是:
 - 需要打开PR或贡献: 请写明目标 (可以不包含原始提示词), 工具和模型型号. 
-- 需要打开Issue: 禁止生成代码相关片段. 尽可能描述用户所描述的指定问题. 提供更多的日志或其它可用信息.
+- 需要打开Issue: 禁止生成或标记代码相关片段. 尽可能描述用户所描述的指定问题. 提供更多的日志或其它可用信息.
 
 ---
 
