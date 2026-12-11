@@ -1,21 +1,21 @@
 use crate::audit::{
-    audited, batch_summary, filter_batch_summary, filter_status_summary, game_status_summary,
-    hotplug_summary, no_summary, profile_summary, reconcile_summary, search_summary, sync_summary,
-    OP_TARGET,
+    audited, batch_summary, filter_batch_summary, filter_status_summary, folder_toggle_summary,
+    game_status_summary, hotplug_summary, no_summary, profile_summary, reconcile_summary,
+    search_summary, sync_summary, OP_TARGET,
 };
 use crate::TauriState;
 use l4a_core::steam::SteamCapabilities;
 use l4a_core::{validate_external_url, CoreError};
 use l4a_logging::redact::redact_url_str;
 use l4a_protocol::{
-    AddonBatchReport, AddonDirType, AddonId, AddonSummary, AppConfig, BundleId, BundleRecord,
-    DashboardSnapshot, DependencyCheckResult, DesktopError, DesktopErrorCode,
+    AddonBatchReport, AddonDirType, AddonFolder, AddonId, AddonSummary, AppConfig, BundleId,
+    BundleRecord, DashboardSnapshot, DependencyCheckResult, DesktopError, DesktopErrorCode,
     FilterCacheClearResult, FilterEvaluationBatchResponse, FilterEvaluationTarget,
-    GameInstanceStatus, GroupId, HotplugSyncReport, IssueId, LaunchGameRequest, LoadoutProfile,
-    LocalFilterStatus, ProfileApplyReport, ProfileId, ReconcileAction, ReconcileBatchItem,
-    ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig, SearchQuery, SearchResponse,
-    SyncReport, TaskId, TrackedCollectionRecord, UpsertFilterExclusionRequest, UserGroup,
-    WorkshopId, WorkshopItemRecord,
+    FolderDeletePolicy, FolderId, FolderToggleReport, GameInstanceStatus, HotplugSyncReport,
+    IssueId, LaunchGameRequest, LoadoutProfile, LocalFilterStatus, ProfileApplyReport, ProfileId,
+    ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig,
+    SaveFolderRequest, SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
+    UpsertFilterExclusionRequest, WorkshopId, WorkshopItemRecord,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -670,29 +670,172 @@ pub async fn untrack_collection(
 }
 
 #[tauri::command]
-pub async fn save_user_group(
-    group: UserGroup,
+pub async fn save_folder(
+    request: SaveFolderRequest,
     state: State<'_, TauriState>,
-) -> Result<UserGroup, DesktopError> {
+) -> Result<AddonFolder, DesktopError> {
     audited(
-        "save_user_group",
-        format!("group_id={:?} name={:?}", group.id, group.name),
-        no_summary,
-        async { state.engine.save_user_group(group) },
+        "save_folder",
+        format!(
+            "folder_id={:?} parent_id={:?} name={:?} mode={:?}",
+            request.id, request.parent_id, request.name, request.mode
+        ),
+        |folder: &AddonFolder| format!("folder_id={:?}", folder.id),
+        run_engine_blocking(&state, move |engine| engine.save_folder(request)),
     )
     .await
 }
 
 #[tauri::command]
-pub async fn delete_user_group(
-    group_id: GroupId,
+pub async fn move_folder(
+    folder_id: FolderId,
+    parent_id: Option<FolderId>,
+    sort_order: Option<i32>,
+    state: State<'_, TauriState>,
+) -> Result<AddonFolder, DesktopError> {
+    let detail =
+        format!("folder_id={folder_id:?} parent_id={parent_id:?} sort_order={sort_order:?}");
+    audited(
+        "move_folder",
+        detail,
+        |folder: &AddonFolder| format!("folder_id={:?}", folder.id),
+        run_engine_blocking(&state, move |engine| {
+            engine.move_folder(&folder_id, parent_id.as_ref(), sort_order)
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn delete_folder(
+    folder_id: FolderId,
+    policy: Option<FolderDeletePolicy>,
     state: State<'_, TauriState>,
 ) -> Result<(), DesktopError> {
+    let policy = policy.unwrap_or_default();
+    let detail = format!("folder_id={folder_id:?} policy={policy:?}");
     audited(
-        "delete_user_group",
-        format!("group_id={group_id:?}"),
+        "delete_folder",
+        detail,
         no_summary,
-        async { state.engine.delete_user_group(&group_id) },
+        run_engine_blocking(&state, move |engine| {
+            engine.delete_folder(&folder_id, policy)
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn move_addons_to_folder(
+    addon_ids: Vec<AddonId>,
+    folder_id: Option<FolderId>,
+    state: State<'_, TauriState>,
+) -> Result<(), DesktopError> {
+    let detail = format!("{} folder_id={folder_id:?}", ids_detail(&addon_ids));
+    audited(
+        "move_addons_to_folder",
+        detail,
+        no_summary,
+        run_engine_blocking(&state, move |engine| {
+            engine.move_addons_to_folder(&addon_ids, folder_id.as_ref())
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_folder_addons(
+    folder_id: FolderId,
+    addon_ids: Vec<AddonId>,
+    state: State<'_, TauriState>,
+) -> Result<AddonFolder, DesktopError> {
+    let detail = format!("folder_id={folder_id:?} {}", ids_detail(&addon_ids));
+    audited(
+        "set_folder_addons",
+        detail,
+        |folder: &AddonFolder| format!("members={}", folder.addon_ids.len()),
+        run_engine_blocking(&state, move |engine| {
+            engine.set_folder_addons(&folder_id, &addon_ids)
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn toggle_folder(
+    folder_id: FolderId,
+    enabled: bool,
+    state: State<'_, TauriState>,
+) -> Result<FolderToggleReport, DesktopError> {
+    let detail = format!("folder_id={folder_id:?} enabled={enabled}");
+    audited(
+        "toggle_folder",
+        detail,
+        folder_toggle_summary,
+        run_engine_blocking(&state, move |engine| {
+            engine.toggle_folder(&folder_id, enabled)
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn toggle_addons_in_folder(
+    folder_id: FolderId,
+    addon_ids: Vec<AddonId>,
+    enabled: bool,
+    state: State<'_, TauriState>,
+) -> Result<FolderToggleReport, DesktopError> {
+    let detail = format!(
+        "folder_id={folder_id:?} {} enabled={enabled}",
+        ids_detail(&addon_ids)
+    );
+    audited(
+        "toggle_addons_in_folder",
+        detail,
+        folder_toggle_summary,
+        run_engine_blocking(&state, move |engine| {
+            engine.toggle_addons_in_folder(&folder_id, &addon_ids, enabled)
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn roll_random_folder(
+    folder_id: FolderId,
+    state: State<'_, TauriState>,
+) -> Result<FolderToggleReport, DesktopError> {
+    let detail = format!("folder_id={folder_id:?}");
+    audited(
+        "roll_random_folder",
+        detail,
+        folder_toggle_summary,
+        run_engine_blocking(&state, move |engine| engine.roll_random_folder(&folder_id)),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_collection_to_folder(
+    collection_id: WorkshopId,
+    parent_id: Option<FolderId>,
+    state: State<'_, TauriState>,
+) -> Result<AddonFolder, DesktopError> {
+    let detail = format!("collection_id={collection_id} parent_id={parent_id:?}");
+    audited(
+        "import_collection_to_folder",
+        detail,
+        |folder: &AddonFolder| {
+            format!(
+                "folder_id={:?} members={}",
+                folder.id,
+                folder.addon_ids.len()
+            )
+        },
+        run_engine_blocking(&state, move |engine| {
+            engine.import_collection_to_folder(collection_id, parent_id.as_ref())
+        }),
     )
     .await
 }

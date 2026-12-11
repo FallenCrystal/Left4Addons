@@ -890,6 +890,19 @@ impl L4aEngine {
         }
     }
 
+    pub(super) fn target_for_folder_plan(
+        &self,
+        plan: &crate::grouping::FolderTogglePlan,
+    ) -> VpkMutationTarget {
+        VpkMutationTarget {
+            addon_ids: plan.to_disable.clone(),
+            issue_targets: HashMap::new(),
+            extra_paths: Vec::new(),
+            include_workshop_dummies: false,
+            report_addon_conflicts: plan.to_disable.len() > 1 || !plan.to_enable.is_empty(),
+        }
+    }
+
     pub(super) fn target_for_issues_with_actions(
         &self,
         items: &[(IssueId, Option<ReconcileAction>)],

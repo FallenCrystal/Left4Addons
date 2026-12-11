@@ -3,6 +3,7 @@ import * as ipc from '../../api/ipc';
 import type {
   AddonBatchReport,
   AddonDirType,
+  AddonFolder,
   AddonId,
   AddonSummary,
   AppConfig,
@@ -12,6 +13,8 @@ import type {
   DependencyCheckResult,
   FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
+  FolderDeletePolicy,
+  FolderToggleReport,
   GameInstanceStatus,
   HotplugSyncReport,
   LaunchGameRequest,
@@ -23,13 +26,13 @@ import type {
   ReconcileBatchReport,
   RenamePreviewItem,
   RenameRuleConfig,
+  SaveFolderRequest,
   SearchQuery,
   SearchResponse,
   SteamCapabilities,
   SyncReport,
   TrackedCollectionRecord,
   UpsertFilterExclusionRequest,
-  UserGroup,
   WorkshopDependency,
   WorkshopItemRecord,
 } from '../../api/ipc';
@@ -139,8 +142,26 @@ export interface DesktopClient {
   setBundleLocked: (bundleId: string, locked: boolean) => Promise<void>;
   trackCollection: (collectionId: string, autoSync: boolean) => Promise<TrackedCollectionRecord>;
   untrackCollection: (collectionId: string) => Promise<void>;
-  saveUserGroup: (group: UserGroup) => Promise<UserGroup>;
-  deleteUserGroup: (groupId: string) => Promise<void>;
+  saveFolder: (request: SaveFolderRequest) => Promise<AddonFolder>;
+  moveFolder: (
+    folderId: string,
+    parentId?: string | null,
+    sortOrder?: number | null,
+  ) => Promise<AddonFolder>;
+  deleteFolder: (folderId: string, policy?: FolderDeletePolicy) => Promise<void>;
+  moveAddonsToFolder: (addonIds: string[], folderId?: string | null) => Promise<void>;
+  setFolderAddons: (folderId: string, addonIds: string[]) => Promise<AddonFolder>;
+  toggleFolder: (folderId: string, enabled: boolean) => Promise<FolderToggleReport>;
+  toggleAddonsInFolder: (
+    folderId: string,
+    addonIds: string[],
+    enabled: boolean,
+  ) => Promise<FolderToggleReport>;
+  rollRandomFolder: (folderId: string) => Promise<FolderToggleReport>;
+  importCollectionToFolder: (
+    collectionId: string,
+    parentId?: string | null,
+  ) => Promise<AddonFolder>;
   saveProfile: (profile: LoadoutProfile) => Promise<LoadoutProfile>;
   deleteProfile: (profileId: string) => Promise<void>;
   applyProfile: (profileId: string) => Promise<ProfileApplyReport>;
@@ -201,8 +222,15 @@ export function getClient(tauri: boolean): DesktopClient {
       setBundleLocked: ipc.setBundleLocked,
       trackCollection: ipc.trackCollection,
       untrackCollection: ipc.untrackCollection,
-      saveUserGroup: ipc.saveUserGroup,
-      deleteUserGroup: ipc.deleteUserGroup,
+      saveFolder: ipc.saveFolder,
+      moveFolder: ipc.moveFolder,
+      deleteFolder: ipc.deleteFolder,
+      moveAddonsToFolder: ipc.moveAddonsToFolder,
+      setFolderAddons: ipc.setFolderAddons,
+      toggleFolder: ipc.toggleFolder,
+      toggleAddonsInFolder: ipc.toggleAddonsInFolder,
+      rollRandomFolder: ipc.rollRandomFolder,
+      importCollectionToFolder: ipc.importCollectionToFolder,
       saveProfile: ipc.saveProfile,
       deleteProfile: ipc.deleteProfile,
       applyProfile: ipc.applyProfile,
@@ -256,8 +284,15 @@ export function getClient(tauri: boolean): DesktopClient {
     setBundleLocked: (id, l) => previewEngine.setBundleLocked(id, l),
     trackCollection: (id, a) => previewEngine.trackCollection(id, a),
     untrackCollection: (id) => previewEngine.untrackCollection(id),
-    saveUserGroup: (g) => previewEngine.saveUserGroup(g),
-    deleteUserGroup: (id) => previewEngine.deleteUserGroup(id),
+    saveFolder: (req) => previewEngine.saveFolder(req),
+    moveFolder: (id, p, o) => previewEngine.moveFolder(id, p, o),
+    deleteFolder: (id, policy) => previewEngine.deleteFolder(id, policy),
+    moveAddonsToFolder: (ids, fid) => previewEngine.moveAddonsToFolder(ids, fid),
+    setFolderAddons: (fid, ids) => previewEngine.setFolderAddons(fid, ids),
+    toggleFolder: (fid, en) => previewEngine.toggleFolder(fid, en),
+    toggleAddonsInFolder: (fid, ids, en) => previewEngine.toggleAddonsInFolder(fid, ids, en),
+    rollRandomFolder: (fid) => previewEngine.rollRandomFolder(fid),
+    importCollectionToFolder: (cid, pid) => previewEngine.importCollectionToFolder(cid, pid),
     saveProfile: (p) => previewEngine.saveProfile(p),
     deleteProfile: (id) => previewEngine.deleteProfile(id),
     applyProfile: (id) => previewEngine.applyProfile(id),

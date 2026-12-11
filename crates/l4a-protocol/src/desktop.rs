@@ -2,7 +2,7 @@ use crate::filter::{
     ClientFilterConfig, FilterExclusionRecord, FilterItemVerdict, LocalFilterStatus,
 };
 use crate::game::{GameInstanceStatus, HotplugSyncReport};
-use crate::ids::{AddonId, BundleId, GroupId, IssueId, ProfileId, TaskId, WorkshopId};
+use crate::ids::{AddonId, BundleId, FolderId, IssueId, ProfileId, TaskId, WorkshopId};
 use crate::workshop::{MetadataSource, WorkshopDependency, WorkshopItemStatus};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -303,17 +303,78 @@ pub struct TrackedCollectionRecord {
     pub last_synced_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderMode {
+    /// 普通多选文件夹：子项自由启停，支持整组批量开关。
+    #[default]
+    Normal,
+    /// 单选互斥文件夹：同一时间仅保留一个直接子项（组件、整合包或子文件夹）启用。
+    Single,
+    /// 随机单选文件夹：单选互斥，并支持一键随机切换。
+    SingleRandom,
+    /// 联动文件夹：切换任意成员时同步切换整个文件夹内托管组件。
+    Lockstep,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct UserGroup {
-    pub id: GroupId,
+pub struct AddonFolder {
+    pub id: FolderId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<FolderId>,
     pub name: String,
     #[serde(default)]
-    pub tags: Vec<String>,
+    pub mode: FolderMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
     #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub sort_order: i32,
+    #[serde(default)]
     pub addon_ids: Vec<AddonId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveFolderRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<FolderId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_id: Option<FolderId>,
+    pub name: String,
+    #[serde(default)]
+    pub mode: FolderMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sort_order: Option<i32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum FolderDeletePolicy {
+    /// 删除文件夹，并将直接子文件夹与直接组件上移至父文件夹（或未整理）。
+    #[default]
+    PromoteChildren,
+    /// 删除该文件夹及其全部子文件夹，树下所有组件回到未整理状态（不删除磁盘文件）。
+    UngroupSubtree,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FolderToggleReport {
+    pub folder_id: FolderId,
+    pub enabled_count: usize,
+    pub disabled_count: usize,
+    #[serde(default)]
+    pub selected_addon_ids: Vec<AddonId>,
+    #[serde(default)]
+    pub skipped_workshop_only: Vec<AddonId>,
+    pub batch: AddonBatchReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -596,7 +657,7 @@ pub struct DashboardSnapshot {
     pub addons: Vec<AddonSummary>,
     pub bundles: Vec<BundleRecord>,
     pub collections: Vec<TrackedCollectionRecord>,
-    pub user_groups: Vec<UserGroup>,
+    pub folders: Vec<AddonFolder>,
     pub profiles: Vec<LoadoutProfile>,
     pub open_issues: Vec<ReconcileIssue>,
     pub tasks: Vec<TaskRecord>,

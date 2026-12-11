@@ -1,14 +1,5 @@
 import type { AddonSummary, LoadoutProfile } from '../../../api/ipc';
 
-export type OrganizeTab = 'bundles' | 'collections' | 'groups' | 'profiles';
-
-export type InspectedTarget =
-  | { kind: 'bundle'; id: string }
-  | { kind: 'collection'; id: string }
-  | { kind: 'group'; id: string }
-  | { kind: 'profile'; id: string }
-  | null;
-
 export interface GroupMemberSummary {
   members: AddonSummary[];
   installed: AddonSummary[];

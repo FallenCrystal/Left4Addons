@@ -219,6 +219,7 @@ export interface BuildLibraryDisplayItemsParams {
   externalFilter: ExternalAddonFilter | null;
   scope: LibraryScope;
   effectiveCategory: string;
+  folderFilterAddonIds?: ReadonlySet<string> | null;
   trimmedQuery: string;
   sortBy: LibrarySort;
   namePreference: AddonNamePreference;
@@ -235,6 +236,7 @@ export function buildLibraryDisplayItems({
   externalFilter,
   scope,
   effectiveCategory,
+  folderFilterAddonIds,
   trimmedQuery,
   sortBy,
   namePreference,
@@ -254,6 +256,7 @@ export function buildLibraryDisplayItems({
   const matchesScope = (a: AddonSummary): boolean => {
     if (extAddonSet && !extAddonSet.has(a.id)) return false;
     if (extWorkshopSet && (!a.workshopId || !extWorkshopSet.has(a.workshopId))) return false;
+    if (folderFilterAddonIds && !folderFilterAddonIds.has(a.id)) return false;
 
     if (scope === 'loading' && (a.installState !== 'installed' || a.primaryDir !== 'loading')) {
       return false;

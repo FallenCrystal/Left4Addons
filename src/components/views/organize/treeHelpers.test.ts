@@ -1,0 +1,149 @@
+// @vitest-environment node
+import { describe, expect, it } from 'vitest';
+import type { AddonFolder, AddonSummary, BundleRecord } from '../../../api/ipc';
+import {
+  buildFolderTree,
+  collectDescendantFolderIds,
+  findRuleEnforcingFolderId,
+  getFolderPathString,
+  parseDragPayload,
+  resolveBundleFolderId,
+  serializeDragPayload,
+} from './treeHelpers';
+
+function makeAddon(id: string, overrides: Partial<AddonSummary> = {}): AddonSummary {
+  return {
+    id,
+    title: id,
+    categories: [],
+    maps: [],
+    filesCount: 1,
+    fileSize: 1024,
+    installState: 'installed',
+    primaryDir: 'loading',
+    enabled: true,
+    hasDummyBypass: false,
+    updateAvailable: false,
+    remoteStatus: 'active',
+    addonInfo: {},
+    ...overrides,
+  };
+}
+
+function makeFolder(id: string, overrides: Partial<AddonFolder> = {}): AddonFolder {
+  return {
+    id,
+    parentId: null,
+    name: id,
+    mode: 'normal',
+    note: '',
+    sortOrder: 0,
+    addonIds: [],
+    ...overrides,
+  };
+}
+
+describe('organize treeHelpers', () => {
+  it('builds nested trees, keeps multi-part bundles cohesive, and computes unorganized items', () => {
+    const a1 = makeAddon('ws:1', { categories: ['Campaign'], enabled: true, fileSize: 100 });
+    const a2 = makeAddon('ws:2', { categories: ['Campaign'], enabled: true, fileSize: 200 });
+    const a3 = makeAddon('ws:3', { categories: ['Weapon'], enabled: false, fileSize: 300 });
+    const a4 = makeAddon('ws:4', { categories: ['Skin'], enabled: true, fileSize: 400 });
+    const addons = [a1, a2, a3, a4];
+    const addonsById = new Map(addons.map((a) => [a.id, a]));
+
+    // Only Part 1 (`ws:1`) is explicitly stored in `f-sub`; Part 2 (`ws:2`) should follow cohesively.
+    const bundles: BundleRecord[] = [
+      {
+        id: 'bundle:camp',
+        name: 'Camp Bundle',
+        kind: 'campaign_parts',
+        locked: false,
+        memberAddonIds: ['ws:1', 'ws:2'],
+        maps: [],
+      },
+    ];
+    const folders: AddonFolder[] = [
+      makeFolder('f-root', { name: 'Campaigns', sortOrder: 0 }),
+      makeFolder('f-sub', {
+        parentId: 'f-root',
+        name: 'Featured',
+        sortOrder: 0,
+        addonIds: ['ws:1'],
+      }),
+      makeFolder('f-wep', {
+        name: 'Weapons',
+        mode: 'single_random',
+        sortOrder: 1,
+        addonIds: ['ws:3'],
+      }),
+    ];
+
+    const tree = buildFolderTree(folders, addons, addonsById, bundles, true);
+
+    expect(tree.roots.map((n) => n.folder.id)).toEqual(['f-root', 'f-wep']);
+    expect(tree.byId.get('f-root')?.children.map((n) => n.folder.id)).toEqual(['f-sub']);
+    expect(tree.bundleToFolderId.get('bundle:camp')).toBe('f-sub');
+
+    const subNode = tree.byId.get('f-sub')!;
+    // Both parts are cohesively attributed to f-sub, counted as 1 logical collapsed item!
+    expect(subNode.directAddonIds).toEqual(['ws:1', 'ws:2']);
+    expect(subNode.directItemCount).toBe(1);
+    expect(subNode.totalSize).toBe(300);
+    expect(subNode.activeLogicalUnits).toBe(1);
+
+    // Only ws:4 remains unorganized (ws:2 was cohesively claimed by Camp Bundle in f-sub).
+    expect(tree.unorganizedAddonIds).toEqual(['ws:4']);
+    expect(getFolderPathString('f-sub', folders)).toBe('Campaigns / Featured');
+  });
+
+  it('safely handles cyclic folder parent references without infinite loops', () => {
+    const folders: AddonFolder[] = [
+      makeFolder('a', { parentId: 'b', name: 'A' }),
+      makeFolder('b', { parentId: 'a', name: 'B' }),
+    ];
+    const tree = buildFolderTree(folders, [], new Map(), [], true);
+    expect(tree.byId.size).toBe(2);
+    expect(collectDescendantFolderIds('a', folders)).toEqual(new Set(['a', 'b']));
+  });
+
+  it('detects direct and ancestor rule-enforcing folders for single, single_random, and lockstep', () => {
+    const folders: AddonFolder[] = [
+      makeFolder('f-single', { mode: 'single', addonIds: ['a1'] }),
+      makeFolder('f-single-child', { parentId: 'f-single', mode: 'normal', addonIds: ['a2'] }),
+      makeFolder('f-lock', { mode: 'lockstep', addonIds: ['a3'] }),
+      makeFolder('f-lock-child', { parentId: 'f-lock', mode: 'normal', addonIds: ['a4'] }),
+      makeFolder('f-normal', { mode: 'normal', addonIds: ['a5'] }),
+    ];
+
+    expect(findRuleEnforcingFolderId('a1', folders)).toBe('f-single');
+    expect(findRuleEnforcingFolderId('a2', folders)).toBe('f-single-child');
+    expect(findRuleEnforcingFolderId('a3', folders)).toBe('f-lock');
+    expect(findRuleEnforcingFolderId('a4', folders)).toBe('f-lock');
+    expect(findRuleEnforcingFolderId('a5', folders)).toBeNull();
+    expect(findRuleEnforcingFolderId('unorganized', folders)).toBeNull();
+  });
+
+  it('resolves bundle folder by majority placement and round-trips drag payloads', () => {
+    const addons = [makeAddon('1'), makeAddon('2'), makeAddon('3')];
+    const addonsById = new Map(addons.map((a) => [a.id, a]));
+    const bundle: BundleRecord = {
+      id: 'b1',
+      name: 'B1',
+      kind: 'campaign_parts',
+      locked: false,
+      memberAddonIds: ['1', '2', '3'],
+      maps: [],
+    };
+    const mapping = new Map<string, string>([
+      ['1', 'f-a'],
+      ['2', 'f-b'],
+      ['3', 'f-b'],
+    ]);
+    expect(resolveBundleFolderId(bundle, addonsById, mapping)).toBe('f-b');
+
+    const serialized = serializeDragPayload({ kind: 'addons', addonIds: ['1', '2'] });
+    expect(parseDragPayload(serialized)).toEqual({ kind: 'addons', addonIds: ['1', '2'] });
+    expect(parseDragPayload('not-json')).toBeNull();
+  });
+});
