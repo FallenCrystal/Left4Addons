@@ -36,15 +36,13 @@ cargo run -p l4a-server -- --config ./catalog.toml   # 本地 Catalog 服务 htt
 
 ## 3. 校验矩阵
 
-与 CI (`.github/workflows/release.yml`) 保持一致：
+与 CI (`.github/workflows/ci.yml`，PR 到 `v2` 自动运行并由 `.github/workflows/release.yml` 复用；纯文档改动自动跳过) 保持一致：
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --exclude l4a-tauri --all-targets --locked -- -D warnings
-npm run lint && npm run typecheck && npm test && npm run build
-cargo test --locked                  # 5 个默认 crate
-cargo test -p l4a-game-hook --locked
-cargo check -p l4a-steam-bridge --locked
+npm run lint && npm run typecheck && npm test && npm run build && npm run catalog:build
+cargo test --workspace --exclude l4a-tauri --exclude l4a-steam-bridge --locked
 npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri   # Linux 上交叉检查桌面薄壳
 ```
 

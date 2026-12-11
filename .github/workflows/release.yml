@@ -4,20 +4,36 @@ on:
   push:
     branches:
       - v2
+    paths-ignore:
+      - 'README.md'
+      - 'AGENTS.md'
+      - '**/AGENTS.md'
+      - 'docs/**'
+      - 'preview/**'
+      - '.agents/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  checks:
-    name: Checks & Tests
+  ci:
+    name: CI
+    uses: ./.github/workflows/ci.yml
+
+  prepare:
+    name: Prepare Release Metadata & Web Assets
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       tag: ${{ steps.meta.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Compute release tag
         id: meta
@@ -35,62 +51,43 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
 
-      - name: Setup Python
-        uses: actions/setup-python@v5
+      - name: Build catalog admin console
+        run: |
+          set -euo pipefail
+          npm ci --no-audit --no-fund
+          npm run catalog:build
+          test -f crates/l4a-server/web-dist/index.html
+
+      - name: Upload catalog admin console
+        uses: actions/upload-artifact@v7
         with:
-          python-version: '3.12'
-
-      - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install frontend dependencies
-        run: npm ci --no-audit --no-fund
-
-      - name: Check Rust formatting and clippy
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --workspace --exclude l4a-tauri --all-targets --locked -- -D warnings
-
-      - name: Run frontend lint, tests, and build
-        run: |
-          npm run lint
-          npm run typecheck
-          npm test
-          npm run build
-
-      - name: Run Rust workspace tests
-        run: |
-          cargo test --locked
-          cargo test -p l4a-game-hook --locked
-          cargo check -p l4a-steam-bridge --locked
-          cargo check -p l4a-game-hook --locked
+          name: catalog-web-dist
+          path: crates/l4a-server/web-dist
+          if-no-files-found: error
+          retention-days: 1
 
   catalog-linux:
     name: Build Catalog Server Linux x64
-    needs: checks
+    needs: prepare
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     env:
-      TAG: ${{ needs.checks.outputs.tag }}
+      TAG: ${{ needs.prepare.outputs.tag }}
       TARGET: x86_64-unknown-linux-musl
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Download catalog admin console
+        uses: actions/download-artifact@v8
         with:
-          node-version: '24'
-          cache: npm
+          name: catalog-web-dist
+          path: crates/l4a-server/web-dist
 
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -100,25 +97,21 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: catalog-linux-musl
+          shared-key: release-catalog-linux-musl
+          cache-bin: false
 
       - name: Install musl toolchain
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
-
-      - name: Build catalog admin console
-        run: |
-          set -euo pipefail
-          npm ci --no-audit --no-fund
-          npm run catalog:build
-          test -f crates/l4a-server/web-dist/index.html
 
       # musl + static linking keeps the binary runnable on any x86_64 Linux,
       # independent of the host glibc version.
       - name: Build static l4a-server
         run: |
           set -euo pipefail
+          test -f crates/l4a-server/web-dist/index.html
           cargo build -p l4a-server --release --locked --target "$TARGET"
           bin="target/$TARGET/release/l4a-server"
           file "$bin"
@@ -148,28 +141,129 @@ jobs:
           cat "$out/$name.tar.gz.sha256"
 
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: release-catalog-linux-x64
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
-  windows:
-    name: Build Windows x64
-    needs: checks
+  catalog-windows:
+    name: Build Catalog Server Windows x64
+    needs: prepare
     runs-on: windows-latest
+    timeout-minutes: 25
     env:
-      TAG: ${{ needs.checks.outputs.tag }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
+
+      - name: Download catalog admin console
+        uses: actions/download-artifact@v8
+        with:
+          name: catalog-web-dist
+          path: crates/l4a-server/web-dist
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-catalog-windows
+          cache-bin: false
+
+      # .cargo/config.toml enables +crt-static for x86_64-pc-windows-msvc, so the
+      # server runs without the VC++ redistributable.
+      - name: Build Windows x64 catalog server
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'crates/l4a-server/web-dist/index.html' -PathType Leaf)) {
+            throw 'Catalog admin console was not restored into crates/l4a-server/web-dist'
+          }
+          cargo build -p l4a-server --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) {
+            throw "l4a-server build failed with exit code $LASTEXITCODE"
+          }
+          & 'target/x86_64-pc-windows-msvc/release/l4a-server.exe' --help | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "l4a-server.exe --help failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Package catalog server ZIP
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+          $outDir = Join-Path $env:RUNNER_TEMP 'release-assets'
+          $assetName = "left4addons-catalog-$env:TAG-win-x64.zip"
+          $stageDir = Join-Path $env:RUNNER_TEMP "stage-$assetName"
+          foreach ($dir in @($outDir, $stageDir)) {
+            if (Test-Path -LiteralPath $dir) {
+              Remove-Item -LiteralPath $dir -Recurse -Force
+            }
+          }
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+
+          $files = @{
+            'l4a-server.exe'       = 'target/x86_64-pc-windows-msvc/release/l4a-server.exe'
+            'catalog.example.toml' = 'crates/l4a-server/catalog.example.toml'
+            'README.md'            = 'crates/l4a-server/README.md'
+            'LICENSE'              = 'LICENSE'
+          }
+          foreach ($entry in $files.GetEnumerator()) {
+            if (-not (Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
+              throw "Missing required build artifact: $($entry.Value)"
+            }
+            $dest = Join-Path $stageDir $entry.Key
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+            Copy-Item -LiteralPath $entry.Value -Destination $dest
+          }
+
+          $zipPath = Join-Path $outDir $assetName
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          # LF line ending so `sha256sum -c` in the Linux publish job parses it.
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash *$assetName`n")
+          Write-Host "$hash *$assetName"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-catalog-windows-x64
+          path: ${{ runner.temp }}/release-assets/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  desktop-windows:
+    name: Build Desktop App Windows x64
+    needs: prepare
+    runs-on: windows-latest
+    timeout-minutes: 25
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
           node-version: '24'
           cache: npm
@@ -177,46 +271,25 @@ jobs:
       - name: Setup Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
           targets: x86_64-pc-windows-msvc,i686-pc-windows-msvc
 
+      # Also cache src-tauri/target so nested l4a-steam-bridge (steamworks-sys) and
+      # 32-bit l4a-game-hook dependency builds inside src-tauri/build.rs are reused.
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-desktop-windows
+          cache-bin: false
+          workspaces: |
+            . -> target
+            . -> src-tauri/target
 
-      - name: Install dependencies and fetch crates
+      - name: Install frontend dependencies
         run: |
           $ErrorActionPreference = 'Stop'
           npm ci --no-audit --no-fund
           if ($LASTEXITCODE -ne 0) {
             throw "npm ci failed with exit code $LASTEXITCODE"
-          }
-          cargo fetch --locked
-          if ($LASTEXITCODE -ne 0) {
-            throw "cargo fetch failed with exit code $LASTEXITCODE"
-          }
-
-      - name: Verify Windows clippy, core tests, and 32-bit hook target
-        run: |
-          $ErrorActionPreference = 'Stop'
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) {
-            throw "workspace clippy failed with exit code $LASTEXITCODE"
-          }
-          cargo clippy -p l4a-game-hook --target i686-pc-windows-msvc --all-targets --locked -- -D warnings
-          if ($LASTEXITCODE -ne 0) {
-            throw "32-bit l4a-game-hook clippy failed with exit code $LASTEXITCODE"
-          }
-          cargo test -p l4a-core -p l4a-protocol -p l4a-vpk -p l4a-logging --locked
-          if ($LASTEXITCODE -ne 0) {
-            throw "Windows core crate tests failed with exit code $LASTEXITCODE"
-          }
-          cargo test -p l4a-game-hook --locked
-          if ($LASTEXITCODE -ne 0) {
-            throw "l4a-game-hook tests failed with exit code $LASTEXITCODE"
-          }
-          cargo test -p l4a-game-hook --target i686-pc-windows-msvc --locked
-          if ($LASTEXITCODE -ne 0) {
-            throw "32-bit l4a-game-hook test failed with exit code $LASTEXITCODE"
           }
 
       - name: Build Windows x64 application
@@ -245,104 +318,74 @@ jobs:
             }
           }
 
-      # .cargo/config.toml enables +crt-static for x86_64-pc-windows-msvc, so the
-      # server runs without the VC++ redistributable.
-      - name: Build Windows x64 catalog server
-        run: |
-          $ErrorActionPreference = 'Stop'
-          npm run catalog:build
-          if ($LASTEXITCODE -ne 0) {
-            throw "catalog:build failed with exit code $LASTEXITCODE"
-          }
-          if (-not (Test-Path -LiteralPath 'crates/l4a-server/web-dist/index.html' -PathType Leaf)) {
-            throw 'Catalog admin console was not built into crates/l4a-server/web-dist'
-          }
-          cargo build -p l4a-server --release --locked --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) {
-            throw "l4a-server build failed with exit code $LASTEXITCODE"
-          }
-          & 'target/x86_64-pc-windows-msvc/release/l4a-server.exe' --help | Out-Null
-          if ($LASTEXITCODE -ne 0) {
-            throw "l4a-server.exe --help failed with exit code $LASTEXITCODE"
-          }
-
-      - name: Package portable ZIPs
+      - name: Package desktop app ZIP
         run: |
           $ErrorActionPreference = 'Stop'
           Add-Type -AssemblyName System.IO.Compression.FileSystem
 
           $outDir = Join-Path $env:RUNNER_TEMP 'release-assets'
-          if (Test-Path -LiteralPath $outDir) {
-            Remove-Item -LiteralPath $outDir -Recurse -Force
+          $assetName = "left4addons-$env:TAG-win-x64.zip"
+          $stageDir = Join-Path $env:RUNNER_TEMP "stage-$assetName"
+          foreach ($dir in @($outDir, $stageDir)) {
+            if (Test-Path -LiteralPath $dir) {
+              Remove-Item -LiteralPath $dir -Recurse -Force
+            }
           }
           New-Item -ItemType Directory -Path $outDir -Force | Out-Null
 
-          function New-ReleaseZip([string]$AssetName, [hashtable]$Files) {
-            $stageDir = Join-Path $env:RUNNER_TEMP "stage-$AssetName"
-            if (Test-Path -LiteralPath $stageDir) {
-              Remove-Item -LiteralPath $stageDir -Recurse -Force
-            }
-            foreach ($entry in $Files.GetEnumerator()) {
-              if (-not (Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
-                throw "Missing required build artifact: $($entry.Value)"
-              }
-              $dest = Join-Path $stageDir $entry.Key
-              New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
-              Copy-Item -LiteralPath $entry.Value -Destination $dest
-            }
-
-            $zipPath = Join-Path $outDir $AssetName
-            [System.IO.Compression.ZipFile]::CreateFromDirectory(
-              $stageDir,
-              $zipPath,
-              [System.IO.Compression.CompressionLevel]::Optimal,
-              $false
-            )
-            $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-            # LF line ending so `sha256sum -c` in the Linux publish job parses it.
-            [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash *$AssetName`n")
-            Write-Host "$hash *$AssetName"
-          }
-
           $releaseDir = 'target/x86_64-pc-windows-msvc/release'
-
-          New-ReleaseZip "left4addons-$env:TAG-win-x64.zip" @{
+          $files = @{
             'l4a-tauri.exe'                  = (Join-Path $releaseDir 'l4a-tauri.exe')
             'l4a/hooks/l4a-steam-bridge.dll' = (Join-Path $releaseDir 'l4a/hooks/l4a-steam-bridge.dll')
             'l4a/hooks/steam_api64.dll'      = (Join-Path $releaseDir 'l4a/hooks/steam_api64.dll')
             'l4a/hooks/l4a-game-hook.dll'    = (Join-Path $releaseDir 'l4a/hooks/l4a-game-hook.dll')
             'LICENSE'                        = 'LICENSE'
           }
-
-          New-ReleaseZip "left4addons-catalog-$env:TAG-win-x64.zip" @{
-            'l4a-server.exe'       = (Join-Path $releaseDir 'l4a-server.exe')
-            'catalog.example.toml' = 'crates/l4a-server/catalog.example.toml'
-            'README.md'            = 'crates/l4a-server/README.md'
-            'LICENSE'              = 'LICENSE'
+          foreach ($entry in $files.GetEnumerator()) {
+            if (-not (Test-Path -LiteralPath $entry.Value -PathType Leaf)) {
+              throw "Missing required build artifact: $($entry.Value)"
+            }
+            $dest = Join-Path $stageDir $entry.Key
+            New-Item -ItemType Directory -Path (Split-Path -Parent $dest) -Force | Out-Null
+            Copy-Item -LiteralPath $entry.Value -Destination $dest
           }
 
+          $zipPath = Join-Path $outDir $assetName
+          [System.IO.Compression.ZipFile]::CreateFromDirectory(
+            $stageDir,
+            $zipPath,
+            [System.IO.Compression.CompressionLevel]::Optimal,
+            $false
+          )
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          # LF line ending so `sha256sum -c` in the Linux publish job parses it.
+          [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash *$assetName`n")
+          Write-Host "$hash *$assetName"
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: release-windows-x64
+          name: release-desktop-windows-x64
           path: ${{ runner.temp }}/release-assets/*
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
 
   publish:
     name: Publish Pre-release
-    needs: [checks, catalog-linux, windows]
+    needs: [ci, prepare, catalog-linux, catalog-windows, desktop-windows]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     env:
-      TAG: ${{ needs.checks.outputs.tag }}
+      TAG: ${{ needs.prepare.outputs.tag }}
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download release assets
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: release-assets
