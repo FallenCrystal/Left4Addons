@@ -21,6 +21,6 @@ Architecture and API contracts: [docs/README.md](docs/README.md). Full workflow,
 ## Commits
 
 - Conventional Commits (`type(scope): subject`), with a body explaining what changed and why.
-- Each commit ends with one `Model:` trailer per model involved, with roles and a short sentence, e.g. `Model: GPT 6.2 Sol (review,edit) - reviewed and fixed the sync loop`.
+- Each commit ends with one `Model:` trailer per model involved, with roles and a short sentence, e.g. `Model: GPT 6.2 Sol (review,edit) - reviewed and fixed the sync loop`. Do not fill with tool name only (e.g. `Antigravity`, `Codex`). If you don't know who you are, Ask user which model they are using.
 - If uncommitted changes were not made by you (the committing model), ask the user before committing them.
 - No local GPG key exists on this machine: when `gh` is available, create signed commits through the GraphQL `createCommitOnBranch` mutation (see the contributing guide).
