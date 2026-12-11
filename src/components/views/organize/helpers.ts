@@ -1,17 +1,13 @@
-import type { AddonSummary, LoadoutProfile } from '../../../api/ipc';
-
-export interface GroupMemberSummary {
-  members: AddonSummary[];
-  installed: AddonSummary[];
-  loading: AddonSummary[];
-  enabledLoading: AddonSummary[];
-  totalSize: number;
-  firstCover: string | undefined;
-  firstLocalCover: string | undefined;
-  firstPath: string | undefined;
-  allEnabled: boolean;
-  noneEnabled: boolean;
-}
+import { useEffect, useMemo } from 'react';
+import type { useTranslation } from 'react-i18next';
+import type { AddonSummary, BundleRecord, LoadoutProfile } from '../../../api/ipc';
+import { useContentFilterContext } from '../../../state/ContentFilterContext';
+import {
+  addonFilterKey,
+  formatRedactedAddonLabel,
+  resolveAddonVerdict,
+  type resolveBundleCoverPresentation,
+} from '../../../utils/contentFilter';
 
 export interface ProfileDiff {
   toEnable: AddonSummary[];
@@ -23,43 +19,6 @@ export interface ProfileDiff {
 export interface MemberRowBadge {
   text: string;
   tone: 'primary' | 'secondary' | 'tertiary' | 'error' | 'surface';
-}
-
-export function summarizeGroupMembers(
-  memberIds: string[],
-  addonsById: Map<string, AddonSummary>,
-): GroupMemberSummary {
-  const members: AddonSummary[] = [];
-  for (const id of memberIds) {
-    const a = addonsById.get(id);
-    if (a) members.push(a);
-  }
-  const installed = members.filter((a) => a.installState === 'installed');
-  const loading = installed.filter((a) => a.primaryDir === 'loading');
-  const enabledLoading = loading.filter((a) => a.enabled);
-  const totalSize = installed.reduce((sum, a) => sum + a.fileSize, 0);
-  const firstCover =
-    members.find((a) => a.maps.length > 0 && a.coverImage)?.coverImage ??
-    members.find((a) => a.coverImage)?.coverImage;
-  const firstLocalCover =
-    members.find((a) => a.maps.length > 0 && a.localCoverImage)?.localCoverImage ??
-    members.find((a) => a.localCoverImage)?.localCoverImage;
-  const firstPath = installed.find((a) => a.currentPath)?.currentPath;
-
-  const allEnabled = loading.length > 0 && enabledLoading.length === loading.length;
-  const noneEnabled = enabledLoading.length === 0;
-  return {
-    members,
-    installed,
-    loading,
-    enabledLoading,
-    totalSize,
-    firstCover,
-    firstLocalCover,
-    firstPath,
-    allEnabled,
-    noneEnabled,
-  };
 }
 
 export function computeProfileDiff(
@@ -86,4 +45,69 @@ export function computeProfileDiff(
     else if (want && addon.enabled) unchangedEnabled.push(addon);
   }
   return { toEnable, toDisable, unchangedEnabled, missingIds };
+}
+
+export function resolveFilteredBundleTitle(
+  bundle: BundleRecord,
+  coverPres: ReturnType<typeof resolveBundleCoverPresentation> | null,
+  visibleMembers: readonly AddonSummary[],
+  allMembers: readonly AddonSummary[],
+  t: ReturnType<typeof useTranslation>['t'],
+): string {
+  if (coverPres?.redactTitle || coverPres?.blurWholeCard) {
+    const wid =
+      visibleMembers.find((m) => m.workshopId)?.workshopId ??
+      allMembers.find((m) => m.workshopId)?.workshopId;
+    return formatRedactedAddonLabel(wid, t, coverPres.failureDisplay);
+  }
+  return bundle.name;
+}
+
+export function countVisibleBundleMaps(
+  bundle: BundleRecord,
+  visibleMembers: readonly AddonSummary[],
+  allMembers: readonly AddonSummary[],
+): number {
+  if (visibleMembers.length === allMembers.length) return bundle.maps.length;
+  const codes = new Set<string>();
+  for (const m of visibleMembers) {
+    for (const map of m.maps) codes.add(map.code);
+  }
+  return codes.size;
+}
+
+export function usePrioritizeFilterKeys(
+  addons: readonly AddonSummary[],
+  owner: string,
+  options?: { limit?: number; urgent?: boolean },
+): void {
+  const filterCtx = useContentFilterContext();
+  const { prioritizeFilterTargets } = filterCtx;
+  const limit = options?.limit ?? 24;
+  const urgent = options?.urgent ?? false;
+
+  const sig = useMemo(() => {
+    const keys: string[] = [];
+    const seen = new Set<string>();
+    for (const addon of addons) {
+      if (keys.length >= limit) break;
+      if (filterCtx.exclusionsByAddonId.get(addon.id)?.fingerprintValid) continue;
+      const verdict = resolveAddonVerdict(addon, filterCtx);
+      if (verdict === null || (verdict !== undefined && verdict.complete !== false)) continue;
+      const key = addonFilterKey(addon.id);
+      if (!seen.has(key)) {
+        seen.add(key);
+        keys.push(key);
+      }
+    }
+    return keys.join('\0');
+  }, [addons, filterCtx, limit]);
+
+  useEffect(() => {
+    if (!owner) return;
+    prioritizeFilterTargets(sig ? sig.split('\0') : [], { owner, urgent });
+    return () => {
+      prioritizeFilterTargets([], { owner });
+    };
+  }, [owner, prioritizeFilterTargets, sig, urgent]);
 }

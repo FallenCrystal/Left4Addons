@@ -1,4 +1,3 @@
-import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -16,7 +15,6 @@ import type {
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
-  FolderMode,
 } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../../state/useAppController';
@@ -32,7 +30,8 @@ import { formatAddonDisplayName, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox, IconButton, LinearProgress, Switch } from '../../m3/primitives';
-import { FolderModeIcon } from '../organize/OrganizeTreeSidebar';
+import { FolderBadgeChip } from '../organize/OrganizeShared';
+import type { FolderBadgeInfo } from '../organize/treeHelpers';
 import {
   isRemoteUnavailable,
   resolveLibraryMetadataTitle,
@@ -40,12 +39,7 @@ import {
   type LibraryDisplayItem,
 } from './helpers';
 
-export interface LibraryFolderBadgeInfo {
-  id: string;
-  pathLabel: string;
-  mode: FolderMode;
-  color?: string;
-}
+export type LibraryFolderBadgeInfo = FolderBadgeInfo;
 
 export interface LibraryGridProps {
   displayItems: LibraryDisplayItem[];
@@ -244,25 +238,12 @@ function BundleGridCard({
 
           {folderBadge && (
             <div className="l4a-card-folder-row">
-              <button
-                type="button"
-                className="l4a-folder-badge"
-                data-active={folderBadgeActive ? 'true' : 'false'}
-                data-tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-                aria-label={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-                style={
-                  {
-                    '--folder-accent': folderBadge.color || undefined,
-                  } as CSSProperties
-                }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectFolderFilter?.(folderBadge.id);
-                }}
-              >
-                <FolderModeIcon mode={folderBadge.mode} size={11} />
-                <span className="l4a-truncate">{folderBadge.pathLabel}</span>
-              </button>
+              <FolderBadgeChip
+                badge={folderBadge}
+                active={folderBadgeActive}
+                tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+                onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+              />
             </div>
           )}
 
@@ -536,25 +517,12 @@ function AddonGridCard({
 
           {folderBadge && (
             <div className="l4a-card-folder-row">
-              <button
-                type="button"
-                className="l4a-folder-badge"
-                data-active={folderBadgeActive ? 'true' : 'false'}
-                data-tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-                aria-label={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-                style={
-                  {
-                    '--folder-accent': folderBadge.color || undefined,
-                  } as CSSProperties
-                }
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSelectFolderFilter?.(folderBadge.id);
-                }}
-              >
-                <FolderModeIcon mode={folderBadge.mode} size={11} />
-                <span className="l4a-truncate">{folderBadge.pathLabel}</span>
-              </button>
+              <FolderBadgeChip
+                badge={folderBadge}
+                active={folderBadgeActive}
+                tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+                onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+              />
             </div>
           )}
 

@@ -4,10 +4,8 @@ import {
   AlertTriangle,
   ArrowRightLeft,
   ArrowUpCircle,
-  Copy,
   Download,
   EyeOff,
-  FolderInput,
   FolderOpen,
   Layers,
   Map as MapIcon,
@@ -34,13 +32,14 @@ import {
 import { formatBundleMemberLabel, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
-import { Button, FilterChip, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
+import { Button, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
+import { BundleMapsList, SheetFolderSection } from '../organize/OrganizeShared';
+import type { FolderBadgeInfo } from '../organize/treeHelpers';
 import {
   isRemoteUnavailable,
   resolveLibraryMetadataTitle,
   summarizeBundle,
 } from './helpers';
-import type { LibraryFolderBadgeInfo } from './LibraryGrid';
 
 export interface BundleDetailSheetProps {
   bundle: BundleRecord | null;
@@ -50,7 +49,7 @@ export interface BundleDetailSheetProps {
   busy: boolean;
   bundleTab: 'members' | 'maps';
   forceShowHiddenCards?: boolean;
-  folderBadge?: LibraryFolderBadgeInfo | null;
+  folderBadge?: FolderBadgeInfo | null;
   onMoveToFolder?: (addonIds: string[]) => void;
   onRemoveFromFolder?: (addonIds: string[]) => void;
   onBundleTabChange: (tab: 'members' | 'maps') => void;
@@ -311,58 +310,17 @@ export function BundleDetailSheet({
                 </div>
 
                 {onMoveToFolder && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                      <span
-                        className="md-label-medium"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
-                        {t('detail.folder')}
-                      </span>
-                      <IconButton
-                        size="sm"
-                        label={t('library.moveToFolder')}
-                        disabled={busy}
-                        onClick={() => onMoveToFolder(bundle.memberAddonIds)}
-                      >
-                        <FolderInput size={16} />
-                      </IconButton>
-                    </div>
-                    <div className="md-chip-row">
-                      {!folderBadge ? (
-                        <span
-                          className="md-body-small"
-                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                        >
-                          {t('detail.noFolder')}
-                        </span>
-                      ) : (
-                        <FilterChip
-                          label={folderBadge.pathLabel}
-                          tone="surface"
-                          disabled={busy}
-                          icon={
-                            folderBadge.color ? (
-                              <span
-                                style={{
-                                  width: 8,
-                                  height: 8,
-                                  borderRadius: 999,
-                                  backgroundColor: folderBadge.color,
-                                }}
-                              />
-                            ) : undefined
-                          }
-                          onClick={() => onMoveToFolder(bundle.memberAddonIds)}
-                          onRemove={
-                            onRemoveFromFolder
-                              ? () => onRemoveFromFolder(bundle.memberAddonIds)
-                              : undefined
-                          }
-                        />
-                      )}
-                    </div>
-                  </div>
+                  <SheetFolderSection
+                    folderLabel={folderBadge?.pathLabel}
+                    folderColor={folderBadge?.color}
+                    busy={busy}
+                    onMove={() => onMoveToFolder(bundle.memberAddonIds)}
+                    onRemove={
+                      onRemoveFromFolder
+                        ? () => onRemoveFromFolder(bundle.memberAddonIds)
+                        : undefined
+                    }
+                  />
                 )}
 
                 <div className="l4a-list">
@@ -543,51 +501,7 @@ export function BundleDetailSheet({
                 </div>
               </>
             ) : (
-              <div className="l4a-list">
-                {filteredMaps.map((entry) => {
-                  const { map: m, coverMode, redactText } = entry;
-                  const mapTitle = redactText ? m.code : m.name;
-                  return (
-                    <div
-                      key={m.code}
-                      className="l4a-list-row"
-                      style={{ minHeight: 56, cursor: 'default' }}
-                    >
-                      {m.imagePath && (
-                        <div className="l4a-list-thumb">
-                          <AddonCover
-                            compact
-                            src={m.imagePath}
-                            title={mapTitle}
-                            category="Map"
-                            filterMode={coverMode}
-                            evaluation={entry}
-                          />
-                        </div>
-                      )}
-                      <div className="l4a-list-main">
-                        <span className="md-title-small">{mapTitle}</span>
-                        <span
-                          className="md-body-small md-mono"
-                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                        >
-                          {m.code}
-                        </span>
-                      </div>
-                      <Button
-                        variant="tonal"
-                        size="sm"
-                        icon={<Copy size={13} />}
-                        title={t('detail.copyMapCode')}
-                        aria-label={`${t('detail.copyMapCode')} ${m.code}`}
-                        onClick={() => onCopy(m.code)}
-                      >
-                        {t('common.copy')}
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
+              <BundleMapsList maps={filteredMaps} onCopy={onCopy} />
             )}
           </div>
         </>

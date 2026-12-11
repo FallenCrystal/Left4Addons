@@ -1,129 +1,21 @@
+use crate::db::repo::{expand_bundle_siblings, pick_majority_folder, AddonToggleState};
 use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::ops::toggle_addons_checked;
 use l4a_protocol::{
-    AddonDirType, AddonFolder, AddonId, AddonOperationOutcome, AddonSummary, AppConfig,
-    BundleRecord, FolderDeletePolicy, FolderId, FolderMode, FolderToggleReport, InstallState,
-    SaveFolderRequest, WorkshopId,
+    AddonDirType, AddonFolder, AddonId, AddonOperationOutcome, AppConfig, BundleRecord, FolderId,
+    FolderMode, FolderToggleReport, InstallState, WorkshopId,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 
-pub fn save_folder(db: &LocalDb, req: SaveFolderRequest) -> Result<AddonFolder, CoreError> {
-    db.save_folder(&req)
-}
-
-pub fn move_folder(
-    db: &LocalDb,
-    folder_id: &FolderId,
-    parent_id: Option<&FolderId>,
-    sort_order: Option<i32>,
-) -> Result<AddonFolder, CoreError> {
-    db.move_folder(folder_id, parent_id, sort_order)
-}
-
-pub fn delete_folder(
-    db: &LocalDb,
-    folder_id: &FolderId,
-    policy: FolderDeletePolicy,
-) -> Result<(), CoreError> {
-    db.delete_folder(folder_id, policy)
-}
-
-pub fn move_addons_to_folder(
-    db: &LocalDb,
-    addon_ids: &[AddonId],
-    target_folder_id: Option<&FolderId>,
-) -> Result<(), CoreError> {
-    db.move_addons_to_folder(addon_ids, target_folder_id)
-}
-
-pub fn set_folder_addons(
-    db: &LocalDb,
-    folder_id: &FolderId,
-    addon_ids: &[AddonId],
-) -> Result<AddonFolder, CoreError> {
-    db.set_folder_addons(folder_id, addon_ids)
-}
-
-/// 将已追踪的 Steam 合集一键导入为文件夹：
-/// - 若目标父目录下已存在同名文件夹则复用，否则新建；
-/// - 将合集内已安装/已记录的本地组件放入该文件夹；
-/// - 若其中某组件属于某个多包整合（Bundle），会自动把该整合包的其余分包一并移入，避免拆散战役多包。
+/// 将已追踪的 Steam 合集一键导入为文件夹（单事务原子执行，自动补全多包整合全部分包）。
 pub fn import_collection_to_folder(
     db: &LocalDb,
     collection_id: WorkshopId,
     parent_id: Option<&FolderId>,
 ) -> Result<AddonFolder, CoreError> {
-    let collection = db
-        .list_tracked_collections()?
-        .into_iter()
-        .find(|c| c.collection_id == collection_id)
-        .ok_or_else(|| CoreError::NotFound(format!("未找到追踪合集 #{collection_id}")))?;
-
-    let existing_folders = db.list_folders()?;
-    let target_name = collection.title.trim();
-    let reused = existing_folders
-        .into_iter()
-        .find(|f| f.parent_id.as_ref() == parent_id && f.name.eq_ignore_ascii_case(target_name));
-
-    let folder = if let Some(existing) = reused {
-        existing
-    } else {
-        db.save_folder(&SaveFolderRequest {
-            id: None,
-            parent_id: parent_id.cloned(),
-            name: if target_name.is_empty() {
-                format!("Collection #{collection_id}")
-            } else {
-                target_name.to_string()
-            },
-            mode: FolderMode::Normal,
-            color: None,
-            note: format!("Steam Collection #{collection_id}"),
-            sort_order: None,
-        })?
-    };
-
-    let addons = db.list_addons()?;
-    let bundles = db.list_bundles()?;
-    let wid_to_addon: HashMap<WorkshopId, AddonId> = addons
-        .iter()
-        .filter_map(|a| a.workshop_id.map(|w| (w, a.id.clone())))
-        .collect();
-
-    let mut bundle_by_member: HashMap<AddonId, Vec<AddonId>> = HashMap::new();
-    for b in &bundles {
-        if b.member_addon_ids.len() >= 2 {
-            for aid in &b.member_addon_ids {
-                bundle_by_member.insert(aid.clone(), b.member_addon_ids.clone());
-            }
-        }
-    }
-
-    let mut to_move = Vec::new();
-    let mut seen = HashSet::new();
-    for wid in &collection.member_workshop_ids {
-        let Some(aid) = wid_to_addon.get(wid) else {
-            continue;
-        };
-        if let Some(members) = bundle_by_member.get(aid) {
-            for member in members {
-                if seen.insert(member.clone()) {
-                    to_move.push(member.clone());
-                }
-            }
-        } else if seen.insert(aid.clone()) {
-            to_move.push(aid.clone());
-        }
-    }
-
-    if !to_move.is_empty() {
-        db.move_addons_to_folder(&to_move, Some(&folder.id))?;
-    }
-
-    db.get_folder(&folder.id)?
-        .ok_or_else(|| CoreError::NotFound(format!("文件夹不存在: {}", folder.id)))
+    db.import_collection_to_folder(collection_id, parent_id)
 }
 
 #[derive(Debug, Clone)]
@@ -134,6 +26,28 @@ pub(crate) struct FolderTogglePlan {
     pub selected_addon_ids: Vec<AddonId>,
     pub skipped_workshop_only: Vec<AddonId>,
     pub remember_updates: Vec<(FolderId, Vec<AddonId>)>,
+}
+
+impl FolderTogglePlan {
+    fn without_enable(
+        folder_id: &FolderId,
+        to_disable: Vec<AddonId>,
+        skipped_workshop_only: Vec<AddonId>,
+        remember_updates: Vec<(FolderId, Vec<AddonId>)>,
+    ) -> Self {
+        Self {
+            folder_id: folder_id.clone(),
+            to_enable: Vec::new(),
+            to_disable: dedup_preserve(to_disable),
+            selected_addon_ids: Vec::new(),
+            skipped_workshop_only: dedup_preserve(skipped_workshop_only),
+            remember_updates,
+        }
+    }
+
+    fn skipped_only(folder_id: &FolderId, skipped: Vec<AddonId>) -> Self {
+        Self::without_enable(folder_id, Vec::new(), skipped, Vec::new())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -147,74 +61,90 @@ enum LogicalEntry {
 }
 
 impl LogicalEntry {
-    fn loading_ids(&self) -> Vec<AddonId> {
+    fn loading_ids(&self) -> &[AddonId] {
         match self {
-            LogicalEntry::Addon(id) => vec![id.clone()],
-            LogicalEntry::Bundle(ids) => ids.clone(),
-            LogicalEntry::Subfolder { loading_ids, .. } => loading_ids.clone(),
+            LogicalEntry::Addon(id) => std::slice::from_ref(id),
+            LogicalEntry::Bundle(ids) => ids,
+            LogicalEntry::Subfolder { loading_ids, .. } => loading_ids,
         }
     }
 }
 
 struct FolderContext {
     folders_by_id: HashMap<FolderId, AddonFolder>,
+    remembered_by_folder: HashMap<FolderId, Vec<AddonId>>,
     children_by_parent: HashMap<Option<FolderId>, Vec<FolderId>>,
-    addons_by_id: HashMap<AddonId, AddonSummary>,
+    addons_by_id: HashMap<AddonId, AddonToggleState>,
     bundles: Vec<BundleRecord>,
 }
 
 impl FolderContext {
     fn load(db: &LocalDb) -> Result<Self, CoreError> {
-        let folders = db.list_folders()?;
-        let addons = db.list_addons()?;
-        let bundles = db.list_bundles()?;
-
+        let (folders_with_remembered, addons_by_id, bundles) = db.load_folder_toggle_data()?;
         let mut folders_by_id = HashMap::new();
+        let mut remembered_by_folder = HashMap::new();
         let mut children_by_parent: HashMap<Option<FolderId>, Vec<FolderId>> = HashMap::new();
-        for f in folders {
+        let mut organized: HashMap<AddonId, FolderId> = HashMap::new();
+
+        for (f, remembered) in folders_with_remembered {
+            for aid in &f.addon_ids {
+                organized.insert(aid.clone(), f.id.clone());
+            }
             children_by_parent
                 .entry(f.parent_id.clone())
                 .or_default()
                 .push(f.id.clone());
+            remembered_by_folder.insert(f.id.clone(), remembered);
             folders_by_id.insert(f.id.clone(), f);
         }
-        let addons_by_id = addons.into_iter().map(|a| (a.id.clone(), a)).collect();
+
+        for b in bundles.iter().filter(|b| b.member_addon_ids.len() >= 2) {
+            let Some(fid) =
+                pick_majority_folder(&b.member_addon_ids, |id| organized.get(id).cloned())
+            else {
+                continue;
+            };
+            for aid in &b.member_addon_ids {
+                if !organized.contains_key(aid) {
+                    if let Some(folder) = folders_by_id.get_mut(&fid) {
+                        folder.addon_ids.push(aid.clone());
+                        organized.insert(aid.clone(), fid.clone());
+                    }
+                }
+            }
+        }
 
         Ok(Self {
             folders_by_id,
+            remembered_by_folder,
             children_by_parent,
             addons_by_id,
             bundles,
         })
     }
 
-    fn is_installed_loading(&self, id: &AddonId) -> bool {
-        self.addons_by_id.get(id).is_some_and(|a| {
-            a.install_state == InstallState::Installed
-                && a.primary_dir == Some(AddonDirType::Loading)
-        })
-    }
-
-    fn is_installed_workshop(&self, id: &AddonId) -> bool {
-        self.addons_by_id.get(id).is_some_and(|a| {
-            a.install_state == InstallState::Installed
-                && a.primary_dir == Some(AddonDirType::Workshop)
-        })
+    fn is_in_dir(&self, id: &AddonId, dir: AddonDirType) -> bool {
+        self.addons_by_id
+            .get(id)
+            .is_some_and(|(state, d, _)| *state == InstallState::Installed && *d == Some(dir))
     }
 
     fn is_enabled(&self, id: &AddonId) -> bool {
         self.addons_by_id
             .get(id)
-            .is_some_and(|a| a.install_state == InstallState::Installed && a.enabled)
+            .is_some_and(|(state, _, en)| *state == InstallState::Installed && *en)
+    }
+
+    fn is_single_mode(&self, id: &FolderId) -> bool {
+        self.folders_by_id
+            .get(id)
+            .is_some_and(|f| matches!(f.mode, FolderMode::Single | FolderMode::SingleRandom))
     }
 
     fn subtree_folder_ids(&self, root_id: &FolderId) -> Vec<FolderId> {
         let mut out = Vec::new();
-        let mut queue = VecDeque::new();
-        let mut seen = HashSet::new();
-        if seen.insert(root_id.clone()) {
-            queue.push_back(root_id.clone());
-        }
+        let mut queue = VecDeque::from([root_id.clone()]);
+        let mut seen = HashSet::from([root_id.clone()]);
         while let Some(curr) = queue.pop_front() {
             out.push(curr.clone());
             if let Some(children) = self.children_by_parent.get(&Some(curr)) {
@@ -228,96 +158,90 @@ impl FolderContext {
         out
     }
 
-    fn subtree_loading_ids(&self, root_id: &FolderId) -> Vec<AddonId> {
-        let mut out = Vec::new();
+    fn subtree_ids_in_dir(&self, root_id: &FolderId, dir: AddonDirType) -> Vec<AddonId> {
         let mut seen = HashSet::new();
-        for fid in self.subtree_folder_ids(root_id) {
-            if let Some(folder) = self.folders_by_id.get(&fid) {
-                for aid in &folder.addon_ids {
-                    if self.is_installed_loading(aid) && seen.insert(aid.clone()) {
-                        out.push(aid.clone());
-                    }
+        self.subtree_folder_ids(root_id)
+            .into_iter()
+            .filter_map(|fid| self.folders_by_id.get(&fid))
+            .flat_map(|f| f.addon_ids.iter().cloned())
+            .filter(|aid| self.is_in_dir(aid, dir) && seen.insert(aid.clone()))
+            .collect()
+    }
+
+    fn bundles_within(&self, pool: &HashSet<AddonId>) -> HashMap<AddonId, Vec<AddonId>> {
+        let mut by_member = HashMap::new();
+        for b in self
+            .bundles
+            .iter()
+            .filter(|b| b.member_addon_ids.len() >= 2)
+        {
+            let local: Vec<AddonId> = b
+                .member_addon_ids
+                .iter()
+                .filter(|id| pool.contains(*id))
+                .cloned()
+                .collect();
+            if local.len() >= 2 {
+                for m in &local {
+                    by_member.insert(m.clone(), local.clone());
                 }
             }
         }
-        out
+        by_member
     }
 
-    fn subtree_workshop_ids(&self, root_id: &FolderId) -> Vec<AddonId> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        for fid in self.subtree_folder_ids(root_id) {
-            if let Some(folder) = self.folders_by_id.get(&fid) {
-                for aid in &folder.addon_ids {
-                    if self.is_installed_workshop(aid) && seen.insert(aid.clone()) {
-                        out.push(aid.clone());
-                    }
-                }
-            }
-        }
-        out
+    fn expand_cohesive_bundle_targets(
+        &self,
+        folder_id: &FolderId,
+        addon_ids: &[AddonId],
+    ) -> Vec<AddonId> {
+        let pool: HashSet<AddonId> = self
+            .subtree_folder_ids(folder_id)
+            .into_iter()
+            .filter_map(|fid| self.folders_by_id.get(&fid))
+            .flat_map(|f| f.addon_ids.iter().cloned())
+            .collect();
+        expand_bundle_siblings(addon_ids, &self.bundles_within(&pool), &HashSet::new())
     }
 
-    /// 列出文件夹内的逻辑可选单元（多包整合内的多个分包合并为一个原子单元；含有效组件的子文件夹作为单个单元）。
     fn logical_entries(&self, folder_id: &FolderId) -> Vec<LogicalEntry> {
         let Some(folder) = self.folders_by_id.get(folder_id) else {
             return Vec::new();
         };
-
         let direct_loading: Vec<AddonId> = folder
             .addon_ids
             .iter()
-            .filter(|id| self.is_installed_loading(id))
+            .filter(|id| self.is_in_dir(id, AddonDirType::Loading))
             .cloned()
             .collect();
-        let direct_set: HashSet<&AddonId> = direct_loading.iter().collect();
-
-        // Map direct loading members to their bundle if at least 2 members of that bundle live here.
-        let mut bundle_for_member: HashMap<AddonId, Vec<AddonId>> = HashMap::new();
-        for b in &self.bundles {
-            let local_members: Vec<AddonId> = b
-                .member_addon_ids
-                .iter()
-                .filter(|id| direct_set.contains(id))
-                .cloned()
-                .collect();
-            if local_members.len() >= 2 {
-                for m in &local_members {
-                    bundle_for_member.insert(m.clone(), local_members.clone());
-                }
-            }
-        }
+        let pool: HashSet<AddonId> = direct_loading.iter().cloned().collect();
+        let bundle_for_member = self.bundles_within(&pool);
 
         let mut entries = Vec::new();
-        let mut consumed: HashSet<AddonId> = HashSet::new();
-
+        let mut consumed = HashSet::new();
         for aid in &direct_loading {
             if consumed.contains(aid) {
                 continue;
             }
             if let Some(members) = bundle_for_member.get(aid) {
-                for m in members {
-                    consumed.insert(m.clone());
-                }
+                consumed.extend(members.iter().cloned());
                 entries.push(LogicalEntry::Bundle(members.clone()));
             } else {
                 consumed.insert(aid.clone());
                 entries.push(LogicalEntry::Addon(aid.clone()));
             }
         }
-
         if let Some(children) = self.children_by_parent.get(&Some(folder_id.clone())) {
             for child_id in children {
-                let child_loading = self.subtree_loading_ids(child_id);
-                if !child_loading.is_empty() {
+                let loading_ids = self.subtree_ids_in_dir(child_id, AddonDirType::Loading);
+                if !loading_ids.is_empty() {
                     entries.push(LogicalEntry::Subfolder {
                         folder_id: child_id.clone(),
-                        loading_ids: child_loading,
+                        loading_ids,
                     });
                 }
             }
         }
-
         entries
     }
 
@@ -325,112 +249,141 @@ impl FolderContext {
         let mut chain = Vec::new();
         let mut curr = folder_id.clone();
         let mut seen = HashSet::new();
-        while let Some(folder) = self.folders_by_id.get(&curr) {
-            let Some(ref parent) = folder.parent_id else {
-                break;
-            };
+        while let Some(parent) = self
+            .folders_by_id
+            .get(&curr)
+            .and_then(|f| f.parent_id.clone())
+        {
             if !seen.insert(parent.clone()) {
                 break;
             }
-            chain.push((parent.clone(), curr.clone()));
-            curr = parent.clone();
+            chain.push((parent.clone(), curr));
+            curr = parent;
         }
         chain
     }
 
-    /// 递归计算启用某子树时应启用的托管组件集合（严格遵守任意后代 Single / SingleRandom 文件夹的单选规则）。
+    fn pick_roll_index(&self, entries: &[LogicalEntry], seed: Option<u64>) -> usize {
+        let inactive: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.loading_ids().iter().any(|id| self.is_enabled(id)))
+            .map(|(i, _)| i)
+            .collect();
+        if entries.len() >= 2 && !inactive.is_empty() {
+            inactive[pick_index(inactive.len(), seed)]
+        } else {
+            pick_index(entries.len(), seed)
+        }
+    }
+
+    fn expand_logical_entry(
+        &self,
+        entry: &LogicalEntry,
+        rng_seed: Option<u64>,
+        reroll_random: bool,
+        pinned: Option<&HashMap<FolderId, LogicalEntry>>,
+        remember_updates: &mut Vec<(FolderId, Vec<AddonId>)>,
+    ) -> Vec<AddonId> {
+        match entry {
+            LogicalEntry::Addon(id) => vec![id.clone()],
+            LogicalEntry::Bundle(ids) => ids.clone(),
+            LogicalEntry::Subfolder {
+                folder_id: child_id,
+                ..
+            } => self.select_enable_targets_for_subtree(
+                child_id,
+                derive_sub_seed(rng_seed, child_id.as_str()),
+                reroll_random,
+                pinned,
+                remember_updates,
+            ),
+        }
+    }
+
     fn select_enable_targets_for_subtree(
         &self,
-        db: &LocalDb,
         folder_id: &FolderId,
         rng_seed: Option<u64>,
-        selected: &mut Vec<AddonId>,
+        reroll_random: bool,
+        pinned: Option<&HashMap<FolderId, LogicalEntry>>,
         remember_updates: &mut Vec<(FolderId, Vec<AddonId>)>,
-    ) {
+    ) -> Vec<AddonId> {
         let Some(folder) = self.folders_by_id.get(folder_id) else {
-            return;
+            return Vec::new();
         };
+        if let Some(entry) = pinned.and_then(|m| m.get(folder_id)) {
+            let branch =
+                self.expand_logical_entry(entry, rng_seed, reroll_random, pinned, remember_updates);
+            remember_updates.push((folder_id.clone(), branch.clone()));
+            return branch;
+        }
 
         match folder.mode {
             FolderMode::Normal | FolderMode::Lockstep => {
-                for aid in &folder.addon_ids {
-                    if self.is_installed_loading(aid) {
-                        selected.push(aid.clone());
-                    }
-                }
+                let mut selected: Vec<AddonId> = folder
+                    .addon_ids
+                    .iter()
+                    .filter(|id| self.is_in_dir(id, AddonDirType::Loading))
+                    .cloned()
+                    .collect();
                 if let Some(children) = self.children_by_parent.get(&Some(folder_id.clone())) {
                     for child_id in children {
-                        self.select_enable_targets_for_subtree(
-                            db,
+                        selected.extend(self.select_enable_targets_for_subtree(
                             child_id,
-                            rng_seed,
-                            selected,
+                            derive_sub_seed(rng_seed, child_id.as_str()),
+                            reroll_random,
+                            pinned,
                             remember_updates,
-                        );
+                        ));
                     }
                 }
+                selected
             }
             FolderMode::Single | FolderMode::SingleRandom => {
                 let entries = self.logical_entries(folder_id);
                 if entries.is_empty() {
-                    return;
+                    return Vec::new();
                 }
-                // 1. Prefer an already-enabled entry (keeps user's active choice).
-                let active_idx = entries
-                    .iter()
-                    .position(|e| e.loading_ids().iter().any(|id| self.is_enabled(id)));
-
-                // 2. Otherwise restore last remembered selection if still present.
-                let remembered_idx = if active_idx.is_none() {
-                    let remembered: HashSet<AddonId> = db
-                        .get_folder_last_enabled(folder_id)
-                        .unwrap_or_default()
-                        .into_iter()
-                        .collect();
-                    if remembered.is_empty() {
-                        None
-                    } else {
-                        entries
-                            .iter()
-                            .position(|e| e.loading_ids().iter().any(|id| remembered.contains(id)))
-                    }
+                let chosen_idx = if reroll_random && folder.mode == FolderMode::SingleRandom {
+                    self.pick_roll_index(&entries, rng_seed)
                 } else {
-                    None
+                    let active_idx = entries
+                        .iter()
+                        .position(|e| e.loading_ids().iter().any(|id| self.is_enabled(id)));
+                    let rem = self
+                        .remembered_by_folder
+                        .get(folder_id)
+                        .map_or(&[][..], Vec::as_slice);
+                    let remembered_idx = active_idx
+                        .is_none()
+                        .then(|| {
+                            entries
+                                .iter()
+                                .position(|e| e.loading_ids().iter().any(|id| rem.contains(id)))
+                        })
+                        .flatten();
+                    active_idx.or(remembered_idx).unwrap_or_else(|| {
+                        if folder.mode == FolderMode::SingleRandom {
+                            pick_index(entries.len(), rng_seed)
+                        } else {
+                            0
+                        }
+                    })
                 };
-
-                // 3. Otherwise pick random (SingleRandom) or first (Single).
-                let chosen_idx = active_idx.or(remembered_idx).unwrap_or_else(|| {
-                    if folder.mode == FolderMode::SingleRandom {
-                        pick_index(entries.len(), rng_seed)
-                    } else {
-                        0
-                    }
-                });
-
-                let mut branch_selected = Vec::new();
-                match &entries[chosen_idx] {
-                    LogicalEntry::Addon(id) => branch_selected.push(id.clone()),
-                    LogicalEntry::Bundle(ids) => branch_selected.extend(ids.iter().cloned()),
-                    LogicalEntry::Subfolder {
-                        folder_id: child_id,
-                        ..
-                    } => {
-                        self.select_enable_targets_for_subtree(
-                            db,
-                            child_id,
-                            rng_seed,
-                            &mut branch_selected,
-                            remember_updates,
-                        );
-                    }
-                }
-                remember_updates.push((folder_id.clone(), branch_selected.clone()));
-                selected.extend(branch_selected);
+                let branch = self.expand_logical_entry(
+                    &entries[chosen_idx],
+                    rng_seed,
+                    reroll_random,
+                    pinned,
+                    remember_updates,
+                );
+                remember_updates.push((folder_id.clone(), branch.clone()));
+                branch
             }
         }
     }
 
-    /// 若任意祖先文件夹为单选模式，则在启用当前分支时关闭该祖先下的其他兄弟分支。
     fn collect_ancestor_exclusions(
         &self,
         folder_id: &FolderId,
@@ -440,28 +393,22 @@ impl FolderContext {
     ) {
         let selected_set: HashSet<&AddonId> = selected.iter().collect();
         for (ancestor_id, active_child_id) in self.ancestors_with_child(folder_id) {
-            let Some(ancestor) = self.folders_by_id.get(&ancestor_id) else {
-                continue;
-            };
-            if !matches!(ancestor.mode, FolderMode::Single | FolderMode::SingleRandom) {
+            if !self.is_single_mode(&ancestor_id) {
                 continue;
             }
-            // Disable all direct loading addons in ancestor
-            for aid in &ancestor.addon_ids {
-                if self.is_installed_loading(aid)
-                    && self.is_enabled(aid)
-                    && !selected_set.contains(aid)
-                {
-                    to_disable.push(aid.clone());
+            if let Some(ancestor) = self.folders_by_id.get(&ancestor_id) {
+                for aid in &ancestor.addon_ids {
+                    if self.is_in_dir(aid, AddonDirType::Loading)
+                        && self.is_enabled(aid)
+                        && !selected_set.contains(aid)
+                    {
+                        to_disable.push(aid.clone());
+                    }
                 }
             }
-            // Disable all sibling subtrees under ancestor
             if let Some(children) = self.children_by_parent.get(&Some(ancestor_id.clone())) {
-                for sib_id in children {
-                    if sib_id == &active_child_id {
-                        continue;
-                    }
-                    for aid in self.subtree_loading_ids(sib_id) {
+                for sib_id in children.iter().filter(|id| *id != &active_child_id) {
+                    for aid in self.subtree_ids_in_dir(sib_id, AddonDirType::Loading) {
                         if self.is_enabled(&aid) && !selected_set.contains(&aid) {
                             to_disable.push(aid);
                         }
@@ -473,33 +420,97 @@ impl FolderContext {
             }
         }
     }
+
+    fn collect_disable_ancestor_remembers(
+        &self,
+        folder_id: &FolderId,
+        to_disable: &[AddonId],
+        remember_updates: &mut Vec<(FolderId, Vec<AddonId>)>,
+    ) {
+        let disable_set: HashSet<&AddonId> = to_disable.iter().collect();
+        for (ancestor_id, active_child_id) in self.ancestors_with_child(folder_id) {
+            if !self.is_single_mode(&ancestor_id) {
+                continue;
+            }
+            let branch_active: Vec<AddonId> = self
+                .subtree_ids_in_dir(&active_child_id, AddonDirType::Loading)
+                .into_iter()
+                .filter(|id| self.is_enabled(id))
+                .collect();
+            if !branch_active.is_empty() && branch_active.iter().all(|id| disable_set.contains(id))
+            {
+                remember_updates.push((ancestor_id, branch_active));
+            }
+        }
+    }
+
+    fn finish_enable_plan(
+        &self,
+        scope_folder_id: &FolderId,
+        selected_addon_ids: Vec<AddonId>,
+        mut remember_updates: Vec<(FolderId, Vec<AddonId>)>,
+        skipped_workshop_only: Vec<AddonId>,
+        disable_unselected_in_scope: bool,
+    ) -> FolderTogglePlan {
+        let selected_addon_ids = dedup_preserve(selected_addon_ids);
+        let selected_set: HashSet<&AddonId> = selected_addon_ids.iter().collect();
+        let to_enable: Vec<AddonId> = selected_addon_ids
+            .iter()
+            .filter(|id| !self.is_enabled(id))
+            .cloned()
+            .collect();
+        let mut to_disable = Vec::new();
+        if disable_unselected_in_scope {
+            for aid in self.subtree_ids_in_dir(scope_folder_id, AddonDirType::Loading) {
+                if self.is_enabled(&aid) && !selected_set.contains(&aid) {
+                    to_disable.push(aid);
+                }
+            }
+        }
+        self.collect_ancestor_exclusions(
+            scope_folder_id,
+            &selected_addon_ids,
+            &mut to_disable,
+            &mut remember_updates,
+        );
+        FolderTogglePlan {
+            folder_id: scope_folder_id.clone(),
+            to_enable: dedup_preserve(to_enable),
+            to_disable: dedup_preserve(to_disable),
+            selected_addon_ids,
+            skipped_workshop_only: dedup_preserve(skipped_workshop_only),
+            remember_updates,
+        }
+    }
+}
+
+fn derive_sub_seed(seed: Option<u64>, salt: &str) -> Option<u64> {
+    seed.map(|mut h| {
+        h ^= 0x9e37_79b9_7f4a_7c15;
+        for b in salt.bytes() {
+            h = (h ^ u64::from(b)).wrapping_mul(0x1000_0000_01b3);
+        }
+        h ^ (h >> 30)
+    })
 }
 
 fn pick_index(len: usize, seed_override: Option<u64>) -> usize {
     if len <= 1 {
         return 0;
     }
-    let raw = match seed_override {
-        Some(seed) => seed,
-        None => {
-            let bytes = uuid::Uuid::new_v4().into_bytes();
-            u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])
-        }
-    };
+    let raw = seed_override.unwrap_or_else(|| {
+        let b = uuid::Uuid::new_v4().into_bytes();
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+    });
     (raw as usize) % len
 }
 
 fn dedup_preserve(items: Vec<AddonId>) -> Vec<AddonId> {
     let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for item in items {
-        if seen.insert(item.clone()) {
-            out.push(item);
-        }
-    }
-    out
+    items
+        .into_iter()
+        .filter(|item| seen.insert(item.clone()))
+        .collect()
 }
 
 pub(crate) fn plan_toggle_folder(
@@ -508,84 +519,67 @@ pub(crate) fn plan_toggle_folder(
     enabled: bool,
     rng_seed: Option<u64>,
 ) -> Result<FolderTogglePlan, CoreError> {
-    let ctx = FolderContext::load(db)?;
+    plan_toggle_folder_with_ctx(&FolderContext::load(db)?, folder_id, enabled, rng_seed)
+}
+
+fn plan_toggle_folder_with_ctx(
+    ctx: &FolderContext,
+    folder_id: &FolderId,
+    enabled: bool,
+    rng_seed: Option<u64>,
+) -> Result<FolderTogglePlan, CoreError> {
     if !ctx.folders_by_id.contains_key(folder_id) {
         return Err(CoreError::NotFound(format!("文件夹不存在: {folder_id}")));
     }
-
-    let subtree_loading = ctx.subtree_loading_ids(folder_id);
-    let subtree_workshop = ctx.subtree_workshop_ids(folder_id);
-    let mut skipped_workshop_only = Vec::new();
-    for wid_aid in &subtree_workshop {
-        if ctx.is_enabled(wid_aid) != enabled {
-            skipped_workshop_only.push(wid_aid.clone());
-        }
-    }
-
-    let mut to_enable = Vec::new();
-    let mut to_disable = Vec::new();
-    let mut selected_addon_ids = Vec::new();
-    let mut remember_updates = Vec::new();
+    let skipped_workshop_only: Vec<AddonId> = ctx
+        .subtree_ids_in_dir(folder_id, AddonDirType::Workshop)
+        .into_iter()
+        .filter(|id| ctx.is_enabled(id) != enabled)
+        .collect();
 
     if !enabled {
-        // Remember active choices on any Single/SingleRandom folder in the subtree before disabling.
+        let mut remember_updates = Vec::new();
         for fid in ctx.subtree_folder_ids(folder_id) {
-            if let Some(f) = ctx.folders_by_id.get(&fid) {
-                if matches!(f.mode, FolderMode::Single | FolderMode::SingleRandom) {
-                    let active: Vec<AddonId> = ctx
-                        .subtree_loading_ids(&fid)
-                        .into_iter()
-                        .filter(|id| ctx.is_enabled(id))
-                        .collect();
-                    if !active.is_empty() {
-                        remember_updates.push((fid, active));
-                    }
+            if ctx.is_single_mode(&fid) {
+                let active: Vec<AddonId> = ctx
+                    .subtree_ids_in_dir(&fid, AddonDirType::Loading)
+                    .into_iter()
+                    .filter(|id| ctx.is_enabled(id))
+                    .collect();
+                if !active.is_empty() {
+                    remember_updates.push((fid, active));
                 }
             }
         }
-        for aid in subtree_loading {
-            if ctx.is_enabled(&aid) {
-                to_disable.push(aid);
-            }
-        }
-    } else {
-        ctx.select_enable_targets_for_subtree(
-            db,
+        let to_disable: Vec<AddonId> = ctx
+            .subtree_ids_in_dir(folder_id, AddonDirType::Loading)
+            .into_iter()
+            .filter(|id| ctx.is_enabled(id))
+            .collect();
+        ctx.collect_disable_ancestor_remembers(folder_id, &to_disable, &mut remember_updates);
+        return Ok(FolderTogglePlan::without_enable(
             folder_id,
-            rng_seed,
-            &mut selected_addon_ids,
-            &mut remember_updates,
-        );
-        selected_addon_ids = dedup_preserve(selected_addon_ids);
-        let selected_set: HashSet<&AddonId> = selected_addon_ids.iter().collect();
-
-        for aid in &selected_addon_ids {
-            if !ctx.is_enabled(aid) {
-                to_enable.push(aid.clone());
-            }
-        }
-        // Any enabled addon in subtree NOT selected (e.g. healing a conflict in a Single subfolder) gets disabled.
-        for aid in &subtree_loading {
-            if ctx.is_enabled(aid) && !selected_set.contains(aid) {
-                to_disable.push(aid.clone());
-            }
-        }
-        ctx.collect_ancestor_exclusions(
-            folder_id,
-            &selected_addon_ids,
-            &mut to_disable,
-            &mut remember_updates,
-        );
+            to_disable,
+            skipped_workshop_only,
+            remember_updates,
+        ));
     }
 
-    Ok(FolderTogglePlan {
-        folder_id: folder_id.clone(),
-        to_enable: dedup_preserve(to_enable),
-        to_disable: dedup_preserve(to_disable),
-        selected_addon_ids,
-        skipped_workshop_only: dedup_preserve(skipped_workshop_only),
+    let mut remember_updates = Vec::new();
+    let selected = ctx.select_enable_targets_for_subtree(
+        folder_id,
+        rng_seed,
+        false,
+        None,
+        &mut remember_updates,
+    );
+    Ok(ctx.finish_enable_plan(
+        folder_id,
+        selected,
         remember_updates,
-    })
+        skipped_workshop_only,
+        true,
+    ))
 }
 
 pub(crate) fn plan_toggle_addons_in_folder(
@@ -599,125 +593,114 @@ pub(crate) fn plan_toggle_addons_in_folder(
         return Err(CoreError::NotFound(format!("文件夹不存在: {folder_id}")));
     };
 
+    let outer_lockstep = std::iter::once(folder_id.clone())
+        .chain(
+            ctx.ancestors_with_child(folder_id)
+                .into_iter()
+                .map(|(p, _)| p),
+        )
+        .rfind(|id| {
+            ctx.folders_by_id
+                .get(id)
+                .is_some_and(|f| f.mode == FolderMode::Lockstep)
+        });
+    if folder.mode == FolderMode::Lockstep || (!enabled && outer_lockstep.is_some()) {
+        return plan_toggle_folder_with_ctx(
+            &ctx,
+            outer_lockstep.as_ref().unwrap_or(folder_id),
+            enabled,
+            None,
+        );
+    }
+
     let mut target_loading = Vec::new();
     let mut skipped_workshop_only = Vec::new();
-    for aid in addon_ids {
-        if ctx.is_installed_loading(aid) {
-            target_loading.push(aid.clone());
-        } else if ctx.is_installed_workshop(aid) && ctx.is_enabled(aid) != enabled {
-            skipped_workshop_only.push(aid.clone());
+    for aid in ctx.expand_cohesive_bundle_targets(folder_id, addon_ids) {
+        if ctx.is_in_dir(&aid, AddonDirType::Loading) {
+            target_loading.push(aid);
+        } else if ctx.is_in_dir(&aid, AddonDirType::Workshop) && ctx.is_enabled(&aid) != enabled {
+            skipped_workshop_only.push(aid);
         }
     }
     target_loading = dedup_preserve(target_loading);
 
-    let mut to_enable = Vec::new();
-    let mut to_disable = Vec::new();
-    let mut selected_addon_ids = Vec::new();
-    let mut remember_updates = Vec::new();
-
-    match folder.mode {
-        FolderMode::Normal => {
-            if enabled {
-                selected_addon_ids = target_loading.clone();
-                for aid in &target_loading {
-                    if !ctx.is_enabled(aid) {
-                        to_enable.push(aid.clone());
-                    }
+    if enabled {
+        if target_loading.is_empty() {
+            return Ok(FolderTogglePlan::skipped_only(
+                folder_id,
+                skipped_workshop_only,
+            ));
+        }
+        if outer_lockstep.is_none() && folder.mode == FolderMode::Normal {
+            return Ok(ctx.finish_enable_plan(
+                folder_id,
+                target_loading,
+                Vec::new(),
+                skipped_workshop_only,
+                false,
+            ));
+        }
+        let scope = outer_lockstep.as_ref().unwrap_or(folder_id);
+        let mut pinned = HashMap::new();
+        if ctx.is_single_mode(folder_id) {
+            pinned.insert(folder_id.clone(), LogicalEntry::Bundle(target_loading));
+        }
+        if outer_lockstep.is_some() {
+            for (anc_id, active_child_id) in ctx.ancestors_with_child(folder_id) {
+                if &anc_id == scope {
+                    break;
                 }
-                ctx.collect_ancestor_exclusions(
-                    folder_id,
-                    &selected_addon_ids,
-                    &mut to_disable,
-                    &mut remember_updates,
-                );
-            } else {
-                for aid in &target_loading {
-                    if ctx.is_enabled(aid) {
-                        to_disable.push(aid.clone());
-                    }
+                if ctx.is_single_mode(&anc_id) {
+                    pinned.insert(
+                        anc_id,
+                        LogicalEntry::Subfolder {
+                            folder_id: active_child_id,
+                            loading_ids: Vec::new(),
+                        },
+                    );
                 }
             }
         }
-        FolderMode::Lockstep => {
-            // Toggling any item inside a Lockstep folder toggles the entire folder's loading addons together.
-            let all_loading = ctx.subtree_loading_ids(folder_id);
-            for wid_aid in ctx.subtree_workshop_ids(folder_id) {
-                if ctx.is_enabled(&wid_aid) != enabled {
-                    skipped_workshop_only.push(wid_aid);
-                }
-            }
-            if enabled {
-                selected_addon_ids = all_loading.clone();
-                for aid in &all_loading {
-                    if !ctx.is_enabled(aid) {
-                        to_enable.push(aid.clone());
-                    }
-                }
-                ctx.collect_ancestor_exclusions(
-                    folder_id,
-                    &selected_addon_ids,
-                    &mut to_disable,
-                    &mut remember_updates,
-                );
-            } else {
-                for aid in &all_loading {
-                    if ctx.is_enabled(aid) {
-                        to_disable.push(aid.clone());
-                    }
-                }
+        let expect_ws_enabled = outer_lockstep.is_none();
+        for wid in ctx.subtree_ids_in_dir(scope, AddonDirType::Workshop) {
+            if ctx.is_enabled(&wid) == expect_ws_enabled {
+                skipped_workshop_only.push(wid);
             }
         }
-        FolderMode::Single | FolderMode::SingleRandom => {
-            let subtree_loading = ctx.subtree_loading_ids(folder_id);
-            if enabled {
-                selected_addon_ids = target_loading.clone();
-                let target_set: HashSet<&AddonId> = target_loading.iter().collect();
-                for aid in &target_loading {
-                    if !ctx.is_enabled(aid) {
-                        to_enable.push(aid.clone());
-                    }
-                }
-                for aid in &subtree_loading {
-                    if ctx.is_enabled(aid) && !target_set.contains(aid) {
-                        to_disable.push(aid.clone());
-                    }
-                }
-                for wid_aid in ctx.subtree_workshop_ids(folder_id) {
-                    if ctx.is_enabled(&wid_aid) && !target_set.contains(&wid_aid) {
-                        skipped_workshop_only.push(wid_aid);
-                    }
-                }
-                if !selected_addon_ids.is_empty() {
-                    remember_updates.push((folder_id.clone(), selected_addon_ids.clone()));
-                }
-                ctx.collect_ancestor_exclusions(
-                    folder_id,
-                    &selected_addon_ids,
-                    &mut to_disable,
-                    &mut remember_updates,
-                );
-            } else {
-                let active: Vec<AddonId> = target_loading
-                    .iter()
-                    .filter(|id| ctx.is_enabled(id))
-                    .cloned()
-                    .collect();
-                if !active.is_empty() {
-                    remember_updates.push((folder_id.clone(), active.clone()));
-                }
-                to_disable = active;
-            }
-        }
+        let mut remember_updates = Vec::new();
+        let selected = ctx.select_enable_targets_for_subtree(
+            scope,
+            None,
+            false,
+            Some(&pinned),
+            &mut remember_updates,
+        );
+        return Ok(ctx.finish_enable_plan(
+            scope,
+            selected,
+            remember_updates,
+            skipped_workshop_only,
+            true,
+        ));
     }
 
-    Ok(FolderTogglePlan {
-        folder_id: folder_id.clone(),
-        to_enable: dedup_preserve(to_enable),
-        to_disable: dedup_preserve(to_disable),
-        selected_addon_ids,
-        skipped_workshop_only: dedup_preserve(skipped_workshop_only),
+    let to_disable: Vec<AddonId> = target_loading
+        .into_iter()
+        .filter(|id| ctx.is_enabled(id))
+        .collect();
+    let mut remember_updates = Vec::new();
+    if !to_disable.is_empty() {
+        if ctx.is_single_mode(folder_id) {
+            remember_updates.push((folder_id.clone(), to_disable.clone()));
+        }
+        ctx.collect_disable_ancestor_remembers(folder_id, &to_disable, &mut remember_updates);
+    }
+    Ok(FolderTogglePlan::without_enable(
+        folder_id,
+        to_disable,
+        skipped_workshop_only,
         remember_updates,
-    })
+    ))
 }
 
 pub(crate) fn plan_roll_random_folder(
@@ -726,96 +709,45 @@ pub(crate) fn plan_roll_random_folder(
     rng_seed: Option<u64>,
 ) -> Result<FolderTogglePlan, CoreError> {
     let ctx = FolderContext::load(db)?;
-    if !ctx.folders_by_id.contains_key(folder_id) {
+    let Some(folder) = ctx.folders_by_id.get(folder_id) else {
         return Err(CoreError::NotFound(format!("文件夹不存在: {folder_id}")));
+    };
+    if matches!(folder.mode, FolderMode::Normal | FolderMode::Lockstep) {
+        return Err(CoreError::InvalidInput(format!(
+            "仅单选或随机单选文件夹支持随机抽取: {folder_id}"
+        )));
     }
 
     let entries = ctx.logical_entries(folder_id);
-    let subtree_loading = ctx.subtree_loading_ids(folder_id);
-    if entries.is_empty() {
-        return Ok(FolderTogglePlan {
-            folder_id: folder_id.clone(),
-            to_enable: Vec::new(),
-            to_disable: Vec::new(),
-            selected_addon_ids: Vec::new(),
-            skipped_workshop_only: ctx
-                .subtree_workshop_ids(folder_id)
-                .into_iter()
-                .filter(|id| ctx.is_enabled(id))
-                .collect(),
-            remember_updates: Vec::new(),
-        });
-    }
-
-    // Prefer picking an entry that is not currently active so rolling visibly switches items when possible.
-    let inactive_indices: Vec<usize> = entries
-        .iter()
-        .enumerate()
-        .filter(|(_, e)| !e.loading_ids().iter().any(|id| ctx.is_enabled(id)))
-        .map(|(i, _)| i)
-        .collect();
-
-    let chosen_idx = if entries.len() >= 2 && !inactive_indices.is_empty() {
-        inactive_indices[pick_index(inactive_indices.len(), rng_seed)]
-    } else {
-        pick_index(entries.len(), rng_seed)
-    };
-
-    let mut selected_addon_ids = Vec::new();
-    let mut remember_updates = Vec::new();
-    match &entries[chosen_idx] {
-        LogicalEntry::Addon(id) => selected_addon_ids.push(id.clone()),
-        LogicalEntry::Bundle(ids) => selected_addon_ids.extend(ids.iter().cloned()),
-        LogicalEntry::Subfolder {
-            folder_id: child_id,
-            ..
-        } => {
-            ctx.select_enable_targets_for_subtree(
-                db,
-                child_id,
-                rng_seed,
-                &mut selected_addon_ids,
-                &mut remember_updates,
-            );
-        }
-    }
-    selected_addon_ids = dedup_preserve(selected_addon_ids);
-    let selected_set: HashSet<&AddonId> = selected_addon_ids.iter().collect();
-
-    let mut to_enable = Vec::new();
-    let mut to_disable = Vec::new();
-    for aid in &selected_addon_ids {
-        if !ctx.is_enabled(aid) {
-            to_enable.push(aid.clone());
-        }
-    }
-    for aid in &subtree_loading {
-        if ctx.is_enabled(aid) && !selected_set.contains(aid) {
-            to_disable.push(aid.clone());
-        }
-    }
-    remember_updates.push((folder_id.clone(), selected_addon_ids.clone()));
-    ctx.collect_ancestor_exclusions(
-        folder_id,
-        &selected_addon_ids,
-        &mut to_disable,
-        &mut remember_updates,
-    );
-
     let skipped_workshop_only: Vec<AddonId> = ctx
-        .subtree_workshop_ids(folder_id)
+        .subtree_ids_in_dir(folder_id, AddonDirType::Workshop)
         .into_iter()
-        .filter(|id| ctx.is_enabled(id) && !selected_set.contains(id))
+        .filter(|id| ctx.is_enabled(id))
         .collect();
+    if entries.is_empty() {
+        return Ok(FolderTogglePlan::skipped_only(
+            folder_id,
+            skipped_workshop_only,
+        ));
+    }
 
-    Ok(FolderTogglePlan {
-        folder_id: folder_id.clone(),
-        to_enable: dedup_preserve(to_enable),
-        to_disable: dedup_preserve(to_disable),
-        selected_addon_ids,
-        skipped_workshop_only: dedup_preserve(skipped_workshop_only),
+    let chosen_idx = ctx.pick_roll_index(&entries, rng_seed);
+    let mut remember_updates = Vec::new();
+    let selected = dedup_preserve(ctx.expand_logical_entry(
+        &entries[chosen_idx],
+        rng_seed,
+        true,
+        None,
+        &mut remember_updates,
+    ));
+    remember_updates.push((folder_id.clone(), selected.clone()));
+    Ok(ctx.finish_enable_plan(
+        folder_id,
+        selected,
         remember_updates,
-    })
+        skipped_workshop_only,
+        true,
+    ))
 }
 
 pub(crate) fn execute_folder_toggle_plan(
@@ -827,26 +759,32 @@ pub(crate) fn execute_folder_toggle_plan(
 ) -> Result<FolderToggleReport, CoreError> {
     let enable_set: HashSet<AddonId> = plan.to_enable.iter().cloned().collect();
     let toggles = plan
-        .to_enable
+        .to_disable
         .iter()
-        .map(|id| (id, true))
-        .chain(plan.to_disable.iter().map(|id| (id, false)));
+        .map(|id| (id, false))
+        .chain(plan.to_enable.iter().map(|id| (id, true)));
     let batch = toggle_addons_checked(db, config, image_cache_dir, toggles, false, check)?;
 
-    let mut enabled_count = 0;
-    let mut disabled_count = 0;
-    for item in &batch.items {
-        if item.outcome == AddonOperationOutcome::Applied {
-            if enable_set.contains(&item.addon_id) {
-                enabled_count += 1;
-            } else {
-                disabled_count += 1;
-            }
+    let (mut enabled_count, mut disabled_count) = (0, 0);
+    for item in batch
+        .items
+        .iter()
+        .filter(|i| i.outcome == AddonOperationOutcome::Applied)
+    {
+        if enable_set.contains(&item.addon_id) {
+            enabled_count += 1;
+        } else {
+            disabled_count += 1;
         }
     }
-
-    for (fid, remembered) in &plan.remember_updates {
-        let _ = db.set_folder_last_enabled(fid, remembered);
+    if !batch
+        .items
+        .iter()
+        .any(|i| matches!(i.outcome, AddonOperationOutcome::Failed { .. }))
+    {
+        for (fid, remembered) in &plan.remember_updates {
+            db.set_folder_last_enabled(fid, remembered)?;
+        }
     }
 
     Ok(FolderToggleReport {
@@ -862,19 +800,23 @@ pub(crate) fn execute_folder_toggle_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::scanner::scan_workspace;
+    use l4a_protocol::AddonDirType::{Loading, Workshop};
+    use l4a_protocol::FolderMode::{Lockstep, Normal, Single, SingleRandom};
     use l4a_protocol::{
-        AddonId, AddonSummary, BundleId, BundleKind, BundleRecord, FolderDeletePolicy, FolderMode,
-        InstallState, SaveFolderRequest, TrackedCollectionRecord, WorkshopId, WorkshopItemStatus,
+        AddonSummary, BundleId, BundleKind, FolderDeletePolicy, SaveFolderRequest,
+        TrackedCollectionRecord, WorkshopItemStatus,
     };
     use std::collections::BTreeMap;
+    use std::fs;
+    use std::slice::from_ref;
     use tempfile::tempdir;
 
     fn make_addon(wid_num: u64, dir: AddonDirType, enabled: bool) -> AddonSummary {
         let wid = WorkshopId::new(wid_num).unwrap();
-        let id = AddonId::from_workshop_id(wid);
         let label = format!("ws:{wid_num}");
         AddonSummary {
-            id,
+            id: AddonId::from_workshop_id(wid),
             workshop_id: Some(wid),
             title: label.clone(),
             addon_title: Some(label.clone()),
@@ -903,252 +845,286 @@ mod tests {
         }
     }
 
+    fn seed_addons<const N: usize>(
+        db: &LocalDb,
+        specs: [(u64, AddonDirType, bool); N],
+    ) -> [AddonId; N] {
+        specs.map(|(wid, dir, en)| {
+            let a = make_addon(wid, dir, en);
+            db.upsert_addon(&a).unwrap();
+            a.id
+        })
+    }
+
     fn setup_db() -> (tempfile::TempDir, LocalDb) {
         let dir = tempdir().expect("tempdir");
         let db = LocalDb::open(&dir.path().join("test.db")).expect("open db");
         (dir, db)
     }
 
-    #[test]
-    fn folder_tree_crud_cycle_rejection_and_delete_policies() {
-        let (_tmp, db) = setup_db();
-        let a1 = make_addon(1, AddonDirType::Loading, true);
-        let a2 = make_addon(2, AddonDirType::Loading, true);
-        db.upsert_addon(&a1).unwrap();
-        db.upsert_addon(&a2).unwrap();
+    fn mk_folder(
+        db: &LocalDb,
+        parent: Option<&FolderId>,
+        name: &str,
+        mode: FolderMode,
+    ) -> AddonFolder {
+        db.save_folder(&SaveFolderRequest {
+            id: None,
+            parent_id: parent.cloned(),
+            name: name.into(),
+            mode,
+            color: None,
+            note: String::new(),
+            sort_order: None,
+        })
+        .unwrap()
+    }
 
-        let root = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: None,
-                name: "Campaigns".into(),
-                mode: FolderMode::Normal,
-                color: Some("#246A4D".into()),
-                note: "".into(),
-                sort_order: Some(0),
-            },
-        )
-        .unwrap();
-        let child = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: Some(root.id.clone()),
-                name: "Coop".into(),
-                mode: FolderMode::Normal,
-                color: None,
-                note: "".into(),
-                sort_order: Some(0),
-            },
-        )
-        .unwrap();
-        let grand = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: Some(child.id.clone()),
-                name: "Night".into(),
-                mode: FolderMode::Normal,
-                color: None,
-                note: "".into(),
-                sort_order: Some(0),
-            },
-        )
-        .unwrap();
+    fn folder_addons(db: &LocalDb, id: &FolderId) -> Vec<AddonId> {
+        db.get_folder(id).unwrap().unwrap().addon_ids
+    }
 
-        // Cycle rejection: cannot move root under its own descendant
-        assert!(move_folder(&db, &root.id, Some(&grand.id), None).is_err());
-
-        move_addons_to_folder(&db, std::slice::from_ref(&a1.id), Some(&child.id)).unwrap();
-        move_addons_to_folder(&db, std::slice::from_ref(&a2.id), Some(&grand.id)).unwrap();
-
-        // PromoteChildren: deleting `child` promotes `grand` and `a1` up to `root`
-        delete_folder(&db, &child.id, FolderDeletePolicy::PromoteChildren).unwrap();
-        let folders = db.list_folders().unwrap();
-        assert_eq!(folders.len(), 2);
-        let root_after = folders.iter().find(|f| f.id == root.id).unwrap();
-        let grand_after = folders.iter().find(|f| f.id == grand.id).unwrap();
-        assert_eq!(grand_after.parent_id.as_ref(), Some(&root.id));
-        assert!(root_after.addon_ids.contains(&a1.id));
-        assert!(grand_after.addon_ids.contains(&a2.id));
-
-        // UngroupSubtree: deleting `root` deletes `grand` too and ungroups both addons
-        delete_folder(&db, &root.id, FolderDeletePolicy::UngroupSubtree).unwrap();
-        assert!(db.list_folders().unwrap().is_empty());
-        // Addons themselves remain untouched in the database
-        assert_eq!(db.list_addons().unwrap().len(), 2);
+    fn mk_bundle(id: &str, members: Vec<AddonId>) -> BundleRecord {
+        BundleRecord {
+            id: BundleId::new(id).unwrap(),
+            name: id.into(),
+            kind: BundleKind::CampaignParts,
+            locked: false,
+            member_addon_ids: members,
+            maps: vec![],
+            cover_image: None,
+        }
     }
 
     #[test]
-    fn single_and_random_modes_treat_bundles_atomically_and_remember_selection() {
+    fn folder_tree_crud_cycle_rejection_sort_rebasing_and_delete_cleanup() {
         let (_tmp, db) = setup_db();
-        let b1 = make_addon(101, AddonDirType::Loading, true);
-        let b2 = make_addon(102, AddonDirType::Loading, true);
-        let solo = make_addon(201, AddonDirType::Loading, false);
-        let ws_only = make_addon(301, AddonDirType::Workshop, true);
-        for a in [&b1, &b2, &solo, &ws_only] {
-            db.upsert_addon(a).unwrap();
+        let [a1, a2] = seed_addons(&db, [(1, Loading, true), (2, Loading, true)]);
+
+        let root = mk_folder(&db, None, "Campaigns", Normal);
+        let sib = mk_folder(&db, Some(&root.id), "Existing", Normal);
+        let child = mk_folder(&db, Some(&root.id), "Coop", Normal);
+        let grand1 = mk_folder(&db, Some(&child.id), "Alpha", Normal);
+        let grand2 = mk_folder(&db, Some(&child.id), "Beta", Normal);
+
+        assert!(db.move_folder(&root.id, Some(&grand1.id), None).is_err());
+        db.move_addons_to_folder(from_ref(&a1), Some(&child.id))
+            .unwrap();
+        db.move_addons_to_folder(from_ref(&a2), Some(&grand1.id))
+            .unwrap();
+
+        db.delete_folder(&child.id, FolderDeletePolicy::PromoteChildren)
+            .unwrap();
+        let folders = db.list_folders().unwrap();
+        let sib_after = folders.iter().find(|f| f.id == sib.id).unwrap();
+        let g1_after = folders.iter().find(|f| f.id == grand1.id).unwrap();
+        let g2_after = folders.iter().find(|f| f.id == grand2.id).unwrap();
+        assert_eq!(g1_after.parent_id.as_ref(), Some(&root.id));
+        assert!(g1_after.sort_order > sib_after.sort_order);
+        assert_eq!(g2_after.sort_order, g1_after.sort_order + 1);
+
+        db.delete_addon_record(&a1).unwrap();
+        assert!(!folder_addons(&db, &root.id).contains(&a1));
+
+        db.delete_folder(&root.id, FolderDeletePolicy::UngroupSubtree)
+            .unwrap();
+        assert!(db.list_folders().unwrap().is_empty());
+        assert_eq!(db.list_addons().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn single_and_random_modes_treat_bundles_atomically_and_guard_workshop_targets() {
+        let (_tmp, db) = setup_db();
+        let [b1, b2, solo, ws_only] = seed_addons(
+            &db,
+            [
+                (101, Loading, true),
+                (102, Loading, true),
+                (201, Loading, false),
+                (301, Workshop, false),
+            ],
+        );
+
+        let folder = mk_folder(&db, None, "Campaign Slot", SingleRandom);
+        db.set_folder_addons(&folder.id, &[b1.clone(), solo.clone(), ws_only.clone()])
+            .unwrap();
+        db.save_bundle(&mk_bundle("bundle:camp", vec![b1.clone(), b2.clone()]))
+            .unwrap();
+        assert!(folder_addons(&db, &folder.id).contains(&b2));
+
+        db.move_addons_to_folder(from_ref(&b1), None).unwrap();
+        assert!(!folder_addons(&db, &folder.id).contains(&b2));
+        let added = db
+            .set_folder_addons(&folder.id, &[b1.clone(), solo.clone(), ws_only.clone()])
+            .unwrap();
+        assert!(added.addon_ids.contains(&b2));
+        let removed = db
+            .set_folder_addons(&folder.id, &[b2.clone(), solo.clone(), ws_only.clone()])
+            .unwrap();
+        assert!(!removed.addon_ids.contains(&b2));
+        db.move_addons_to_folder(from_ref(&b1), Some(&folder.id))
+            .unwrap();
+        assert!(folder_addons(&db, &folder.id).contains(&b2));
+
+        let ws_plan =
+            plan_toggle_addons_in_folder(&db, &folder.id, from_ref(&ws_only), true).unwrap();
+        assert!(ws_plan.to_enable.is_empty() && ws_plan.to_disable.is_empty());
+        assert_eq!(ws_plan.skipped_workshop_only, vec![ws_only]);
+
+        let roll1 = plan_roll_random_folder(&db, &folder.id, Some(0)).unwrap();
+        assert_eq!(roll1.to_enable, vec![solo.clone()]);
+        assert_eq!(roll1.to_disable, vec![b1.clone(), b2.clone()]);
+
+        seed_addons(
+            &db,
+            [
+                (101, Loading, false),
+                (102, Loading, false),
+                (201, Loading, true),
+            ],
+        );
+        db.set_folder_last_enabled(&folder.id, from_ref(&solo))
+            .unwrap();
+
+        let part_plan = plan_toggle_addons_in_folder(&db, &folder.id, from_ref(&b1), true).unwrap();
+        assert_eq!(part_plan.to_enable, vec![b1.clone(), b2.clone()]);
+        assert_eq!(part_plan.to_disable, vec![solo.clone()]);
+
+        let normal = mk_folder(&db, None, "Plain", Normal);
+        assert!(plan_roll_random_folder(&db, &normal.id, Some(0)).is_err());
+
+        let outer_rand = mk_folder(&db, None, "Outer Rand", SingleRandom);
+        db.move_folder(&folder.id, Some(&outer_rand.id), None)
+            .unwrap();
+        let nested_roll = plan_roll_random_folder(&db, &outer_rand.id, Some(0)).unwrap();
+        assert_eq!(nested_roll.to_enable, vec![b1, b2]);
+        assert_eq!(nested_roll.to_disable, vec![solo.clone()]);
+
+        db.upsert_addon(&make_addon(201, Loading, false)).unwrap();
+        assert_eq!(
+            plan_toggle_folder(&db, &folder.id, true, None)
+                .unwrap()
+                .selected_addon_ids,
+            vec![solo]
+        );
+    }
+
+    #[test]
+    fn lockstep_parent_with_single_child_and_ancestor_single_exclusion() {
+        let (_tmp, db) = setup_db();
+        let [a1, theme, skin_a, skin_b] = seed_addons(
+            &db,
+            [
+                (1, Loading, true),
+                (2, Loading, false),
+                (3, Loading, false),
+                (4, Loading, false),
+            ],
+        );
+
+        let parent = mk_folder(&db, None, "Survivor Pack", Single);
+        let pack_a = mk_folder(&db, Some(&parent.id), "Pack A", Normal);
+        let pack_b = mk_folder(&db, Some(&parent.id), "Pack B", Lockstep);
+        let slot = mk_folder(&db, Some(&pack_b.id), "Slot", Single);
+        db.set_folder_addons(&pack_a.id, from_ref(&a1)).unwrap();
+        db.set_folder_addons(&pack_b.id, from_ref(&theme)).unwrap();
+        db.set_folder_addons(&slot.id, &[skin_a, skin_b.clone()])
+            .unwrap();
+
+        let off_a = plan_toggle_addons_in_folder(&db, &pack_a.id, from_ref(&a1), false).unwrap();
+        assert_eq!(off_a.remember_updates, vec![(parent.id, vec![a1.clone()])]);
+
+        let pick_b = plan_toggle_addons_in_folder(&db, &slot.id, from_ref(&skin_b), true).unwrap();
+        assert_eq!(pick_b.to_enable, vec![theme.clone(), skin_b.clone()]);
+        assert_eq!(pick_b.to_disable, vec![a1]);
+
+        seed_addons(
+            &db,
+            [(1, Loading, false), (2, Loading, true), (4, Loading, true)],
+        );
+        let off_pack =
+            plan_toggle_addons_in_folder(&db, &pack_b.id, from_ref(&theme), false).unwrap();
+        assert_eq!(off_pack.to_disable, vec![theme, skin_b.clone()]);
+        assert!(off_pack.remember_updates.contains(&(slot.id, vec![skin_b])));
+    }
+
+    #[test]
+    fn execute_plan_disables_before_enabling_and_skips_remember_on_failure() {
+        let dir = tempdir().unwrap();
+        let (loading, workshop, cache) = (
+            dir.path().join("loading"),
+            dir.path().join("workshop"),
+            dir.path().join("cache"),
+        );
+        for p in [&loading, &workshop, &cache] {
+            fs::create_dir_all(p).unwrap();
+        }
+        for (name, title) in [("old.vpk", "Old Skin"), ("new.vpk.disabled", "New Skin")] {
+            l4a_vpk::write_vpk(
+                loading.join(name),
+                &[l4a_vpk::VpkFileToWrite {
+                    ext: "txt".into(),
+                    path: String::new(),
+                    filename: "addoninfo".into(),
+                    content: format!(r#""AddonInfo" {{ "addontitle" "{title}" }}"#).into_bytes(),
+                }],
+            )
+            .unwrap();
         }
 
-        db.save_bundle(&BundleRecord {
-            id: BundleId::new("bundle:camp").unwrap(),
-            name: "Two-Part Campaign".into(),
-            kind: BundleKind::CampaignParts,
-            locked: false,
-            member_addon_ids: vec![b1.id.clone(), b2.id.clone()],
-            maps: vec![],
-            cover_image: None,
+        let db = LocalDb::open(&dir.path().join("exec.db")).unwrap();
+        let cfg = AppConfig {
+            loading_dir: loading.to_string_lossy().into_owned(),
+            workshop_dir: workshop.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        scan_workspace(&db, &cfg, &cache).unwrap();
+
+        let addons = db.list_addons().unwrap();
+        let old_id = addons.iter().find(|a| a.enabled).unwrap().id.clone();
+        let new_id = addons.iter().find(|a| !a.enabled).unwrap().id.clone();
+        let slot = mk_folder(&db, None, "M16", Single);
+        db.set_folder_addons(&slot.id, &[old_id.clone(), new_id.clone()])
+            .unwrap();
+        db.set_folder_last_enabled(&slot.id, from_ref(&old_id))
+            .unwrap();
+
+        let plan = plan_toggle_addons_in_folder(&db, &slot.id, from_ref(&new_id), true).unwrap();
+        let report = execute_folder_toggle_plan(&db, &cfg, &cache, plan, |id| {
+            (id != &old_id)
+                .then_some(())
+                .ok_or_else(|| CoreError::Conflict("locked".into()))
         })
         .unwrap();
 
-        let folder = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: None,
-                name: "Campaign Slot".into(),
-                mode: FolderMode::SingleRandom,
-                color: None,
-                note: "".into(),
-                sort_order: None,
-            },
-        )
-        .unwrap();
-        set_folder_addons(
-            &db,
-            &folder.id,
-            &[
-                b1.id.clone(),
-                b2.id.clone(),
-                solo.id.clone(),
-                ws_only.id.clone(),
-            ],
-        )
-        .unwrap();
-
-        // Roll random while bundle (b1+b2) is active -> switches to inactive `solo`, disables BOTH parts of bundle, skips workshop item!
-        let roll1 = plan_roll_random_folder(&db, &folder.id, Some(0)).unwrap();
-        assert_eq!(roll1.selected_addon_ids, vec![solo.id.clone()]);
-        assert_eq!(roll1.to_enable, vec![solo.id.clone()]);
-        assert_eq!(roll1.to_disable, vec![b1.id.clone(), b2.id.clone()]);
-        assert_eq!(roll1.skipped_workshop_only, vec![ws_only.id.clone()]);
-
-        // Simulate applying roll1 (now `solo` is enabled, `b1`/`b2` disabled)
-        db.upsert_addon(&make_addon(101, AddonDirType::Loading, false))
-            .unwrap();
-        db.upsert_addon(&make_addon(102, AddonDirType::Loading, false))
-            .unwrap();
-        db.upsert_addon(&make_addon(201, AddonDirType::Loading, true))
-            .unwrap();
-        db.set_folder_last_enabled(&folder.id, std::slice::from_ref(&solo.id))
-            .unwrap();
-
-        // Roll again -> picks the 2-part bundle atomically and enables BOTH b1 and b2!
-        let roll2 = plan_roll_random_folder(&db, &folder.id, Some(0)).unwrap();
-        assert_eq!(roll2.selected_addon_ids, vec![b1.id.clone(), b2.id.clone()]);
-        assert_eq!(roll2.to_enable, vec![b1.id.clone(), b2.id.clone()]);
-        assert_eq!(roll2.to_disable, vec![solo.id.clone()]);
-
-        // Disable folder -> remembers `solo`, disables it
-        let off_plan = plan_toggle_folder(&db, &folder.id, false, None).unwrap();
-        assert_eq!(off_plan.to_disable, vec![solo.id.clone()]);
+        assert_eq!(report.batch.items[0].addon_id, old_id);
+        assert!(matches!(
+            report.batch.items[0].outcome,
+            AddonOperationOutcome::Failed { .. }
+        ));
         assert_eq!(
-            off_plan.remember_updates,
-            vec![(folder.id.clone(), vec![solo.id.clone()])]
+            report.batch.items[1].outcome,
+            AddonOperationOutcome::NotAttempted
         );
-        db.upsert_addon(&make_addon(201, AddonDirType::Loading, false))
-            .unwrap();
-        db.set_folder_last_enabled(&folder.id, std::slice::from_ref(&solo.id))
-            .unwrap();
+        assert!(loading.join("old.vpk").is_file() && loading.join("new.vpk.disabled").is_file());
 
-        // Re-enable folder -> restores remembered `solo` (does NOT enable all items)
-        let on_plan = plan_toggle_folder(&db, &folder.id, true, None).unwrap();
-        assert_eq!(on_plan.selected_addon_ids, vec![solo.id.clone()]);
-        assert_eq!(on_plan.to_enable, vec![solo.id.clone()]);
-    }
-
-    #[test]
-    fn lockstep_and_ancestor_single_exclusion_work_across_nested_folders() {
-        let (_tmp, db) = setup_db();
-        let a1 = make_addon(1, AddonDirType::Loading, true);
-        let a2 = make_addon(2, AddonDirType::Loading, false);
-        let a3 = make_addon(3, AddonDirType::Loading, false);
-        for a in [&a1, &a2, &a3] {
-            db.upsert_addon(a).unwrap();
-        }
-
-        let parent = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: None,
-                name: "Survivor Pack".into(),
-                mode: FolderMode::Single,
-                color: None,
-                note: "".into(),
-                sort_order: Some(0),
-            },
-        )
-        .unwrap();
-        let pack_a = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: Some(parent.id.clone()),
-                name: "Pack A".into(),
-                mode: FolderMode::Normal,
-                color: None,
-                note: "".into(),
-                sort_order: Some(0),
-            },
-        )
-        .unwrap();
-        let pack_b = save_folder(
-            &db,
-            SaveFolderRequest {
-                id: None,
-                parent_id: Some(parent.id.clone()),
-                name: "Pack B".into(),
-                mode: FolderMode::Lockstep,
-                color: None,
-                note: "".into(),
-                sort_order: Some(1),
-            },
-        )
-        .unwrap();
-        set_folder_addons(&db, &pack_a.id, std::slice::from_ref(&a1.id)).unwrap();
-        set_folder_addons(&db, &pack_b.id, &[a2.id.clone(), a3.id.clone()]).unwrap();
-
-        // Enabling `a2` inside Lockstep child `pack_b` enables BOTH `a2` and `a3`,
-        // AND disables sibling `a1` because ancestor `parent` is Single!
-        let plan =
-            plan_toggle_addons_in_folder(&db, &pack_b.id, std::slice::from_ref(&a2.id), true)
-                .unwrap();
-        assert_eq!(plan.to_enable, vec![a2.id.clone(), a3.id.clone()]);
-        assert_eq!(plan.to_disable, vec![a1.id.clone()]);
+        fs::rename(loading.join("old.vpk"), loading.join("old.vpk.disabled")).unwrap();
+        scan_workspace(&db, &cfg, &cache).unwrap();
+        assert_eq!(
+            plan_toggle_folder(&db, &slot.id, true, None)
+                .unwrap()
+                .selected_addon_ids,
+            vec![old_id]
+        );
     }
 
     #[test]
     fn import_collection_to_folder_pulls_full_bundles_and_reuses_existing_folder() {
         let (_tmp, db) = setup_db();
-        let p1 = make_addon(501, AddonDirType::Loading, true);
-        let p2 = make_addon(502, AddonDirType::Loading, true);
-        db.upsert_addon(&p1).unwrap();
-        db.upsert_addon(&p2).unwrap();
+        let [p1, p2] = seed_addons(&db, [(501, Loading, true), (502, Loading, true)]);
+        db.save_bundle(&mk_bundle("bundle:501", vec![p1.clone(), p2.clone()]))
+            .unwrap();
 
-        db.save_bundle(&BundleRecord {
-            id: BundleId::new("bundle:501").unwrap(),
-            name: "Campaign 501".into(),
-            kind: BundleKind::CampaignParts,
-            locked: false,
-            member_addon_ids: vec![p1.id.clone(), p2.id.clone()],
-            maps: vec![],
-            cover_image: None,
-        })
-        .unwrap();
-
-        // Tracked collection only lists Part 1 (`501`), yet Part 2 (`502`) is bundled with it!
         let col_id = WorkshopId::new(9999).unwrap();
         db.save_tracked_collection(&TrackedCollectionRecord {
             collection_id: col_id,
@@ -1162,13 +1138,11 @@ mod tests {
         .unwrap();
 
         let imported = import_collection_to_folder(&db, col_id, None).unwrap();
-        assert_eq!(imported.name, "Coop Favorites");
-        assert!(imported.addon_ids.contains(&p1.id));
-        assert!(imported.addon_ids.contains(&p2.id));
-
-        // Importing a second time reuses the same folder instead of duplicating it
-        let reimported = import_collection_to_folder(&db, col_id, None).unwrap();
-        assert_eq!(reimported.id, imported.id);
+        assert!(imported.addon_ids.contains(&p1) && imported.addon_ids.contains(&p2));
+        assert_eq!(
+            import_collection_to_folder(&db, col_id, None).unwrap().id,
+            imported.id
+        );
         assert_eq!(db.list_folders().unwrap().len(), 1);
     }
 }

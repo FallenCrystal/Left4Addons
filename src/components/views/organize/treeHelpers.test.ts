@@ -87,7 +87,8 @@ describe('organize treeHelpers', () => {
     const subNode = tree.byId.get('f-sub')!;
     // Both parts are cohesively attributed to f-sub, counted as 1 logical collapsed item!
     expect(subNode.directAddonIds).toEqual(['ws:1', 'ws:2']);
-    expect(subNode.directItemCount).toBe(1);
+    expect(subNode.recursiveItemCount).toBe(1);
+    expect(subNode.pathLabel).toBe('Campaigns / Featured');
     expect(subNode.totalSize).toBe(300);
     expect(subNode.activeLogicalUnits).toBe(1);
 
@@ -112,6 +113,8 @@ describe('organize treeHelpers', () => {
       makeFolder('f-single-child', { parentId: 'f-single', mode: 'normal', addonIds: ['a2'] }),
       makeFolder('f-lock', { mode: 'lockstep', addonIds: ['a3'] }),
       makeFolder('f-lock-child', { parentId: 'f-lock', mode: 'normal', addonIds: ['a4'] }),
+      makeFolder('f-lock-nested', { parentId: 'f-lock', mode: 'lockstep', addonIds: ['a6'] }),
+      makeFolder('f-lock-single', { parentId: 'f-lock', mode: 'single', addonIds: ['a7'] }),
       makeFolder('f-normal', { mode: 'normal', addonIds: ['a5'] }),
     ];
 
@@ -119,6 +122,8 @@ describe('organize treeHelpers', () => {
     expect(findRuleEnforcingFolderId('a2', folders)).toBe('f-single-child');
     expect(findRuleEnforcingFolderId('a3', folders)).toBe('f-lock');
     expect(findRuleEnforcingFolderId('a4', folders)).toBe('f-lock');
+    expect(findRuleEnforcingFolderId('a6', folders)).toBe('f-lock');
+    expect(findRuleEnforcingFolderId('a7', folders)).toBe('f-lock-single');
     expect(findRuleEnforcingFolderId('a5', folders)).toBeNull();
     expect(findRuleEnforcingFolderId('unorganized', folders)).toBeNull();
   });
@@ -153,8 +158,6 @@ describe('organize treeHelpers', () => {
       addonIds: ['1'],
       label: 'Addon 1',
       count: 1,
-      currentFolderIds: new Set(['f-root']),
-      hasAnyOrganized: true,
     };
     expect(evaluateOrganizeDrop(addonSrc, 'folder', 'f-root', folders)).toEqual({
       applicable: false,

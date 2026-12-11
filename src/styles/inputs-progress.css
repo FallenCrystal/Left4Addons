@@ -283,3 +283,16 @@
 .md-spin {
   animation: md-spin 0.9s linear infinite;
 }
+
+@media (max-width: 900px), (max-height: 600px) {
+  .md-search-bar {
+    height: 38px;
+    min-width: 150px;
+    padding: 0 10px 0 12px;
+    gap: 8px;
+  }
+
+  .md-search-input {
+    font-size: 13.5px;
+  }
+}

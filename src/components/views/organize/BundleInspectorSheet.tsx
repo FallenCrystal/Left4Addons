@@ -1,28 +1,32 @@
 import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, ExternalLink, EyeOff, FolderInput, Lock, Trash2, Unlock } from 'lucide-react';
+import { ExternalLink, EyeOff, Lock, Trash2, Unlock } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import {
   buildFilteredBundleMaps,
-  formatRedactedAddonLabel,
   resolveBundleCoverPresentation,
   resolveLibraryAddonCardFilter,
 } from '../../../utils/contentFilter';
 import { formatBundleMemberLabel, formatBytes } from '../../../utils/format';
-import { AddonCover } from '../../m3/AddonCover';
-import { Button, FilterChip, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
+import { Button, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
-import type { LibraryFolderBadgeInfo } from '../library/LibraryGrid';
-import { summarizeGroupMembers } from './helpers';
-import { GroupStatusPill, OrganizeMemberRow } from './OrganizeShared';
+import { summarizeBundle } from '../library/helpers';
+import { resolveFilteredBundleTitle, usePrioritizeFilterKeys } from './helpers';
+import {
+  BundleMapsList,
+  GroupStatusPill,
+  OrganizeMemberRow,
+  SheetFolderSection,
+} from './OrganizeShared';
+import type { FolderBadgeInfo } from './treeHelpers';
 
 export interface BundleInspectorSheetProps {
   inspectedBundle: BundleRecord | null;
   addonsById: Map<string, AddonSummary>;
   namePreference: AddonNamePreference;
   busy: boolean;
-  folderBadge?: LibraryFolderBadgeInfo | null;
+  folderBadge?: FolderBadgeInfo | null;
   onMoveToFolder?: (addonIds: string[]) => void;
   onRemoveFromFolder?: (addonIds: string[]) => void;
   onClose: () => void;
@@ -74,12 +78,11 @@ export function BundleInspectorSheet({
   const visibleMembers = allMembers.filter(
     (m) => !resolveLibraryAddonCardFilter(m, filterCtx).hiddenCard,
   );
+  usePrioritizeFilterKeys(visibleMembers, 'bundle-inspector-sheet', { urgent: true });
+
   const hiddenMemberCount = allMembers.length - visibleMembers.length;
   const visibleMemberIds = visibleMembers.map((m) => m.id);
-
-  const bundleSummary = inspectedBundle
-    ? summarizeGroupMembers(visibleMemberIds, addonsById)
-    : null;
+  const bundleSummary = inspectedBundle ? summarizeBundle(visibleMembers) : null;
   const coverPres = inspectedBundle
     ? resolveBundleCoverPresentation(visibleMembers, filterCtx, {
         allMembers,
@@ -88,14 +91,7 @@ export function BundleInspectorSheet({
       })
     : null;
   const sheetTitle = inspectedBundle
-    ? coverPres?.redactTitle || coverPres?.blurWholeCard
-      ? formatRedactedAddonLabel(
-          visibleMembers.find((m) => m.workshopId)?.workshopId ??
-            allMembers.find((m) => m.workshopId)?.workshopId,
-          t,
-          coverPres.failureDisplay,
-        )
-      : inspectedBundle.name
+    ? resolveFilteredBundleTitle(inspectedBundle, coverPres, visibleMembers, allMembers, t)
     : '';
 
   const filteredMaps = inspectedBundle
@@ -106,7 +102,6 @@ export function BundleInspectorSheet({
   const activeBundleTab: 'members' | 'maps' = hasBundleMaps ? bundleSheetTab : 'members';
 
   return (
-    /* Inline Bundle Inspector */
     <SideSheet
       open={Boolean(inspectedBundle)}
       title={sheetTitle}
@@ -172,7 +167,7 @@ export function BundleInspectorSheet({
                 {
                   value: 'members',
                   label: t('organize.members'),
-                  count: bundleSummary.members.length,
+                  count: visibleMembers.length,
                 },
                 {
                   value: 'maps',
@@ -211,7 +206,7 @@ export function BundleInspectorSheet({
                   {bundleToggleableIds.length > 0 && (
                     <Switch
                       compact
-                      checked={bundleSummary.allEnabled}
+                      checked={bundleSummary.allLoadingEnabled}
                       disabled={busy}
                       label={t('organize.toggleAll')}
                       onChange={(next) => onBulkToggle(bundleToggleableIds, next)}
@@ -220,62 +215,21 @@ export function BundleInspectorSheet({
                 </div>
 
                 {onMoveToFolder && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                      <span
-                        className="md-label-medium"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
-                        {t('detail.folder')}
-                      </span>
-                      <IconButton
-                        size="sm"
-                        label={t('library.moveToFolder')}
-                        disabled={busy}
-                        onClick={() => onMoveToFolder(inspectedBundle.memberAddonIds)}
-                      >
-                        <FolderInput size={16} />
-                      </IconButton>
-                    </div>
-                    <div className="md-chip-row">
-                      {!folderBadge ? (
-                        <span
-                          className="md-body-small"
-                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                        >
-                          {t('detail.noFolder')}
-                        </span>
-                      ) : (
-                        <FilterChip
-                          label={folderBadge.pathLabel}
-                          tone="surface"
-                          disabled={busy}
-                          icon={
-                            folderBadge.color ? (
-                              <span
-                                style={{
-                                  width: 8,
-                                  height: 8,
-                                  borderRadius: 999,
-                                  backgroundColor: folderBadge.color,
-                                }}
-                              />
-                            ) : undefined
-                          }
-                          onClick={() => onMoveToFolder(inspectedBundle.memberAddonIds)}
-                          onRemove={
-                            onRemoveFromFolder
-                              ? () => onRemoveFromFolder(inspectedBundle.memberAddonIds)
-                              : undefined
-                          }
-                        />
-                      )}
-                    </div>
-                  </div>
+                  <SheetFolderSection
+                    folderLabel={folderBadge?.pathLabel}
+                    folderColor={folderBadge?.color}
+                    busy={busy}
+                    onMove={() => onMoveToFolder(inspectedBundle.memberAddonIds)}
+                    onRemove={
+                      onRemoveFromFolder
+                        ? () => onRemoveFromFolder(inspectedBundle.memberAddonIds)
+                        : undefined
+                    }
+                  />
                 )}
 
                 <div className="l4a-list">
-                  {bundleSummary.members.length === 0 ? (
+                  {visibleMembers.length === 0 ? (
                     <div
                       style={{
                         padding: 20,
@@ -286,7 +240,7 @@ export function BundleInspectorSheet({
                       {t('common.empty')}
                     </div>
                   ) : (
-                    bundleSummary.members.map((addon, idx) => (
+                    visibleMembers.map((addon, idx) => (
                       <OrganizeMemberRow
                         key={addon.id}
                         addon={addon}
@@ -294,7 +248,7 @@ export function BundleInspectorSheet({
                         busy={busy}
                         displayLabel={formatBundleMemberLabel(
                           addon,
-                          bundleSummary.members,
+                          visibleMembers,
                           namePreference,
                           inspectedBundle.name,
                         )}
@@ -309,51 +263,7 @@ export function BundleInspectorSheet({
                 </div>
               </>
             ) : (
-              <div className="l4a-list">
-                {filteredMaps.map((entry) => {
-                  const { map: m, coverMode, redactText } = entry;
-                  const mapTitle = redactText ? m.code : m.name;
-                  return (
-                    <div
-                      key={m.code}
-                      className="l4a-list-row"
-                      style={{ minHeight: 56, cursor: 'default' }}
-                    >
-                      {m.imagePath && (
-                        <div className="l4a-list-thumb">
-                          <AddonCover
-                            compact
-                            src={m.imagePath}
-                            title={mapTitle}
-                            category="Map"
-                            filterMode={coverMode}
-                            evaluation={entry}
-                          />
-                        </div>
-                      )}
-                      <div className="l4a-list-main">
-                        <span className="md-title-small">{mapTitle}</span>
-                        <span
-                          className="md-body-small md-mono"
-                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                        >
-                          {m.code}
-                        </span>
-                      </div>
-                      <Button
-                        variant="tonal"
-                        size="sm"
-                        icon={<Copy size={13} />}
-                        title={t('detail.copyMapCode')}
-                        aria-label={`${t('detail.copyMapCode')} ${m.code}`}
-                        onClick={() => onCopy(m.code)}
-                      >
-                        {t('common.copy')}
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
+              <BundleMapsList maps={filteredMaps} onCopy={onCopy} />
             )}
           </div>
         </>

@@ -1,11 +1,11 @@
 use super::L4aEngine;
+use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::grouping::{
-    apply_profile_checked, create_manual_bundle, delete_bundle, delete_folder, delete_profile,
-    execute_folder_toggle_plan, import_collection_to_folder, move_addons_to_folder, move_folder,
-    plan_roll_random_folder, plan_toggle_addons_in_folder, plan_toggle_folder,
-    rebuild_auto_bundles, save_folder, save_profile, set_bundle_locked, set_folder_addons,
-    track_workshop_collection, untrack_workshop_collection, FolderTogglePlan,
+    apply_profile_checked, create_manual_bundle, delete_bundle, delete_profile,
+    execute_folder_toggle_plan, import_collection_to_folder, plan_roll_random_folder,
+    plan_toggle_addons_in_folder, plan_toggle_folder, rebuild_auto_bundles, save_profile,
+    set_bundle_locked, track_workshop_collection, untrack_workshop_collection, FolderTogglePlan,
 };
 use crate::ops::{
     apply_renames_checked, delete_addons_checked, move_addons_checked, preview_batch_rename,
@@ -335,12 +335,19 @@ impl L4aEngine {
         Ok(report)
     }
 
-    pub fn rebuild_bundles(&self) -> Result<Vec<BundleRecord>, CoreError> {
+    fn mutate_workspace<T>(
+        &self,
+        op: impl FnOnce(&Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
         let workspace = self.lock_workspace()?;
-        let res = rebuild_auto_bundles(&self.db)?;
+        let res = op(self)?;
         drop(workspace);
         self.emit_workspace_update();
         Ok(res)
+    }
+
+    pub fn rebuild_bundles(&self) -> Result<Vec<BundleRecord>, CoreError> {
+        self.mutate_workspace(|e| rebuild_auto_bundles(&e.db))
     }
 
     pub fn create_manual_bundle(
@@ -348,19 +355,17 @@ impl L4aEngine {
         name: String,
         member_addon_ids: Vec<AddonId>,
     ) -> Result<BundleRecord, CoreError> {
+        let _workspace = self.lock_workspace()?;
         create_manual_bundle(&self.db, name, member_addon_ids)
     }
 
     pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError> {
+        let _workspace = self.lock_workspace()?;
         set_bundle_locked(&self.db, id, locked)
     }
 
     pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError> {
-        let workspace = self.lock_workspace()?;
-        delete_bundle(&self.db, id)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(())
+        self.mutate_workspace(|e| delete_bundle(&e.db, id))
     }
 
     pub async fn track_collection(
@@ -377,9 +382,7 @@ impl L4aEngine {
     }
 
     pub fn save_folder(&self, req: SaveFolderRequest) -> Result<AddonFolder, CoreError> {
-        let saved = save_folder(&self.db, req)?;
-        self.emit_workspace_update();
-        Ok(saved)
+        self.mutate_workspace(|e| e.db.save_folder(&req))
     }
 
     pub fn move_folder(
@@ -388,9 +391,7 @@ impl L4aEngine {
         parent_id: Option<&FolderId>,
         sort_order: Option<i32>,
     ) -> Result<AddonFolder, CoreError> {
-        let moved = move_folder(&self.db, folder_id, parent_id, sort_order)?;
-        self.emit_workspace_update();
-        Ok(moved)
+        self.mutate_workspace(|e| e.db.move_folder(folder_id, parent_id, sort_order))
     }
 
     pub fn delete_folder(
@@ -398,9 +399,7 @@ impl L4aEngine {
         folder_id: &FolderId,
         policy: FolderDeletePolicy,
     ) -> Result<(), CoreError> {
-        delete_folder(&self.db, folder_id, policy)?;
-        self.emit_workspace_update();
-        Ok(())
+        self.mutate_workspace(|e| e.db.delete_folder(folder_id, policy))
     }
 
     pub fn move_addons_to_folder(
@@ -408,9 +407,7 @@ impl L4aEngine {
         addon_ids: &[AddonId],
         folder_id: Option<&FolderId>,
     ) -> Result<(), CoreError> {
-        move_addons_to_folder(&self.db, addon_ids, folder_id)?;
-        self.emit_workspace_update();
-        Ok(())
+        self.mutate_workspace(|e| e.db.move_addons_to_folder(addon_ids, folder_id))
     }
 
     pub fn set_folder_addons(
@@ -418,9 +415,7 @@ impl L4aEngine {
         folder_id: &FolderId,
         addon_ids: &[AddonId],
     ) -> Result<AddonFolder, CoreError> {
-        let updated = set_folder_addons(&self.db, folder_id, addon_ids)?;
-        self.emit_workspace_update();
-        Ok(updated)
+        self.mutate_workspace(|e| e.db.set_folder_addons(folder_id, addon_ids))
     }
 
     pub fn import_collection_to_folder(
@@ -428,34 +423,29 @@ impl L4aEngine {
         collection_id: WorkshopId,
         parent_id: Option<&FolderId>,
     ) -> Result<AddonFolder, CoreError> {
-        let folder = import_collection_to_folder(&self.db, collection_id, parent_id)?;
-        self.emit_workspace_update();
-        Ok(folder)
+        self.mutate_workspace(|e| import_collection_to_folder(&e.db, collection_id, parent_id))
     }
 
-    fn execute_folder_plan_with_hotplug(
+    fn run_folder_toggle(
         &self,
-        plan: FolderTogglePlan,
+        build_plan: impl FnOnce(&LocalDb) -> Result<FolderTogglePlan, CoreError>,
     ) -> Result<FolderToggleReport, CoreError> {
-        let cfg = self.config();
-        self.suppress_watcher();
-        let target = self.target_for_folder_plan(&plan);
-        let mut report = self.run_with_vpk_hotplug_if(
-            &cfg,
-            target,
-            |check| {
-                execute_folder_toggle_plan(
-                    &self.db,
-                    &cfg,
-                    &self.paths.image_cache_dir,
-                    plan.clone(),
-                    check,
-                )
-            },
-            |r| batch_did_mutate(&r.batch),
-        )?;
-        super::game::enrich_secured_batch_report(&self.game_manager, &mut report.batch);
-        Ok(report)
+        self.mutate_workspace(|e| {
+            let plan = build_plan(&e.db)?;
+            let cfg = e.config();
+            e.suppress_watcher();
+            let target = e.target_for_folder_plan(&plan);
+            let mut report = e.run_with_vpk_hotplug_if(
+                &cfg,
+                target,
+                |check| {
+                    execute_folder_toggle_plan(&e.db, &cfg, &e.paths.image_cache_dir, plan, check)
+                },
+                |r| batch_did_mutate(&r.batch),
+            )?;
+            super::game::enrich_secured_batch_report(&e.game_manager, &mut report.batch);
+            Ok(report)
+        })
     }
 
     pub fn toggle_folder(
@@ -463,12 +453,7 @@ impl L4aEngine {
         folder_id: &FolderId,
         enabled: bool,
     ) -> Result<FolderToggleReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let plan = plan_toggle_folder(&self.db, folder_id, enabled, None)?;
-        let report = self.execute_folder_plan_with_hotplug(plan)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.run_folder_toggle(|db| plan_toggle_folder(db, folder_id, enabled, None))
     }
 
     pub fn toggle_addons_in_folder(
@@ -477,24 +462,14 @@ impl L4aEngine {
         addon_ids: &[AddonId],
         enabled: bool,
     ) -> Result<FolderToggleReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let plan = plan_toggle_addons_in_folder(&self.db, folder_id, addon_ids, enabled)?;
-        let report = self.execute_folder_plan_with_hotplug(plan)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.run_folder_toggle(|db| plan_toggle_addons_in_folder(db, folder_id, addon_ids, enabled))
     }
 
     pub fn roll_random_folder(
         &self,
         folder_id: &FolderId,
     ) -> Result<FolderToggleReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let plan = plan_roll_random_folder(&self.db, folder_id, None)?;
-        let report = self.execute_folder_plan_with_hotplug(plan)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.run_folder_toggle(|db| plan_roll_random_folder(db, folder_id, None))
     }
 
     pub fn save_profile(&self, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError> {

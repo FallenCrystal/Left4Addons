@@ -19,9 +19,7 @@ pub async fn track_workshop_collection(
     let (remote, _warnings) = resolver.fetch_collection(collection_id).await?;
     let _workspace = db.lock_workspace()?;
     let mut removed_upstream_ids = db
-        .list_tracked_collections()?
-        .into_iter()
-        .find(|col| col.collection_id == collection_id)
+        .get_tracked_collection(collection_id)?
         .map(|col| col.removed_upstream_ids)
         .unwrap_or_default();
     removed_upstream_ids.retain(|id| !remote.child_ids.contains(id));

@@ -42,17 +42,29 @@ import {
 } from '../m3/primitives';
 import type { ExternalAddonFilter } from './LibraryView';
 import { BundleInspectorSheet } from './organize/BundleInspectorSheet';
-import { BundlesTab } from './organize/BundlesTab';
+import { BundlesTab, type BundleViewEntry } from './organize/BundlesTab';
 import { CollectionDetailPane } from './organize/CollectionDetailPane';
 import { FolderExplorerPane } from './organize/FolderExplorerPane';
 import { OrganizeTreeSidebar } from './organize/OrganizeTreeSidebar';
 import { PresetDetailPane } from './organize/PresetDetailPane';
 import {
   buildFolderTree,
+  getFolderBadgeFromTree,
   type FolderTreeNode,
   type OrganizeSelection,
 } from './organize/treeHelpers';
 import { useOrganizeDragDrop } from './organize/useOrganizeDragDrop';
+
+function isInteractiveContextTarget(target: EventTarget | null): boolean {
+  return (
+    target instanceof Element &&
+    Boolean(
+      target.closest(
+        'input, textarea, select, [contenteditable="true"], .selectable, button, a[href], [role="listbox"], [role="combobox"], [role="menu"]',
+      ),
+    )
+  );
+}
 
 export interface OrganizeViewProps {
   addons: AddonSummary[];
@@ -82,7 +94,8 @@ export interface OrganizeViewProps {
   onOpenMoveToFolderDialog: (addonIds: string[]) => void;
   onToggleFolder: (folderId: string, enabled: boolean) => void;
   onToggleAddonsInFolder: (folderId: string, addonIds: string[], enabled: boolean) => void;
-  onRollRandomFolder: (folderId: string) => void;
+  onRollRandomFolder: (folderId: string) => Promise<unknown> | void;
+  onRollAllRandomFolders?: (folderIds: string[]) => void;
   onCreateProfile: () => void;
   onEditProfile: (profile: LoadoutProfile) => void;
   onDeleteProfile: (profileId: string) => void;
@@ -124,6 +137,7 @@ export function OrganizeView({
   onToggleFolder,
   onToggleAddonsInFolder,
   onRollRandomFolder,
+  onRollAllRandomFolders,
   onCreateProfile,
   onEditProfile,
   onDeleteProfile,
@@ -376,7 +390,7 @@ export function OrganizeView({
           icon: <ExternalLink size={15} />,
           onSelect: () =>
             onOpenFilterInLibrary({
-              label: node.path.map((p) => p.name).join(' / '),
+              label: node.pathLabel,
               addonIds: node.subtreeAddonIds,
             }),
         },
@@ -422,6 +436,7 @@ export function OrganizeView({
 
   const openRootFoldersContextMenu = useCallback(
     (e: ReactMouseEvent) => {
+      if (isInteractiveContextTarget(e.target)) return;
       e.preventDefault();
       e.stopPropagation();
       setContextMenu({
@@ -483,6 +498,10 @@ export function OrganizeView({
     (e: ReactMouseEvent, col: TrackedCollectionRecord) => {
       e.preventDefault();
       e.stopPropagation();
+      const visibleWids = col.memberWorkshopIds.filter((wid) => {
+        const local = addonsByWorkshopId.get(wid);
+        return !local || !hiddenAddonIds.has(local.id);
+      });
       setContextMenu({
         x: e.clientX,
         y: e.clientY,
@@ -506,7 +525,7 @@ export function OrganizeView({
             onSelect: () =>
               onOpenFilterInLibrary({
                 label: col.title,
-                workshopIds: col.memberWorkshopIds,
+                workshopIds: visibleWids,
               }),
           },
           { type: 'divider', id: 'div-collection' },
@@ -522,8 +541,10 @@ export function OrganizeView({
       });
     },
     [
+      addonsByWorkshopId,
       busy,
       handleSelect,
+      hiddenAddonIds,
       onImportCollectionToFolder,
       onOpenFilterInLibrary,
       onUntrackCollection,
@@ -531,46 +552,40 @@ export function OrganizeView({
     ],
   );
 
-  const accessibleBundles = useMemo(
+  const accessibleBundleEntries = useMemo<BundleViewEntry[]>(
     () =>
-      bundles.filter((b) => {
-        const members = b.memberAddonIds
-          .map((id) => addonsById.get(id))
-          .filter((a): a is AddonSummary => Boolean(a));
-        if (members.length === 0) return true;
-        return members.some((m) => !resolveLibraryAddonCardFilter(m, filterCtx).hiddenCard);
-      }),
-    [bundles, addonsById, filterCtx],
+      bundles
+        .map((bundle) => {
+          const allMembers = bundle.memberAddonIds
+            .map((id) => addonsById.get(id))
+            .filter((a): a is AddonSummary => Boolean(a));
+          const visibleMembers = allMembers.filter((m) => !hiddenAddonIds.has(m.id));
+          return { bundle, allMembers, visibleMembers };
+        })
+        .filter(({ allMembers, visibleMembers }) => allMembers.length === 0 || visibleMembers.length > 0),
+    [bundles, addonsById, hiddenAddonIds],
   );
 
   const needle = query.trim().toLowerCase();
-  const filteredBundles = useMemo(() => {
-    if (!needle) return accessibleBundles;
-    return accessibleBundles.filter((b) => {
-      const visibleMembers = b.memberAddonIds
-        .map((id) => addonsById.get(id))
-        .filter(
-          (a): a is AddonSummary =>
-            Boolean(a) && !resolveLibraryAddonCardFilter(a!, filterCtx).hiddenCard,
-        );
+  const visibleBundleEntries = useMemo(() => {
+    if (!needle) return accessibleBundleEntries;
+    return accessibleBundleEntries.filter(({ bundle, visibleMembers }) => {
       const allRedacted =
         visibleMembers.length > 0 &&
         visibleMembers.every((m) => getAddonSearchRedaction(m, filterCtx).redactTitle);
-      if (!allRedacted && b.name.toLowerCase().includes(needle)) return true;
+      if (!allRedacted && bundle.name.toLowerCase().includes(needle)) return true;
       return visibleMembers.some((addon) =>
         matchesAddonSearch(addon, needle, getAddonSearchRedaction(addon, filterCtx)),
       );
     });
-  }, [accessibleBundles, needle, addonsById, filterCtx]);
+  }, [accessibleBundleEntries, needle, filterCtx]);
 
   const bundleFolderLabels = useMemo(() => {
     const map = new Map<string, string>();
     for (const b of bundles) {
       const fid = tree.bundleToFolderId.get(b.id);
       const node = fid ? tree.byId.get(fid) : null;
-      if (node) {
-        map.set(b.id, node.path.map((p) => p.name).join(' / '));
-      }
+      if (node) map.set(b.id, node.pathLabel);
     }
     return map;
   }, [bundles, tree]);
@@ -580,13 +595,16 @@ export function OrganizeView({
       folders.filter((f) => {
         if (f.mode !== 'single_random') return false;
         const node = tree.byId.get(f.id);
-        return Boolean(node && node.subtreeLoading.length > 0);
+        if (!node || node.subtreeLoading.length === 0) return false;
+        return !node.path
+          .slice(0, -1)
+          .some((anc) => anc.mode === 'single' || anc.mode === 'single_random');
       }),
     [folders, tree.byId],
   );
 
   const inspectedBundle = inspectedBundleId
-    ? (accessibleBundles.find((b) => b.id === inspectedBundleId) ?? null)
+    ? (accessibleBundleEntries.find((e) => e.bundle.id === inspectedBundleId)?.bundle ?? null)
     : null;
   const selectedProfile =
     effectiveSelection.kind === 'preset'
@@ -600,12 +618,18 @@ export function OrganizeView({
   const visibleAddonsCount = addons.length - hiddenAddonIds.size;
 
   const handleRollAllRandom = async () => {
-    for (const f of randomFolders) {
-      await onRollRandomFolder(f.id);
+    const ids = randomFolders.map((f) => f.id);
+    if (onRollAllRandomFolders) {
+      onRollAllRandomFolders(ids);
+      return;
+    }
+    for (const id of ids) {
+      await onRollRandomFolder(id);
     }
   };
 
   const handleContentBackgroundContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
+    if (isInteractiveContextTarget(e.target)) return;
     if (effectiveSelection.kind === 'folder') {
       const node = tree.byId.get(effectiveSelection.id);
       if (node) {
@@ -681,10 +705,11 @@ export function OrganizeView({
           tree={tree}
           dnd={dnd}
           totalAddonsCount={visibleAddonsCount}
-          bundlesCount={accessibleBundles.length}
+          bundlesCount={accessibleBundleEntries.length}
           profiles={profiles}
           collections={collections}
           addonsByWorkshopId={addonsByWorkshopId}
+          hiddenAddonIds={hiddenAddonIds}
           expandedIds={expandedIds}
           onToggleExpand={toggleExpand}
           busy={busy}
@@ -712,12 +737,12 @@ export function OrganizeView({
               addons={addons}
               addonsById={addonsById}
               bundles={bundles}
+              hiddenAddonIds={hiddenAddonIds}
               namePreference={namePreference}
               collapseBundles={collapseBundles}
               onToggleCollapseBundles={onToggleCollapseBundles}
               query={query}
               onQueryChange={setQuery}
-              liveDownloads={liveDownloads}
               busy={busy}
               onSelect={handleSelect}
               onToggleFolder={onToggleFolder}
@@ -740,8 +765,7 @@ export function OrganizeView({
           {effectiveSelection.kind === 'bundles' && (
             <BundlesTab
               bundles={bundles}
-              filteredBundles={filteredBundles}
-              addonsById={addonsById}
+              visibleEntries={visibleBundleEntries}
               bundleFolderLabels={bundleFolderLabels}
               namePreference={namePreference}
               query={query}
@@ -807,18 +831,11 @@ export function OrganizeView({
         addonsById={addonsById}
         namePreference={namePreference}
         busy={busy}
-        folderBadge={(() => {
-          if (!inspectedBundle) return null;
-          const fid = tree.bundleToFolderId.get(inspectedBundle.id);
-          const node = fid ? tree.byId.get(fid) : null;
-          if (!node) return null;
-          return {
-            id: node.folder.id,
-            pathLabel: node.path.map((p) => p.name).join(' / '),
-            mode: node.folder.mode,
-            color: node.folder.color,
-          };
-        })()}
+        folderBadge={
+          inspectedBundle
+            ? getFolderBadgeFromTree(tree, tree.bundleToFolderId.get(inspectedBundle.id))
+            : null
+        }
         onMoveToFolder={onOpenMoveToFolderDialog}
         onRemoveFromFolder={(ids) => onMoveAddonsToFolder(ids, null)}
         onClose={() => setInspectedBundleId(null)}

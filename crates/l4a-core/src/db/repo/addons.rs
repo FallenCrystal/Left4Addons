@@ -420,27 +420,22 @@ impl LocalDb {
     }
 
     pub fn delete_addon_record(&self, id: &AddonId) -> Result<(), CoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM user_group_addons WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM profile_addons WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM bundle_members WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM filter_exclusions WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute("DELETE FROM addons WHERE id = ?1", params![id.as_str()])?;
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            for table in [
+                "org_folder_addons",
+                "user_group_addons",
+                "profile_addons",
+                "bundle_members",
+                "filter_exclusions",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE addon_id = ?1"),
+                    params![id.as_str()],
+                )?;
+            }
+            tx.execute("DELETE FROM addons WHERE id = ?1", params![id.as_str()])?;
+            Ok(())
+        })
     }
 
     pub fn update_addon_local_timestamp(
@@ -469,24 +464,5 @@ impl LocalDb {
             )
             .optional()?;
         Ok(raw.and_then(|v| WorkshopId::new(v as u64).ok()))
-    }
-
-    pub fn lookup_addon_title_and_groups(
-        &self,
-    ) -> Result<HashMap<AddonId, (String, Vec<String>)>, CoreError> {
-        let addons = self.list_addons()?;
-        let folders = self.list_folders()?;
-        let mut folder_names: HashMap<AddonId, Vec<String>> = HashMap::new();
-        for f in folders {
-            for aid in f.addon_ids {
-                folder_names.entry(aid).or_default().push(f.name.clone());
-            }
-        }
-        let mut out = HashMap::new();
-        for a in addons {
-            let names = folder_names.remove(&a.id).unwrap_or_default();
-            out.insert(a.id, (a.title, names));
-        }
-        Ok(out)
     }
 }

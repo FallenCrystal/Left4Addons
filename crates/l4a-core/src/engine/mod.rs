@@ -63,7 +63,7 @@ fn build_loopback_http_client() -> reqwest::Client {
 }
 
 /// 客户端核心门面：协调本地 SQLite 状态、VPK 扫描与 Dummy v2 对账、生命周期同步、
-/// 断点续传下载与四层分组预设操作。
+/// 断点续传下载以及树状目录组织与预设操作。
 pub struct L4aEngine {
     paths: AppPaths,
     db: Arc<LocalDb>,

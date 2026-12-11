@@ -9,7 +9,6 @@ import {
   Download,
   ExternalLink,
   Folder,
-  FolderInput,
   FolderOpen,
   Layers,
   Map as MapIcon,
@@ -57,7 +56,6 @@ import { AddonCover } from '../m3/AddonCover';
 import { FilterFailureBadge } from '../m3/ContentFilterIndicators';
 import {
   Button,
-  FilterChip,
   IconButton,
   LoadingIndicator,
   Select,
@@ -65,6 +63,7 @@ import {
   Switch,
   Tabs,
 } from '../m3/primitives';
+import { SheetFolderSection } from '../views/organize/OrganizeShared';
 import { getFolderPathString } from '../views/organize/treeHelpers';
 
 export interface AddonDetailSheetProps {
@@ -653,54 +652,14 @@ export function AddonDetailSheet({
 
             <div className="l4a-divider" />
 
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('detail.folder')}
-                </span>
-                <IconButton
-                  size="sm"
-                  label={t('library.moveToFolder')}
-                  disabled={busy}
-                  onClick={() => onMoveToFolder(addon)}
-                >
-                  <FolderInput size={16} />
-                </IconButton>
-              </div>
-              <div className="md-chip-row">
-                {!currentFolder ? (
-                  <span
-                    className="md-body-small"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {t('detail.noFolder')}
-                  </span>
-                ) : (
-                  <FilterChip
-                    label={currentFolderPath ?? currentFolder.name}
-                    tone="surface"
-                    disabled={busy}
-                    icon={
-                      currentFolder.color ? (
-                        <span
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: 999,
-                            backgroundColor: currentFolder.color,
-                          }}
-                        />
-                      ) : undefined
-                    }
-                    onClick={() => onMoveToFolder(addon)}
-                    onRemove={() => onRemoveFromFolder(addon.id)}
-                  />
-                )}
-              </div>
-            </div>
+            <SheetFolderSection
+              folderLabel={currentFolder ? (currentFolderPath ?? currentFolder.name) : null}
+              folderColor={currentFolder?.color}
+              busy={busy}
+              gap={8}
+              onMove={() => onMoveToFolder(addon)}
+              onRemove={() => onRemoveFromFolder(addon.id)}
+            />
 
             {memberBundles.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

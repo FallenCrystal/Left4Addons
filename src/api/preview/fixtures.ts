@@ -410,10 +410,10 @@ export function createInitialSnapshot(): DashboardSnapshot {
         version: '1.0',
         installState: 'installed',
         primaryDir: 'loading',
-        enabled: true,
-        currentFileName: 'local_custom_soundboard.vpk',
+        enabled: false,
+        currentFileName: 'local_custom_soundboard.vpk.disabled',
         currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/local_custom_soundboard.vpk',
+          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/local_custom_soundboard.vpk.disabled',
         contentHash: '7f6e5d4c3b2a10987f6e5d4c3b2a1098',
         fileSize: 9_437_184,
         filesCount: 22,
@@ -530,7 +530,7 @@ export function createInitialSnapshot(): DashboardSnapshot {
         id: 'prof-vanilla',
         name: 'Vanilla+',
         description: 'Minimal audio & visuals',
-        enabledAddonIds: ['ws:2991004512', 'hash:7f6e5d4c3b2a1098'],
+        enabledAddonIds: ['hash:7f6e5d4c3b2a1098'],
       },
     ],
     openIssues: [

@@ -287,15 +287,6 @@
   display: none;
 }
 
-.l4a-brand {
-  width: 40px;
-  height: 40px;
-  display: grid;
-  place-items: center;
-  color: var(--md-sys-color-primary);
-  flex-shrink: 0;
-}
-
 .l4a-rail-nav {
   display: flex;
   flex-direction: column;
@@ -482,5 +473,20 @@
 
   .l4a-view-scroll {
     padding: 4px 16px 20px;
+  }
+}
+
+@media (max-height: 640px) {
+  .md-fab {
+    width: 46px;
+    height: 46px;
+    border-radius: 14px;
+  }
+  .l4a-rail-footer {
+    gap: 2px;
+  }
+  .l4a-rail-footer .md-icon-btn {
+    width: 34px;
+    height: 34px;
   }
 }

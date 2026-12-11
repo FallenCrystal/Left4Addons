@@ -306,6 +306,8 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
             }
         }
 
+        crate::db::LocalDb::align_bundle_folders_tx(&tx)?;
+
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'))",
             [],
@@ -366,16 +368,33 @@ mod tests {
                     addon_id TEXT NOT NULL,
                     PRIMARY KEY (group_id, addon_id)
                 );
+                CREATE TABLE bundles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    locked INTEGER NOT NULL DEFAULT 0,
+                    maps_json TEXT NOT NULL DEFAULT '[]',
+                    cover_image TEXT
+                );
+                CREATE TABLE bundle_members (
+                    bundle_id TEXT NOT NULL,
+                    addon_id TEXT NOT NULL,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (bundle_id, addon_id)
+                );
                 INSERT INTO user_groups (id, name, tags_json, color)
                 VALUES ('grp-1', 'Campaigns', '["coop","favorite"]', '#246A4D');
                 INSERT INTO user_group_addons (group_id, addon_id)
                 VALUES ('grp-1', 'ws:100'), ('grp-1', 'ws:200');
+                INSERT INTO bundles (id, name, kind) VALUES ('b-1', 'Two-Part', 'campaign_parts');
+                INSERT INTO bundle_members (bundle_id, addon_id, position)
+                VALUES ('b-1', 'ws:200', 0), ('b-1', 'ws:300', 1);
                 "#,
             )
             .unwrap();
         }
 
-        // Opening LocalDb runs migration v3 automatically
+        // Opening LocalDb runs migration v3 automatically and aligns split bundle members
         let db = LocalDb::open(&db_path).unwrap();
         let folders = db.list_folders().unwrap();
         assert_eq!(folders.len(), 1);
@@ -390,6 +409,7 @@ mod tests {
             vec![
                 AddonId::from_workshop_id(WorkshopId::new(100).unwrap()),
                 AddonId::from_workshop_id(WorkshopId::new(200).unwrap()),
+                AddonId::from_workshop_id(WorkshopId::new(300).unwrap()),
             ]
         );
     }

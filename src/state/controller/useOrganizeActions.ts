@@ -133,333 +133,277 @@ export function useOrganizeActions({
     ],
   );
 
-  const rebuildBundles = useCallback(async () => {
-    setBusy(true);
-    try {
-      const bundles = await client.rebuildBundles();
-      const refreshed = await refresh();
-      if (refreshed) {
-        notify(tRef.current('toast.bundleRebuilt', { count: bundles.length }));
-      }
-    } catch (err) {
-      notify(formatErr(err), { tone: 'error' });
-    } finally {
-      setBusy(false);
-    }
-  }, [client, formatErr, notify, refresh, setBusy, tRef]);
-
-  const createManualBundle = useCallback(
-    async (name: string, memberAddonIds: string[]) => {
+  const runBusyAction = useCallback(
+    async <T, F>(
+      fn: () => Promise<T>,
+      fallback: F,
+      toastMessage?: (result: T) => string | null,
+    ): Promise<T | F> => {
       setBusy(true);
       try {
-        await client.createManualBundle(name, memberAddonIds);
+        const result = await fn();
         const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-        return true;
+        if (refreshed && toastMessage) {
+          const msg = toastMessage(result);
+          if (msg) notify(msg);
+        }
+        return result;
       } catch (err) {
         notify(formatErr(err), { tone: 'error' });
-        return false;
+        return fallback;
       } finally {
         setBusy(false);
       }
     },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    [formatErr, notify, refresh, setBusy],
+  );
+
+  const runToggleAction = useCallback(
+    async <
+      R extends {
+        enabledCount: number;
+        disabledCount: number;
+        skippedWorkshopOnly: string[];
+        missingAddons?: string[];
+        batch: FolderToggleReport['batch'];
+      },
+    >(
+      fn: () => Promise<R>,
+    ): Promise<R | null> => {
+      setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
+      try {
+        const report = await fn();
+        const refreshed = await refresh();
+        notifyToggleSummary(report, seqBefore, refreshed);
+        return report;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+  );
+
+  const rebuildBundles = useCallback(
+    async () => {
+      await runBusyAction(
+        () => client.rebuildBundles(),
+        undefined,
+        (bundles) => tRef.current('toast.bundleRebuilt', { count: bundles.length }),
+      );
+    },
+    [client, runBusyAction, tRef],
+  );
+
+  const createManualBundle = useCallback(
+    (name: string, memberAddonIds: string[]) =>
+      runBusyAction(
+        async () => {
+          await client.createManualBundle(name, memberAddonIds);
+          return true;
+        },
+        false,
+        () => tRef.current('common.done'),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const deleteBundle = useCallback(
     async (bundleId: string) => {
-      setBusy(true);
-      try {
-        await client.deleteBundle(bundleId);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-      } finally {
-        setBusy(false);
-      }
+      await runBusyAction(
+        () => client.deleteBundle(bundleId),
+        undefined,
+        () => tRef.current('common.done'),
+      );
     },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    [client, runBusyAction, tRef],
   );
 
   const setBundleLocked = useCallback(
     async (bundleId: string, locked: boolean) => {
-      setBusy(true);
-      try {
-        await client.setBundleLocked(bundleId, locked);
-        await refresh();
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-      } finally {
-        setBusy(false);
-      }
+      await runBusyAction(() => client.setBundleLocked(bundleId, locked), undefined);
     },
-    [client, formatErr, notify, refresh, setBusy],
+    [client, runBusyAction],
   );
 
   const trackCollection = useCallback(
-    async (collectionId: string, autoSync: boolean) => {
-      setBusy(true);
-      try {
-        const record = await client.trackCollection(collectionId, autoSync);
-        const refreshed = await refresh();
-        if (refreshed) {
-          notify(tRef.current('toast.collectionTracked', { title: record.title }));
-        }
-        return record;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (collectionId: string, autoSync: boolean) =>
+      runBusyAction(
+        () => client.trackCollection(collectionId, autoSync),
+        null,
+        (record) => tRef.current('toast.collectionTracked', { title: record.title }),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const untrackCollection = useCallback(
     async (collectionId: string) => {
-      setBusy(true);
-      try {
-        await client.untrackCollection(collectionId);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-      } finally {
-        setBusy(false);
-      }
+      await runBusyAction(
+        () => client.untrackCollection(collectionId),
+        undefined,
+        () => tRef.current('common.done'),
+      );
     },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    [client, runBusyAction, tRef],
   );
 
   const saveFolder = useCallback(
-    async (request: SaveFolderRequest) => {
-      setBusy(true);
-      try {
-        const folder = await client.saveFolder(request);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-        return folder;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (request: SaveFolderRequest, initialAddonIds?: string[]) =>
+      runBusyAction(
+        async () => {
+          const folder = await client.saveFolder(request);
+          if (initialAddonIds && initialAddonIds.length > 0) {
+            await client.moveAddonsToFolder(initialAddonIds, folder.id);
+          }
+          return folder;
+        },
+        null,
+        () =>
+          initialAddonIds && initialAddonIds.length > 0
+            ? tRef.current('toast.movedToFolder', { count: initialAddonIds.length })
+            : tRef.current('common.done'),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const moveFolder = useCallback(
-    async (folderId: string, parentId?: string | null, sortOrder?: number | null) => {
-      setBusy(true);
-      try {
-        const folder = await client.moveFolder(folderId, parentId ?? null, sortOrder ?? null);
-        const refreshed = await refresh();
-        if (refreshed) {
-          notify(tRef.current('toast.folderMoved', { name: folder.name }));
-        }
-        return folder;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (folderId: string, parentId?: string | null, sortOrder?: number | null) =>
+      runBusyAction(
+        () => client.moveFolder(folderId, parentId ?? null, sortOrder ?? null),
+        null,
+        (folder) => tRef.current('toast.folderMoved', { name: folder.name }),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const deleteFolder = useCallback(
-    async (folderId: string, policy: FolderDeletePolicy = 'promote_children') => {
-      setBusy(true);
-      try {
-        await client.deleteFolder(folderId, policy);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-        return true;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (folderId: string, policy: FolderDeletePolicy = 'promote_children') =>
+      runBusyAction(
+        async () => {
+          await client.deleteFolder(folderId, policy);
+          return true;
+        },
+        false,
+        () => tRef.current('common.done'),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const moveAddonsToFolder = useCallback(
     async (addonIds: string[], folderId?: string | null) => {
       if (addonIds.length === 0) return true;
-      setBusy(true);
-      try {
-        await client.moveAddonsToFolder(addonIds, folderId ?? null);
-        const refreshed = await refresh();
-        if (refreshed) {
-          notify(
-            folderId
-              ? tRef.current('toast.movedToFolder', { count: addonIds.length })
-              : tRef.current('toast.movedToUnorganized', { count: addonIds.length }),
-          );
-        }
-        return true;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
+      return runBusyAction(
+        async () => {
+          await client.moveAddonsToFolder(addonIds, folderId ?? null);
+          return true;
+        },
+        false,
+        () =>
+          folderId
+            ? tRef.current('toast.movedToFolder', { count: addonIds.length })
+            : tRef.current('toast.movedToUnorganized', { count: addonIds.length }),
+      );
     },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    [client, runBusyAction, tRef],
   );
 
   const setFolderAddons = useCallback(
-    async (folderId: string, addonIds: string[]) => {
-      setBusy(true);
-      try {
-        const folder = await client.setFolderAddons(folderId, addonIds);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-        return folder;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (folderId: string, addonIds: string[]) =>
+      runBusyAction(
+        () => client.setFolderAddons(folderId, addonIds),
+        null,
+        () => tRef.current('common.done'),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const toggleFolder = useCallback(
-    async (folderId: string, enabled: boolean) => {
-      setBusy(true);
-      const seqBefore = getHotplugNotifySeq();
-      try {
-        const report = await client.toggleFolder(folderId, enabled);
-        const refreshed = await refresh();
-        notifyToggleSummary(report, seqBefore, refreshed);
-        return report;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+    (folderId: string, enabled: boolean) =>
+      runToggleAction(() => client.toggleFolder(folderId, enabled)),
+    [client, runToggleAction],
   );
 
   const toggleAddonsInFolder = useCallback(
-    async (folderId: string, addonIds: string[], enabled: boolean) => {
-      setBusy(true);
-      const seqBefore = getHotplugNotifySeq();
-      try {
-        const report = await client.toggleAddonsInFolder(folderId, addonIds, enabled);
-        const refreshed = await refresh();
-        notifyToggleSummary(report, seqBefore, refreshed);
-        return report;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+    (folderId: string, addonIds: string[], enabled: boolean) =>
+      runToggleAction(() => client.toggleAddonsInFolder(folderId, addonIds, enabled)),
+    [client, runToggleAction],
   );
 
   const rollRandomFolder = useCallback(
-    async (folderId: string) => {
-      setBusy(true);
-      const seqBefore = getHotplugNotifySeq();
-      try {
-        const report = await client.rollRandomFolder(folderId);
-        const refreshed = await refresh();
-        notifyToggleSummary(report, seqBefore, refreshed);
-        return report;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
+    (folderId: string) => runToggleAction(() => client.rollRandomFolder(folderId)),
+    [client, runToggleAction],
+  );
+
+  const rollAllRandomFolders = useCallback(
+    async (folderIds: string[]) => {
+      if (folderIds.length === 0) return null;
+      return runToggleAction(async () => {
+        let enabledCount = 0;
+        let disabledCount = 0;
+        const skippedSet = new Set<string>();
+        const selectedSet = new Set<string>();
+        const items: FolderToggleReport['batch']['items'] = [];
+        for (const fid of folderIds) {
+          const r = await client.rollRandomFolder(fid);
+          enabledCount += r.enabledCount;
+          disabledCount += r.disabledCount;
+          for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
+          for (const s of r.selectedAddonIds) selectedSet.add(s);
+          items.push(...r.batch.items);
+        }
+        return {
+          folderId: folderIds[0],
+          enabledCount,
+          disabledCount,
+          selectedAddonIds: Array.from(selectedSet),
+          skippedWorkshopOnly: Array.from(skippedSet),
+          batch: { items },
+        };
+      });
     },
-    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+    [client, runToggleAction],
   );
 
   const importCollectionToFolder = useCallback(
-    async (collectionId: string, parentId?: string | null) => {
-      setBusy(true);
-      try {
-        const folder = await client.importCollectionToFolder(collectionId, parentId ?? null);
-        const refreshed = await refresh();
-        if (refreshed) {
-          notify(tRef.current('toast.collectionImportedToFolder', { name: folder.name }));
-        }
-        return folder;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (collectionId: string, parentId?: string | null) =>
+      runBusyAction(
+        () => client.importCollectionToFolder(collectionId, parentId ?? null),
+        null,
+        (folder) => tRef.current('toast.collectionImportedToFolder', { name: folder.name }),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const saveProfile = useCallback(
-    async (profile: LoadoutProfile) => {
-      setBusy(true);
-      try {
-        await client.saveProfile(profile);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-        return true;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    (profile: LoadoutProfile) =>
+      runBusyAction(
+        async () => {
+          await client.saveProfile(profile);
+          return true;
+        },
+        false,
+        () => tRef.current('common.done'),
+      ),
+    [client, runBusyAction, tRef],
   );
 
   const deleteProfile = useCallback(
     async (profileId: string) => {
-      setBusy(true);
-      try {
-        await client.deleteProfile(profileId);
-        const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-      } finally {
-        setBusy(false);
-      }
+      await runBusyAction(
+        () => client.deleteProfile(profileId),
+        undefined,
+        () => tRef.current('common.done'),
+      );
     },
-    [client, formatErr, notify, refresh, setBusy, tRef],
+    [client, runBusyAction, tRef],
   );
 
   const applyProfile = useCallback(
-    async (profileId: string) => {
-      setBusy(true);
-      const seqBefore = getHotplugNotifySeq();
-      try {
-        const report = await client.applyProfile(profileId);
-        const refreshed = await refresh();
-        notifyToggleSummary(report, seqBefore, refreshed);
-        return report;
-      } catch (err) {
-        notify(formatErr(err), { tone: 'error' });
-        return null;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+    (profileId: string) => runToggleAction(() => client.applyProfile(profileId)),
+    [client, runToggleAction],
   );
 
   return {
@@ -477,6 +421,7 @@ export function useOrganizeActions({
     toggleFolder,
     toggleAddonsInFolder,
     rollRandomFolder,
+    rollAllRandomFolders,
     importCollectionToFolder,
     saveProfile,
     deleteProfile,

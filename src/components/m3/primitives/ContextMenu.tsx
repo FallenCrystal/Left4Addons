@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { overlayStack } from './modalBehavior';
 
 export interface ContextMenuItem {
   type?: 'item';
@@ -53,10 +54,12 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: -9999, top: -9999 });
 
   const entries = useMemo(() => (menu ? normalizeEntries(menu.entries) : []), [menu]);
+  const isOpen = Boolean(menu && entries.length > 0);
 
   useLayoutEffect(() => {
-    if (!menu || !menuRef.current) return;
-    const rect = menuRef.current.getBoundingClientRect();
+    if (!menu || entries.length === 0 || !menuRef.current) return;
+    const width = menuRef.current.offsetWidth;
+    const height = menuRef.current.offsetHeight;
     const margin = 8;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -64,20 +67,24 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
     let left = menu.x;
     let top = menu.y;
 
-    if (left + rect.width + margin > vw) {
-      left = Math.max(margin, menu.x - rect.width);
+    if (left + width + margin > vw) {
+      left = Math.max(margin, menu.x - width);
     }
-    if (top + rect.height + margin > vh) {
-      top = Math.max(margin, menu.y - rect.height);
+    if (top + height + margin > vh) {
+      top = Math.max(margin, menu.y - height);
     }
-    left = Math.max(margin, Math.min(vw - rect.width - margin, left));
-    top = Math.max(margin, Math.min(vh - rect.height - margin, top));
+    left = Math.max(margin, Math.min(vw - width - margin, left));
+    top = Math.max(margin, Math.min(vh - height - margin, top));
 
     setCoords({ left, top });
-  }, [menu]);
+  }, [menu, entries.length]);
 
   useEffect(() => {
-    if (!menu) return;
+    if (!isOpen) return;
+    const token = Symbol('context-menu');
+    overlayStack.push(token);
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
     menuRef.current?.focus({ preventScroll: true });
 
     const onPointerDown = (e: PointerEvent) => {
@@ -88,9 +95,15 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (overlayStack[overlayStack.length - 1] !== token) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
+        onClose();
+        return;
+      }
+      if (e.key === 'Tab') {
         onClose();
         return;
       }
@@ -136,8 +149,13 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', onClose);
       window.removeEventListener('blur', onClose);
+      const idx = overlayStack.lastIndexOf(token);
+      if (idx >= 0) overlayStack.splice(idx, 1);
+      if (previouslyFocused && previouslyFocused.isConnected) {
+        previouslyFocused.focus({ preventScroll: true });
+      }
     };
-  }, [menu, onClose]);
+  }, [isOpen, onClose]);
 
   if (!menu || entries.length === 0 || typeof document === 'undefined') {
     return null;

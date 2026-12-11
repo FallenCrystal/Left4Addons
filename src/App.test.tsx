@@ -4142,5 +4142,18 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.click(within(addDialog).getByRole('button', { name: /Unorganized/ }));
     expect(within(addDialog).getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
     expect(within(addDialog).queryByText('Chernobyl: Chapter One')).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: /Add Addons/ })).toBeNull();
+
+    // 7. Escape inside an open Select dropdown closes only the dropdown, keeping FolderDialog open
+    fireEvent.click(screen.getByRole('button', { name: 'New Folder' }));
+    const newFolderDialog = await screen.findByRole('dialog', { name: 'New Folder' });
+    fireEvent.click(within(newFolderDialog).getByRole('combobox', { name: 'Parent Folder' }));
+    expect(screen.getByRole('listbox', { name: 'Parent Folder' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('listbox', { name: 'Parent Folder' })).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'New Folder' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'New Folder' })).toBeNull();
   });
 });
