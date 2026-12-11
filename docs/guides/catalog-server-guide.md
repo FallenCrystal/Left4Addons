@@ -79,6 +79,9 @@ cache_steam_results = true
 
 ## 三、构建与部署方案
 
+> [!TIP]
+> 每个 [Pre-release](https://github.com/FallenCrystal/Left4Addons/releases) 均附带已内嵌控制台的预编译包：`left4addons-catalog-<tag>-linux-x64.tar.gz`（musl 静态链接，任意 x86_64 Linux 可直接运行）与 `left4addons-catalog-<tag>-win-x64.zip`（静态 CRT，无需 VC++ 运行库）。解压后即可跳过下方编译步骤，直接从第 2 步安装二进制。
+
 ### 方案 A：源码编译与 Systemd 部署
 
 ```bash

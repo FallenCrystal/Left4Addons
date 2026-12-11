@@ -36,7 +36,7 @@ cargo run -p l4a-server -- --config ./catalog.toml   # 本地 Catalog 服务 htt
 
 ## 3. 校验矩阵
 
-与 CI (`.github/workflows/release-win-x64.yml`) 保持一致：
+与 CI (`.github/workflows/release.yml`) 保持一致：
 
 ```bash
 cargo fmt --all -- --check
