@@ -51,6 +51,8 @@ export interface UseOrganizeDragDropParams {
 
 const DRAG_ACTIVATION_DISTANCE_PX = 6;
 const AUTO_EXPAND_DELAY_MS = 520;
+const AUTO_SCROLL_EDGE_PX = 48;
+const AUTO_SCROLL_MAX_PX_PER_FRAME = 12;
 
 const INTERACTIVE_NO_DRAG_SELECTOR = [
   'input',
@@ -62,11 +64,14 @@ const INTERACTIVE_NO_DRAG_SELECTOR = [
   '[role="radio"]',
   '[role="combobox"]',
   '[role="option"]',
+  '[role="menu"]',
+  '[role="menuitem"]',
   '.md-btn',
   '.md-icon-btn',
   '.md-switch',
   '.md-checkbox',
   '.md-radio',
+  '.md-context-menu',
   '.l4a-folder-badge',
   '.l4a-tree-chevron',
   '[data-no-drag="true"]',
@@ -152,6 +157,8 @@ export function useOrganizeDragDrop({
   } | null>(null);
   const activeDragRef = useRef<OrganizeDragSource | null>(null);
   const hoveredZoneRef = useRef<ActiveDropZone | null>(null);
+  const swallowClickCleanupRef = useRef<(() => void) | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
 
   const latestRef = useRef({
     folders,
@@ -200,11 +207,27 @@ export function useOrganizeDragDrop({
     setHoveredZone(next);
   }, []);
 
+  const stopAutoScroll = useCallback(() => {
+    if (autoScrollRafRef.current !== null && typeof window !== 'undefined') {
+      window.cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  }, []);
+
+  const clearSwallowClick = useCallback(() => {
+    if (swallowClickCleanupRef.current) {
+      swallowClickCleanupRef.current();
+      swallowClickCleanupRef.current = null;
+    }
+  }, []);
+
   const clearDragSession = useCallback(
     (suppressClick: boolean) => {
       pendingRef.current = null;
       activeDragRef.current = null;
       hoveredZoneRef.current = null;
+      stopAutoScroll();
+      clearSwallowClick();
       if (typeof document !== 'undefined') {
         delete document.body.dataset.l4aDragging;
       }
@@ -213,19 +236,26 @@ export function useOrganizeDragDrop({
 
       if (suppressClick && typeof window !== 'undefined') {
         let timer = 0;
+        const cleanup = () => {
+          window.clearTimeout(timer);
+          window.removeEventListener('click', swallowClick, true);
+          window.removeEventListener('pointerdown', cleanup, true);
+          if (swallowClickCleanupRef.current === cleanup) {
+            swallowClickCleanupRef.current = null;
+          }
+        };
         const swallowClick = (ev: MouseEvent) => {
           ev.preventDefault();
           ev.stopPropagation();
-          window.clearTimeout(timer);
-          window.removeEventListener('click', swallowClick, true);
+          cleanup();
         };
+        swallowClickCleanupRef.current = cleanup;
         window.addEventListener('click', swallowClick, true);
-        timer = window.setTimeout(() => {
-          window.removeEventListener('click', swallowClick, true);
-        }, 120);
+        window.addEventListener('pointerdown', cleanup, true);
+        timer = window.setTimeout(cleanup, 0);
       }
     },
-    [],
+    [clearSwallowClick, stopAutoScroll],
   );
 
   useEffect(() => {
@@ -269,6 +299,67 @@ export function useOrganizeDragDrop({
       return null;
     };
 
+    let lastFrameTime = 0;
+
+    const runAutoScrollFrame = (now: number) => {
+      const currentSource = activeDragRef.current;
+      if (!currentSource || typeof document === 'undefined') {
+        autoScrollRafRef.current = null;
+        return;
+      }
+
+      const dtScale = lastFrameTime > 0 ? Math.min(2.5, Math.max(0.5, (now - lastFrameTime) / 16.67)) : 1;
+      lastFrameTime = now;
+
+      const { x, y } = lastCoordsRef.current;
+      const containers = document.querySelectorAll<HTMLElement>(
+        '[data-organize-scroll-container="true"]',
+      );
+      let scrolledAny = false;
+
+      containers.forEach((el) => {
+        const maxScroll = el.scrollHeight - el.clientHeight;
+        if (maxScroll <= 1) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return;
+        if (x < rect.left - 16 || x > rect.right + 16) return;
+        if (y < rect.top - 28 || y > rect.bottom + 28) return;
+
+        const edge = Math.min(AUTO_SCROLL_EDGE_PX, rect.height * 0.28);
+        let delta = 0;
+
+        if (y < rect.top + edge && el.scrollTop > 0) {
+          const intensity = Math.min(1, Math.max(0.18, (rect.top + edge - y) / edge));
+          delta = -Math.ceil(intensity * AUTO_SCROLL_MAX_PX_PER_FRAME * dtScale);
+        } else if (y > rect.bottom - edge && el.scrollTop < maxScroll) {
+          const intensity = Math.min(1, Math.max(0.18, (y - (rect.bottom - edge)) / edge));
+          delta = Math.ceil(intensity * AUTO_SCROLL_MAX_PX_PER_FRAME * dtScale);
+        }
+
+        if (delta !== 0) {
+          const before = el.scrollTop;
+          el.scrollTop = Math.max(0, Math.min(maxScroll, before + delta));
+          if (el.scrollTop !== before) {
+            scrolledAny = true;
+          }
+        }
+      });
+
+      if (scrolledAny) {
+        const zone = resolveZoneAtPoint(x, y, null, currentSource);
+        updateHoveredZone(zone);
+      }
+
+      autoScrollRafRef.current = window.requestAnimationFrame(runAutoScrollFrame);
+    };
+
+    const ensureAutoScrollLoop = () => {
+      if (autoScrollRafRef.current === null && typeof window !== 'undefined') {
+        lastFrameTime = 0;
+        autoScrollRafRef.current = window.requestAnimationFrame(runAutoScrollFrame);
+      }
+    };
+
     const handlePointerMove = (e: PointerEvent) => {
       const pending = pendingRef.current;
       let currentSource = activeDragRef.current;
@@ -290,6 +381,7 @@ export function useOrganizeDragDrop({
           initialX: e.clientX,
           initialY: e.clientY,
         });
+        ensureAutoScrollLoop();
       }
 
       if (!currentSource) return;
@@ -301,6 +393,17 @@ export function useOrganizeDragDrop({
 
       const zone = resolveZoneAtPoint(e.clientX, e.clientY, e.target, currentSource);
       updateHoveredZone(zone);
+    };
+
+    const handleWheelWhileDragging = () => {
+      const currentSource = activeDragRef.current;
+      if (!currentSource) return;
+      const { x, y } = lastCoordsRef.current;
+      window.requestAnimationFrame(() => {
+        if (!activeDragRef.current) return;
+        const zone = resolveZoneAtPoint(x, y, null, activeDragRef.current);
+        updateHoveredZone(zone);
+      });
     };
 
     const handlePointerUp = (e: PointerEvent) => {
@@ -342,18 +445,25 @@ export function useOrganizeDragDrop({
     };
 
     window.addEventListener('pointermove', handlePointerMove, { passive: true });
+    window.addEventListener('wheel', handleWheelWhileDragging, { passive: true, capture: true });
     window.addEventListener('pointerup', handlePointerUp);
     window.addEventListener('pointercancel', handleCancel);
     window.addEventListener('blur', handleCancel);
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
+      stopAutoScroll();
+      clearSwallowClick();
+      if (typeof document !== 'undefined') {
+        delete document.body.dataset.l4aDragging;
+      }
       window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('wheel', handleWheelWhileDragging, true);
       window.removeEventListener('pointerup', handlePointerUp);
       window.removeEventListener('pointercancel', handleCancel);
       window.removeEventListener('blur', handleCancel);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [clearDragSession, updateHoveredZone]);
+  }, [clearDragSession, clearSwallowClick, stopAutoScroll, updateHoveredZone]);
 
   const startPointerDrag = useCallback(
     (e: ReactPointerEvent<HTMLElement>, source: OrganizeDragSource) => {

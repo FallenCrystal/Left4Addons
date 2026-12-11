@@ -63,6 +63,20 @@ import {
 const FOLDER_COLORS = ['#246A4D', '#006399', '#964422', '#6750A4', '#8B5E00', '#AD2E56', '#3D6373'];
 const FOLDER_MODES: FolderMode[] = ['normal', 'single', 'single_random', 'lockstep'];
 
+function pickRandomFolderColor(existingFolders: readonly AddonFolder[]): string {
+  const usage = new Map<string, number>();
+  for (const hex of FOLDER_COLORS) usage.set(hex, 0);
+  for (const f of existingFolders) {
+    if (!f.parentId && f.color && usage.has(f.color)) {
+      usage.set(f.color, (usage.get(f.color) ?? 0) + 1);
+    }
+  }
+  const minCount = Math.min(...usage.values());
+  const candidates = FOLDER_COLORS.filter((hex) => (usage.get(hex) ?? 0) === minCount);
+  const pool = candidates.length > 0 ? candidates : FOLDER_COLORS;
+  return pool[Math.floor(Math.random() * pool.length)];
+}
+
 type PickerFilterMode = 'all' | 'unorganized' | 'selected' | 'manual';
 
 type PickerEntry =
@@ -551,11 +565,29 @@ export function FolderDialog({
     () => (initial ? (initial.parentId ?? '') : (defaultParentId ?? '')),
   );
   const [mode, setMode] = useState<FolderMode>(() => initial?.mode ?? 'normal');
-  const [color, setColor] = useState(() => initial?.color ?? FOLDER_COLORS[0]);
+  const [randomRootColor] = useState(() => pickRandomFolderColor(folders));
+  const [colorTouched, setColorTouched] = useState(() => Boolean(initial));
+  const [color, setColor] = useState(() => {
+    if (initial?.color) return initial.color;
+    const inherited = defaultParentId
+      ? folders.find((f) => f.id === defaultParentId)?.color
+      : undefined;
+    return inherited || randomRootColor;
+  });
   const [note, setNote] = useState(() => initial?.note ?? '');
   const [selectedIds, setSelectedIds] = useState<Set<string>>(
     () => new Set(preselectedAddonIds ?? []),
   );
+
+  const handleParentChange = (nextParentId: string) => {
+    setParentId(nextParentId);
+    if (!initial && !colorTouched) {
+      const inherited = nextParentId
+        ? folders.find((f) => f.id === nextParentId)?.color
+        : undefined;
+      setColor(inherited || randomRootColor);
+    }
+  };
 
   const excludedParents = useMemo(
     () => (initial ? collectDescendantFolderIds(initial.id, folders) : undefined),
@@ -638,7 +670,7 @@ export function FolderDialog({
           <Select<string>
             ariaLabel={t('organize.parentFolder')}
             value={parentId}
-            onChange={setParentId}
+            onChange={handleParentChange}
             options={parentOptions}
           />
         </div>
@@ -674,19 +706,28 @@ export function FolderDialog({
         <div className="md-field">
           <span className="md-field-label">{t('organize.groupColor')}</span>
           <div className="l4a-color-swatches">
-            {FOLDER_COLORS.map((hex) => (
-              <button
-                key={hex}
-                type="button"
-                className="l4a-swatch"
-                style={{ backgroundColor: hex }}
-                data-selected={color === hex ? 'true' : 'false'}
-                aria-label={hex}
-                onClick={() => setColor(hex)}
-              >
-                {color === hex && <Check size={15} strokeWidth={2.8} />}
-              </button>
-            ))}
+            {(color && !FOLDER_COLORS.some((c) => c.toLowerCase() === color.toLowerCase())
+              ? [color, ...FOLDER_COLORS]
+              : FOLDER_COLORS
+            ).map((hex) => {
+              const selected = color.toLowerCase() === hex.toLowerCase();
+              return (
+                <button
+                  key={hex}
+                  type="button"
+                  className="l4a-swatch"
+                  style={{ backgroundColor: hex }}
+                  data-selected={selected ? 'true' : 'false'}
+                  aria-label={hex}
+                  onClick={() => {
+                    setColor(hex);
+                    setColorTouched(true);
+                  }}
+                >
+                  {selected && <Check size={15} strokeWidth={2.8} />}
+                </button>
+              );
+            })}
           </div>
         </div>
         <TextField

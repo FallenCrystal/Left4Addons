@@ -1,4 +1,4 @@
-import { useState, type CSSProperties } from 'react';
+import { useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Bookmark,
@@ -13,7 +13,6 @@ import {
   Layers,
   Link2,
   Package,
-  Play,
   Plus,
   SlidersHorizontal,
 } from 'lucide-react';
@@ -63,10 +62,12 @@ export interface OrganizeTreeSidebarProps {
   onToggleExpand: (folderId: string) => void;
   busy: boolean;
   onCreateFolder: (parentId: string | null) => void;
-  onRollFolder: (folderId: string) => void;
   onCreateProfile: () => void;
-  onApplyProfile: (profileId: string) => void;
   onTrackCollection: () => void;
+  onFolderContextMenu: (e: ReactMouseEvent, node: FolderTreeNode) => void;
+  onRootFoldersContextMenu: (e: ReactMouseEvent) => void;
+  onPresetContextMenu: (e: ReactMouseEvent, profile: LoadoutProfile) => void;
+  onCollectionContextMenu: (e: ReactMouseEvent, collection: TrackedCollectionRecord) => void;
 }
 
 export function OrganizeTreeSidebar({
@@ -83,10 +84,12 @@ export function OrganizeTreeSidebar({
   onToggleExpand,
   busy,
   onCreateFolder,
-  onRollFolder,
   onCreateProfile,
-  onApplyProfile,
   onTrackCollection,
+  onFolderContextMenu,
+  onRootFoldersContextMenu,
+  onPresetContextMenu,
+  onCollectionContextMenu,
 }: OrganizeTreeSidebarProps) {
   const { t } = useTranslation();
   const [presetsOpen, setPresetsOpen] = useState(true);
@@ -103,7 +106,7 @@ export function OrganizeTreeSidebar({
     const allEnabled = node.isEffectivelyActive;
 
     const rowStyle = {
-      paddingLeft: 8 + depth * 14,
+      paddingLeft: `calc(6px + ${depth} * var(--tree-indent, 14px))`,
       '--folder-accent': folder.color || undefined,
     } as CSSProperties;
 
@@ -121,6 +124,7 @@ export function OrganizeTreeSidebar({
             label: folder.name,
             autoExpand: hasChildren,
           })}
+          onContextMenu={(e) => onFolderContextMenu(e, node)}
           onPointerDown={(e) =>
             dnd.startPointerDrag(e, {
               kind: 'folder',
@@ -137,6 +141,7 @@ export function OrganizeTreeSidebar({
               className="l4a-tree-chevron"
               aria-label={isExpanded ? t('organize.collapseFolder') : t('organize.expandFolder')}
               aria-expanded={isExpanded}
+              onPointerDown={(e) => e.stopPropagation()}
               onClick={(e) => {
                 e.stopPropagation();
                 onToggleExpand(folder.id);
@@ -178,34 +183,6 @@ export function OrganizeTreeSidebar({
             )}
             <span className="l4a-tree-count">{node.recursiveItemCount}</span>
           </button>
-
-          <div className="l4a-tree-quick-action">
-            {folder.mode === 'single_random' && node.subtreeLoading.length > 0 ? (
-              <IconButton
-                size="sm"
-                label={t('organize.rollRandom')}
-                disabled={busy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onRollFolder(folder.id);
-                }}
-              >
-                <Dices size={13} />
-              </IconButton>
-            ) : (
-              <IconButton
-                size="sm"
-                label={t('organize.newSubfolder')}
-                disabled={busy}
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onCreateFolder(folder.id);
-                }}
-              >
-                <Plus size={13} />
-              </IconButton>
-            )}
-          </div>
         </div>
 
         {hasChildren && isExpanded && (
@@ -218,7 +195,11 @@ export function OrganizeTreeSidebar({
   };
 
   return (
-    <nav className="l4a-tree-sidebar" aria-label={t('organize.treeNavLabel')}>
+    <nav
+      className="l4a-tree-sidebar"
+      data-organize-scroll-container="true"
+      aria-label={t('organize.treeNavLabel')}
+    >
       {/* Smart Views */}
       <div className="l4a-tree-section">
         <div
@@ -278,7 +259,7 @@ export function OrganizeTreeSidebar({
       <div className="l4a-divider" />
 
       {/* Folder Tree */}
-      <div className="l4a-tree-section">
+      <div className="l4a-tree-section" onContextMenu={onRootFoldersContextMenu}>
         <div
           className="l4a-tree-section-head"
           {...dnd.getDropZoneAttrs({
@@ -359,6 +340,7 @@ export function OrganizeTreeSidebar({
                   key={profile.id}
                   className="l4a-tree-row"
                   data-active={isActive ? 'true' : 'false'}
+                  onContextMenu={(e) => onPresetContextMenu(e, profile)}
                 >
                   <button
                     type="button"
@@ -370,19 +352,6 @@ export function OrganizeTreeSidebar({
                     <span className="l4a-tree-label l4a-truncate">{profile.name}</span>
                     <span className="l4a-tree-count">{profile.enabledAddonIds.length}</span>
                   </button>
-                  <div className="l4a-tree-quick-action">
-                    <IconButton
-                      size="sm"
-                      label={t('common.apply')}
-                      disabled={busy}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        onApplyProfile(profile.id);
-                      }}
-                    >
-                      <Play size={12} />
-                    </IconButton>
-                  </div>
                 </div>
               );
             })
@@ -431,6 +400,7 @@ export function OrganizeTreeSidebar({
                   key={col.collectionId}
                   className="l4a-tree-row"
                   data-active={isActive ? 'true' : 'false'}
+                  onContextMenu={(e) => onCollectionContextMenu(e, col)}
                 >
                   <button
                     type="button"

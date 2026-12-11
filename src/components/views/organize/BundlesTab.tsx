@@ -7,8 +7,10 @@ import {
   Lock,
   Map as MapIcon,
   Plus,
+  Search,
   Trash2,
   Unlock,
+  X,
 } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
@@ -33,6 +35,8 @@ export interface BundlesTabProps {
   addonsById: Map<string, AddonSummary>;
   bundleFolderLabels?: Map<string, string>;
   namePreference: AddonNamePreference;
+  query: string;
+  onQueryChange: (next: string) => void;
   busy: boolean;
   onCreateBundle: (preselectedIds?: string[]) => void;
   onInspectBundle: (bundleId: string) => void;
@@ -50,6 +54,8 @@ export function BundlesTab({
   addonsById,
   bundleFolderLabels,
   namePreference,
+  query,
+  onQueryChange,
   busy,
   onCreateBundle,
   onInspectBundle,
@@ -109,6 +115,27 @@ export function BundlesTab({
         >
           {t('organize.newBundle')}
         </Button>
+      </div>
+
+      <div className="l4a-organize-subtoolbar">
+        <div className="md-search-bar l4a-pane-search">
+          <Search
+            size={15}
+            style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
+          />
+          <input
+            className="md-search-input"
+            value={query}
+            onChange={(e) => onQueryChange(e.target.value)}
+            placeholder={t('organize.searchBundles')}
+            aria-label={t('common.search')}
+          />
+          {query && (
+            <IconButton size="sm" label={t('common.clear')} onClick={() => onQueryChange('')}>
+              <X size={14} />
+            </IconButton>
+          )}
+        </div>
       </div>
 
       {visibleEntries.length === 0 ? (

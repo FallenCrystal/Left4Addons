@@ -29,3 +29,11 @@ export {
 export type { PersistentToastAction, SnackbarData } from './primitives/feedback';
 
 export { Dialog, SideSheet, TooltipHost } from './primitives/overlays';
+export { ContextMenu } from './primitives/ContextMenu';
+export type {
+  ContextMenuDivider,
+  ContextMenuEntry,
+  ContextMenuItem,
+  ContextMenuProps,
+  ContextMenuState,
+} from './primitives/ContextMenu';
