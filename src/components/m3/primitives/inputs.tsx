@@ -58,6 +58,35 @@ export function Checkbox({ checked, onChange, label }: CheckboxProps) {
   );
 }
 
+export interface RadioProps {
+  checked: boolean;
+  onSelect: () => void;
+  disabled?: boolean;
+  label: string;
+  tooltip?: string;
+}
+
+export function Radio({ checked, onSelect, disabled, label, tooltip }: RadioProps) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={checked}
+      aria-label={label}
+      data-tooltip={tooltip}
+      disabled={disabled}
+      className="md-radio"
+      data-checked={checked ? 'true' : 'false'}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!disabled) onSelect();
+      }}
+    >
+      <span className="md-radio-dot" aria-hidden="true" />
+    </button>
+  );
+}
+
 export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label: string;
   trailing?: ReactNode;

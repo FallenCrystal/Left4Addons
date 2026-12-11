@@ -1,3 +1,4 @@
+import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -24,12 +25,14 @@ import { formatAddonDisplayName, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox, IconButton, Switch } from '../../m3/primitives';
+import { FolderModeIcon } from '../organize/OrganizeTreeSidebar';
 import {
   isRemoteUnavailable,
   resolveLibraryMetadataTitle,
   summarizeBundle,
   type LibraryDisplayItem,
 } from './helpers';
+import type { LibraryFolderBadgeInfo } from './LibraryGrid';
 
 export interface LibraryListProps {
   displayItems: LibraryDisplayItem[];
@@ -39,6 +42,9 @@ export interface LibraryListProps {
   liveDownloads: Record<string, LiveDownloadState>;
   busy: boolean;
   forceShowHiddenCards?: boolean;
+  activeFolderFilterId?: string;
+  getFolderBadge?: (entry: LibraryDisplayItem) => LibraryFolderBadgeInfo | null;
+  onSelectFolderFilter?: (folderId: string) => void;
   onToggleSelect: (id: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -57,6 +63,9 @@ interface BundleListRowProps {
   batchMode: boolean;
   busy: boolean;
   forceShowHiddenCards: boolean;
+  folderBadge?: LibraryFolderBadgeInfo | null;
+  folderBadgeActive?: boolean;
+  onSelectFolderFilter?: (folderId: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onInspectBundle: (bundleId: string) => void;
   onBatchToggle: (addonIds: string[], enabled: boolean) => void;
@@ -71,6 +80,9 @@ function BundleListRow({
   batchMode,
   busy,
   forceShowHiddenCards,
+  folderBadge,
+  folderBadgeActive = false,
+  onSelectFolderFilter,
   onToggleSelectMany,
   onInspectBundle,
   onBatchToggle,
@@ -207,6 +219,27 @@ function BundleListRow({
           </div>
         </button>
         <div className="l4a-list-trailing">
+          {folderBadge && (
+            <button
+              type="button"
+              className="l4a-folder-badge"
+              data-active={folderBadgeActive ? 'true' : 'false'}
+              data-tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+              aria-label={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+              style={
+                {
+                  '--folder-accent': folderBadge.color || undefined,
+                } as CSSProperties
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectFolderFilter?.(folderBadge.id);
+              }}
+            >
+              <FolderModeIcon mode={folderBadge.mode} size={11} />
+              <span className="l4a-truncate">{folderBadge.pathLabel}</span>
+            </button>
+          )}
           {visibleSummary.primaryDir && (
             <span className="md-pill" data-tone="surface">
               {visibleSummary.primaryDir === 'loading'
@@ -249,6 +282,9 @@ interface AddonListRowProps {
   dl?: LiveDownloadState;
   busy: boolean;
   forceShowHiddenCards: boolean;
+  folderBadge?: LibraryFolderBadgeInfo | null;
+  folderBadgeActive?: boolean;
+  onSelectFolderFilter?: (folderId: string) => void;
   onToggleSelect: (id: string) => void;
   onSelectAddon: (addon: AddonSummary) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
@@ -264,6 +300,9 @@ function AddonListRow({
   dl,
   busy,
   forceShowHiddenCards,
+  folderBadge,
+  folderBadgeActive = false,
+  onSelectFolderFilter,
   onToggleSelect,
   onSelectAddon,
   onToggleSingle,
@@ -414,6 +453,27 @@ function AddonListRow({
               {t('common.inspect')}
             </Button>
           )}
+          {folderBadge && (
+            <button
+              type="button"
+              className="l4a-folder-badge"
+              data-active={folderBadgeActive ? 'true' : 'false'}
+              data-tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+              aria-label={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+              style={
+                {
+                  '--folder-accent': folderBadge.color || undefined,
+                } as CSSProperties
+              }
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelectFolderFilter?.(folderBadge.id);
+              }}
+            >
+              <FolderModeIcon mode={folderBadge.mode} size={11} />
+              <span className="l4a-truncate">{folderBadge.pathLabel}</span>
+            </button>
+          )}
           {addon.primaryDir && (
             <span className="md-pill" data-tone="surface">
               {addon.primaryDir === 'loading'
@@ -477,6 +537,9 @@ export function LibraryList({
   liveDownloads,
   busy,
   forceShowHiddenCards = false,
+  activeFolderFilterId,
+  getFolderBadge,
+  onSelectFolderFilter,
   onToggleSelect,
   onToggleSelectMany,
   onSelectAddon,
@@ -489,6 +552,8 @@ export function LibraryList({
   return (
     <div className="l4a-list">
       {displayItems.map((entry) => {
+        const folderBadge = getFolderBadge?.(entry) ?? null;
+        const folderBadgeActive = Boolean(folderBadge && activeFolderFilterId === folderBadge.id);
         if (entry.kind === 'bundle') {
           return (
             <BundleListRow
@@ -500,6 +565,9 @@ export function LibraryList({
               batchMode={batchMode}
               busy={busy}
               forceShowHiddenCards={forceShowHiddenCards}
+              folderBadge={folderBadge}
+              folderBadgeActive={folderBadgeActive}
+              onSelectFolderFilter={onSelectFolderFilter}
               onToggleSelectMany={onToggleSelectMany}
               onInspectBundle={onInspectBundle}
               onBatchToggle={onBatchToggle}
@@ -519,6 +587,9 @@ export function LibraryList({
             dl={addon.workshopId ? liveDownloads[addon.workshopId] : undefined}
             busy={busy}
             forceShowHiddenCards={forceShowHiddenCards}
+            folderBadge={folderBadge}
+            folderBadgeActive={folderBadgeActive}
+            onSelectFolderFilter={onSelectFolderFilter}
             onToggleSelect={onToggleSelect}
             onSelectAddon={onSelectAddon}
             onToggleSingle={onToggleSingle}

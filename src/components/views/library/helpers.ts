@@ -309,6 +309,7 @@ export function buildLibraryDisplayItems({
     Boolean(enforceHide && hiddenAddonIds?.has(addon.id));
 
   const items: LibraryDisplayItem[] = [];
+  const scopedAddonIdSet = new Set(addons.map((a) => a.id));
   const claimedAddonIds = new Set<string>();
   const isGeneralBrowse =
     scope === 'all' || scope === 'loading' || scope === 'workshop' || scope === 'disabled';
@@ -316,7 +317,10 @@ export function buildLibraryDisplayItems({
   if (collapseBundles && !externalFilter) {
     for (const bundle of bundles) {
       const unclaimedMembers = getInstalledBundleMembers(bundle, addonsById).filter(
-        (addon) => !claimedAddonIds.has(addon.id) && !isOmittedByFilter(addon),
+        (addon) =>
+          scopedAddonIdSet.has(addon.id) &&
+          !claimedAddonIds.has(addon.id) &&
+          !isOmittedByFilter(addon),
       );
       if (!canCollapseCampaignBundle(unclaimedMembers)) continue;
 

@@ -2383,9 +2383,9 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
     );
     fireEvent.click(treeNav.getByRole('button', { name: /Campaigns/ }));
-    fireEvent.click(await screen.findByRole('button', { name: 'Manage members' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Add Addons' }));
     const membersDialog = await screen.findByRole('dialog', {
-      name: /Campaigns · Manage members/,
+      name: /Campaigns · Add Addons/,
     });
     expect(within(membersDialog).queryByText('HiddenPickerAuthor')).toBeNull();
     fireEvent.keyDown(window, { key: 'Escape' });
@@ -4010,5 +4010,88 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       const featured = snap.folders.find((f) => f.name === 'Featured Maps');
       expect(featured?.parentId).toBeNull();
     });
+  });
+
+  it('shows clickable folder badges in Library, prevents bundle leaks in Organize, removes redundant folder switches, uses radio buttons for single-select folders, and groups bundles in Add Addons picker', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 1. Library Grid displays clickable folder badges on both bundles and standalone addons
+    const featuredFolderBtn = screen.getByRole('button', {
+      name: 'Filter by folder: Campaigns / Featured Maps',
+    });
+    expect(featuredFolderBtn).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Filter by folder: Campaigns' }),
+    ).toBeTruthy();
+
+    // Clicking a card's folder badge filters Library immediately; clicking again resets
+    fireEvent.click(featuredFolderBtn);
+    expect(screen.getByText('Yama Campaign Remastered')).toBeTruthy();
+    expect(screen.queryByText('Legacy Rain Overhaul')).toBeNull();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Filter by folder: Campaigns / Featured Maps' }),
+    );
+    expect(screen.getByText('Legacy Rain Overhaul')).toBeTruthy();
+
+    // 2. BundleDetailSheet displays the bundle's folder membership
+    fireEvent.click(screen.getByRole('button', { name: 'Chernobyl: Chapter One' }));
+    const bundleSheet = await screen.findByRole('dialog', { name: 'Chernobyl: Chapter One' });
+    expect(within(bundleSheet).getByText('Folder')).toBeTruthy();
+    expect(within(bundleSheet).getByText('Campaigns')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. Navigate to Organize -> verify NO folder switches on normal/single folder tiles
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const contentEl = document.querySelector('.l4a-organize-content') as HTMLElement;
+    const content = within(contentEl);
+
+    // Normal & SingleRandom folder tiles on All Addons must NOT render toggle switches
+    const folderTiles = Array.from(contentEl.querySelectorAll('.l4a-folder-tile'));
+    expect(folderTiles.length).toBeGreaterThanOrEqual(3);
+    for (const tile of folderTiles) {
+      expect(tile.querySelector('[role="switch"]')).toBeNull();
+    }
+
+    // 4. Unorganized and QoL & Visuals must NOT leak Chernobyl bundle from Campaigns
+    fireEvent.click(treeNav.getByRole('button', { name: /Unorganized/ }));
+    expect(await content.findByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(content.queryByText('Chernobyl: Chapter One')).toBeNull();
+
+    fireEvent.click(treeNav.getByRole('button', { name: /QoL & Visuals/ }));
+    expect(await content.findByText('Minimalist HUD v3')).toBeTruthy();
+    expect(content.queryByText('Chernobyl: Chapter One')).toBeNull();
+
+    // 5. SingleRandom folder uses M3 Radio controls (no folder switch, no row switches)
+    fireEvent.click(treeNav.getByRole('button', { name: /Audio & Atmosphere/ }));
+    await content.findByText('Legacy Rain Overhaul');
+    expect(content.queryByText('Chernobyl: Chapter One')).toBeNull();
+    expect(contentEl.querySelectorAll('[role="switch"]').length).toBe(0);
+
+    const radios = content.getAllByRole('radio');
+    expect(radios.length).toBe(2);
+    // Select Local Custom Soundboard -> turns off Legacy Rain Overhaul atomically
+    const soundboardRadio = content.getByRole('radio', { name: 'Local Custom Soundboard' });
+    fireEvent.click(soundboardRadio);
+    await waitFor(() => {
+      expect(
+        content.getByRole('radio', { name: 'Local Custom Soundboard' }).getAttribute('aria-checked'),
+      ).toBe('true');
+      expect(
+        content.getByRole('radio', { name: 'Legacy Rain Overhaul' }).getAttribute('aria-checked'),
+      ).toBe('false');
+    });
+
+    // 6. Add Addons dialog groups multi-part bundles as 1 row and offers Unorganized filter
+    fireEvent.click(content.getByRole('button', { name: 'Add Addons' }));
+    const addDialog = await screen.findByRole('dialog', { name: /Add Addons/ });
+    expect(within(addDialog).getByText('Chernobyl: Chapter One')).toBeTruthy();
+    expect(within(addDialog).queryByText('Chernobyl Assets Pack')).toBeNull();
+    fireEvent.click(within(addDialog).getByRole('button', { name: /Unorganized/ }));
+    expect(within(addDialog).getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(within(addDialog).queryByText('Chernobyl: Chapter One')).toBeNull();
   });
 });

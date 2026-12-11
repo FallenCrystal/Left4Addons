@@ -435,6 +435,7 @@ export function App() {
             onBatchMove={(ids, dir) => void ctrl.moveAddons(ids, dir)}
             onBatchRename={(ids) => setBatchRenameIds(ids)}
             onBatchMoveToFolder={(ids) => setMoveToFolderIds(ids)}
+            onBatchRemoveFromFolder={(ids) => void ctrl.moveAddonsToFolder(ids, null)}
             onBatchCreateBundle={(ids) => setBundleDialogIds(ids)}
             onBatchDelete={(items) => setDeleteTargets(items)}
             onDownloadItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
@@ -728,6 +729,7 @@ export function App() {
         folders={folders}
         preselectedAddonIds={folderDialogState.preselectedAddonIds}
         addons={addons}
+        bundles={ctrl.snapshot?.bundles ?? []}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
         onClose={() =>
@@ -753,6 +755,7 @@ export function App() {
         }
         folders={folders}
         addons={addons}
+        bundles={ctrl.snapshot?.bundles ?? []}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
         onClose={() => setManageMembersFolder(null)}

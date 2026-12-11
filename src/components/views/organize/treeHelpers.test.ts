@@ -201,4 +201,115 @@ describe('organize treeHelpers', () => {
       valid: true,
     });
   });
+
+  it('computes activeSingleUnit and recursive canEnableMore/isEffectivelyActive for nested single-select subfolders', () => {
+    const bgm1 = makeAddon('bgm1', { enabled: true });
+    const bgm2 = makeAddon('bgm2', { enabled: false });
+    const mdl1 = makeAddon('mdl1', { enabled: true });
+    const mdl2 = makeAddon('mdl2', { enabled: false });
+    const addons = [bgm1, bgm2, mdl1, mdl2];
+    const addonsById = new Map(addons.map((a) => [a.id, a]));
+
+    const folders: AddonFolder[] = [
+      makeFolder('tank', { name: 'Tank', mode: 'normal', sortOrder: 0 }),
+      makeFolder('bgm', {
+        parentId: 'tank',
+        name: 'BGM',
+        mode: 'single',
+        addonIds: ['bgm1', 'bgm2'],
+      }),
+      makeFolder('model', {
+        parentId: 'tank',
+        name: 'Model',
+        mode: 'single',
+        addonIds: ['mdl1', 'mdl2'],
+      }),
+    ];
+
+    const tree = buildFolderTree(folders, addons, addonsById, [], true);
+    const tank = tree.byId.get('tank')!;
+    const bgm = tree.byId.get('bgm')!;
+    const model = tree.byId.get('model')!;
+
+    expect(bgm.activeLogicalUnits).toBe(1);
+    expect(bgm.activeSingleUnit).toEqual({ kind: 'addon', addon: bgm1 });
+    expect(bgm.canEnableMore).toBe(false);
+    expect(bgm.isEffectivelyActive).toBe(true);
+
+    expect(model.activeLogicalUnits).toBe(1);
+    expect(model.activeSingleUnit).toEqual({ kind: 'addon', addon: mdl1 });
+    expect(model.canEnableMore).toBe(false);
+    expect(model.isEffectivelyActive).toBe(true);
+
+    // Parent normal folder with both single-select children active has nothing left to enable!
+    expect(tank.subtreeEnabledLoading.length).toBe(2);
+    expect(tank.subtreeLoading.length).toBe(4);
+    expect(tank.canEnableMore).toBe(false);
+    expect(tank.hasAnyEnabled).toBe(true);
+    expect(tank.isEffectivelyActive).toBe(true);
+    expect(tank.hasSubtreeConflict).toBe(false);
+
+    // If Model has 0 active, Tank accurately reports canEnableMore === true and isEffectivelyActive === false
+    const mdl1Off = makeAddon('mdl1', { enabled: false });
+    const addonsPartial = [bgm1, bgm2, mdl1Off, mdl2];
+    const treePartial = buildFolderTree(
+      folders,
+      addonsPartial,
+      new Map(addonsPartial.map((a) => [a.id, a])),
+      [],
+      true,
+    );
+    expect(treePartial.byId.get('model')!.canEnableMore).toBe(true);
+    expect(treePartial.byId.get('model')!.activeSingleUnit).toBeNull();
+    expect(treePartial.byId.get('tank')!.canEnableMore).toBe(true);
+    expect(treePartial.byId.get('tank')!.isEffectivelyActive).toBe(false);
+  });
+
+  it('never leaks bundles from outside the scoped addons array in buildLibraryDisplayItems', async () => {
+    const { buildLibraryDisplayItems } = await import('../library/helpers');
+    const c1 = makeAddon('ws:c1', { categories: ['Campaign'], title: 'Chernobyl Part 1' });
+    const c2 = makeAddon('ws:c2', { categories: ['Campaign'], title: 'Chernobyl Part 2' });
+    const other = makeAddon('ws:other', { categories: ['Weapon'], title: 'M4A1' });
+    const allAddons = [c1, c2, other];
+    const addonsById = new Map(allAddons.map((a) => [a.id, a]));
+    const bundles: BundleRecord[] = [
+      {
+        id: 'b:camp',
+        name: 'Chernobyl',
+        kind: 'campaign_parts',
+        locked: false,
+        memberAddonIds: ['ws:c1', 'ws:c2'],
+        maps: [],
+      },
+    ];
+
+    const unorganizedView = buildLibraryDisplayItems({
+      addons: [other],
+      addonsById,
+      bundles,
+      collapseBundles: true,
+      externalFilter: null,
+      scope: 'all',
+      effectiveCategory: 'All',
+      trimmedQuery: '',
+      sortBy: 'title',
+      namePreference: 'workshop_title',
+    });
+    expect(unorganizedView.displayItems).toHaveLength(1);
+    expect(unorganizedView.displayItems[0]).toEqual({ kind: 'addon', addon: other });
+
+    const emptyFolderView = buildLibraryDisplayItems({
+      addons: [],
+      addonsById,
+      bundles,
+      collapseBundles: true,
+      externalFilter: null,
+      scope: 'all',
+      effectiveCategory: 'All',
+      trimmedQuery: '',
+      sortBy: 'title',
+      namePreference: 'workshop_title',
+    });
+    expect(emptyFolderView.displayItems).toHaveLength(0);
+  });
 });

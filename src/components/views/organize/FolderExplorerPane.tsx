@@ -13,6 +13,7 @@ import {
   Inbox,
   Layers,
   LayoutGrid,
+  Link2,
   List,
   Map as MapIcon,
   Package,
@@ -48,6 +49,7 @@ import {
   EmptyState,
   FilterChip,
   IconButton,
+  Radio,
   Select,
   Switch,
 } from '../../m3/primitives';
@@ -61,10 +63,12 @@ import {
   type LibrarySort,
 } from '../library/helpers';
 import { FolderModeIcon } from './OrganizeTreeSidebar';
-import type {
-  FolderTreeIndex,
-  FolderTreeNode,
-  OrganizeSelection,
+import {
+  findRuleEnforcingFolderId,
+  type ActiveSingleUnit,
+  type FolderTreeIndex,
+  type FolderTreeNode,
+  type OrganizeSelection,
 } from './treeHelpers';
 import type { OrganizeDragSource, useOrganizeDragDrop } from './useOrganizeDragDrop';
 
@@ -324,6 +328,8 @@ export function FolderExplorerPane({
     });
   };
 
+  const allFolders = useMemo(() => Array.from(tree.folderById.values()), [tree.folderById]);
+
   const handleToggleItemInContext = (
     addonIds: string[],
     enabled: boolean,
@@ -333,12 +339,12 @@ export function FolderExplorerPane({
       onToggleSingle(singleAddon, enabled);
       return;
     }
-    const targetFolderId =
-      selection.kind === 'folder'
-        ? selection.id
-        : (addonIds.map((id) => tree.addonToFolderId.get(id)).find(Boolean) ?? null);
-    if (targetFolderId) {
-      onToggleInFolder(targetFolderId, addonIds, enabled);
+    const ruleFolderId =
+      addonIds
+        .map((id) => findRuleEnforcingFolderId(id, allFolders))
+        .find((fid): fid is string => Boolean(fid)) ?? null;
+    if (ruleFolderId) {
+      onToggleInFolder(ruleFolderId, addonIds, enabled);
     } else if (singleAddon) {
       onToggleSingle(singleAddon, enabled);
     } else {
@@ -387,6 +393,128 @@ export function FolderExplorerPane({
     return null;
   };
 
+  const formatActiveSingleUnitName = (unit: ActiveSingleUnit | null): string | null => {
+    if (!unit) return null;
+    if (unit.kind === 'subfolder') {
+      return unit.node.folder.name;
+    }
+    if (unit.kind === 'addon') {
+      return formatFilteredAddonTitle(unit.addon, namePreference, filterCtx, t);
+    }
+    const visibleMembers = unit.members.filter(
+      (m) => !resolveLibraryAddonCardFilter(m, filterCtx).hiddenCard,
+    );
+    const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
+      allMembers: unit.members,
+      bundleCoverImage: unit.bundle.coverImage,
+      bundleName: unit.bundle.name,
+    });
+    if (coverPres.redactTitle || coverPres.blurWholeCard) {
+      return formatRedactedAddonLabel(
+        unit.members.find((m) => m.workshopId)?.workshopId,
+        t,
+        coverPres.failureDisplay,
+      );
+    }
+    return unit.bundle.name;
+  };
+
+  const resolveItemControlKind = (
+    folderNode: FolderTreeNode | null,
+    isWorkshopOnly: boolean,
+  ): 'radio' | 'lockstep_linked' | 'switch' => {
+    if (isWorkshopOnly) return 'switch';
+    const insideLockstepHero = Boolean(
+      currentNode &&
+        currentNode.folder.mode === 'lockstep' &&
+        folderNode &&
+        folderNode.path.some((p) => p.id === currentNode.folder.id),
+    );
+    if (insideLockstepHero) return 'lockstep_linked';
+    const hasLockstepAncestor = Boolean(folderNode?.path.some((p) => p.mode === 'lockstep'));
+    if (hasLockstepAncestor) return 'switch';
+    const directMode = folderNode?.folder.mode ?? 'normal';
+    if (directMode === 'single' || directMode === 'single_random') {
+      return 'radio';
+    }
+    return 'switch';
+  };
+
+  const renderFolderJumpBadge = (folderNode: FolderTreeNode | null, label: string | null) => {
+    if (!folderNode || !label) return null;
+    const fullPath = folderNode.path.map((p) => p.name).join(' / ');
+    return (
+      <button
+        type="button"
+        className="l4a-folder-badge"
+        data-tooltip={t('organize.openFolder', { name: fullPath })}
+        aria-label={t('organize.openFolder', { name: fullPath })}
+        style={
+          {
+            '--folder-accent': folderNode.folder.color || undefined,
+          } as CSSProperties
+        }
+        onClick={(e) => {
+          e.stopPropagation();
+          onSelect({ kind: 'folder', id: folderNode.folder.id });
+        }}
+      >
+        <FolderModeIcon mode={folderNode.folder.mode} size={11} />
+        <span className="l4a-truncate">{label}</span>
+      </button>
+    );
+  };
+
+  const renderItemToggleControl = ({
+    controlKind,
+    checked,
+    hasConflict = false,
+    label,
+    onToggle,
+  }: {
+    controlKind: 'radio' | 'lockstep_linked' | 'switch';
+    checked: boolean;
+    hasConflict?: boolean;
+    label: string;
+    onToggle: (next: boolean) => void;
+  }) => {
+    if (controlKind === 'lockstep_linked') {
+      return (
+        <span
+          className="md-pill"
+          data-tone={checked ? 'primary' : 'surface'}
+          data-tooltip={t('organize.lockstepLinked')}
+        >
+          <Link2 size={11} />
+          {checked ? t('common.enabled') : t('common.disabled')}
+        </span>
+      );
+    }
+    if (controlKind === 'radio') {
+      const nextEnabled = hasConflict ? true : !checked;
+      return (
+        <Radio
+          checked={checked}
+          disabled={busy}
+          label={label}
+          tooltip={
+            nextEnabled ? t('organize.singleClickToSelect') : t('organize.singleClickToDisable')
+          }
+          onSelect={() => onToggle(nextEnabled)}
+        />
+      );
+    }
+    return (
+      <Switch
+        compact
+        checked={checked}
+        disabled={busy}
+        label={label}
+        onChange={onToggle}
+      />
+    );
+  };
+
   const renderFolderStatusPill = (node: FolderTreeNode) => {
     if (node.subtreeLoading.length === 0) {
       if (node.subtreeInstalledCount > 0 || node.subtreeAddonIds.length > 0) {
@@ -420,6 +548,13 @@ export function FolderExplorerPane({
       }
       return (
         <span className="md-pill" data-tone="surface">
+          {t('organize.singleNoneActive')}
+        </span>
+      );
+    }
+    if (node.subtreeEnabledLoading.length === 0) {
+      return (
+        <span className="md-pill" data-tone="surface">
           {t('organize.statusDisabled')}
         </span>
       );
@@ -431,10 +566,10 @@ export function FolderExplorerPane({
         </span>
       );
     }
-    if (node.subtreeEnabledLoading.length === 0) {
+    if (!node.canEnableMore && !node.hasSubtreeConflict) {
       return (
-        <span className="md-pill" data-tone="surface">
-          {t('organize.statusDisabled')}
+        <span className="md-pill" data-tone="primary">
+          {t('organize.statusActiveCount', { count: node.subtreeEnabledLoading.length })}
         </span>
       );
     }
@@ -450,27 +585,46 @@ export function FolderExplorerPane({
 
   const renderFolderTileSubtitle = (node: FolderTreeNode) => {
     const { folder } = node;
-    const hasConflict =
-      (folder.mode === 'single' || folder.mode === 'single_random') &&
-      node.activeLogicalUnits > 1;
+    const isSingle = folder.mode === 'single' || folder.mode === 'single_random';
+    const hasConflict = isSingle && node.activeLogicalUnits > 1;
     const baseParts: string[] = [t('common.items', { count: node.recursiveItemCount })];
-    if (folder.mode !== 'normal' && !hasConflict) {
-      baseParts.push(t(`organize.folderModes.${folder.mode}`));
+
+    if (folder.mode === 'normal' && node.children.length > 0) {
+      baseParts.push(t('organize.subfolderCount', { count: node.children.length }));
+    } else if (folder.mode === 'lockstep') {
+      baseParts.push(t('organize.folderModes.lockstep'));
     }
+
     if (!hasConflict) {
       if (node.subtreeAddonIds.length === 0) {
         baseParts.push(t('organize.statusEmpty'));
       } else if (node.subtreeLoading.length === 0) {
         baseParts.push(t('organize.statusWorkshop'));
-      } else if (
-        node.subtreeEnabledLoading.length > 0 &&
-        node.subtreeEnabledLoading.length < node.subtreeLoading.length &&
-        folder.mode !== 'single' &&
-        folder.mode !== 'single_random'
-      ) {
-        baseParts.push(`${node.subtreeEnabledLoading.length}/${node.subtreeLoading.length}`);
+      } else if (isSingle) {
+        const activeName = formatActiveSingleUnitName(node.activeSingleUnit);
+        if (activeName) {
+          baseParts.push(t('organize.singleActiveTarget', { name: activeName }));
+        } else {
+          baseParts.push(t('organize.singleNoneActive'));
+        }
+      } else if (node.subtreeEnabledLoading.length === 0) {
+        baseParts.push(t('organize.statusDisabled'));
+      } else if (node.subtreeEnabledLoading.length === node.subtreeLoading.length) {
+        baseParts.push(t('organize.statusEnabled'));
+      } else if (!node.canEnableMore && !node.hasSubtreeConflict) {
+        baseParts.push(
+          t('organize.statusActiveCount', { count: node.subtreeEnabledLoading.length }),
+        );
+      } else {
+        baseParts.push(
+          t('organize.statusPartial', {
+            enabled: node.subtreeEnabledLoading.length,
+            total: node.subtreeLoading.length,
+          }),
+        );
       }
     }
+
     return (
       <div className="l4a-folder-tile-meta">
         <span className="l4a-truncate">{baseParts.join(' · ')}</span>
@@ -514,6 +668,12 @@ export function FolderExplorerPane({
       const resolvedFid = tree.bundleToFolderId.get(bundle.id);
       const folderNode = resolvedFid ? (tree.byId.get(resolvedFid) ?? null) : null;
       const folderPillText = formatRelativeFolderPill(folderNode);
+      const controlKind = resolveItemControlKind(folderNode, loadingIds.length === 0);
+      const isBundleActive =
+        controlKind === 'radio'
+          ? summary.enabledLoading.length > 0
+          : summary.allLoadingEnabled;
+      const radioActive = controlKind === 'radio' && isBundleActive;
 
       if (layout === 'list') {
         return (
@@ -521,6 +681,7 @@ export function FolderExplorerPane({
             key={`bundle:${bundle.id}`}
             className="l4a-list-row l4a-list-row-dense l4a-draggable-item"
             data-selected={selected ? 'true' : 'false'}
+            data-radio-active={radioActive ? 'true' : 'false'}
             data-muted={muted ? 'true' : 'false'}
             data-dragging={isBeingDragged ? 'true' : 'false'}
             data-blur-card={coverPres.blurWholeCard ? 'true' : 'false'}
@@ -577,11 +738,6 @@ export function FolderExplorerPane({
                   </span>
                   <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
                   <FilterFailureBadge state={coverPres} />
-                  {folderPillText && (
-                    <span className="md-pill" data-tone="surface">
-                      {folderPillText}
-                    </span>
-                  )}
                 </div>
                 <div className="l4a-addon-meta">
                   <span>{formatBytes(summary.totalSize)}</span>
@@ -597,6 +753,7 @@ export function FolderExplorerPane({
                 </div>
               </button>
               <div className="l4a-list-trailing">
+                {renderFolderJumpBadge(folderNode, folderPillText)}
                 <IconButton
                   size="sm"
                   label={t('organize.moveToFolder')}
@@ -615,15 +772,14 @@ export function FolderExplorerPane({
                     <X size={15} />
                   </IconButton>
                 )}
-                {loadingIds.length > 0 && (
-                  <Switch
-                    compact
-                    checked={summary.allLoadingEnabled}
-                    disabled={busy}
-                    label={bundleDisplayName}
-                    onChange={(next) => handleToggleItemInContext(loadingIds, next)}
-                  />
-                )}
+                {loadingIds.length > 0 &&
+                  renderItemToggleControl({
+                    controlKind,
+                    checked: isBundleActive,
+                    hasConflict: Boolean(folderNode && folderNode.activeLogicalUnits > 1),
+                    label: bundleDisplayName,
+                    onToggle: (next) => handleToggleItemInContext(loadingIds, next),
+                  })}
               </div>
             </div>
           </div>
@@ -636,6 +792,7 @@ export function FolderExplorerPane({
           className="md-card l4a-bundle-card l4a-draggable-item"
           data-clickable="true"
           data-selected={selected ? 'true' : 'false'}
+          data-radio-active={radioActive ? 'true' : 'false'}
           data-muted={muted ? 'true' : 'false'}
           data-dragging={isBeingDragged ? 'true' : 'false'}
           data-blur-card={coverPres.blurWholeCard ? 'true' : 'false'}
@@ -711,14 +868,13 @@ export function FolderExplorerPane({
                       </span>
                     </>
                   )}
-                  {folderPillText && (
-                    <>
-                      <span>·</span>
-                      <span className="l4a-truncate">{folderPillText}</span>
-                    </>
-                  )}
                 </div>
               </button>
+              {folderNode && folderPillText && (
+                <div className="l4a-card-folder-row">
+                  {renderFolderJumpBadge(folderNode, folderPillText)}
+                </div>
+              )}
               <div className="l4a-addon-card-footer">
                 <div className="l4a-row-wrap" style={{ gap: 4 }}>
                   <IconButton
@@ -749,15 +905,14 @@ export function FolderExplorerPane({
                     </IconButton>
                   )}
                 </div>
-                {loadingIds.length > 0 && (
-                  <Switch
-                    compact
-                    checked={summary.allLoadingEnabled}
-                    disabled={busy}
-                    label={bundleDisplayName}
-                    onChange={(next) => handleToggleItemInContext(loadingIds, next)}
-                  />
-                )}
+                {loadingIds.length > 0 &&
+                  renderItemToggleControl({
+                    controlKind,
+                    checked: isBundleActive,
+                    hasConflict: Boolean(folderNode && folderNode.activeLogicalUnits > 1),
+                    label: bundleDisplayName,
+                    onToggle: (next) => handleToggleItemInContext(loadingIds, next),
+                  })}
               </div>
             </div>
           </div>
@@ -776,6 +931,8 @@ export function FolderExplorerPane({
     const folderId = tree.addonToFolderId.get(addon.id);
     const folderNode = folderId ? (tree.byId.get(folderId) ?? null) : null;
     const folderPillText = formatRelativeFolderPill(folderNode);
+    const controlKind = resolveItemControlKind(folderNode, addon.primaryDir === 'workshop');
+    const radioActive = installed && controlKind === 'radio' && addon.enabled;
 
     if (layout === 'list') {
       return (
@@ -783,6 +940,7 @@ export function FolderExplorerPane({
           key={addon.id}
           className="l4a-list-row l4a-list-row-dense l4a-draggable-item"
           data-selected={selected ? 'true' : 'false'}
+          data-radio-active={radioActive ? 'true' : 'false'}
           data-muted={installed && !addon.enabled ? 'true' : 'false'}
           data-dragging={isBeingDragged ? 'true' : 'false'}
           data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
@@ -825,11 +983,6 @@ export function FolderExplorerPane({
               <div className="l4a-row-wrap" style={{ gap: 6 }}>
                 <span className="md-title-small l4a-truncate">{displayName}</span>
                 <FilterFailureBadge state={cardFilter} />
-                {folderPillText && (
-                  <span className="md-pill" data-tone="surface">
-                    {folderPillText}
-                  </span>
-                )}
               </div>
               <div className="l4a-addon-meta">
                 <span className="l4a-truncate">
@@ -852,6 +1005,7 @@ export function FolderExplorerPane({
               </div>
             </button>
             <div className="l4a-list-trailing">
+              {renderFolderJumpBadge(folderNode, folderPillText)}
               <IconButton
                 size="sm"
                 label={t('organize.moveToFolder')}
@@ -870,15 +1024,14 @@ export function FolderExplorerPane({
                   <X size={15} />
                 </IconButton>
               )}
-              {installed && (
-                <Switch
-                  compact
-                  checked={addon.enabled}
-                  disabled={busy}
-                  label={displayName}
-                  onChange={(next) => handleToggleItemInContext([addon.id], next, addon)}
-                />
-              )}
+              {installed &&
+                renderItemToggleControl({
+                  controlKind,
+                  checked: addon.enabled,
+                  hasConflict: Boolean(folderNode && folderNode.activeLogicalUnits > 1),
+                  label: displayName,
+                  onToggle: (next) => handleToggleItemInContext([addon.id], next, addon),
+                })}
             </div>
           </div>
         </div>
@@ -891,6 +1044,7 @@ export function FolderExplorerPane({
         className="md-card l4a-draggable-item"
         data-clickable="true"
         data-selected={selected ? 'true' : 'false'}
+        data-radio-active={radioActive ? 'true' : 'false'}
         data-muted={installed && !addon.enabled ? 'true' : 'false'}
         data-dragging={isBeingDragged ? 'true' : 'false'}
         data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
@@ -947,14 +1101,13 @@ export function FolderExplorerPane({
                 </span>
                 <span>·</span>
                 <span>{formatBytes(addon.fileSize)}</span>
-                {folderPillText && (
-                  <>
-                    <span>·</span>
-                    <span className="l4a-truncate">{folderPillText}</span>
-                  </>
-                )}
               </div>
             </button>
+            {folderNode && folderPillText && (
+              <div className="l4a-card-folder-row">
+                {renderFolderJumpBadge(folderNode, folderPillText)}
+              </div>
+            )}
             <div className="l4a-addon-card-footer">
               <div className="l4a-row-wrap" style={{ gap: 4 }}>
                 <IconButton
@@ -985,15 +1138,14 @@ export function FolderExplorerPane({
                   </IconButton>
                 )}
               </div>
-              {installed && (
-                <Switch
-                  compact
-                  checked={addon.enabled}
-                  disabled={busy}
-                  label={displayName}
-                  onChange={(next) => handleToggleItemInContext([addon.id], next, addon)}
-                />
-              )}
+              {installed &&
+                renderItemToggleControl({
+                  controlKind,
+                  checked: addon.enabled,
+                  hasConflict: Boolean(folderNode && folderNode.activeLogicalUnits > 1),
+                  label: displayName,
+                  onToggle: (next) => handleToggleItemInContext([addon.id], next, addon),
+                })}
             </div>
           </div>
         </div>
@@ -1001,17 +1153,33 @@ export function FolderExplorerPane({
     );
   };
 
-  const folderToggleChecked = currentNode
-    ? currentNode.folder.mode === 'single' || currentNode.folder.mode === 'single_random'
-      ? currentNode.activeLogicalUnits > 0
-      : currentNode.subtreeLoading.length > 0 &&
-        currentNode.subtreeEnabledLoading.length === currentNode.subtreeLoading.length
-    : false;
+  const lockstepChecked = Boolean(
+    currentNode &&
+      currentNode.folder.mode === 'lockstep' &&
+      currentNode.subtreeLoading.length > 0 &&
+      currentNode.subtreeEnabledLoading.length === currentNode.subtreeLoading.length,
+  );
 
   const hasSingleConflict = Boolean(
     currentNode &&
       (currentNode.folder.mode === 'single' || currentNode.folder.mode === 'single_random') &&
       currentNode.activeLogicalUnits > 1,
+  );
+
+  const isParentSingle = Boolean(
+    currentNode &&
+      (currentNode.folder.mode === 'single' || currentNode.folder.mode === 'single_random'),
+  );
+
+  const isEmptyLeafFolder = Boolean(
+    currentNode &&
+      currentNode.directAddonIds.length === 0 &&
+      currentNode.children.length === 0,
+  );
+  const isContainerOnlyFolder = Boolean(
+    currentNode &&
+      currentNode.children.length > 0 &&
+      currentNode.directAddonIds.length === 0,
   );
 
   return (
@@ -1109,12 +1277,12 @@ export function FolderExplorerPane({
           </div>
 
           <div className="l4a-pane-hero-actions">
-            {currentNode.subtreeLoading.length > 0 && (
+            {currentNode.folder.mode === 'lockstep' && currentNode.subtreeLoading.length > 0 && (
               <Switch
                 compact
-                checked={folderToggleChecked}
+                checked={lockstepChecked}
                 disabled={busy}
-                label={t('organize.toggleFolder')}
+                label={t('organize.lockstepToggle')}
                 onChange={(next) => onToggleFolder(currentNode.folder.id, next)}
               />
             )}
@@ -1129,24 +1297,75 @@ export function FolderExplorerPane({
                 {t('organize.rollRandom')}
               </Button>
             )}
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={busy}
-              icon={<Plus size={14} />}
-              onClick={() => onManageMembers(currentNode.folder)}
-            >
-              {t('organize.addMembers')}
-            </Button>
-            <Button
-              variant={currentNode.folder.mode === 'single_random' ? 'outlined' : 'filled'}
-              size="sm"
-              disabled={busy}
-              icon={<FolderPlus size={14} />}
-              onClick={() => onCreateFolder(currentNode.folder.id)}
-            >
-              {t('organize.newSubfolder')}
-            </Button>
+            {isContainerOnlyFolder && currentNode.folder.mode === 'normal' ? (
+              <>
+                <Button
+                  variant="tonal"
+                  size="sm"
+                  disabled={busy}
+                  icon={<FolderPlus size={14} />}
+                  onClick={() => onCreateFolder(currentNode.folder.id)}
+                >
+                  {t('organize.newSubfolder')}
+                </Button>
+                <Button
+                  variant="outlined"
+                  size="sm"
+                  disabled={busy}
+                  icon={<Plus size={14} />}
+                  onClick={() => onManageMembers(currentNode.folder)}
+                >
+                  {t('organize.addMembers')}
+                </Button>
+              </>
+            ) : (
+              <>
+                <Button
+                  variant={
+                    isEmptyLeafFolder && currentNode.folder.mode !== 'single_random'
+                      ? 'filled'
+                      : 'tonal'
+                  }
+                  size="sm"
+                  disabled={busy}
+                  icon={<Plus size={14} />}
+                  onClick={() => onManageMembers(currentNode.folder)}
+                >
+                  {t('organize.addMembers')}
+                </Button>
+                <Button
+                  variant="outlined"
+                  size="sm"
+                  disabled={busy}
+                  icon={<FolderPlus size={14} />}
+                  onClick={() => onCreateFolder(currentNode.folder.id)}
+                >
+                  {t('organize.newSubfolder')}
+                </Button>
+              </>
+            )}
+            {currentNode.folder.mode === 'normal' && currentNode.canEnableMore && (
+              <IconButton
+                size="sm"
+                label={t('organize.enableAll')}
+                disabled={busy}
+                onClick={() => onToggleFolder(currentNode.folder.id, true)}
+              >
+                <Power size={15} />
+              </IconButton>
+            )}
+            {currentNode.folder.mode !== 'lockstep' && currentNode.hasAnyEnabled && (
+              <IconButton
+                size="sm"
+                label={
+                  isParentSingle ? t('organize.disableActive') : t('organize.disableAll')
+                }
+                disabled={busy}
+                onClick={() => onToggleFolder(currentNode.folder.id, false)}
+              >
+                <PowerOff size={15} />
+              </IconButton>
+            )}
             <IconButton
               size="sm"
               label={t('organize.filterInLibrary')}
@@ -1376,11 +1595,14 @@ export function FolderExplorerPane({
             {visibleSubfolders.map((childNode) => {
               const { folder } = childNode;
               const isBeingDragged = dnd.draggingFolderId === folder.id;
-              const childChecked =
-                folder.mode === 'single' || folder.mode === 'single_random'
-                  ? childNode.activeLogicalUnits > 0
-                  : childNode.subtreeLoading.length > 0 &&
-                    childNode.subtreeEnabledLoading.length === childNode.subtreeLoading.length;
+              const showRadioOnTile = isParentSingle && childNode.subtreeLoading.length > 0;
+              const showLockstepSwitchOnTile =
+                !isParentSingle &&
+                folder.mode === 'lockstep' &&
+                childNode.subtreeLoading.length > 0;
+              const childLockstepChecked =
+                childNode.subtreeLoading.length > 0 &&
+                childNode.subtreeEnabledLoading.length === childNode.subtreeLoading.length;
               const tileStyle = {
                 '--folder-accent': folder.color || undefined,
               } as CSSProperties;
@@ -1391,6 +1613,9 @@ export function FolderExplorerPane({
                   className="l4a-folder-tile l4a-draggable-item"
                   style={tileStyle}
                   data-dragging={isBeingDragged ? 'true' : 'false'}
+                  data-radio-active={
+                    showRadioOnTile && childNode.hasAnyEnabled ? 'true' : 'false'
+                  }
                   {...dnd.getDropZoneAttrs({
                     zoneKey: `tile:${folder.id}`,
                     kind: 'folder',
@@ -1432,25 +1657,48 @@ export function FolderExplorerPane({
                         <Pencil size={13} />
                       </IconButton>
                     </span>
-                    {folder.mode === 'single_random' && childNode.subtreeLoading.length > 0 && (
-                      <IconButton
-                        size="sm"
-                        variant="tonal"
-                        label={t('organize.rollRandom')}
+                    {!isParentSingle &&
+                      folder.mode === 'single_random' &&
+                      childNode.subtreeLoading.length > 0 && (
+                        <IconButton
+                          size="sm"
+                          variant="tonal"
+                          label={t('organize.rollRandom')}
+                          disabled={busy}
+                          onClick={() => onRollFolder(folder.id)}
+                        >
+                          <Dices size={14} />
+                        </IconButton>
+                      )}
+                    {showRadioOnTile ? (
+                      <Radio
+                        checked={childNode.hasAnyEnabled}
                         disabled={busy}
-                        onClick={() => onRollFolder(folder.id)}
-                      >
-                        <Dices size={14} />
-                      </IconButton>
-                    )}
-                    {childNode.subtreeLoading.length > 0 && (
+                        label={folder.name}
+                        tooltip={
+                          hasSingleConflict || !childNode.hasAnyEnabled
+                            ? t('organize.singleClickToSelect')
+                            : t('organize.singleClickToDisable')
+                        }
+                        onSelect={() =>
+                          onToggleFolder(
+                            folder.id,
+                            hasSingleConflict ? true : !childNode.hasAnyEnabled,
+                          )
+                        }
+                      />
+                    ) : showLockstepSwitchOnTile ? (
                       <Switch
                         compact
-                        checked={childChecked}
+                        checked={childLockstepChecked}
                         disabled={busy}
                         label={folder.name}
                         onChange={(next) => onToggleFolder(folder.id, next)}
                       />
+                    ) : (
+                      <span className="l4a-folder-tile-chevron" aria-hidden="true">
+                        <ChevronRight size={16} />
+                      </span>
                     )}
                   </div>
                 </article>
@@ -1464,7 +1712,7 @@ export function FolderExplorerPane({
       <section className="l4a-organize-section">
         {visibleSubfolders.length > 0 && displayItems.length > 0 && (
           <div className="l4a-section-heading">
-            <span className="md-label-medium">{t('organize.members')}</span>
+            <span className="md-label-medium">{t('organize.addonsHeading')}</span>
           </div>
         )}
         {displayItems.length === 0 ? (

@@ -29,7 +29,7 @@ import {
   type LibrarySort,
 } from './library/helpers';
 import { LibraryBatchBar } from './library/LibraryBatchBar';
-import { LibraryGrid } from './library/LibraryGrid';
+import { LibraryGrid, type LibraryFolderBadgeInfo } from './library/LibraryGrid';
 import { LibraryList } from './library/LibraryList';
 import { LibraryToolbar } from './library/LibraryToolbar';
 
@@ -55,6 +55,7 @@ export interface LibraryViewProps {
   onBatchMove: (addonIds: string[], targetDir: AddonDirType) => void;
   onBatchRename: (addonIds: string[]) => void;
   onBatchMoveToFolder: (addonIds: string[]) => void;
+  onBatchRemoveFromFolder?: (addonIds: string[]) => void;
   onBatchCreateBundle: (addonIds: string[]) => void;
   onBatchDelete: (addons: AddonSummary[]) => void;
   onDownloadItem: (workshopId: string, title?: string) => void;
@@ -83,6 +84,7 @@ export function LibraryView({
   onBatchMove,
   onBatchRename,
   onBatchMoveToFolder,
+  onBatchRemoveFromFolder,
   onBatchCreateBundle,
   onBatchDelete,
   onDownloadItem,
@@ -376,6 +378,43 @@ export function LibraryView({
     [bundles, inspectedBundleId],
   );
 
+  const getFolderBadge = (
+    entry: (typeof displayItems)[number],
+  ): LibraryFolderBadgeInfo | null => {
+    const fid =
+      entry.kind === 'bundle'
+        ? folderTree.bundleToFolderId.get(entry.bundle.id)
+        : folderTree.addonToFolderId.get(entry.addon.id);
+    if (!fid) return null;
+    const node = folderTree.byId.get(fid);
+    if (!node) return null;
+    return {
+      id: node.folder.id,
+      pathLabel: node.path.map((p) => p.name).join(' / '),
+      mode: node.folder.mode,
+      color: node.folder.color,
+    };
+  };
+
+  const inspectedBundleFolderBadge = useMemo<LibraryFolderBadgeInfo | null>(() => {
+    if (!inspectedBundle) return null;
+    const fid = folderTree.bundleToFolderId.get(inspectedBundle.id);
+    if (!fid) return null;
+    const node = folderTree.byId.get(fid);
+    if (!node) return null;
+    return {
+      id: node.folder.id,
+      pathLabel: node.path.map((p) => p.name).join(' / '),
+      mode: node.folder.mode,
+      color: node.folder.color,
+    };
+  }, [inspectedBundle, folderTree]);
+
+  const handleSelectFolderBadge = (folderId: string) => {
+    if (externalFilter) onClearExternalFilter();
+    setFolderFilter((prev) => (prev === folderId ? 'all' : folderId));
+  };
+
   return (
     <div className="l4a-view">
       <LibraryToolbar
@@ -457,6 +496,13 @@ export function LibraryView({
             liveDownloads={liveDownloads}
             busy={busy}
             forceShowHiddenCards={showingFilteredCards}
+            activeFolderFilterId={
+              !externalFilter && effectiveFolderFilter !== 'all'
+                ? effectiveFolderFilter
+                : undefined
+            }
+            getFolderBadge={getFolderBadge}
+            onSelectFolderFilter={handleSelectFolderBadge}
             onToggleSelect={toggleSelect}
             onToggleSelectMany={toggleSelectMany}
             onSelectAddon={onSelectAddon}
@@ -475,6 +521,13 @@ export function LibraryView({
             liveDownloads={liveDownloads}
             busy={busy}
             forceShowHiddenCards={showingFilteredCards}
+            activeFolderFilterId={
+              !externalFilter && effectiveFolderFilter !== 'all'
+                ? effectiveFolderFilter
+                : undefined
+            }
+            getFolderBadge={getFolderBadge}
+            onSelectFolderFilter={handleSelectFolderBadge}
             onToggleSelect={toggleSelect}
             onToggleSelectMany={toggleSelectMany}
             onSelectAddon={onSelectAddon}
@@ -490,6 +543,9 @@ export function LibraryView({
       <BundleDetailSheet
         bundle={inspectedBundle}
         forceShowHiddenCards={showingFilteredCards}
+        folderBadge={inspectedBundleFolderBadge}
+        onMoveToFolder={onBatchMoveToFolder}
+        onRemoveFromFolder={onBatchRemoveFromFolder}
         addonsById={addonsById}
         namePreference={namePreference}
         liveDownloads={liveDownloads}
