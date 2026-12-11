@@ -17,9 +17,9 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  border-radius: var(--md-sys-shape-corner-medium);
+  border-radius: var(--md-sys-shape-corner-large);
   background-color: var(--md-sys-color-surface-container-low);
-  border: 1px solid var(--md-sys-color-outline-variant);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
   box-shadow:
     0 1px 2px rgba(0, 0, 0, 0),
     0 1px 3px 1px rgba(0, 0, 0, 0);
@@ -27,16 +27,21 @@
   transition:
     background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
     border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
-    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .md-card[data-clickable='true'] {
   cursor: pointer;
 }
 
-.md-card[data-clickable='true']:hover {
+body:not([data-l4a-dragging='true']) .md-card[data-clickable='true']:hover {
   background-color: var(--md-sys-color-surface-container);
   box-shadow: var(--md-sys-elevation-1);
+}
+
+.md-card[data-dragging='true'] {
+  opacity: 0.45;
 }
 
 .md-card[data-selected='true'] {
@@ -50,12 +55,17 @@
 }
 
 .md-card[data-muted='true'] {
-  background-color: var(--md-sys-color-surface-container);
-  border-style: dashed;
+  background-color: color-mix(
+    in srgb,
+    var(--md-sys-color-surface-container) 78%,
+    var(--md-sys-color-surface)
+  );
+  border-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 38%, transparent);
 }
 
 .md-card[data-muted='true'] .l4a-addon-cover-wrap {
-  filter: saturate(0.35);
+  filter: saturate(0.38);
+  opacity: 0.86;
 }
 
 .l4a-card-trigger {
@@ -363,6 +373,11 @@
   min-width: 0;
 }
 
+.l4a-addon-meta > span:not(.l4a-truncate) {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
 .l4a-truncate {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -377,7 +392,7 @@
   gap: 8px;
   margin-top: auto;
   padding-top: 6px;
-  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+  border-top: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 42%, transparent);
 }
 
 /* Dense M3 List */
@@ -386,7 +401,7 @@
   flex-direction: column;
   border-radius: var(--md-sys-shape-corner-large);
   background-color: var(--md-sys-color-surface-container-low);
-  border: 1px solid var(--md-sys-color-outline-variant);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
   overflow: hidden;
 }
 
@@ -402,7 +417,7 @@
     var(--md-sys-color-surface-container) 65%,
     var(--md-sys-color-surface-container-low)
   );
-  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
 }
 
 .l4a-list-row {
@@ -411,17 +426,23 @@
   gap: 14px;
   min-height: 64px;
   padding: 10px 16px;
-  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 42%, transparent);
   cursor: pointer;
-  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
 }
 
 .l4a-list-row:last-child {
   border-bottom: 0;
 }
 
-.l4a-list-row:hover {
+body:not([data-l4a-dragging='true']) .l4a-list-row:hover {
   background-color: var(--md-sys-color-surface-container);
+}
+
+.l4a-list-row[data-dragging='true'] {
+  opacity: 0.45;
 }
 
 .l4a-list-row[data-selected='true'] {
@@ -433,11 +454,16 @@
 }
 
 .l4a-list-row[data-muted='true'] {
-  background-color: var(--md-sys-color-surface-container);
+  background-color: color-mix(
+    in srgb,
+    var(--md-sys-color-surface-container) 55%,
+    var(--md-sys-color-surface-container-low)
+  );
 }
 
 .l4a-list-row[data-muted='true'] .l4a-list-thumb {
-  filter: saturate(0.35);
+  filter: saturate(0.38);
+  opacity: 0.86;
 }
 
 .l4a-list-thumb {

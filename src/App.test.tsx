@@ -3959,4 +3959,56 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       ).toBeGreaterThanOrEqual(2);
     });
   });
+
+  it('moves addons and un-nests subfolders via M3 pointer drag-and-drop and labels Workshop-only folders accurately', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const content = within(document.querySelector('.l4a-organize-content') as HTMLElement);
+
+    // QoL & Visuals contains a Workshop-directory addon (Minimalist HUD v3): must show "Workshop", never "Empty"!
+    fireEvent.click(treeNav.getByRole('button', { name: /QoL & Visuals/ }));
+    expect(await content.findByText('Minimalist HUD v3')).toBeTruthy();
+    expect(content.getAllByText('Workshop').length).toBeGreaterThanOrEqual(1);
+    expect(content.queryByText('Empty')).toBeNull();
+
+    // Navigate to Unorganized and pointer-drag Tactical M4A1 SOPMOD onto QoL & Visuals in the sidebar
+    fireEvent.click(treeNav.getByRole('button', { name: /Unorganized/ }));
+    const m4Button = await content.findByRole('button', { name: /Tactical M4A1 SOPMOD/ });
+    const m4Row = m4Button.closest('.l4a-draggable-item') as HTMLElement;
+    const qolDropRow = treeNav
+      .getByRole('button', { name: /QoL & Visuals/ })
+      .closest('[data-organize-drop-zone]') as HTMLElement;
+
+    fireEvent.pointerDown(m4Row, { button: 0, pointerId: 1, clientX: 480, clientY: 320 });
+    fireEvent.pointerMove(qolDropRow, { pointerId: 1, clientX: 120, clientY: 260 });
+    expect(document.querySelector('.l4a-drag-ghost')).toBeTruthy();
+    fireEvent.pointerUp(qolDropRow, { pointerId: 1, clientX: 120, clientY: 260 });
+
+    await waitFor(() => {
+      expect(content.queryByText('Tactical M4A1 SOPMOD')).toBeNull();
+    });
+    expect(screen.getByText(/Moved 1 to folder/)).toBeTruthy();
+
+    // Pointer-drag nested subfolder "Featured Maps" onto the root un-nesting drop banner to promote it to top-level
+    const featuredBtn = treeNav.getByRole('button', { name: /Featured Maps/ });
+    const featuredRow = featuredBtn.closest('.l4a-tree-row') as HTMLElement;
+    fireEvent.pointerDown(featuredRow, { button: 0, pointerId: 2, clientX: 120, clientY: 220 });
+    fireEvent.pointerMove(featuredRow, { pointerId: 2, clientX: 120, clientY: 190 });
+
+    const rootDropBanner = await screen.findByText('Drop here to move to top level');
+    const rootDropZone = rootDropBanner.closest('[data-organize-drop-zone]') as HTMLElement;
+    fireEvent.pointerMove(rootDropZone, { pointerId: 2, clientX: 120, clientY: 175 });
+    fireEvent.pointerUp(rootDropZone, { pointerId: 2, clientX: 120, clientY: 175 });
+
+    await waitFor(async () => {
+      const snap = await previewEngine.getDashboardSnapshot();
+      const featured = snap.folders.find((f) => f.name === 'Featured Maps');
+      expect(featured?.parentId).toBeNull();
+    });
+  });
 });

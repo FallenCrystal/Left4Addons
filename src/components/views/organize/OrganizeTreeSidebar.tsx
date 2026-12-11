@@ -1,10 +1,11 @@
-import { useState, type DragEvent } from 'react';
+import { useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Bookmark,
   ChevronDown,
   ChevronRight,
   CircleDot,
+  CornerLeftUp,
   Dices,
   Folder,
   FolderOpen,
@@ -12,27 +13,23 @@ import {
   Layers,
   Link2,
   Package,
-  Pencil,
   Play,
   Plus,
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
-  AddonFolder,
   AddonSummary,
   FolderMode,
   LoadoutProfile,
   TrackedCollectionRecord,
 } from '../../../api/ipc';
 import { IconButton } from '../../m3/primitives';
-import {
-  L4A_DRAG_MIME,
-  parseDragPayload,
-  serializeDragPayload,
-  type FolderTreeIndex,
-  type FolderTreeNode,
-  type OrganizeSelection,
+import type {
+  FolderTreeIndex,
+  FolderTreeNode,
+  OrganizeSelection,
 } from './treeHelpers';
+import type { useOrganizeDragDrop } from './useOrganizeDragDrop';
 
 export function FolderModeIcon({
   mode,
@@ -56,6 +53,7 @@ export interface OrganizeTreeSidebarProps {
   selection: OrganizeSelection;
   onSelect: (next: OrganizeSelection) => void;
   tree: FolderTreeIndex;
+  dnd: ReturnType<typeof useOrganizeDragDrop>;
   totalAddonsCount: number;
   bundlesCount: number;
   profiles: LoadoutProfile[];
@@ -65,10 +63,7 @@ export interface OrganizeTreeSidebarProps {
   onToggleExpand: (folderId: string) => void;
   busy: boolean;
   onCreateFolder: (parentId: string | null) => void;
-  onEditFolder: (folder: AddonFolder) => void;
   onRollFolder: (folderId: string) => void;
-  onDropAddonsToFolder: (addonIds: string[], targetFolderId: string | null) => void;
-  onDropFolderToParent: (folderId: string, newParentId: string | null) => void;
   onCreateProfile: () => void;
   onApplyProfile: (profileId: string) => void;
   onTrackCollection: () => void;
@@ -78,6 +73,7 @@ export function OrganizeTreeSidebar({
   selection,
   onSelect,
   tree,
+  dnd,
   totalAddonsCount,
   bundlesCount,
   profiles,
@@ -87,51 +83,21 @@ export function OrganizeTreeSidebar({
   onToggleExpand,
   busy,
   onCreateFolder,
-  onEditFolder,
   onRollFolder,
-  onDropAddonsToFolder,
-  onDropFolderToParent,
   onCreateProfile,
   onApplyProfile,
   onTrackCollection,
 }: OrganizeTreeSidebarProps) {
   const { t } = useTranslation();
-  const [dropTarget, setDropTarget] = useState<string | null>(null);
   const [presetsOpen, setPresetsOpen] = useState(true);
   const [collectionsOpen, setCollectionsOpen] = useState(true);
-
-  const readPayload = (e: DragEvent) => {
-    const raw =
-      e.dataTransfer.getData(L4A_DRAG_MIME) || e.dataTransfer.getData('text/plain');
-    return parseDragPayload(raw);
-  };
-
-  const allowDrop = (e: DragEvent, targetKey: string) => {
-    e.preventDefault();
-    e.dataTransfer.dropEffect = 'move';
-    if (dropTarget !== targetKey) setDropTarget(targetKey);
-  };
-
-  const handleDropToFolder = (e: DragEvent, targetFolderId: string | null) => {
-    e.preventDefault();
-    setDropTarget(null);
-    const payload = readPayload(e);
-    if (!payload) return;
-    if (payload.kind === 'addons' && payload.addonIds && payload.addonIds.length > 0) {
-      onDropAddonsToFolder(payload.addonIds, targetFolderId);
-    } else if (payload.kind === 'folder' && payload.folderId) {
-      if (payload.folderId !== targetFolderId) {
-        onDropFolderToParent(payload.folderId, targetFolderId);
-      }
-    }
-  };
 
   const renderFolderNode = (node: FolderTreeNode) => {
     const { folder, children, depth } = node;
     const hasChildren = children.length > 0;
     const isExpanded = expandedIds.has(folder.id);
     const isActive = selection.kind === 'folder' && selection.id === folder.id;
-    const isDrop = dropTarget === `folder:${folder.id}`;
+    const isBeingDragged = dnd.draggingFolderId === folder.id;
     const hasConflict =
       (folder.mode === 'single' || folder.mode === 'single_random') &&
       node.activeLogicalUnits > 1;
@@ -140,26 +106,34 @@ export function OrganizeTreeSidebar({
       node.subtreeLoading.length > 0 &&
       node.subtreeEnabledLoading.length === node.subtreeLoading.length;
 
+    const rowStyle = {
+      paddingLeft: 8 + depth * 14,
+      '--folder-accent': folder.color || undefined,
+    } as CSSProperties;
+
     return (
       <div key={folder.id} className="l4a-tree-branch">
         <div
           className="l4a-tree-row"
-          style={{ paddingLeft: 10 + depth * 16 }}
+          style={rowStyle}
           data-active={isActive ? 'true' : 'false'}
-          data-drop-target={isDrop ? 'true' : 'false'}
-          draggable={!busy}
-          onDragStart={(e) => {
-            e.stopPropagation();
-            const serialized = serializeDragPayload({ kind: 'folder', folderId: folder.id });
-            e.dataTransfer.setData(L4A_DRAG_MIME, serialized);
-            e.dataTransfer.setData('text/plain', serialized);
-            e.dataTransfer.effectAllowed = 'move';
-          }}
-          onDragOver={(e) => allowDrop(e, `folder:${folder.id}`)}
-          onDragLeave={() => {
-            if (dropTarget === `folder:${folder.id}`) setDropTarget(null);
-          }}
-          onDrop={(e) => handleDropToFolder(e, folder.id)}
+          data-dragging={isBeingDragged ? 'true' : 'false'}
+          {...dnd.getDropZoneAttrs({
+            zoneKey: `tree:${folder.id}`,
+            kind: 'folder',
+            folderId: folder.id,
+            label: folder.name,
+            autoExpand: hasChildren,
+          })}
+          onPointerDown={(e) =>
+            dnd.startPointerDrag(e, {
+              kind: 'folder',
+              folderId: folder.id,
+              label: folder.name,
+              color: folder.color || undefined,
+              parentId: folder.parentId ?? null,
+            })
+          }
         >
           {hasChildren ? (
             <button
@@ -187,12 +161,9 @@ export function OrganizeTreeSidebar({
               if (hasChildren) onToggleExpand(folder.id);
             }}
           >
-            <FolderModeIcon
-              mode={folder.mode}
-              open={isActive || isExpanded}
-              size={15}
-              color={folder.color || undefined}
-            />
+            <span className="l4a-tree-folder-glyph" aria-hidden="true">
+              <FolderModeIcon mode={folder.mode} open={isActive || isExpanded} size={14} />
+            </span>
             <span className="l4a-tree-label l4a-truncate">{folder.name}</span>
             {node.subtreeLoading.length > 0 && (
               <span
@@ -212,8 +183,8 @@ export function OrganizeTreeSidebar({
             <span className="l4a-tree-count">{node.recursiveItemCount}</span>
           </button>
 
-          <div className="l4a-tree-hover-actions">
-            {folder.mode === 'single_random' && (
+          <div className="l4a-tree-quick-action">
+            {folder.mode === 'single_random' && node.subtreeLoading.length > 0 ? (
               <IconButton
                 size="sm"
                 label={t('organize.rollRandom')}
@@ -225,29 +196,19 @@ export function OrganizeTreeSidebar({
               >
                 <Dices size={13} />
               </IconButton>
+            ) : (
+              <IconButton
+                size="sm"
+                label={t('organize.newSubfolder')}
+                disabled={busy}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onCreateFolder(folder.id);
+                }}
+              >
+                <Plus size={13} />
+              </IconButton>
             )}
-            <IconButton
-              size="sm"
-              label={t('organize.newSubfolder')}
-              disabled={busy}
-              onClick={(e) => {
-                e.stopPropagation();
-                onCreateFolder(folder.id);
-              }}
-            >
-              <Plus size={13} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              label={t('common.edit')}
-              disabled={busy}
-              onClick={(e) => {
-                e.stopPropagation();
-                onEditFolder(folder);
-              }}
-            >
-              <Pencil size={12} />
-            </IconButton>
           </div>
         </div>
 
@@ -283,12 +244,11 @@ export function OrganizeTreeSidebar({
         <div
           className="l4a-tree-row"
           data-active={selection.kind === 'unorganized' ? 'true' : 'false'}
-          data-drop-target={dropTarget === 'unorganized' ? 'true' : 'false'}
-          onDragOver={(e) => allowDrop(e, 'unorganized')}
-          onDragLeave={() => {
-            if (dropTarget === 'unorganized') setDropTarget(null);
-          }}
-          onDrop={(e) => handleDropToFolder(e, null)}
+          {...dnd.getDropZoneAttrs({
+            zoneKey: 'tree:unorganized',
+            kind: 'unorganized',
+            label: t('organize.viewUnorganized'),
+          })}
         >
           <button
             type="button"
@@ -322,32 +282,14 @@ export function OrganizeTreeSidebar({
       <div className="l4a-divider" />
 
       {/* Folder Tree */}
-      <div
-        className="l4a-tree-section"
-        data-drop-target={dropTarget === 'root' ? 'true' : 'false'}
-        onDragOver={(e) => {
-          // Allow dropping a nested folder onto the Folders header to move it back to root
-          if (e.target === e.currentTarget) {
-            allowDrop(e, 'root');
-          }
-        }}
-        onDragLeave={() => {
-          if (dropTarget === 'root') setDropTarget(null);
-        }}
-        onDrop={(e) => {
-          if (e.target === e.currentTarget) {
-            handleDropToFolder(e, null);
-          }
-        }}
-      >
+      <div className="l4a-tree-section">
         <div
           className="l4a-tree-section-head"
-          data-drop-target={dropTarget === 'root-head' ? 'true' : 'false'}
-          onDragOver={(e) => allowDrop(e, 'root-head')}
-          onDragLeave={() => {
-            if (dropTarget === 'root-head') setDropTarget(null);
-          }}
-          onDrop={(e) => handleDropToFolder(e, null)}
+          {...dnd.getDropZoneAttrs({
+            zoneKey: 'tree:root-head',
+            kind: 'root',
+            label: t('organize.rootLevel'),
+          })}
         >
           <span className="md-label-medium l4a-tree-section-title">{t('organize.folders')}</span>
           <IconButton
@@ -359,6 +301,20 @@ export function OrganizeTreeSidebar({
             <Plus size={14} />
           </IconButton>
         </div>
+
+        {dnd.isDraggingNestedFolder && (
+          <div
+            className="l4a-tree-root-drop"
+            {...dnd.getDropZoneAttrs({
+              zoneKey: 'tree:root-banner',
+              kind: 'root',
+              label: t('organize.rootLevel'),
+            })}
+          >
+            <CornerLeftUp size={13} />
+            <span className="l4a-truncate">{t('organize.dropToRoot')}</span>
+          </div>
+        )}
 
         {tree.roots.length === 0 ? (
           <div className="l4a-tree-empty md-body-small">{t('organize.noFoldersHint')}</div>
@@ -418,7 +374,7 @@ export function OrganizeTreeSidebar({
                     <span className="l4a-tree-label l4a-truncate">{profile.name}</span>
                     <span className="l4a-tree-count">{profile.enabledAddonIds.length}</span>
                   </button>
-                  <div className="l4a-tree-hover-actions">
+                  <div className="l4a-tree-quick-action">
                     <IconButton
                       size="sm"
                       label={t('common.apply')}

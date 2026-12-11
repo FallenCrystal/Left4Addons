@@ -20,12 +20,14 @@ import {
   addonFilterKey,
   formatDiagnosticVerdictBadge,
   formatFilteredAddonTitle,
+  getFilteredAddonFallbackCover,
   isAddonTitleRedacted,
   resolveLibraryAddonCardFilter,
 } from '../../../utils/contentFilter';
 import { formatTimestamp } from '../../../utils/format';
+import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
-import { Button, EmptyState, LinearProgress } from '../../m3/primitives';
+import { Button, EmptyState, IconButton, LinearProgress } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
 import { OrganizeMemberRow } from './OrganizeShared';
 
@@ -111,52 +113,65 @@ export function CollectionDetailPane({
 
   return (
     <div className="l4a-organize-detail-pane">
-      <div className="l4a-folder-banner">
-        <div className="l4a-folder-banner-main">
-          <div className="l4a-row-wrap" style={{ gap: 10 }}>
-            <Bookmark size={20} style={{ color: 'var(--md-sys-color-primary)' }} />
-            <h2 className="md-title-large l4a-truncate">{collection.title}</h2>
-            <span className="md-pill md-mono" data-tone="surface">
-              #{collection.collectionId}
-            </span>
+      <div className="l4a-pane-hero">
+        <div className="l4a-pane-hero-lead">
+          <div className="l4a-hero-avatar" aria-hidden="true">
+            <Bookmark size={22} />
           </div>
+          <div className="l4a-pane-hero-main">
+            <div className="l4a-row-wrap" style={{ gap: 8 }}>
+              <h2 className="md-title-large l4a-truncate">{collection.title}</h2>
+              <span className="md-pill md-mono" data-tone="surface">
+                #{collection.collectionId}
+              </span>
+            </div>
 
-          <div className="md-chip-row" style={{ marginTop: 10 }}>
-            {collection.autoSync && (
-              <span className="md-pill" data-tone="primary">
-                {t('organize.autoSync')}
-              </span>
-            )}
-            <span className="md-pill" data-tone="secondary">
-              {t('organize.installedRatio', { installed, total })}
-            </span>
-            {collection.removedUpstreamIds.length > 0 && (
-              <span className="md-pill" data-tone="error">
-                {t('organize.upstreamRemoved', { count: collection.removedUpstreamIds.length })}
-              </span>
-            )}
-            {hiddenCount > 0 && (
-              <span className="md-pill" data-tone="surface">
-                <EyeOff size={12} />
-                {t('filter.filteredCount', { count: hiddenCount })}
-              </span>
-            )}
-            {collection.lastSyncedAt && (
-              <span
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            {collection.description && (
+              <p
+                className="md-body-small selectable"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
               >
-                {t('organize.lastSynced')} {formatTimestamp(collection.lastSyncedAt)}
-              </span>
+                {collection.description}
+              </p>
             )}
-          </div>
 
-          <div style={{ marginTop: 10, maxWidth: 420 }}>
-            <LinearProgress value={percent} label={collection.title} />
+            <div className="md-chip-row" style={{ marginTop: 6 }}>
+              {collection.autoSync && (
+                <span className="md-pill" data-tone="primary">
+                  {t('organize.autoSync')}
+                </span>
+              )}
+              <span className="md-pill" data-tone="secondary">
+                {t('organize.installedRatio', { installed, total })}
+              </span>
+              {collection.removedUpstreamIds.length > 0 && (
+                <span className="md-pill" data-tone="error">
+                  {t('organize.upstreamRemoved', { count: collection.removedUpstreamIds.length })}
+                </span>
+              )}
+              {hiddenCount > 0 && (
+                <span className="md-pill" data-tone="surface">
+                  <EyeOff size={12} />
+                  {t('filter.filteredCount', { count: hiddenCount })}
+                </span>
+              )}
+              {collection.lastSyncedAt && (
+                <span
+                  className="md-body-small"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {t('organize.lastSynced')} {formatTimestamp(collection.lastSyncedAt)}
+                </span>
+              )}
+            </div>
+
+            <div style={{ marginTop: 8, maxWidth: 420 }}>
+              <LinearProgress value={percent} label={collection.title} />
+            </div>
           </div>
         </div>
 
-        <div className="l4a-row-wrap" style={{ gap: 8, flexShrink: 0 }}>
+        <div className="l4a-pane-hero-actions">
           <Button
             variant="filled"
             size="sm"
@@ -184,10 +199,9 @@ export function CollectionDetailPane({
               {t('organize.downloadMissing', { count: missing.length })}
             </Button>
           )}
-          <Button
-            variant="outlined"
+          <IconButton
             size="sm"
-            icon={<ExternalLink size={14} />}
+            label={t('organize.filterInLibrary')}
             onClick={() =>
               onOpenFilterInLibrary({
                 label: collection.title,
@@ -195,24 +209,18 @@ export function CollectionDetailPane({
               })
             }
           >
-            {t('organize.filterInLibrary')}
-          </Button>
-          <Button
-            variant="text"
-            tone="error"
+            <ExternalLink size={15} />
+          </IconButton>
+          <IconButton
             size="sm"
+            label={t('organize.untrack')}
             disabled={busy}
-            icon={<Trash2 size={14} />}
             onClick={() => onUntrackCollection(collection.collectionId)}
           >
-            {t('organize.untrack')}
-          </Button>
+            <Trash2 size={15} />
+          </IconButton>
         </div>
       </div>
-
-      {collection.description && (
-        <div className="md-body-small selectable l4a-description-box">{collection.description}</div>
-      )}
 
       <div className="l4a-list">
         {visibleWids.length === 0 ? (
@@ -271,6 +279,19 @@ export function CollectionDetailPane({
                   inert={localFilter?.blurWholeCard || undefined}
                   aria-hidden={localFilter?.blurWholeCard || undefined}
                 >
+                  <div className="l4a-picker-thumb">
+                    <AddonCover
+                      compact
+                      src={local?.coverImage}
+                      fallbackSrc={
+                        local ? getFilteredAddonFallbackCover(local, filterCtx) : undefined
+                      }
+                      title={localLabel}
+                      category={local?.categories[0]}
+                      filterMode={localFilter?.coverMode}
+                      evaluation={localFilter ?? undefined}
+                    />
+                  </div>
                   {local ? (
                     <button
                       type="button"
