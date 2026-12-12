@@ -614,6 +614,7 @@ export interface BundleSheetRenderContext {
   bundle: BundleRecord;
   sheetTitle: string;
   summary: BundleSummaryInfo;
+  allMembers: AddonSummary[];
   visibleMembers: AddonSummary[];
   hiddenMemberCount: number;
   loadingIds: string[];
@@ -706,6 +707,7 @@ export function BundleSheetBase({
           bundle,
           sheetTitle,
           summary,
+          allMembers,
           visibleMembers,
           hiddenMemberCount,
           loadingIds: summary.loading.map((m) => m.id),

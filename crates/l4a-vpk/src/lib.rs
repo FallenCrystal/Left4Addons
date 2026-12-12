@@ -1,4 +1,5 @@
 pub mod addonlist;
+pub mod content;
 pub mod dummy;
 pub mod kv;
 pub mod metadata;
@@ -11,6 +12,7 @@ pub use addonlist::{
     plan_in_game_vpk_mounts, plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map,
     AddonListFile, AddonListSource, InGameVpkMountPlan, ServerAddonPolicy, VpkMountScope,
 };
+pub use content::{detect_vpk_content_tags, inspect_vpk_content_tags};
 pub use dummy::{generate_dummy_vpk, inspect_dummy_vpk, DummyInspection, DummyMetadata, DummySpec};
 pub use kv::{parse_key_values, KvValue};
 pub use metadata::{

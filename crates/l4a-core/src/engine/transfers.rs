@@ -457,6 +457,7 @@ impl L4aEngine {
                                     &addon.addon_info,
                                     &addon.maps,
                                     &item.tags,
+                                    &addon.content_tags,
                                 );
                                 addon.remote_status = item.status;
                                 addon.remote_time_updated = item.time_updated;
@@ -666,8 +667,13 @@ fn downloaded_summary(
         .get("addonversion")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let categories =
-        crate::db::repo::merge_categories(&[], &meta.addon_info, &meta.maps, &item.tags);
+    let categories = crate::db::repo::merge_categories(
+        &[],
+        &meta.addon_info,
+        &meta.maps,
+        &item.tags,
+        &meta.content_tags,
+    );
     let local_cover = meta.image_path;
     let workshop_cover = item
         .preview_url
@@ -695,6 +701,7 @@ fn downloaded_summary(
         cover_image: workshop_cover.or_else(|| local_cover.clone()),
         local_cover_image: local_cover,
         categories,
+        content_tags: meta.content_tags,
         maps: meta.maps,
         dependencies: Vec::new(),
         has_dummy_bypass: config.enable_dummy_bypass,

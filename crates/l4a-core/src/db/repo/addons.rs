@@ -98,7 +98,7 @@ impl LocalDb {
         let mut stmt = conn.prepare(&format!(
             "SELECT a.id, a.workshop_id, a.title, a.author, a.version, a.install_state, a.primary_dir,
                     a.enabled, a.current_file_name, a.current_path, a.content_hash, a.file_size,
-                    a.files_count, a.cover_image, a.categories_json, a.maps_json, a.addon_info_json,
+                    a.files_count, a.cover_image, a.categories_json, a.content_tags_json, a.maps_json, a.addon_info_json,
                     a.has_dummy_bypass, a.local_time_updated,
                     s.status, s.time_updated, s.preview_url, s.title, s.creator_name, s.tags_json
              FROM addons a LEFT JOIN workshop_snapshots s ON a.workshop_id = s.workshop_id {selection}"
@@ -111,17 +111,18 @@ impl LocalDb {
                 let state_str: String = r.get(5)?;
                 let dir_str: Option<String> = r.get(6)?;
                 let cats_json: String = r.get(14)?;
-                let maps_json: String = r.get(15)?;
-                let info_json: String = r.get(16)?;
-                let local_ts: Option<i64> = r.get(18)?;
+                let content_tags_json: String = r.get(15)?;
+                let maps_json: String = r.get(16)?;
+                let info_json: String = r.get(17)?;
+                let local_ts: Option<i64> = r.get(19)?;
 
                 let install_state = parse_enum(&state_str, InstallState::Installed);
                 let remote_status = r
-                    .get::<_, Option<String>>(19)?
+                    .get::<_, Option<String>>(20)?
                     .as_deref()
                     .map(|status| parse_enum(status, WorkshopItemStatus::Unknown))
                     .unwrap_or(WorkshopItemStatus::Unknown);
-                let remote_ts = r.get::<_, Option<i64>>(20)?;
+                let remote_ts = r.get::<_, Option<i64>>(21)?;
                 let update_available = match (install_state, local_ts, remote_ts) {
                     (InstallState::Installed, Some(l), Some(rt)) => rt > l,
                     _ => false,
@@ -133,7 +134,7 @@ impl LocalDb {
                     .filter(|c| is_valid_local_cover_key(c))
                     .map(str::to_owned);
                 let workshop_cover = r
-                    .get::<_, Option<String>>(21)?
+                    .get::<_, Option<String>>(22)?
                     .as_deref()
                     .and_then(normalize_valid_remote_cover_url);
                 let cover = workshop_cover
@@ -148,6 +149,8 @@ impl LocalDb {
                 let stored_author: Option<String> = r.get(3)?;
                 let current_file_name: Option<String> = r.get(8)?;
                 let stored_cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
+                let content_tags: Vec<String> =
+                    serde_json::from_str(&content_tags_json).unwrap_or_default();
                 let maps: Vec<MapEntry> = serde_json::from_str(&maps_json).unwrap_or_default();
                 let addon_info: BTreeMap<String, String> =
                     serde_json::from_str(&info_json).unwrap_or_default();
@@ -155,8 +158,8 @@ impl LocalDb {
                 let addon_title =
                     clean_addon_title(addon_info.get("addontitle").map(String::as_str));
                 let workshop_title =
-                    clean_workshop_title(r.get::<_, Option<String>>(22)?.as_deref());
-                let creator_name = r.get::<_, Option<String>>(23)?;
+                    clean_workshop_title(r.get::<_, Option<String>>(23)?.as_deref());
+                let creator_name = r.get::<_, Option<String>>(24)?;
                 let title = workshop_title
                     .clone()
                     .or_else(|| addon_title.clone())
@@ -179,10 +182,16 @@ impl LocalDb {
                     })
                     .or_else(|| clean_author_name(creator_name.as_deref()));
                 let workshop_tags: Vec<String> = r
-                    .get::<_, Option<String>>(24)?
+                    .get::<_, Option<String>>(25)?
                     .and_then(|tags| serde_json::from_str(&tags).ok())
                     .unwrap_or_default();
-                let categories = merge_categories(&stored_cats, &addon_info, &maps, &workshop_tags);
+                let categories = merge_categories(
+                    &stored_cats,
+                    &addon_info,
+                    &maps,
+                    &workshop_tags,
+                    &content_tags,
+                );
 
                 Ok(AddonSummary {
                     id: AddonId(id_str),
@@ -203,9 +212,10 @@ impl LocalDb {
                     cover_image: cover,
                     local_cover_image,
                     categories,
+                    content_tags,
                     maps,
                     dependencies: Vec::new(),
-                    has_dummy_bypass: r.get::<_, i64>(17)? != 0,
+                    has_dummy_bypass: r.get::<_, i64>(18)? != 0,
                     remote_status,
                     local_time_updated: local_ts,
                     remote_time_updated: remote_ts,
@@ -300,9 +310,9 @@ impl LocalDb {
             INSERT INTO addons (
                 id, workshop_id, title, author, version, install_state, primary_dir,
                 enabled, current_file_name, current_path, content_hash, file_size,
-                files_count, cover_image, categories_json, maps_json, addon_info_json,
+                files_count, cover_image, categories_json, content_tags_json, maps_json, addon_info_json,
                 has_dummy_bypass, local_time_updated, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
             ON CONFLICT(id) DO UPDATE SET
                 workshop_id = COALESCE(excluded.workshop_id, addons.workshop_id),
                 title = excluded.title,
@@ -318,6 +328,7 @@ impl LocalDb {
                 files_count = excluded.files_count,
                 cover_image = COALESCE(excluded.cover_image, addons.cover_image),
                 categories_json = excluded.categories_json,
+                content_tags_json = excluded.content_tags_json,
                 maps_json = excluded.maps_json,
                 addon_info_json = excluded.addon_info_json,
                 has_dummy_bypass = excluded.has_dummy_bypass,
@@ -340,6 +351,7 @@ impl LocalDb {
                 addon.files_count as i64,
                 local_cover_for_db(addon),
                 serde_json::to_string(&addon.categories).unwrap_or_else(|_| "[]".into()),
+                serde_json::to_string(&addon.content_tags).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&addon.maps).unwrap_or_else(|_| "[]".into()),
                 serde_json::to_string(&addon.addon_info).unwrap_or_else(|_| "{}".into()),
                 if addon.has_dummy_bypass { 1 } else { 0 },

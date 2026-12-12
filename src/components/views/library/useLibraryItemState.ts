@@ -22,14 +22,17 @@ export type LibraryFolderBadgeInfo = FolderBadgeInfo;
 export interface LibraryItemsViewProps {
   displayItems: LibraryDisplayItem[];
   namePreference: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   validSelectedIds: Set<string>;
   batchMode: boolean;
   liveDownloads: Record<string, LiveDownloadState>;
   busy: boolean;
   forceShowHiddenCards?: boolean;
+  activeContentTag?: string;
   getFolderBadge?: (entry: LibraryDisplayItem) => LibraryFolderBadgeInfo | null;
   onOpenFolder?: (folderId: string) => void;
   getPriorityRank?: (entry: LibraryDisplayItem) => number | null;
+  onSelectContentTag?: (tag: string) => void;
   onToggleSelect: (id: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onSelectAddon: (addon: AddonSummary) => void;

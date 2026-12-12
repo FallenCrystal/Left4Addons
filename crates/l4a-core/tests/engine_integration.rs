@@ -2848,3 +2848,210 @@ async fn search_workshop_deduplicates_dependencies_and_hydrates_cached_titles() 
     assert_eq!(deps[0].workshop_id, dep_id);
     assert_eq!(deps[0].title.as_deref(), Some("Cached Shared Materials"));
 }
+
+#[test]
+fn scan_detects_vpk_content_tags_and_persists_idiomatic_weapon_setting() {
+    use l4a_vpk::{write_vpk, VpkFileToWrite};
+
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    let workshop = loading.join("workshop");
+    std::fs::create_dir_all(&workshop).unwrap();
+
+    write_vpk(
+        loading.join("rochelle_voice_and_model.vpk"),
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: b"\"AddonInfo\" { \"addontitle\" \"Rochelle Anime\" }".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "mdl".into(),
+                path: "models/survivors".into(),
+                filename: "survivor_producer".into(),
+                content: b"IDST".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "wav".into(),
+                path: "sound/player/survivor/voice/producer".into(),
+                filename: "hello".into(),
+                content: b"RIFF".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    write_vpk(
+        loading.join("weapons_pack.vpk"),
+        &[
+            VpkFileToWrite {
+                ext: "mdl".into(),
+                path: "models/v_models".into(),
+                filename: "v_pumpshotgun".into(),
+                content: b"IDST".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "mdl".into(),
+                path: "models/v_models".into(),
+                filename: "v_silenced_smg".into(),
+                content: b"IDST".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let cfg = AppConfig {
+        loading_dir: loading.to_string_lossy().into_owned(),
+        workshop_dir: workshop.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    assert!(cfg.use_idiomatic_weapon_names);
+
+    let engine = make_engine(
+        dir.path(),
+        cfg.clone(),
+        Arc::new(MockSteamBridge::new(false)),
+    );
+    engine.save_config(cfg).unwrap();
+
+    let snap1 = engine.scan().unwrap();
+    let rochelle = snap1
+        .addons
+        .iter()
+        .find(|a| a.title == "Rochelle Anime")
+        .unwrap();
+    assert_eq!(
+        rochelle.content_tags,
+        vec!["survivor:rochelle", "content:model", "content:sound"]
+    );
+    assert!(rochelle.categories.contains(&"Survivor".to_string()));
+    assert!(rochelle.categories.contains(&"Audio".to_string()));
+
+    let weapons = snap1
+        .addons
+        .iter()
+        .find(|a| a.current_file_name.as_deref() == Some("weapons_pack.vpk"))
+        .unwrap();
+    assert_eq!(
+        weapons.content_tags,
+        vec![
+            "weapon:pump_shotgun",
+            "weapon:smg_silenced",
+            "content:model"
+        ]
+    );
+    assert!(weapons.categories.contains(&"Weapon".to_string()));
+
+    // Unchanged rescan must preserve content_tags from SQLite.
+    let snap2 = engine.scan().unwrap();
+    let rochelle2 = snap2
+        .addons
+        .iter()
+        .find(|a| a.title == "Rochelle Anime")
+        .unwrap();
+    assert_eq!(rochelle2.content_tags, rochelle.content_tags);
+
+    // Disabling use_idiomatic_weapon_names persists in settings.toml.
+    let mut updated_cfg = snap2.config;
+    updated_cfg.use_idiomatic_weapon_names = false;
+    let saved = engine.save_config(updated_cfg).unwrap();
+    assert!(!saved.use_idiomatic_weapon_names);
+    let reloaded = engine.snapshot().unwrap().config;
+    assert!(!reloaded.use_idiomatic_weapon_names);
+}
+
+#[test]
+fn campaign_part2_asset_pack_with_poster_and_font_stays_eligible_for_auto_bundle() {
+    use l4a_vpk::{write_vpk, VpkFileToWrite};
+
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    let workshop = loading.join("workshop");
+    std::fs::create_dir_all(&workshop).unwrap();
+
+    write_vpk(
+        loading.join("chernobyl_part1.vpk"),
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Chernobyl Part 1" "addonauthor" "ChernobylTeam" "addonContent_Campaign" "1" }"#.to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "bsp".into(),
+                path: "maps".into(),
+                filename: "l4d2_chernobyl_01".into(),
+                content: b"VBSP".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "bsp".into(),
+                path: "maps".into(),
+                filename: "l4d2_chernobyl_02".into(),
+                content: b"VBSP".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    write_vpk(
+        loading.join("chernobyl_part2.vpk"),
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Chernobyl Part 2" "addonauthor" "ChernobylTeam" }"#.to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "mdl".into(),
+                path: "models/props_chernobyl".into(),
+                filename: "reactor".into(),
+                content: b"IDST".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "vtf".into(),
+                path: "materials/vgui".into(),
+                filename: "poster_chernobyl".into(),
+                content: b"VTF\0".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "ttf".into(),
+                path: "resource".into(),
+                filename: "chernobyl_font".into(),
+                content: b"TTF\0".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let cfg = AppConfig {
+        loading_dir: loading.to_string_lossy().to_string(),
+        workshop_dir: workshop.to_string_lossy().to_string(),
+        ..AppConfig::default()
+    };
+    let engine = make_engine(
+        dir.path(),
+        cfg.clone(),
+        Arc::new(MockSteamBridge::new(false)),
+    );
+    engine.save_config(cfg).unwrap();
+    let snap = engine.scan().unwrap();
+
+    let part2 = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Chernobyl Part 2")
+        .unwrap();
+    assert!(
+        !part2.categories.contains(&"UI".to_string()),
+        "Part 2 campaign asset pack must not be misclassified as UI: {:?}",
+        part2.categories
+    );
+    assert!(
+        snap.bundles.iter().any(|b| b.member_addon_ids.len() == 2),
+        "Chernobyl Part 1 and Part 2 should remain grouped into a campaign bundle"
+    );
+}

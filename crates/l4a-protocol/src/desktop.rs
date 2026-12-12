@@ -97,6 +97,8 @@ pub struct AddonSummary {
     #[serde(default)]
     pub categories: Vec<String>,
     #[serde(default)]
+    pub content_tags: Vec<String>,
+    #[serde(default)]
     pub maps: Vec<MapEntry>,
     #[serde(default)]
     pub dependencies: Vec<WorkshopDependency>,
@@ -550,6 +552,8 @@ pub struct AppConfig {
     pub addon_name_preference: AddonNamePreference,
     #[serde(default = "default_true_flag")]
     pub collapse_campaign_bundles: bool,
+    #[serde(default = "default_true_flag")]
+    pub use_idiomatic_weapon_names: bool,
     #[serde(default)]
     pub rename_rules: RenameRuleConfig,
     #[serde(default)]
@@ -603,6 +607,7 @@ impl Default for AppConfig {
             source_order: default_provider_order(),
             addon_name_preference: AddonNamePreference::default(),
             collapse_campaign_bundles: true,
+            use_idiomatic_weapon_names: true,
             rename_rules: RenameRuleConfig::default(),
             filter: ClientFilterConfig::default(),
             game_exe_path: None,

@@ -9,6 +9,7 @@ import {
   List,
   ListFilter,
   RefreshCw,
+  Tag,
 } from 'lucide-react';
 import {
   Button,
@@ -43,6 +44,10 @@ export interface LibraryToolbarProps {
   effectiveCategory: string;
   categoryOptions: Array<{ value: string; label: string; count: number }>;
   onCategoryChange: (next: string) => void;
+  hasContentTags?: boolean;
+  effectiveContentTag?: string;
+  contentTagOptions?: Array<{ value: string; label: string; count: number }>;
+  onContentTagChange?: (next: string) => void;
   hasCollapsibleBundles: boolean;
   collapseBundles: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
@@ -71,6 +76,10 @@ export function LibraryToolbar({
   effectiveCategory,
   categoryOptions,
   onCategoryChange,
+  hasContentTags = false,
+  effectiveContentTag = 'All',
+  contentTagOptions = [],
+  onContentTagChange,
   hasCollapsibleBundles,
   collapseBundles,
   onToggleCollapseBundles,
@@ -157,6 +166,18 @@ export function LibraryToolbar({
           />
         )}
 
+        {hasContentTags && onContentTagChange && (
+          <Select<string>
+            variant="filter"
+            align="start"
+            active={effectiveContentTag !== 'All'}
+            ariaLabel={t('library.contentTag')}
+            icon={<Tag size={14} />}
+            value={effectiveContentTag}
+            onChange={onContentTagChange}
+            options={contentTagOptions}
+          />
+        )}
         {hasCollapsibleBundles && !externalFilter && onToggleCollapseBundles && (
           <FilterChip
             label={t('library.collapseBundles')}

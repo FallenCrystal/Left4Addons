@@ -4385,4 +4385,183 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       await screen.findByText('Imported current load order from addonlist.txt'),
     ).toBeTruthy();
   });
+
+  it('displays VPK content tags, filters by tag/search alias, and toggles idiomatic Chinese weapon names in Settings', async () => {
+    setAppLanguage('zh');
+    render(<App />);
+
+    const workspace = within(screen.getByRole('main'));
+    expect(await workspace.findByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+
+    // Survivors & Special Infected remain English in Chinese UI, while content types localize
+    expect(workspace.getByRole('button', { name: '按标签筛选：Rochelle' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：Tank' })).toBeTruthy();
+    expect(
+      workspace.getAllByRole('button', { name: '按标签筛选：声音包' }).length,
+    ).toBeGreaterThan(0);
+
+    // Chinese weapon tags use idiomatic nicknames by default (木喷, 微冲)
+    const pumpChip = workspace.getByRole('button', { name: '按标签筛选：木喷' });
+    expect(pumpChip).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：微冲' })).toBeTruthy();
+
+    // Clicking a content tag chip filters the Library list to matching addons
+    fireEvent.click(pumpChip);
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+    // Clicking the active chip again clears the tag filter
+    fireEvent.click(workspace.getByRole('button', { name: '按标签筛选：木喷' }));
+    expect(workspace.getByText('Local Custom Soundboard')).toBeTruthy();
+
+    // Searching by idiomatic nickname or literal translation both match
+    const searchInput = workspace.getByPlaceholderText('名称、作者、ID、地图 ID、文件名');
+    fireEvent.change(searchInput, { target: { value: '微冲' } });
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+    fireEvent.change(searchInput, { target: { value: '' } });
+
+    // Opening AddonDetailSheet displays all detected VPK content tags and allows jump-filtering
+    fireEvent.click(workspace.getByRole('button', { name: 'Tactical M4A1 SOPMOD' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    expect(within(sheet).getByText('包内检测内容')).toBeTruthy();
+    expect(within(sheet).getByRole('button', { name: '按标签筛选：木喷' })).toBeTruthy();
+    expect(within(sheet).getByRole('button', { name: '按标签筛选：微冲' })).toBeTruthy();
+    expect(within(sheet).getByRole('button', { name: '按标签筛选：模型' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Toggle Idiomatic Chinese Weapon Names OFF in Settings -> Appearance
+    const rail = within(screen.getByRole('navigation', { name: '主导航' }));
+    fireEvent.click(rail.getByRole('button', { name: '设置' }));
+    fireEvent.click(await workspace.findByRole('button', { name: '外观与语言' }));
+
+    // Live preview shows idiomatic names before toggling
+    expect(workspace.getByText('木喷')).toBeTruthy();
+    expect(workspace.getByText('铁喷')).toBeTruthy();
+    expect(workspace.getByText('一代连喷')).toBeTruthy();
+    expect(workspace.getByText('二代连喷')).toBeTruthy();
+    expect(workspace.getByText('微冲')).toBeTruthy();
+
+    const idiomaticSwitch = workspace.getByRole('switch', { name: '武器标签使用地道简称' });
+    fireEvent.click(idiomaticSwitch);
+
+    // Live preview updates immediately to literal Chinese names
+    expect(workspace.getByText('泵式霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('铬式霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('自动霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('多功能霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('消音冲锋枪')).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole('button', { name: '保存' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '保存' })).toBeNull());
+
+    // Return to Library and verify weapon tags switched to literal names while Rochelle stays English
+    fireEvent.click(rail.getByRole('button', { name: '组件库' }));
+    expect(await workspace.findByRole('button', { name: '按标签筛选：泵式霰弹枪' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：消音冲锋枪' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：Rochelle' })).toBeTruthy();
+
+    // Switch to List View and ensure tags also render cleanly there
+    fireEvent.click(workspace.getByRole('button', { name: '列表' }));
+    expect(workspace.getByRole('button', { name: '按标签筛选：泵式霰弹枪' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：Rochelle' })).toBeTruthy();
+
+    // Clicking a tag from AddonDetailSheet, clicking Library in NavRail, clearing filter,
+    // and clicking a tag from AddonDetailSheet a second time must work (no nonce collision).
+    fireEvent.click(workspace.getByRole('button', { name: /Tactical M4A1 SOPMOD/ }));
+    const sheet2 = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    fireEvent.click(within(sheet2).getByRole('button', { name: '按标签筛选：泵式霰弹枪' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Tactical M4A1 SOPMOD' })).toBeNull());
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+
+    fireEvent.click(rail.getByRole('button', { name: '组件库' }));
+    fireEvent.click(workspace.getByRole('button', { name: '按标签筛选：泵式霰弹枪' }));
+    expect(workspace.getByText('Local Custom Soundboard')).toBeTruthy();
+
+    fireEvent.click(workspace.getByRole('button', { name: /Tactical M4A1 SOPMOD/ }));
+    const sheet3 = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    fireEvent.click(within(sheet3).getByRole('button', { name: '按标签筛选：消音冲锋枪' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Tactical M4A1 SOPMOD' })).toBeNull());
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+  });
+
+  it('redacts contentTags on blurred/hidden/redacted cards, dropdown counts, and search when Content Filter is active', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const target = snapshot.addons.find((a) => a.title === 'Tactical M4A1 SOPMOD')!;
+    snapshot.config.filter = {
+      ...snapshot.config.filter,
+      enabled: true,
+      applyToLibrary: true,
+      flaggedAction: 'hide_card',
+      subdivideModalities: true,
+    };
+    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
+      httpsOnly: snapshot.config.httpsOnly,
+    });
+    snapshot.filterPolicySignature = policySig;
+    const nowIso = new Date().toISOString();
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'evaluate_filter_items') {
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
+        return {
+          policySignature: policySig,
+          cacheGeneration: 0,
+          items: targets.map((t) => {
+            const isFlagged = t.targetKey === `addon:${target.id}`;
+            return {
+              targetKey: t.targetKey,
+              status: 'completed' as const,
+              complete: true,
+              verdict: {
+                targetKey: t.targetKey,
+                revisionHint: t.revisionHint,
+                flagged: isFlagged,
+                decisionSource: isFlagged ? ('model_direct_flag' as const) : ('model_safe' as const),
+                evaluatedScore: isFlagged ? 0.94 : 0.01,
+                probabilities: {
+                  prob: isFlagged ? 0.94 : 0.01,
+                  goreProb: 0.01,
+                  nsfwProb: isFlagged ? 0.94 : 0.005,
+                },
+                textSensitive: false,
+                titleSensitive: false,
+                descriptionSensitive: false,
+                imageSensitive: isFlagged,
+                sensitiveImageIndices: isFlagged ? [0] : [],
+                evaluatedImageIndices: isFlagged ? [0] : [],
+                complete: true,
+                evaluatedAt: nowIso,
+              },
+            };
+          }),
+        };
+      }
+      if (cmd === 'get_game_instance_status') return createDefaultGameInstanceStatus();
+      return structuredClone(snapshot);
+    });
+
+    render(<App />);
+    const workspace = within(screen.getByRole('main'));
+    expect(await workspace.findByText('Local Custom Soundboard')).toBeTruthy();
+
+    // Flagged Tactical M4A1 SOPMOD becomes hidden once filter verdicts resolve;
+    // its unique weapon tags must not appear in cards or the Content dropdown.
+    await waitFor(() => expect(workspace.queryByText('Tactical M4A1 SOPMOD')).toBeNull());
+    const contentSelect = workspace.getByRole('combobox', { name: 'Content' });
+    fireEvent.click(contentSelect);
+    const listbox = await screen.findByRole('listbox');
+    expect(within(listbox).queryByText('Pump Shotgun')).toBeNull();
+    expect(within(listbox).queryByText('Silenced SMG')).toBeNull();
+    expect(within(listbox).getByText('Rochelle')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Searching by the hidden addon's tag alias must NOT match it or leak via filteredOutCount
+    const searchInput = workspace.getByPlaceholderText('Title, author, ID, map ID, filename');
+    fireEvent.change(searchInput, { target: { value: '木喷' } });
+    expect(workspace.queryByText('Tactical M4A1 SOPMOD')).toBeNull();
+    expect(workspace.queryByText(/filtered/i)).toBeNull();
+  });
 });

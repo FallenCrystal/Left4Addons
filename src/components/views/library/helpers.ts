@@ -10,6 +10,7 @@ import {
   resolveBundleCoverPresentation,
   type FilterLookupSource,
 } from '../../../utils/contentFilter';
+import { compareContentTags } from '../../../utils/contentTags';
 import {
   formatAddonDisplayName,
   matchesAddonSearch,
@@ -193,6 +194,40 @@ export function computeAvailableCategories(addons: AddonSummary[]): Array<[strin
   return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
 }
 
+export function computeAvailableContentTags(
+  addons: AddonSummary[],
+  excludedAddonIds?: ReadonlySet<string>,
+): Array<[string, number]> {
+  const map = new Map<string, number>();
+  for (const a of addons) {
+    if (excludedAddonIds?.has(a.id)) continue;
+    const tags = a.contentTags;
+    if (!tags || tags.length === 0) continue;
+    const seen = new Set<string>();
+    for (const tag of tags) {
+      if (!seen.has(tag)) {
+        seen.add(tag);
+        map.set(tag, (map.get(tag) ?? 0) + 1);
+      }
+    }
+  }
+  return Array.from(map.entries()).sort((a, b) => b[1] - a[1] || compareContentTags(a[0], b[0]));
+}
+
+export function collectBundleContentTags(members: readonly AddonSummary[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const member of members) {
+    for (const tag of member.contentTags ?? []) {
+      if (!seen.has(tag)) {
+        seen.add(tag);
+        out.push(tag);
+      }
+    }
+  }
+  return out.sort(compareContentTags);
+}
+
 export interface BuildLibraryDisplayItemsParams {
   addons: AddonSummary[];
   addonsById: Map<string, AddonSummary>;
@@ -201,6 +236,8 @@ export interface BuildLibraryDisplayItemsParams {
   externalFilter: ExternalAddonFilter | null;
   scope: LibraryScope;
   effectiveCategory: string;
+  effectiveContentTag?: string;
+  redactedTagAddonIds?: ReadonlySet<string>;
   trimmedQuery: string;
   sortBy: LibrarySort;
   priorityRankById?: ReadonlyMap<string, number>;
@@ -218,6 +255,8 @@ export function buildLibraryDisplayItems({
   externalFilter,
   scope,
   effectiveCategory,
+  effectiveContentTag = 'All',
+  redactedTagAddonIds,
   trimmedQuery,
   sortBy,
   priorityRankById,
@@ -265,6 +304,12 @@ export function buildLibraryDisplayItems({
     return a.categories.includes(effectiveCategory);
   };
 
+  const matchesContentTag = (a: AddonSummary): boolean => {
+    if (effectiveContentTag === 'All') return true;
+    if (redactedTagAddonIds?.has(a.id)) return false;
+    return Boolean(a.contentTags?.includes(effectiveContentTag));
+  };
+
   const matchesQuery = (a: AddonSummary): boolean => {
     if (!trimmedQuery) return true;
     const redaction = filterCtx ? getAddonSearchRedaction(a, filterCtx) : undefined;
@@ -277,6 +322,7 @@ export function buildLibraryDisplayItems({
       hiddenAddonIds?.has(addon.id) &&
       matchesScope(addon) &&
       matchesCategory(addon) &&
+      matchesContentTag(addon) &&
       matchesQuery(addon)
     ) {
       filteredOutCount += 1;
@@ -315,12 +361,18 @@ export function buildLibraryDisplayItems({
             : scopeMembers.filter(matchesCategory);
       if (categoryMembers.length === 0) continue;
 
-      const matchedMembers = categoryMembers.filter(matchesQuery);
+      const tagMembers =
+        effectiveContentTag === 'All'
+          ? categoryMembers
+          : categoryMembers.filter(matchesContentTag);
+      if (tagMembers.length === 0) continue;
+
+      const matchedMembers = tagMembers.filter(matchesQuery);
       const allKnownMembers = bundle.memberAddonIds
         .map((id) => addonsById.get(id))
         .filter((m): m is AddonSummary => Boolean(m));
       const bundlePres = filterCtx
-        ? resolveBundleCoverPresentation(categoryMembers, filterCtx, {
+        ? resolveBundleCoverPresentation(tagMembers, filterCtx, {
             allMembers: allKnownMembers,
             bundleCoverImage: bundle.coverImage,
             bundleName: bundle.name,
@@ -339,7 +391,7 @@ export function buildLibraryDisplayItems({
         (isGeneralBrowse && matchedMembers.length >= 1);
 
       if (shouldCollapse) {
-        const visibleMembers = matchedMembers.length > 0 ? matchedMembers : categoryMembers;
+        const visibleMembers = matchedMembers.length > 0 ? matchedMembers : tagMembers;
         for (const member of unclaimedMembers) {
           claimedAddonIds.add(member.id);
         }
@@ -357,7 +409,12 @@ export function buildLibraryDisplayItems({
 
   for (const addon of addons) {
     if (claimedAddonIds.has(addon.id) || isOmittedByFilter(addon)) continue;
-    if (matchesScope(addon) && matchesCategory(addon) && matchesQuery(addon)) {
+    if (
+      matchesScope(addon) &&
+      matchesCategory(addon) &&
+      matchesContentTag(addon) &&
+      matchesQuery(addon)
+    ) {
       items.push({ kind: 'addon', addon });
     }
   }
