@@ -600,11 +600,14 @@ pub async fn create_manual_bundle(
     member_addon_ids: Vec<AddonId>,
     state: State<'_, TauriState>,
 ) -> Result<BundleRecord, DesktopError> {
+    let detail = format!("name={name:?} {}", ids_detail(&member_addon_ids));
     audited(
         "create_manual_bundle",
-        format!("name={name:?} {}", ids_detail(&member_addon_ids)),
+        detail,
         |bundle: &BundleRecord| format!("bundle_id={:?}", bundle.id),
-        async { state.engine.create_manual_bundle(name, member_addon_ids) },
+        run_engine_blocking(&state, move |engine| {
+            engine.create_manual_bundle(name, member_addon_ids)
+        }),
     )
     .await
 }
@@ -615,11 +618,14 @@ pub async fn set_bundle_locked(
     locked: bool,
     state: State<'_, TauriState>,
 ) -> Result<(), DesktopError> {
+    let detail = format!("bundle_id={bundle_id:?} locked={locked}");
     audited(
         "set_bundle_locked",
-        format!("bundle_id={bundle_id:?} locked={locked}"),
+        detail,
         no_summary,
-        async { state.engine.set_bundle_locked(&bundle_id, locked) },
+        run_engine_blocking(&state, move |engine| {
+            engine.set_bundle_locked(&bundle_id, locked)
+        }),
     )
     .await
 }
@@ -664,7 +670,9 @@ pub async fn untrack_collection(
         "untrack_collection",
         format!("collection_id={collection_id}"),
         no_summary,
-        async { state.engine.untrack_collection(collection_id) },
+        run_engine_blocking(&state, move |engine| {
+            engine.untrack_collection(collection_id)
+        }),
     )
     .await
 }
@@ -845,16 +853,17 @@ pub async fn save_profile(
     profile: LoadoutProfile,
     state: State<'_, TauriState>,
 ) -> Result<LoadoutProfile, DesktopError> {
+    let detail = format!(
+        "profile_id={:?} name={:?} enabled_addons={}",
+        profile.id,
+        profile.name,
+        profile.enabled_addon_ids.len()
+    );
     audited(
         "save_profile",
-        format!(
-            "profile_id={:?} name={:?} enabled_addons={}",
-            profile.id,
-            profile.name,
-            profile.enabled_addon_ids.len()
-        ),
+        detail,
         no_summary,
-        async { state.engine.save_profile(profile) },
+        run_engine_blocking(&state, move |engine| engine.save_profile(profile)),
     )
     .await
 }
@@ -864,11 +873,12 @@ pub async fn delete_profile(
     profile_id: ProfileId,
     state: State<'_, TauriState>,
 ) -> Result<(), DesktopError> {
+    let detail = format!("profile_id={profile_id:?}");
     audited(
         "delete_profile",
-        format!("profile_id={profile_id:?}"),
+        detail,
         no_summary,
-        async { state.engine.delete_profile(&profile_id) },
+        run_engine_blocking(&state, move |engine| engine.delete_profile(&profile_id)),
     )
     .await
 }

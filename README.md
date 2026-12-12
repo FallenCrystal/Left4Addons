@@ -54,7 +54,8 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 - Hotplug: 动态加载模组. [了解更多](docs/Q&A.md#hotplug-相关)
 - 内容过滤器: 基于 [Left4Filters 小模型](https://github.com/FallenCrystal/Left4Filters) 的内容过滤器. [为什么会有这个?](docs/Q&A.md#为什么会有-left4filters) / [部署](docs/guides/local-filter-setup.md)
 - 直接在启动器内启动游戏 (也可以顺带自动注入 Hotplug)
-- 自动对多Part地图进行分组. [不能保证分类所有战役Part.](docs/Q&A.md#未能自动合并战役-即使热门的战役也是如此)
+- 自动对多Part地图进行整合分包. [不能保证分类所有战役Part.](docs/Q&A.md#未能自动合并战役-即使热门的战役也是如此)
+- 虚拟目录树与启用规则: 支持多层文件夹嵌套、拖拽归类、单选互斥 / 随机单选 / 联动启停与跨目录启用预设. [了解更多](docs/architecture/06-grouping-model.md)
 
 不需要安装器, 直接将exe和l4a文件夹解压在空白文件夹就可以使用了.  
 如果网络不佳无法访问 Steam, 请使用或部署一个 Catalog 服务器, 并使用加速器或代理软件.

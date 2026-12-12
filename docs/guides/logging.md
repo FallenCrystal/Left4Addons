@@ -31,7 +31,7 @@
 
 | Target | 内容 | 级别 |
 | --- | --- | --- |
-| `l4a::op` | 桌面端 IPC 操作：扫描、保存配置、下载/更新、移动/启停/重命名/删除模组、整合包、合集、分组、预设、测试/启停本地过滤进程、过滤评估、排除规则等。记录参数摘要、耗时与结果摘要（成功/失败/未变更计数等）。 | INFO / 失败 WARN |
+| `l4a::op` | 桌面端 IPC 操作：扫描、保存配置、下载/更新、移动/启停/重命名/删除模组、整合包、合集、文件夹（目录树）、预设、测试/启停本地过滤进程、过滤评估、排除规则等。记录参数摘要、耗时与结果摘要（成功/失败/未变更计数等）。 | INFO / 失败 WARN |
 | `l4a::net` | 所有出站 HTTP（Steam Web API、目录服务器、镜像下载、封面、自定义过滤推理端点）：方法、脱敏后的 URL、状态码、响应头耗时、大小；Steam CM 连接与 GetDetails / QueryFiles / search_files 调用的耗时与条目数。封面、过滤推理等高频请求成功时为 DEBUG。 | INFO / DEBUG / 失败或 4xx·5xx WARN |
 | `l4a::process` | 本地内容过滤 stdio 子进程（`filter.stdio.worker` / `filter.stdio.probe`）与游戏启动等外部命令：完整命令行、工作目录、注入的环境变量**名称**、退出码、耗时、失败时的 stderr 尾部；超时与取消。 | INFO / 失败 WARN |
 | `l4a::filter_worker` | 本地内容过滤 stdio 子进程的 stderr 逐行转发。 | INFO |

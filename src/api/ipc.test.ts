@@ -782,5 +782,62 @@ describe('browser preview store behaviors', () => {
     expect(importedFolder.name).toBe('Friday Coop Essential Pack');
     expect(importedFolder.addonIds).toContain('ws:2814104912');
     expect(importedFolder.addonIds).toContain('ws:2814105100');
+
+    // setFolderAddons cohesively removes a multi-part bundle when 1 part is unchecked, and cohesively expands when 1 part is added
+    const removedCohesively = await previewEngine.setFolderAddons(importedFolder.id, [
+      'ws:2814104912',
+    ]);
+    expect(removedCohesively.addonIds).not.toContain('ws:2814104912');
+    expect(removedCohesively.addonIds).not.toContain('ws:2814105100');
+
+    const addedCohesively = await previewEngine.setFolderAddons(importedFolder.id, [
+      'ws:2814104912',
+    ]);
+    expect(addedCohesively.addonIds).toContain('ws:2814104912');
+    expect(addedCohesively.addonIds).toContain('ws:2814105100');
+
+    // toggleAddons refuses workshop-dir files when allowWorkshopDir is false
+    const wsBlocked = await previewEngine.toggleAddons(['ws:3209812304'], false, false);
+    expect(wsBlocked.items[0]).toMatchObject({
+      status: 'failed',
+      error: { code: 'conflict' },
+    });
+
+    // Disabling an active child subfolder updates its Single parent's remembered branch
+    const singleRoot = await previewEngine.saveFolder({
+      id: null,
+      parentId: null,
+      name: 'Single Root',
+      mode: 'single',
+      color: '#006399',
+      note: '',
+      sortOrder: null,
+    });
+    const childA = await previewEngine.saveFolder({
+      id: null,
+      parentId: singleRoot.id,
+      name: 'Branch A',
+      mode: 'lockstep',
+      color: '#006399',
+      note: '',
+      sortOrder: null,
+    });
+    const childB = await previewEngine.saveFolder({
+      id: null,
+      parentId: singleRoot.id,
+      name: 'Branch B',
+      mode: 'lockstep',
+      color: '#006399',
+      note: '',
+      sortOrder: null,
+    });
+    await previewEngine.moveAddonsToFolder(['ws:3011942811'], childA.id);
+    await previewEngine.moveAddonsToFolder(['ws:3120481120'], childB.id);
+    await previewEngine.toggleFolder(childB.id, true);
+    await previewEngine.toggleFolder(childB.id, false);
+    await previewEngine.toggleFolder(singleRoot.id, true);
+    const snapRemembered = await previewEngine.getDashboardSnapshot();
+    expect(snapRemembered.addons.find((a) => a.id === 'ws:3120481120')?.enabled).toBe(true);
+    expect(snapRemembered.addons.find((a) => a.id === 'ws:3011942811')?.enabled).toBe(false);
   });
 });

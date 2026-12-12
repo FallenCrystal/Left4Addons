@@ -31,8 +31,11 @@ import { TaskCenterSheet } from './components/overlays/TaskCenterSheet';
 import { LibraryView, type ExternalAddonFilter } from './components/views/LibraryView';
 import { OrganizeView } from './components/views/OrganizeView';
 import {
+  buildCohesiveFolderLookup,
   findRuleEnforcingFolderId,
-  resolveBundleFolderId,
+  getFolderPathString,
+  partitionBatchToggleTargets,
+  type FolderBadgeInfo,
 } from './components/views/organize/treeHelpers';
 import { ReconcileView } from './components/views/ReconcileView';
 import { SettingsView, type SettingsSection } from './components/views/SettingsView';
@@ -167,24 +170,23 @@ export function App() {
   );
 
   const bundles = useMemo(() => ctrl.snapshot?.bundles ?? [], [ctrl.snapshot]);
-  const cohesiveAddonFolder = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const f of folders) {
-      for (const aid of f.addonIds) {
-        if (!map.has(aid)) map.set(aid, f.id);
-      }
-    }
-    for (const b of bundles) {
-      if (b.memberAddonIds.length < 2) continue;
-      const fid = resolveBundleFolderId(b, addonsById, map);
-      if (fid) {
-        for (const mid of b.memberAddonIds) {
-          if (!map.has(mid)) map.set(mid, fid);
-        }
-      }
-    }
-    return map;
-  }, [folders, bundles, addonsById]);
+  const { cohesiveAddonFolder } = useMemo(
+    () => buildCohesiveFolderLookup(folders, bundles, addonsById),
+    [folders, bundles, addonsById],
+  );
+  const activeDetailFolderBadge = useMemo<FolderBadgeInfo | null>(() => {
+    if (!activeDetailAddon) return null;
+    const fid = cohesiveAddonFolder.get(activeDetailAddon.id);
+    const found = fid ? folders.find((f) => f.id === fid) : null;
+    if (!found) return null;
+    return {
+      id: found.id,
+      name: found.name,
+      color: found.color,
+      mode: found.mode,
+      pathLabel: getFolderPathString(found.id, folders) ?? found.name,
+    };
+  }, [activeDetailAddon, cohesiveAddonFolder, folders]);
 
   const handleToggleSingle = useCallback(
     (addon: AddonSummary, enabled: boolean) => {
@@ -213,77 +215,23 @@ export function App() {
   const handleBatchToggle = useCallback(
     (addonIds: string[], enabled: boolean) => {
       if (addonIds.length === 0) return;
-      const idSet = new Set(addonIds);
-      const claimed = new Set<string>();
-      const units: Array<{ repId: string; ids: string[] }> = [];
-      for (const b of bundles) {
-        if (b.memberAddonIds.length < 2) continue;
-        const matched = b.memberAddonIds.filter((id) => idSet.has(id) && !claimed.has(id));
-        if (matched.length > 0) {
-          for (const m of matched) claimed.add(m);
-          units.push({ repId: matched[0], ids: matched });
-        }
-      }
-      for (const id of addonIds) {
-        if (!claimed.has(id)) {
-          claimed.add(id);
-          units.push({ repId: id, ids: [id] });
-        }
-      }
-
-      const folderById = new Map(folders.map((f) => [f.id, f]));
-      const findSingleScopeId = (folderId: string): string | null => {
-        let curr: AddonFolder | undefined = folderById.get(folderId);
-        let outermostSingle: string | null = null;
-        const seen = new Set<string>();
-        while (curr && !seen.has(curr.id)) {
-          seen.add(curr.id);
-          if (curr.mode === 'single' || curr.mode === 'single_random') {
-            outermostSingle = curr.id;
-          }
-          curr = curr.parentId ? folderById.get(curr.parentId) : undefined;
-        }
-        return outermostSingle;
-      };
-
-      const unruledIds: string[] = [];
-      const ruledByFolder = new Map<string, string[]>();
-      const claimedSingleScopes = new Set<string>();
-      for (const unit of units) {
-        const ruleFid = findRuleEnforcingFolderId(unit.repId, folders, cohesiveAddonFolder);
-        if (!ruleFid) {
-          unruledIds.push(...unit.ids);
-          continue;
-        }
-        if (enabled) {
-          const singleScope = findSingleScopeId(ruleFid);
-          if (singleScope) {
-            if (claimedSingleScopes.has(singleScope)) continue;
-            claimedSingleScopes.add(singleScope);
-          }
-        }
-        const list = ruledByFolder.get(ruleFid) ?? [];
-        list.push(...unit.ids);
-        ruledByFolder.set(ruleFid, list);
-      }
-
-      if (ruledByFolder.size === 0) {
-        void ctrl.toggleAddons(unruledIds, enabled, false);
+      const plan = partitionBatchToggleTargets(
+        addonIds,
+        folders,
+        bundles,
+        cohesiveAddonFolder,
+        enabled,
+      );
+      if (plan.ruledByFolder.size === 0) {
+        void ctrl.toggleAddons(plan.unruledIds, enabled, false);
         return;
       }
-      if (unruledIds.length === 0 && ruledByFolder.size === 1) {
-        const [[fid, ids]] = Array.from(ruledByFolder.entries());
+      if (plan.unruledIds.length === 0 && plan.ruledByFolder.size === 1) {
+        const [[fid, ids]] = Array.from(plan.ruledByFolder.entries());
         void ctrl.toggleAddonsInFolder(fid, ids, enabled);
         return;
       }
-      void (async () => {
-        if (unruledIds.length > 0) {
-          await ctrl.toggleAddons(unruledIds, enabled, false);
-        }
-        for (const [fid, ids] of ruledByFolder.entries()) {
-          await ctrl.toggleAddonsInFolder(fid, ids, enabled);
-        }
-      })();
+      void ctrl.batchToggleWithRules(plan, enabled);
     },
     [bundles, cohesiveAddonFolder, ctrl, folders],
   );
@@ -573,9 +521,6 @@ export function App() {
             }
             onOpenMoveToFolderDialog={(ids) => setMoveToFolderIds(ids)}
             onToggleFolder={(folderId, enabled) => void ctrl.toggleFolder(folderId, enabled)}
-            onToggleAddonsInFolder={(folderId, addonIds, enabled) =>
-              void ctrl.toggleAddonsInFolder(folderId, addonIds, enabled)
-            }
             onRollRandomFolder={(folderId) => ctrl.rollRandomFolder(folderId)}
             onRollAllRandomFolders={(folderIds) => void ctrl.rollAllRandomFolders(folderIds)}
             onCreateProfile={() => setProfileDialogState({ open: true, initial: null })}
@@ -685,8 +630,9 @@ export function App() {
         addons={addons}
         liveDownloads={ctrl.liveDownloads}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
-        bundles={ctrl.snapshot?.bundles ?? []}
+        bundles={bundles}
         folders={folders}
+        folderBadge={activeDetailFolderBadge}
         busy={ctrl.busy}
         onClose={() => setDetailAddonId(null)}
         onToggle={handleToggleSingle}
@@ -817,7 +763,7 @@ export function App() {
         folders={folders}
         preselectedAddonIds={folderDialogState.preselectedAddonIds}
         addons={addons}
-        bundles={ctrl.snapshot?.bundles ?? []}
+        bundles={bundles}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
         onClose={() =>
@@ -840,7 +786,7 @@ export function App() {
         }
         folders={folders}
         addons={addons}
-        bundles={ctrl.snapshot?.bundles ?? []}
+        bundles={bundles}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
         onClose={() => setManageMembersFolder(null)}
@@ -897,6 +843,7 @@ export function App() {
         open={profileDialogState.open}
         initial={profileDialogState.initial}
         addons={addons}
+        bundles={bundles}
         folders={folders}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
@@ -910,6 +857,8 @@ export function App() {
       <MoveToFolderDialog
         addonIds={moveToFolderIds}
         folders={folders}
+        addons={addons}
+        bundles={bundles}
         busy={ctrl.busy}
         onClose={() => setMoveToFolderIds([])}
         onCreateNewFolder={(ids) => {
@@ -937,7 +886,11 @@ export function App() {
           const moved = await ctrl.moveAddons([addon.id], 'loading');
           const moveEntry = moved?.items.find((i) => i.addonId === addon.id);
           if (moveEntry && (moveEntry.status === 'applied' || moveEntry.status === 'unchanged')) {
-            const ruleFolderId = findRuleEnforcingFolderId(addon.id, folders);
+            const ruleFolderId = findRuleEnforcingFolderId(
+              addon.id,
+              folders,
+              cohesiveAddonFolder,
+            );
             if (ruleFolderId) {
               await ctrl.toggleAddonsInFolder(ruleFolderId, [addon.id], enabled);
             } else {
@@ -952,6 +905,7 @@ export function App() {
       />
 
       <ExternalLinkDialog
+        key={`ext-link:${externalUrl ?? 'closed'}`}
         url={externalUrl}
         onOpen={ctrl.openExternalUrl}
         onClose={() => setExternalUrl(null)}

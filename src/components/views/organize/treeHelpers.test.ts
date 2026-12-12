@@ -2,10 +2,13 @@
 import { describe, expect, it } from 'vitest';
 import type { AddonFolder, AddonSummary, BundleRecord } from '../../../api/ipc';
 import {
+  buildCohesiveFolderLookup,
   buildFolderTree,
   collectDescendantFolderIds,
   findRuleEnforcingFolderId,
   getFolderPathString,
+  hasSingleFolderBatchConflict,
+  partitionBatchToggleTargets,
   resolveBundleFolderId,
 } from './treeHelpers';
 import { evaluateOrganizeDrop } from './useOrganizeDragDrop';
@@ -107,25 +110,65 @@ describe('organize treeHelpers', () => {
     expect(collectDescendantFolderIds('a', folders)).toEqual(new Set(['a', 'b']));
   });
 
-  it('detects direct and ancestor rule-enforcing folders for single, single_random, and lockstep', () => {
+  it('detects direct and ancestor rule-enforcing folders and partitions batch toggle targets', () => {
     const folders: AddonFolder[] = [
-      makeFolder('f-single', { mode: 'single', addonIds: ['a1'] }),
-      makeFolder('f-single-child', { parentId: 'f-single', mode: 'normal', addonIds: ['a2'] }),
+      makeFolder('f-single', { mode: 'single', addonIds: ['a1', 'a1b'] }),
+      makeFolder('f-single-child-a', {
+        parentId: 'f-single',
+        mode: 'normal',
+        addonIds: ['a2', 'a2b'],
+      }),
+      makeFolder('f-single-child-b', {
+        parentId: 'f-single',
+        mode: 'normal',
+        addonIds: ['a8'],
+      }),
       makeFolder('f-lock', { mode: 'lockstep', addonIds: ['a3'] }),
       makeFolder('f-lock-child', { parentId: 'f-lock', mode: 'normal', addonIds: ['a4'] }),
       makeFolder('f-lock-nested', { parentId: 'f-lock', mode: 'lockstep', addonIds: ['a6'] }),
       makeFolder('f-lock-single', { parentId: 'f-lock', mode: 'single', addonIds: ['a7'] }),
+      makeFolder('f-lock-single-norm', {
+        parentId: 'f-lock-single',
+        mode: 'normal',
+        addonIds: ['a9'],
+      }),
       makeFolder('f-normal', { mode: 'normal', addonIds: ['a5'] }),
     ];
 
     expect(findRuleEnforcingFolderId('a1', folders)).toBe('f-single');
-    expect(findRuleEnforcingFolderId('a2', folders)).toBe('f-single-child');
+    expect(findRuleEnforcingFolderId('a2', folders)).toBe('f-single-child-a');
     expect(findRuleEnforcingFolderId('a3', folders)).toBe('f-lock');
     expect(findRuleEnforcingFolderId('a4', folders)).toBe('f-lock');
     expect(findRuleEnforcingFolderId('a6', folders)).toBe('f-lock');
     expect(findRuleEnforcingFolderId('a7', folders)).toBe('f-lock-single');
+    // Lockstep -> Single -> Normal must target the Normal leaf so Single knows which branch was chosen!
+    expect(findRuleEnforcingFolderId('a9', folders)).toBe('f-lock-single-norm');
     expect(findRuleEnforcingFolderId('a5', folders)).toBeNull();
     expect(findRuleEnforcingFolderId('unorganized', folders)).toBeNull();
+
+    const { cohesiveAddonFolder } = buildCohesiveFolderLookup(folders, [], new Map());
+    // Two siblings inside the SAME Normal child under a Single parent do NOT conflict!
+    expect(
+      hasSingleFolderBatchConflict(['a2', 'a2b'], folders, [], cohesiveAddonFolder),
+    ).toBe(false);
+    // Two items in DIFFERENT branches of a Single parent DO conflict!
+    expect(
+      hasSingleFolderBatchConflict(['a2', 'a8'], folders, [], cohesiveAddonFolder),
+    ).toBe(true);
+    expect(
+      hasSingleFolderBatchConflict(['a1', 'a1b'], folders, [], cohesiveAddonFolder),
+    ).toBe(true);
+
+    const partitioned = partitionBatchToggleTargets(
+      ['a5', 'a2', 'a2b', 'a8'],
+      folders,
+      [],
+      cohesiveAddonFolder,
+      true,
+    );
+    expect(partitioned.unruledIds).toEqual(['a5']);
+    expect(partitioned.ruledByFolder.get('f-single-child-a')).toEqual(['a2', 'a2b']);
+    expect(partitioned.ruledByFolder.has('f-single-child-b')).toBe(false);
   });
 
   it('resolves bundle folder by majority placement and validates pointer drop targets', () => {

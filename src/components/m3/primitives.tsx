@@ -7,10 +7,11 @@ export type {
   SegmentedOption,
 } from './primitives/actions';
 
-export { Checkbox, Radio, Switch, Tabs, TextField } from './primitives/inputs';
+export { Checkbox, Radio, SearchField, Switch, Tabs, TextField } from './primitives/inputs';
 export type {
   CheckboxProps,
   RadioProps,
+  SearchFieldProps,
   SwitchProps,
   TabItem,
   TextFieldProps,

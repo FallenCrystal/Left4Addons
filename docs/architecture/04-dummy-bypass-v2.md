@@ -2,7 +2,7 @@
 
 ## 1. v1 的两个未解决场景
 
-1. **游戏更新覆写 Dummy**：当作者发布新版时，Steam/L4D2 会直接把新 `.vpk` 下载写入 `addons/workshop/<id>.vpk`，把原来用于绕过检查的 Dummy 覆盖掉。`loading/` 下仍留着用户重命名（且可能已被禁用或加入分组）的旧版真实 VPK。v1 仅以 `vpk_name` 为主扫描且没有追踪两边的真实文件关系。
+1. **游戏更新覆写 Dummy**：当作者发布新版时，Steam/L4D2 会直接把新 `.vpk` 下载写入 `addons/workshop/<id>.vpk`，把原来用于绕过检查的 Dummy 覆盖掉。`loading/` 下仍留着用户重命名（且可能已被禁用或归入文件夹）的旧版真实 VPK。v1 仅以 `vpk_name` 为主扫描且没有追踪两边的真实文件关系。
 2. **游戏自动下载新组件**：在联机、新订阅或合集变更后，L4D2 自动往 `addons/workshop/` 写入全新 `.vpk`。若用户开启了 Dummy Bypass 模式，旧版工具无法感知并提示迁移。
 
 ## 2. Dummy v2 自描述格式 (`crates/l4a-vpk/src/dummy.rs`)
@@ -36,7 +36,7 @@ stateDiagram-v2
     [*] --> StaleDummyMetadata: "loading=RealVpk AND workshop=DummyV1 或 hash过期"
     [*] --> DisabledWorkshopConflict: "workshop 目录出现 .vpk.disabled"
 
-    DummyOverwrittenByGameUpdate --> Healthy: "AdoptWorkshopUpdate (保留自定义文件名/启用状态/分组 + 替换内容 + 重建DummyV2)"
+    DummyOverwrittenByGameUpdate --> Healthy: "AdoptWorkshopUpdate (保留自定义文件名/启用状态/文件夹归属 + 替换内容 + 重建DummyV2)"
     DummyOverwrittenByGameUpdate --> Healthy: "KeepLocalAndRegenerateDummy"
     DummyOverwrittenByGameUpdate --> WorkshopManaged: "KeepWorkshopDeleteLoading"
 

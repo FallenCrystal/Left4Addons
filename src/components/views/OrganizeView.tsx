@@ -10,8 +10,11 @@ import {
   BookmarkPlus,
   Dices,
   ExternalLink,
+  Eye,
+  FolderInput,
   FolderOpen,
   FolderPlus,
+  Lock,
   Pencil,
   Play,
   Plus,
@@ -19,6 +22,7 @@ import {
   PowerOff,
   RefreshCw,
   Trash2,
+  Unlock,
 } from 'lucide-react';
 import type {
   AddonFolder,
@@ -32,6 +36,7 @@ import { useContentFilterContext } from '../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../state/useAppController';
 import {
   getAddonSearchRedaction,
+  resolveBundleCoverPresentation,
   resolveLibraryAddonCardFilter,
 } from '../../utils/contentFilter';
 import { matchesAddonSearch } from '../../utils/format';
@@ -42,10 +47,15 @@ import {
   type ContextMenuState,
 } from '../m3/primitives';
 import type { ExternalAddonFilter } from './LibraryView';
+import { summarizeBundle } from './library/helpers';
 import { BundleInspectorSheet } from './organize/BundleInspectorSheet';
 import { BundlesTab, type BundleViewEntry } from './organize/BundlesTab';
 import { CollectionDetailPane } from './organize/CollectionDetailPane';
 import { FolderExplorerPane } from './organize/FolderExplorerPane';
+import {
+  getVisibleCollectionWorkshopIds,
+  resolveContextMenuPoint,
+} from './organize/helpers';
 import { OrganizeTreeSidebar } from './organize/OrganizeTreeSidebar';
 import { PresetDetailPane } from './organize/PresetDetailPane';
 import {
@@ -65,23 +75,6 @@ function isInteractiveContextTarget(target: EventTarget | null): boolean {
       ),
     )
   );
-}
-
-function collectAncestorIds(
-  folders: readonly AddonFolder[],
-  folderId: string | null | undefined,
-): Set<string> {
-  const expanded = new Set<string>();
-  if (!folderId) return expanded;
-  const byId = new Map(folders.map((f) => [f.id, f]));
-  let curr = byId.get(folderId)?.parentId ?? null;
-  const seen = new Set<string>([folderId]);
-  while (curr && !seen.has(curr)) {
-    seen.add(curr);
-    expanded.add(curr);
-    curr = byId.get(curr)?.parentId ?? null;
-  }
-  return expanded;
 }
 
 export interface OrganizeViewProps {
@@ -113,9 +106,8 @@ export interface OrganizeViewProps {
   onMoveAddonsToFolder: (addonIds: string[], targetFolderId: string | null) => void;
   onOpenMoveToFolderDialog: (addonIds: string[]) => void;
   onToggleFolder: (folderId: string, enabled: boolean) => void;
-  onToggleAddonsInFolder: (folderId: string, addonIds: string[], enabled: boolean) => void;
   onRollRandomFolder: (folderId: string) => Promise<unknown> | void;
-  onRollAllRandomFolders?: (folderIds: string[]) => void;
+  onRollAllRandomFolders: (folderIds: string[]) => void;
   onCreateProfile: () => void;
   onEditProfile: (profile: LoadoutProfile) => void;
   onDeleteProfile: (profileId: string) => void;
@@ -157,7 +149,6 @@ export function OrganizeView({
   onMoveAddonsToFolder,
   onOpenMoveToFolderDialog,
   onToggleFolder,
-  onToggleAddonsInFolder,
   onRollRandomFolder,
   onRollAllRandomFolders,
   onCreateProfile,
@@ -176,15 +167,20 @@ export function OrganizeView({
   const [selection, setSelection] = useState<OrganizeSelection>(() =>
     initialFolderId ? { kind: 'folder', id: initialFolderId } : { kind: 'all' },
   );
+  const [prevInitialFolderId, setPrevInitialFolderId] = useState<string | null>(initialFolderId);
+  if (initialFolderId !== prevInitialFolderId) {
+    setPrevInitialFolderId(initialFolderId);
+    if (initialFolderId) {
+      setSelection({ kind: 'folder', id: initialFolderId });
+    }
+  }
   const [query, setQuery] = useState('');
   const [inspectedBundleId, setInspectedBundleId] = useState<string | null>(null);
-  // Start collapsed by default: only expand individual branches on click, ancestor reveal, or drag-hover.
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() =>
-    collectAncestorIds(folders, initialFolderId),
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [knownFolderParents, setKnownFolderParents] = useState<Map<string, string | null>>(
+    () => new Map(folders.map((f) => [f.id, f.parentId ?? null])),
   );
-  const [knownFolderIds, setKnownFolderIds] = useState<Set<string>>(
-    () => new Set(folders.map((f) => f.id)),
-  );
+  const [revealedSelectionId, setRevealedSelectionId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
   useEffect(() => {
@@ -192,12 +188,7 @@ export function OrganizeView({
     onConsumeInitialFolder?.();
   }, [initialFolderId, onConsumeInitialFolder]);
 
-  const addonsById = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
-    for (const a of addons) map.set(a.id, a);
-    return map;
-  }, [addons]);
-
+  const addonsById = useMemo(() => new Map(addons.map((a) => [a.id, a])), [addons]);
   const addonsByWorkshopId = useMemo(() => {
     const map = new Map<string, AddonSummary>();
     for (const a of addons) {
@@ -205,21 +196,17 @@ export function OrganizeView({
     }
     return map;
   }, [addons]);
-
   const loadingAddons = useMemo(
     () => addons.filter((a) => a.installState === 'installed' && a.primaryDir === 'loading'),
     [addons],
   );
-
   const hiddenAddonIds = useMemo(() => {
     const hidden = new Set<string>();
     if (!filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) {
       return hidden;
     }
     for (const a of addons) {
-      if (resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) {
-        hidden.add(a.id);
-      }
+      if (resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) hidden.add(a.id);
     }
     return hidden;
   }, [addons, filterCtx]);
@@ -229,32 +216,66 @@ export function OrganizeView({
     [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds],
   );
 
-  // When a newly created subfolder appears, expand only its direct parent chain so it becomes visible.
-  const currentFolderIdSig = folders.map((f) => f.id).join('\0');
-  const [trackedFolderSig, setTrackedFolderSig] = useState(currentFolderIdSig);
-  if (trackedFolderSig !== currentFolderIdSig) {
-    setTrackedFolderSig(currentFolderIdSig);
-    const parentsToReveal: string[] = [];
-    for (const f of folders) {
-      if (!knownFolderIds.has(f.id) && f.parentId) {
-        const node = tree.byId.get(f.id);
-        if (node) {
-          for (const ancestor of node.path.slice(0, -1)) {
-            parentsToReveal.push(ancestor.id);
-          }
-        } else {
-          parentsToReveal.push(f.parentId);
+  const effectiveSelection = useMemo<OrganizeSelection>(() => {
+    if (selection.kind === 'folder' && !tree.byId.has(selection.id)) return { kind: 'all' };
+    if (selection.kind === 'preset' && !profiles.some((p) => p.id === selection.id)) {
+      return { kind: 'all' };
+    }
+    if (
+      selection.kind === 'collection' &&
+      !collections.some((c) => c.collectionId === selection.id)
+    ) {
+      return { kind: 'all' };
+    }
+    return selection;
+  }, [selection, tree.byId, profiles, collections]);
+
+  if (selection !== effectiveSelection) {
+    setSelection(effectiveSelection);
+    setQuery('');
+  }
+
+  const selectedFolderId = effectiveSelection.kind === 'folder' ? effectiveSelection.id : null;
+  const foldersChanged =
+    folders.length !== knownFolderParents.size ||
+    folders.some((f) => knownFolderParents.get(f.id) !== (f.parentId ?? null));
+  if (foldersChanged || selectedFolderId !== revealedSelectionId) {
+    const currentParents = new Map(folders.map((f) => [f.id, f.parentId ?? null]));
+    const revealIds = new Set<string>();
+    if (foldersChanged) {
+      for (const f of folders) {
+        if (f.parentId && knownFolderParents.get(f.id) !== f.parentId) {
+          const node = tree.byId.get(f.id);
+          for (const anc of node ? node.path.slice(0, -1) : []) revealIds.add(anc.id);
+          if (!node) revealIds.add(f.parentId);
+        }
+      }
+      setKnownFolderParents(currentParents);
+    }
+    if (selectedFolderId !== revealedSelectionId) {
+      setRevealedSelectionId(selectedFolderId);
+      if (selectedFolderId) {
+        const selectedNode = tree.byId.get(selectedFolderId);
+        for (const anc of selectedNode ? selectedNode.path.slice(0, -1) : []) {
+          revealIds.add(anc.id);
         }
       }
     }
-    setKnownFolderIds(new Set(folders.map((f) => f.id)));
-    if (parentsToReveal.length > 0) {
-      setExpandedIds((prev) => {
-        const next = new Set(prev);
-        for (const id of parentsToReveal) next.add(id);
-        return next;
-      });
-    }
+    setExpandedIds((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (currentParents.has(id)) next.add(id);
+        else changed = true;
+      }
+      for (const id of revealIds) {
+        if (!next.has(id)) {
+          next.add(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
   }
 
   const toggleExpand = useCallback((folderId: string) => {
@@ -275,34 +296,24 @@ export function OrganizeView({
     });
   }, []);
 
-  const handleSelect = useCallback(
-    (next: OrganizeSelection) => {
-      setContextMenu(null);
-      setSelection((prev) => {
-        const same =
-          prev.kind === next.kind &&
-          ('id' in prev ? prev.id : null) === ('id' in next ? next.id : null);
-        if (!same) setQuery('');
-        return next;
+  const handleSelect = useCallback((next: OrganizeSelection) => {
+    setContextMenu(null);
+    setSelection((prev) => {
+      const same =
+        prev.kind === next.kind &&
+        ('id' in prev ? prev.id : null) === ('id' in next ? next.id : null);
+      if (!same) setQuery('');
+      return next;
+    });
+  }, []);
+
+  const handleImportCollection = useCallback(
+    (collectionId: string) => {
+      void onImportCollectionToFolder(collectionId).then((created) => {
+        if (created) handleSelect({ kind: 'folder', id: created.id });
       });
-      if (next.kind === 'folder') {
-        const node = tree.byId.get(next.id);
-        if (node && node.path.length > 1) {
-          setExpandedIds((prev) => {
-            let changed = false;
-            const updated = new Set(prev);
-            for (const ancestor of node.path.slice(0, -1)) {
-              if (!updated.has(ancestor.id)) {
-                updated.add(ancestor.id);
-                changed = true;
-              }
-            }
-            return changed ? updated : prev;
-          });
-        }
-      }
     },
-    [tree.byId],
+    [handleSelect, onImportCollectionToFolder],
   );
 
   const dnd = useOrganizeDragDrop({
@@ -314,28 +325,18 @@ export function OrganizeView({
     onDropFolderToParent: onMoveFolder,
   });
 
-  const effectiveSelection = useMemo<OrganizeSelection>(() => {
-    if (selection.kind === 'folder' && !tree.byId.has(selection.id)) {
-      return { kind: 'all' };
-    }
-    if (selection.kind === 'preset' && !profiles.some((p) => p.id === selection.id)) {
-      return { kind: 'all' };
-    }
-    if (
-      selection.kind === 'collection' &&
-      !collections.some((c) => c.collectionId === selection.id)
-    ) {
-      return { kind: 'all' };
-    }
-    return selection;
-  }, [selection, tree.byId, profiles, collections]);
-
-  const closeContextMenu = useCallback(() => setContextMenu(null), []);
+  const openMenuAt = useCallback(
+    (e: ReactMouseEvent, entries: ContextMenuEntry[], header?: string) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const pt = resolveContextMenuPoint(e);
+      setContextMenu({ x: pt.x, y: pt.y, header, entries });
+    },
+    [],
+  );
 
   const openFolderContextMenu = useCallback(
     (e: ReactMouseEvent, node: FolderTreeNode) => {
-      e.preventDefault();
-      e.stopPropagation();
       const { folder } = node;
       const isCurrent =
         effectiveSelection.kind === 'folder' && effectiveSelection.id === folder.id;
@@ -347,13 +348,15 @@ export function OrganizeView({
 
       const entries: ContextMenuEntry[] = [];
       if (!isCurrent) {
-        entries.push({
-          id: 'open',
-          label: t('common.open'),
-          icon: <FolderOpen size={15} />,
-          onSelect: () => handleSelect({ kind: 'folder', id: folder.id }),
-        });
-        entries.push({ type: 'divider', id: 'div-open' });
+        entries.push(
+          {
+            id: 'open',
+            label: t('common.open'),
+            icon: <FolderOpen size={15} />,
+            onSelect: () => handleSelect({ kind: 'folder', id: folder.id }),
+          },
+          { type: 'divider', id: 'div-open' },
+        );
       }
 
       entries.push(
@@ -420,10 +423,7 @@ export function OrganizeView({
           label: t('organize.filterInLibrary'),
           icon: <ExternalLink size={15} />,
           onSelect: () =>
-            onOpenFilterInLibrary({
-              label: node.pathLabel,
-              addonIds: node.subtreeAddonIds,
-            }),
+            onOpenFilterInLibrary({ label: node.pathLabel, addonIds: node.subtreeAddonIds }),
         },
         { type: 'divider', id: 'div-danger' },
         {
@@ -442,13 +442,7 @@ export function OrganizeView({
           onSelect: () => onDeleteFolder(folder),
         },
       );
-
-      setContextMenu({
-        x: e.clientX,
-        y: e.clientY,
-        header: folder.name,
-        entries,
-      });
+      openMenuAt(e, entries, folder.name);
     },
     [
       busy,
@@ -461,6 +455,7 @@ export function OrganizeView({
       onOpenFilterInLibrary,
       onRollRandomFolder,
       onToggleFolder,
+      openMenuAt,
       t,
     ],
   );
@@ -468,34 +463,24 @@ export function OrganizeView({
   const openRootFoldersContextMenu = useCallback(
     (e: ReactMouseEvent) => {
       if (isInteractiveContextTarget(e.target)) return;
-      e.preventDefault();
-      e.stopPropagation();
-      setContextMenu({
-        x: e.clientX,
-        y: e.clientY,
-        entries: [
-          {
-            id: 'new-folder',
-            label: t('organize.newFolder'),
-            icon: <FolderPlus size={15} />,
-            disabled: busy,
-            onSelect: () => onCreateFolder(null),
-          },
-        ],
-      });
+      openMenuAt(e, [
+        {
+          id: 'new-folder',
+          label: t('organize.newFolder'),
+          icon: <FolderPlus size={15} />,
+          disabled: busy,
+          onSelect: () => onCreateFolder(null),
+        },
+      ]);
     },
-    [busy, onCreateFolder, t],
+    [busy, onCreateFolder, openMenuAt, t],
   );
 
   const openPresetContextMenu = useCallback(
-    (e: ReactMouseEvent, profile: LoadoutProfile) => {
-      e.preventDefault();
-      e.stopPropagation();
-      setContextMenu({
-        x: e.clientX,
-        y: e.clientY,
-        header: profile.name,
-        entries: [
+    (e: ReactMouseEvent, profile: LoadoutProfile) =>
+      openMenuAt(
+        e,
+        [
           {
             id: 'apply-preset',
             label: t('common.apply'),
@@ -520,44 +505,30 @@ export function OrganizeView({
             onSelect: () => onDeleteProfile(profile.id),
           },
         ],
-      });
-    },
-    [busy, onApplyProfile, onDeleteProfile, onEditProfile, t],
+        profile.name,
+      ),
+    [busy, onApplyProfile, onDeleteProfile, onEditProfile, openMenuAt, t],
   );
 
   const openCollectionContextMenu = useCallback(
     (e: ReactMouseEvent, col: TrackedCollectionRecord) => {
-      e.preventDefault();
-      e.stopPropagation();
-      const visibleWids = col.memberWorkshopIds.filter((wid) => {
-        const local = addonsByWorkshopId.get(wid);
-        return !local || !hiddenAddonIds.has(local.id);
-      });
-      setContextMenu({
-        x: e.clientX,
-        y: e.clientY,
-        header: col.title,
-        entries: [
+      const visibleWids = getVisibleCollectionWorkshopIds(col, addonsByWorkshopId, hiddenAddonIds);
+      openMenuAt(
+        e,
+        [
           {
             id: 'import-collection',
             label: t('organize.importToFolder'),
             icon: <FolderPlus size={15} />,
             disabled: busy,
-            onSelect: () => {
-              void onImportCollectionToFolder(col.collectionId).then((created) => {
-                if (created) handleSelect({ kind: 'folder', id: created.id });
-              });
-            },
+            onSelect: () => handleImportCollection(col.collectionId),
           },
           {
             id: 'filter-collection',
             label: t('organize.filterInLibrary'),
             icon: <ExternalLink size={15} />,
             onSelect: () =>
-              onOpenFilterInLibrary({
-                label: col.title,
-                workshopIds: visibleWids,
-              }),
+              onOpenFilterInLibrary({ label: col.title, workshopIds: visibleWids }),
           },
           { type: 'divider', id: 'div-collection' },
           {
@@ -569,17 +540,116 @@ export function OrganizeView({
             onSelect: () => onUntrackCollection(col.collectionId),
           },
         ],
-      });
+        col.title,
+      );
     },
     [
       addonsByWorkshopId,
       busy,
-      handleSelect,
+      handleImportCollection,
       hiddenAddonIds,
-      onImportCollectionToFolder,
       onOpenFilterInLibrary,
       onUntrackCollection,
+      openMenuAt,
       t,
+    ],
+  );
+
+  const openBundleContextMenu = useCallback(
+    (e: ReactMouseEvent, entry: BundleViewEntry, displayName: string) => {
+      const { bundle, visibleMembers } = entry;
+      const summary = summarizeBundle(visibleMembers);
+      const toggleableIds = summary.loading.map((m) => m.id);
+      const folderId = tree.bundleToFolderId.get(bundle.id);
+      const entries: ContextMenuEntry[] = [
+        {
+          id: 'inspect-bundle',
+          label: t('common.inspect'),
+          icon: <Eye size={15} />,
+          onSelect: () => setInspectedBundleId(bundle.id),
+        },
+      ];
+      if (toggleableIds.length > 0) {
+        const nextEnabled = !summary.allLoadingEnabled;
+        entries.push({
+          id: 'toggle-bundle',
+          label: nextEnabled ? t('common.enable') : t('common.disable'),
+          icon: nextEnabled ? <Power size={15} /> : <PowerOff size={15} />,
+          disabled: busy,
+          onSelect: () => onBulkToggle(toggleableIds, nextEnabled),
+        });
+      }
+      entries.push(
+        { type: 'divider', id: 'div-bundle-org' },
+        {
+          id: 'lock-bundle',
+          label: bundle.locked ? t('organize.unlock') : t('organize.lock'),
+          icon: bundle.locked ? <Unlock size={15} /> : <Lock size={15} />,
+          disabled: busy,
+          onSelect: () => onToggleBundleLock(bundle.id, !bundle.locked),
+        },
+        {
+          id: 'move-bundle',
+          label: t('organize.moveToFolder'),
+          icon: <FolderInput size={15} />,
+          disabled: busy,
+          onSelect: () => onOpenMoveToFolderDialog(bundle.memberAddonIds),
+        },
+      );
+      if (folderId) {
+        entries.push({
+          id: 'remove-bundle-folder',
+          label: t('organize.removeFromFolder'),
+          icon: <FolderOpen size={15} />,
+          disabled: busy,
+          onSelect: () => onMoveAddonsToFolder(bundle.memberAddonIds, null),
+        });
+      }
+      entries.push({
+        id: 'filter-bundle',
+        label: t('organize.filterInLibrary'),
+        icon: <ExternalLink size={15} />,
+        onSelect: () =>
+          onOpenFilterInLibrary({
+            label: displayName,
+            addonIds: visibleMembers.map((m) => m.id),
+          }),
+      });
+      if (summary.firstPath) {
+        entries.push({
+          id: 'open-bundle-explorer',
+          label: t('common.openInExplorer'),
+          icon: <FolderOpen size={15} />,
+          onSelect: () => onOpenInFileManager(summary.firstPath!),
+        });
+      }
+      if (bundle.kind === 'manual') {
+        entries.push(
+          { type: 'divider', id: 'div-bundle-del' },
+          {
+            id: 'delete-bundle',
+            label: t('common.delete'),
+            icon: <Trash2 size={15} />,
+            tone: 'danger',
+            disabled: busy,
+            onSelect: () => onDeleteBundle(bundle.id),
+          },
+        );
+      }
+      openMenuAt(e, entries, displayName);
+    },
+    [
+      busy,
+      onBulkToggle,
+      onDeleteBundle,
+      onMoveAddonsToFolder,
+      onOpenFilterInLibrary,
+      onOpenInFileManager,
+      onOpenMoveToFolderDialog,
+      onToggleBundleLock,
+      openMenuAt,
+      t,
+      tree.bundleToFolderId,
     ],
   );
 
@@ -600,26 +670,19 @@ export function OrganizeView({
   const needle = query.trim().toLowerCase();
   const visibleBundleEntries = useMemo(() => {
     if (!needle) return accessibleBundleEntries;
-    return accessibleBundleEntries.filter(({ bundle, visibleMembers }) => {
-      const allRedacted =
-        visibleMembers.length > 0 &&
-        visibleMembers.every((m) => getAddonSearchRedaction(m, filterCtx).redactTitle);
-      if (!allRedacted && bundle.name.toLowerCase().includes(needle)) return true;
+    return accessibleBundleEntries.filter(({ bundle, allMembers, visibleMembers }) => {
+      const pres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
+        allMembers,
+        bundleCoverImage: bundle.coverImage,
+        bundleName: bundle.name,
+      });
+      const bundleTitleRedacted = pres.redactTitle || pres.blurWholeCard;
+      if (!bundleTitleRedacted && bundle.name.toLowerCase().includes(needle)) return true;
       return visibleMembers.some((addon) =>
         matchesAddonSearch(addon, needle, getAddonSearchRedaction(addon, filterCtx)),
       );
     });
   }, [accessibleBundleEntries, needle, filterCtx]);
-
-  const bundleFolderLabels = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const b of bundles) {
-      const fid = tree.bundleToFolderId.get(b.id);
-      const node = fid ? tree.byId.get(fid) : null;
-      if (node) map.set(b.id, node.pathLabel);
-    }
-    return map;
-  }, [bundles, tree]);
 
   const randomFolders = useMemo(
     () =>
@@ -627,9 +690,14 @@ export function OrganizeView({
         if (f.mode !== 'single_random') return false;
         const node = tree.byId.get(f.id);
         if (!node || node.subtreeLoading.length === 0) return false;
-        return !node.path
-          .slice(0, -1)
-          .some((anc) => anc.mode === 'single' || anc.mode === 'single_random');
+        for (let i = 1; i < node.path.length; i += 1) {
+          const parent = node.path[i - 1];
+          if (parent.mode === 'single' || parent.mode === 'single_random') {
+            const childBranch = tree.byId.get(node.path[i].id);
+            if (!childBranch?.hasAnyEnabled) return false;
+          }
+        }
+        return true;
       }),
     [folders, tree.byId],
   );
@@ -637,6 +705,10 @@ export function OrganizeView({
   const inspectedBundle = inspectedBundleId
     ? (accessibleBundleEntries.find((e) => e.bundle.id === inspectedBundleId)?.bundle ?? null)
     : null;
+  if (inspectedBundleId && !inspectedBundle) {
+    setInspectedBundleId(null);
+  }
+
   const selectedProfile =
     effectiveSelection.kind === 'preset'
       ? (profiles.find((p) => p.id === effectiveSelection.id) ?? null)
@@ -646,26 +718,11 @@ export function OrganizeView({
       ? (collections.find((c) => c.collectionId === effectiveSelection.id) ?? null)
       : null;
 
-  const visibleAddonsCount = addons.length - hiddenAddonIds.size;
-
-  const handleRollAllRandom = async () => {
-    const ids = randomFolders.map((f) => f.id);
-    if (onRollAllRandomFolders) {
-      onRollAllRandomFolders(ids);
-      return;
-    }
-    for (const id of ids) {
-      await onRollRandomFolder(id);
-    }
-  };
-
   const handleContentBackgroundContextMenu = (e: ReactMouseEvent<HTMLDivElement>) => {
     if (isInteractiveContextTarget(e.target)) return;
     if (effectiveSelection.kind === 'folder') {
       const node = tree.byId.get(effectiveSelection.id);
-      if (node) {
-        openFolderContextMenu(e, node);
-      }
+      if (node) openFolderContextMenu(e, node);
     } else if (effectiveSelection.kind === 'all' || effectiveSelection.kind === 'unorganized') {
       openRootFoldersContextMenu(e);
     }
@@ -688,7 +745,6 @@ export function OrganizeView({
             {t('organize.rebuild')}
           </Button>
         )}
-
         {effectiveSelection.kind === 'preset' && (
           <Button
             variant="tonal"
@@ -700,7 +756,6 @@ export function OrganizeView({
             {t('organize.newProfile')}
           </Button>
         )}
-
         {effectiveSelection.kind === 'collection' && (
           <Button
             variant="tonal"
@@ -712,7 +767,6 @@ export function OrganizeView({
             {t('organize.newCollection')}
           </Button>
         )}
-
         {(effectiveSelection.kind === 'all' ||
           effectiveSelection.kind === 'unorganized' ||
           effectiveSelection.kind === 'folder') &&
@@ -722,7 +776,7 @@ export function OrganizeView({
               size="sm"
               disabled={busy}
               icon={<Dices size={15} />}
-              onClick={() => void handleRollAllRandom()}
+              onClick={() => onRollAllRandomFolders(randomFolders.map((f) => f.id))}
             >
               {t('organize.rollAllRandom')}
             </Button>
@@ -735,7 +789,6 @@ export function OrganizeView({
           onSelect={handleSelect}
           tree={tree}
           dnd={dnd}
-          totalAddonsCount={visibleAddonsCount}
           bundlesCount={accessibleBundleEntries.length}
           profiles={profiles}
           collections={collections}
@@ -777,7 +830,6 @@ export function OrganizeView({
               busy={busy}
               onSelect={handleSelect}
               onToggleFolder={onToggleFolder}
-              onToggleInFolder={onToggleAddonsInFolder}
               onRollFolder={onRollRandomFolder}
               onMoveAddonsToFolder={onMoveAddonsToFolder}
               onOpenMoveDialog={onOpenMoveToFolderDialog}
@@ -797,7 +849,8 @@ export function OrganizeView({
             <BundlesTab
               bundles={bundles}
               visibleEntries={visibleBundleEntries}
-              bundleFolderLabels={bundleFolderLabels}
+              getFolderBadge={(bid) => getFolderBadgeFromTree(tree, tree.bundleToFolderId.get(bid))}
+              onSelectFolder={(fid) => handleSelect({ kind: 'folder', id: fid })}
               namePreference={namePreference}
               query={query}
               onQueryChange={setQuery}
@@ -810,6 +863,7 @@ export function OrganizeView({
               onOpenInFileManager={onOpenInFileManager}
               onDeleteBundle={onDeleteBundle}
               onOpenFilterInLibrary={onOpenFilterInLibrary}
+              onBundleContextMenu={openBundleContextMenu}
             />
           )}
 
@@ -837,13 +891,7 @@ export function OrganizeView({
               liveDownloads={liveDownloads}
               busy={busy}
               onDownloadWorkshopItem={onDownloadWorkshopItem}
-              onImportToFolder={(cid) => {
-                void onImportCollectionToFolder(cid).then((created) => {
-                  if (created) {
-                    handleSelect({ kind: 'folder', id: created.id });
-                  }
-                });
-              }}
+              onImportToFolder={handleImportCollection}
               onOpenFilterInLibrary={onOpenFilterInLibrary}
               onUntrackCollection={onUntrackCollection}
               onSelectAddon={onSelectAddon}
@@ -855,7 +903,7 @@ export function OrganizeView({
       </div>
 
       {dnd.dragGhostPortal}
-      <ContextMenu menu={contextMenu} onClose={closeContextMenu} />
+      <ContextMenu menu={contextMenu} onClose={() => setContextMenu(null)} />
 
       <BundleInspectorSheet
         inspectedBundle={inspectedBundle}

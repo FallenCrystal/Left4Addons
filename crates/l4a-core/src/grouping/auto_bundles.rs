@@ -557,6 +557,10 @@ pub fn create_manual_bundle(
     name: String,
     member_addon_ids: Vec<AddonId>,
 ) -> Result<BundleRecord, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput("整合包名称不能为空".into()));
+    }
     let addons: HashMap<AddonId, AddonSummary> = db
         .list_addons()?
         .into_iter()
@@ -564,22 +568,15 @@ pub fn create_manual_bundle(
         .collect();
     let bundle = assemble_bundle(
         BundleId::generate(),
-        name,
+        trimmed.to_owned(),
         BundleKind::Manual,
         true,
         member_addon_ids,
         &addons,
     );
     db.save_bundle(&bundle)?;
+    rebuild_auto_bundles(db)?;
     Ok(bundle)
-}
-
-pub fn set_bundle_locked(db: &LocalDb, id: &BundleId, locked: bool) -> Result<(), CoreError> {
-    db.set_bundle_locked(id, locked)
-}
-
-pub fn delete_bundle(db: &LocalDb, id: &BundleId) -> Result<(), CoreError> {
-    db.delete_bundle(id)
 }
 
 fn assemble_bundle(

@@ -13,23 +13,21 @@ import {
 } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
-import {
-  addonFilterKey,
-  formatFilteredBundleMemberLabel,
-  resolveBundleCoverPresentation,
-} from '../../../utils/contentFilter';
+import { formatFilteredBundleMemberLabel } from '../../../utils/contentFilter';
 import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 import { Button, EmptyState, IconButton, Switch } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
 import { summarizeBundle } from '../library/helpers';
+import { resolveBundleCardState, usePrioritizeFilterKeys } from './helpers';
 import {
-  countVisibleBundleMaps,
-  resolveFilteredBundleTitle,
-  usePrioritizeFilterKeys,
-} from './helpers';
-import { GroupStatusPill, OrganizeSearchField } from './OrganizeShared';
+  FolderBadgeChip,
+  GroupStatusPill,
+  OrganizeContextBar,
+  OrganizeSearchField,
+} from './OrganizeShared';
+import type { FolderBadgeInfo } from './treeHelpers';
 
 export interface BundleViewEntry {
   bundle: BundleRecord;
@@ -40,7 +38,8 @@ export interface BundleViewEntry {
 export interface BundlesTabProps {
   bundles: BundleRecord[];
   visibleEntries: BundleViewEntry[];
-  bundleFolderLabels?: Map<string, string>;
+  getFolderBadge?: (bundleId: string) => FolderBadgeInfo | null;
+  onSelectFolder?: (folderId: string) => void;
   namePreference: AddonNamePreference;
   query: string;
   onQueryChange: (next: string) => void;
@@ -59,7 +58,8 @@ export interface BundlesTabProps {
 export function BundlesTab({
   bundles,
   visibleEntries,
-  bundleFolderLabels,
+  getFolderBadge,
+  onSelectFolder,
   namePreference,
   query,
   onQueryChange,
@@ -76,7 +76,6 @@ export function BundlesTab({
 }: BundlesTabProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const { revealCard } = filterCtx;
 
   const visibleAddons = useMemo(
     () => visibleEntries.flatMap((e) => e.visibleMembers),
@@ -86,36 +85,23 @@ export function BundlesTab({
 
   return (
     <div className="l4a-organize-detail-pane">
-      <div className="l4a-context-bar">
-        <div className="l4a-context-bar-lead">
-          <div className="l4a-context-bar-icon" aria-hidden="true">
-            <Layers size={18} />
-          </div>
-          <div style={{ minWidth: 0, flex: 1 }}>
-            <div className="l4a-row-wrap" style={{ gap: 8 }}>
-              <h2 className="md-title-medium">{t('organize.bundles')}</h2>
-              <span className="md-pill" data-tone="secondary">
-                {t('common.items', { count: visibleEntries.length })}
-              </span>
-            </div>
-            <p
-              className="md-body-small l4a-truncate"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
-            >
-              {t('organize.bundlesHint')}
-            </p>
-          </div>
-        </div>
-        <Button
-          variant="filled"
-          size="sm"
-          disabled={busy}
-          icon={<Plus size={15} />}
-          onClick={() => onCreateBundle([])}
-        >
-          {t('organize.newBundle')}
-        </Button>
-      </div>
+      <OrganizeContextBar
+        icon={<Layers size={18} />}
+        title={t('organize.bundles')}
+        countLabel={t('common.items', { count: visibleEntries.length })}
+        subtitle={t('organize.bundlesHint')}
+        actions={
+          <Button
+            variant="filled"
+            size="sm"
+            disabled={busy}
+            icon={<Plus size={15} />}
+            onClick={() => onCreateBundle([])}
+          >
+            {t('organize.newBundle')}
+          </Button>
+        }
+      />
 
       <div className="l4a-organize-subtoolbar">
         <OrganizeSearchField
@@ -137,19 +123,14 @@ export function BundlesTab({
             const visibleMemberIds = visibleMembers.map((m) => m.id);
             const summary = summarizeBundle(visibleMembers);
             const toggleableIds = summary.loading.map((a) => a.id);
-            const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
-              allMembers,
-              bundleCoverImage: bundle.coverImage,
-              bundleName: bundle.name,
-            });
-            const bundleDisplayName = resolveFilteredBundleTitle(
+            const { coverPres, displayName, visibleMapsCount, revealAll } = resolveBundleCardState(
               bundle,
-              coverPres,
               visibleMembers,
               allMembers,
+              filterCtx,
               t,
             );
-            const mapCount = countVisibleBundleMaps(bundle, visibleMembers, allMembers);
+            const folderBadge = getFolderBadge?.(bundle.id) ?? null;
 
             return (
               <article
@@ -161,18 +142,11 @@ export function BundlesTab({
                 data-pending-eval={coverPres.pendingEvaluation ? 'true' : undefined}
                 onContextMenu={
                   onBundleContextMenu && !coverPres.blurWholeCard
-                    ? (e) => onBundleContextMenu(e, entry, bundleDisplayName)
+                    ? (e) => onBundleContextMenu(e, entry, displayName)
                     : undefined
                 }
               >
-                <FilterCardOverlay
-                  state={coverPres}
-                  onReveal={() => {
-                    for (const member of visibleMembers) {
-                      revealCard(addonFilterKey(member.id));
-                    }
-                  }}
-                />
+                <FilterCardOverlay state={coverPres} onReveal={revealAll} />
 
                 <div
                   className="l4a-blur-card-inner"
@@ -188,7 +162,7 @@ export function BundlesTab({
                       <AddonCover
                         src={coverPres.src}
                         fallbackSrc={coverPres.fallbackSrc}
-                        title={bundleDisplayName}
+                        title={displayName}
                         category="Campaign"
                         filterMode={coverPres.coverMode}
                         evaluation={coverPres.coverEvaluation}
@@ -211,7 +185,7 @@ export function BundlesTab({
                       className="l4a-card-trigger"
                       onClick={() => onInspectBundle(bundle.id)}
                     >
-                      <div className="md-title-medium l4a-truncate">{bundleDisplayName}</div>
+                      <div className="md-title-medium l4a-truncate">{displayName}</div>
                       <div className="l4a-addon-meta" style={{ marginTop: 4 }}>
                         <span>{t('common.items', { count: visibleMembers.length })}</span>
                         {summary.totalSize > 0 && (
@@ -220,20 +194,12 @@ export function BundlesTab({
                             <span>{formatBytes(summary.totalSize)}</span>
                           </>
                         )}
-                        {mapCount > 0 && (
+                        {visibleMapsCount > 0 && (
                           <>
                             <span>·</span>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                               <MapIcon size={11} />
-                              {mapCount}
-                            </span>
-                          </>
-                        )}
-                        {bundleFolderLabels?.get(bundle.id) && (
-                          <>
-                            <span>·</span>
-                            <span className="l4a-truncate">
-                              {bundleFolderLabels.get(bundle.id)}
+                              {visibleMapsCount}
                             </span>
                           </>
                         )}
@@ -246,7 +212,7 @@ export function BundlesTab({
                                 m,
                                 visibleMembers,
                                 namePreference,
-                                bundleDisplayName,
+                                displayName,
                                 filterCtx,
                                 t,
                               )}
@@ -260,6 +226,16 @@ export function BundlesTab({
                         </div>
                       )}
                     </button>
+
+                    {folderBadge && onSelectFolder && (
+                      <div className="l4a-card-folder-row" style={{ marginTop: 6 }}>
+                        <FolderBadgeChip
+                          badge={folderBadge}
+                          tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+                          onClick={() => onSelectFolder(folderBadge.id)}
+                        />
+                      </div>
+                    )}
 
                     <div className="l4a-addon-card-footer">
                       <div className="l4a-row-wrap" style={{ gap: 4 }}>
@@ -317,7 +293,7 @@ export function BundlesTab({
                         icon={<ExternalLink size={14} />}
                         onClick={() =>
                           onOpenFilterInLibrary({
-                            label: bundleDisplayName,
+                            label: displayName,
                             addonIds: visibleMemberIds,
                           })
                         }

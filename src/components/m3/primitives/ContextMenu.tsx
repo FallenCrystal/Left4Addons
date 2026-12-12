@@ -80,12 +80,18 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
   }, [menu, entries.length]);
 
   useEffect(() => {
+    if (isOpen) {
+      menuRef.current?.focus({ preventScroll: true });
+    }
+  }, [isOpen, menu]);
+
+  useEffect(() => {
     if (!isOpen) return;
     const token = Symbol('context-menu');
     overlayStack.push(token);
+    const menuEl = menuRef.current;
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    menuRef.current?.focus({ preventScroll: true });
 
     const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
@@ -151,7 +157,10 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
       window.removeEventListener('blur', onClose);
       const idx = overlayStack.lastIndexOf(token);
       if (idx >= 0) overlayStack.splice(idx, 1);
-      if (previouslyFocused && previouslyFocused.isConnected) {
+      const active = document.activeElement;
+      const focusLeftBehind =
+        !active || active === document.body || Boolean(menuEl?.contains(active));
+      if (focusLeftBehind && overlayStack.length === 0 && previouslyFocused?.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
       }
     };

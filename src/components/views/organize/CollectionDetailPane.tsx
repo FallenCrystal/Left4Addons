@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Bookmark, Download, ExternalLink, EyeOff, FolderPlus, Trash2 } from 'lucide-react';
+import { Bookmark, Download, ExternalLink, FolderPlus, Trash2 } from 'lucide-react';
 import type {
   AddonNamePreference,
   AddonSummary,
@@ -16,8 +16,13 @@ import { formatTimestamp } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { Button, EmptyState, IconButton, LinearProgress } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
+import { isRemoteUnavailable } from '../library/helpers';
 import { usePrioritizeFilterKeys } from './helpers';
-import { OrganizeMemberRow } from './OrganizeShared';
+import {
+  HiddenMemberCountPill,
+  OrganizeMemberRow,
+  OrganizePaneHero,
+} from './OrganizeShared';
 
 export interface CollectionDetailPaneProps {
   collection: TrackedCollectionRecord | null;
@@ -77,125 +82,126 @@ export function CollectionDetailPane({
     return <EmptyState icon={<Bookmark size={26} />} title={t('common.empty')} />;
   }
 
+  const isUnavailable = (wid: string): boolean => {
+    if (removedSet.has(wid)) return true;
+    const local = addonsByWorkshopId.get(wid);
+    return Boolean(local && isRemoteUnavailable(local));
+  };
+
   const hiddenCount = collection.memberWorkshopIds.length - visibleWids.length;
   const total = visibleWids.length;
   const missing = visibleWids.filter(
     (wid) => addonsByWorkshopId.get(wid)?.installState !== 'installed',
   );
-  const missingIdle = missing.filter((wid) => !liveDownloads?.[wid]);
+  const downloadableMissing = missing.filter((wid) => !isUnavailable(wid));
+  const missingIdle = downloadableMissing.filter((wid) => !liveDownloads?.[wid]);
   const installed = total - missing.length;
   const percent = total > 0 ? Math.round((installed / total) * 100) : 0;
 
   return (
     <div className="l4a-organize-detail-pane">
-      <div className="l4a-pane-hero">
-        <div className="l4a-pane-hero-lead">
-          <div className="l4a-hero-avatar" aria-hidden="true">
-            <Bookmark size={22} />
-          </div>
-          <div className="l4a-pane-hero-main">
-            <div className="l4a-row-wrap" style={{ gap: 8 }}>
-              <h2 className="md-title-large l4a-truncate">{collection.title}</h2>
-              <span className="md-pill md-mono" data-tone="surface">
-                #{collection.collectionId}
-              </span>
-            </div>
-
-            {collection.description && (
-              <p
-                className="md-body-small selectable"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
-              >
-                {collection.description}
-              </p>
-            )}
-
-            <div className="md-chip-row" style={{ marginTop: 6 }}>
-              {collection.autoSync && (
-                <span className="md-pill" data-tone="primary">
-                  {t('organize.autoSync')}
-                </span>
-              )}
-              <span className="md-pill" data-tone="secondary">
-                {t('organize.installedRatio', { installed, total })}
-              </span>
-              {collection.removedUpstreamIds.length > 0 && (
-                <span className="md-pill" data-tone="error">
-                  {t('organize.upstreamRemoved', { count: collection.removedUpstreamIds.length })}
-                </span>
-              )}
-              {hiddenCount > 0 && (
-                <span className="md-pill" data-tone="surface">
-                  <EyeOff size={12} />
-                  {t('filter.filteredCount', { count: hiddenCount })}
-                </span>
-              )}
-              {collection.lastSyncedAt && (
-                <span
-                  className="md-body-small"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('organize.lastSynced')} {formatTimestamp(collection.lastSyncedAt)}
-                </span>
-              )}
-            </div>
-
-            <div style={{ marginTop: 8, maxWidth: 420 }}>
-              <LinearProgress value={percent} label={collection.title} />
-            </div>
-          </div>
-        </div>
-
-        <div className="l4a-pane-hero-actions">
-          <Button
-            variant="filled"
-            size="sm"
-            disabled={busy}
-            icon={<FolderPlus size={14} />}
-            onClick={() => onImportToFolder(collection.collectionId)}
-          >
-            {t('organize.importToFolder')}
-          </Button>
-          {missing.length > 0 && (
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={busy || missingIdle.length === 0}
-              icon={<Download size={14} />}
-              onClick={() => {
-                for (const wid of missingIdle) {
-                  const found = addonsByWorkshopId.get(wid);
-                  const safeTitle =
-                    found && !isAddonTitleRedacted(found, filterCtx) ? found.title : undefined;
-                  onDownloadWorkshopItem(wid, safeTitle);
-                }
-              }}
+      <OrganizePaneHero
+        icon={<Bookmark size={22} />}
+        title={collection.title}
+        titleClassName="md-title-large"
+        pills={
+          <span className="md-pill md-mono" data-tone="surface">
+            #{collection.collectionId}
+          </span>
+        }
+        subtitle={
+          collection.description ? (
+            <p
+              className="md-body-small selectable"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
             >
-              {t('organize.downloadMissing', { count: missing.length })}
+              {collection.description}
+            </p>
+          ) : null
+        }
+        meta={
+          <div className="md-chip-row" style={{ marginTop: 6 }}>
+            {collection.autoSync && (
+              <span className="md-pill" data-tone="primary">
+                {t('organize.autoSync')}
+              </span>
+            )}
+            <span className="md-pill" data-tone="secondary">
+              {t('organize.installedRatio', { installed, total })}
+            </span>
+            {collection.removedUpstreamIds.length > 0 && (
+              <span className="md-pill" data-tone="error">
+                {t('organize.upstreamRemoved', { count: collection.removedUpstreamIds.length })}
+              </span>
+            )}
+            <HiddenMemberCountPill count={hiddenCount} />
+            {collection.lastSyncedAt && (
+              <span
+                className="md-body-small"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
+                {t('organize.lastSynced')} {formatTimestamp(collection.lastSyncedAt)}
+              </span>
+            )}
+          </div>
+        }
+        extra={
+          <div style={{ marginTop: 8, maxWidth: 420 }}>
+            <LinearProgress value={percent} label={collection.title} />
+          </div>
+        }
+        actions={
+          <>
+            <Button
+              variant="filled"
+              size="sm"
+              disabled={busy}
+              icon={<FolderPlus size={14} />}
+              onClick={() => onImportToFolder(collection.collectionId)}
+            >
+              {t('organize.importToFolder')}
             </Button>
-          )}
-          <IconButton
-            size="sm"
-            label={t('organize.filterInLibrary')}
-            onClick={() =>
-              onOpenFilterInLibrary({
-                label: collection.title,
-                workshopIds: visibleWids,
-              })
-            }
-          >
-            <ExternalLink size={15} />
-          </IconButton>
-          <IconButton
-            size="sm"
-            label={t('organize.untrack')}
-            disabled={busy}
-            onClick={() => onUntrackCollection(collection.collectionId)}
-          >
-            <Trash2 size={15} />
-          </IconButton>
-        </div>
-      </div>
+            {downloadableMissing.length > 0 && (
+              <Button
+                variant="tonal"
+                size="sm"
+                disabled={busy || missingIdle.length === 0}
+                icon={<Download size={14} />}
+                onClick={() => {
+                  for (const wid of missingIdle) {
+                    const found = addonsByWorkshopId.get(wid);
+                    const safeTitle =
+                      found && !isAddonTitleRedacted(found, filterCtx) ? found.title : undefined;
+                    onDownloadWorkshopItem(wid, safeTitle);
+                  }
+                }}
+              >
+                {t('organize.downloadMissing', { count: downloadableMissing.length })}
+              </Button>
+            )}
+            <IconButton
+              size="sm"
+              label={t('organize.filterInLibrary')}
+              onClick={() =>
+                onOpenFilterInLibrary({
+                  label: collection.title,
+                  workshopIds: visibleWids,
+                })
+              }
+            >
+              <ExternalLink size={15} />
+            </IconButton>
+            <IconButton
+              size="sm"
+              label={t('organize.untrack')}
+              disabled={busy}
+              onClick={() => onUntrackCollection(collection.collectionId)}
+            >
+              <Trash2 size={15} />
+            </IconButton>
+          </>
+        }
+      />
 
       <div className="l4a-list">
         {visibleWids.length === 0 ? (
@@ -211,8 +217,10 @@ export function CollectionDetailPane({
         ) : (
           visibleWids.map((wid) => {
             const local = addonsByWorkshopId.get(wid);
-            const removed = removedSet.has(wid);
-            if (local && local.installState === 'installed') {
+            const unavailable = isUnavailable(wid);
+            const dl = liveDownloads?.[wid];
+            if (local) {
+              const isInstalled = local.installState === 'installed';
               return (
                 <OrganizeMemberRow
                   key={local.id}
@@ -220,52 +228,18 @@ export function CollectionDetailPane({
                   namePreference={namePreference}
                   busy={busy}
                   badge={
-                    removed
+                    unavailable
                       ? { text: t('organize.memberRemoved'), tone: 'error' }
-                      : { text: t('organize.memberInstalled'), tone: 'primary' }
+                      : isInstalled
+                        ? { text: t('organize.memberInstalled'), tone: 'primary' }
+                        : { text: t('organize.memberMissing'), tone: 'surface' }
                   }
+                  metaOverride={!isInstalled ? <span className="md-mono">#{wid}</span> : undefined}
+                  liveDownload={dl}
+                  onDownloadItem={!unavailable ? onDownloadWorkshopItem : undefined}
                   onSelectAddon={onSelectAddon}
                   onOpenInFileManager={onOpenInFileManager}
-                  onToggleSingle={onToggleSingle}
-                />
-              );
-            }
-
-            const missingTrailing = (
-              <>
-                <span className="md-pill" data-tone={removed ? 'error' : 'surface'}>
-                  {removed ? t('organize.memberRemoved') : t('organize.memberMissing')}
-                </span>
-                {!removed && (
-                  <Button
-                    variant="tonal"
-                    size="sm"
-                    disabled={busy || Boolean(liveDownloads?.[wid])}
-                    icon={<Download size={13} />}
-                    onClick={() =>
-                      onDownloadWorkshopItem(
-                        wid,
-                        local && !isAddonTitleRedacted(local, filterCtx) ? local.title : undefined,
-                      )
-                    }
-                  >
-                    {t('common.download')}
-                  </Button>
-                )}
-              </>
-            );
-
-            if (local) {
-              return (
-                <OrganizeMemberRow
-                  key={local.id}
-                  addon={local}
-                  namePreference={namePreference}
-                  busy={busy}
-                  metaOverride={<span className="md-mono">#{wid}</span>}
-                  trailingOverride={missingTrailing}
-                  onSelectAddon={onSelectAddon}
-                  onOpenInFileManager={onOpenInFileManager}
+                  onToggleSingle={isInstalled ? onToggleSingle : undefined}
                 />
               );
             }
@@ -288,7 +262,26 @@ export function CollectionDetailPane({
                     #{wid}
                   </span>
                 </div>
-                <div className="l4a-list-trailing">{missingTrailing}</div>
+                <div className="l4a-list-trailing">
+                  <span className="md-pill" data-tone={unavailable ? 'error' : 'surface'}>
+                    {unavailable ? t('organize.memberRemoved') : t('organize.memberMissing')}
+                  </span>
+                  {!unavailable && (
+                    <Button
+                      variant="tonal"
+                      size="sm"
+                      disabled={busy || Boolean(dl)}
+                      icon={<Download size={13} />}
+                      onClick={() => onDownloadWorkshopItem(wid)}
+                    >
+                      {dl
+                        ? dl.cancelling
+                          ? t('common.cancelling')
+                          : `${dl.percent}%`
+                        : t('common.download')}
+                    </Button>
+                  )}
+                </div>
               </div>
             );
           })

@@ -788,7 +788,7 @@ export function getAddonSearchRedaction(
   return getCardSearchRedaction(resolveLibraryAddonCardFilter(addon, filterCtx));
 }
 
-function getCardSearchRedaction(state: CardFilterState): AddonSearchRedactionOptions {
+export function getCardSearchRedaction(state: CardFilterState): AddonSearchRedactionOptions {
   const unverifiedCardShielded =
     (state.blurWholeCard || state.hiddenCard) && !state.flagged && !state.isBlurCardRevealed;
   const unverifiedTitleShielded = !state.flagged && state.redactTitle;
@@ -1016,14 +1016,16 @@ export function resolveBundleCoverPresentation(
 
   if (!redactTitle && options?.allMembers && options.allMembers.length > 0) {
     const bundleNameLower = options.bundleName?.trim().toLowerCase() ?? '';
-    const hiddenTitleSensitiveMembers = options.allMembers.filter((member) => {
+    const visibleIdSet = new Set(eligible.map((e) => e.member.id));
+    const omittedTitleSensitiveMembers = options.allMembers.filter((member) => {
+      if (visibleIdSet.has(member.id)) return false;
       const state = resolveLibraryAddonCardFilter(member, filterCtx, {
         forceShowHiddenCards: options.forceShowHiddenCards,
       });
-      return state.hiddenCard && memberNeedsTitleRedaction(state);
+      return memberNeedsTitleRedaction(state);
     });
-    if (hiddenTitleSensitiveMembers.length > 0 && bundleNameLower) {
-      const hiddenMatches = hiddenTitleSensitiveMembers.some((m) =>
+    if (omittedTitleSensitiveMembers.length > 0 && bundleNameLower) {
+      const omittedMatches = omittedTitleSensitiveMembers.some((m) =>
         memberTitleOverlapsBundleName(m, bundleNameLower),
       );
       const safeVisibleMatches = eligible.some(
@@ -1031,7 +1033,7 @@ export function resolveBundleCoverPresentation(
           !memberNeedsTitleRedaction(e.state) &&
           memberTitleOverlapsBundleName(e.member, bundleNameLower),
       );
-      if (hiddenMatches || !safeVisibleMatches) {
+      if (omittedMatches || !safeVisibleMatches) {
         redactTitle = true;
       }
     }
@@ -1121,6 +1123,32 @@ export interface FilteredBundleMapItem extends FilterEvaluationDisplay {
   redactText: boolean;
 }
 
+export function buildFilteredAddonMaps(
+  addon: AddonSummary,
+  filterCtx: FilterLookupSource,
+  detailOverride?: DetailFilterState,
+): FilteredBundleMapItem[] {
+  if (addon.maps.length === 0) return [];
+  const detail = detailOverride ?? resolveLibraryAddonDetailFilter(addon, filterCtx);
+  const imgSources = collectAddonImageSources(addon);
+  return addon.maps.map((map) => {
+    const trimmedImg = map.imagePath?.trim();
+    const imgIdx = trimmedImg ? imgSources.indexOf(trimmedImg) : -1;
+    const coverMode: CoverFilterMode = trimmedImg
+      ? imgIdx >= 0
+        ? detail.imageModeAt(imgIdx)
+        : detail.mapCoverMode
+      : 'none';
+    return {
+      map,
+      coverMode,
+      pendingEvaluation: detail.pendingEvaluation,
+      failureDisplay: detail.failureDisplay,
+      redactText: detail.redactText,
+    };
+  });
+}
+
 export function buildFilteredBundleMaps(
   bundle: BundleRecord,
   visibleMembers: readonly AddonSummary[],
@@ -1132,27 +1160,11 @@ export function buildFilteredBundleMaps(
     const seenCodes = new Set<string>();
     const out: FilteredBundleMapItem[] = [];
     for (const member of visibleMembers) {
-      if (member.maps.length === 0) continue;
-      const detail = resolveLibraryAddonDetailFilter(member, filterCtx);
-      const imgSources = collectAddonImageSources(member);
-      for (const map of member.maps) {
-        const codeKey = map.code.toLowerCase();
+      for (const item of buildFilteredAddonMaps(member, filterCtx)) {
+        const codeKey = item.map.code.toLowerCase();
         if (seenCodes.has(codeKey)) continue;
         seenCodes.add(codeKey);
-        const trimmedImg = map.imagePath?.trim();
-        const imgIdx = trimmedImg ? imgSources.indexOf(trimmedImg) : -1;
-        const coverMode: CoverFilterMode = trimmedImg
-          ? imgIdx >= 0
-            ? detail.imageModeAt(imgIdx)
-            : detail.mapCoverMode
-          : 'none';
-        out.push({
-          map,
-          coverMode,
-          pendingEvaluation: detail.pendingEvaluation,
-          failureDisplay: detail.failureDisplay,
-          redactText: detail.redactText,
-        });
+        out.push(item);
       }
     }
     return out;

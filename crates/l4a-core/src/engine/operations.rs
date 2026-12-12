@@ -2,10 +2,9 @@ use super::L4aEngine;
 use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::grouping::{
-    apply_profile_checked, create_manual_bundle, delete_bundle, delete_profile,
-    execute_folder_toggle_plan, import_collection_to_folder, plan_roll_random_folder,
-    plan_toggle_addons_in_folder, plan_toggle_folder, rebuild_auto_bundles, save_profile,
-    set_bundle_locked, track_workshop_collection, untrack_workshop_collection, FolderTogglePlan,
+    apply_profile_checked, create_manual_bundle, execute_folder_toggle_plan,
+    plan_roll_random_folder, plan_toggle_addons_in_folder, plan_toggle_folder,
+    rebuild_auto_bundles, track_workshop_collection, FolderTogglePlan,
 };
 use crate::ops::{
     apply_renames_checked, delete_addons_checked, move_addons_checked, preview_batch_rename,
@@ -355,17 +354,15 @@ impl L4aEngine {
         name: String,
         member_addon_ids: Vec<AddonId>,
     ) -> Result<BundleRecord, CoreError> {
-        let _workspace = self.lock_workspace()?;
-        create_manual_bundle(&self.db, name, member_addon_ids)
+        self.mutate_workspace(|e| create_manual_bundle(&e.db, name, member_addon_ids))
     }
 
     pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError> {
-        let _workspace = self.lock_workspace()?;
-        set_bundle_locked(&self.db, id, locked)
+        self.mutate_workspace(|e| e.db.set_bundle_locked(id, locked))
     }
 
     pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| delete_bundle(&e.db, id))
+        self.mutate_workspace(|e| e.db.delete_bundle(id))
     }
 
     pub async fn track_collection(
@@ -374,11 +371,14 @@ impl L4aEngine {
         auto_sync: bool,
     ) -> Result<TrackedCollectionRecord, CoreError> {
         let resolver = self.resolver.read().unwrap().clone();
-        track_workshop_collection(&self.db, &resolver, collection_id, auto_sync).await
+        let record =
+            track_workshop_collection(&self.db, &resolver, collection_id, auto_sync).await?;
+        self.emit_workspace_update();
+        Ok(record)
     }
 
     pub fn untrack_collection(&self, collection_id: WorkshopId) -> Result<(), CoreError> {
-        untrack_workshop_collection(&self.db, collection_id)
+        self.mutate_workspace(|e| e.db.delete_tracked_collection(collection_id))
     }
 
     pub fn save_folder(&self, req: SaveFolderRequest) -> Result<AddonFolder, CoreError> {
@@ -423,7 +423,7 @@ impl L4aEngine {
         collection_id: WorkshopId,
         parent_id: Option<&FolderId>,
     ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| import_collection_to_folder(&e.db, collection_id, parent_id))
+        self.mutate_workspace(|e| e.db.import_collection_to_folder(collection_id, parent_id))
     }
 
     fn run_folder_toggle(
@@ -473,11 +473,14 @@ impl L4aEngine {
     }
 
     pub fn save_profile(&self, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError> {
-        save_profile(&self.db, profile)
+        self.mutate_workspace(|e| {
+            e.db.save_profile(&profile)?;
+            Ok(profile)
+        })
     }
 
     pub fn delete_profile(&self, id: &ProfileId) -> Result<(), CoreError> {
-        delete_profile(&self.db, id)
+        self.mutate_workspace(|e| e.db.delete_profile(id))
     }
 
     pub fn apply_profile(&self, id: &ProfileId) -> Result<ProfileApplyReport, CoreError> {

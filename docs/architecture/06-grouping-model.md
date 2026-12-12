@@ -37,6 +37,6 @@
 
 ## 4. 向后兼容与平滑迁移
 
-- SQLite 迁移 **v3** 会在首次启动时自动创建 `org_folders` 与 `org_folder_addons`，并将旧版 `user_groups` / `user_group_addons` 数据一次性迁移为顶层 `normal` 文件夹（原 `tags_json` 转为 `note`，原 `color` 完整保留），不删除旧表，保证零数据丢失。
-- 批量重命名规则中的「分组前缀 (`enableGroupPrefix`)」已无缝改为读取组件所属文件夹名称。
+- SQLite 迁移 **v3** 会在首次启动时自动创建 `org_folders` 与 `org_folder_addons`，并将旧版 `user_groups` / `user_group_addons` 数据一次性迁移为顶层 `normal` 文件夹（原 `tags_json` 转为 `note`，原 `color` 完整保留；若同一组件曾属于多个旧分组，按分组顺序通过 `INSERT OR IGNORE` 归入首个文件夹以满足单父树约束，并对多包整合执行同目录对齐），不删除旧表，保证原表数据可回溯。
+- 批量重命名规则中的「文件夹前缀 (`enableGroupPrefix`)」已无缝改为读取组件所属文件夹名称。
 - 文件夹及成员表预留了 `sort_order` 字段，为后续加载顺序/优先级管理保留清晰扩展点。

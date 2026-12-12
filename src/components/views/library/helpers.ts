@@ -38,6 +38,7 @@ export type LibraryDisplayItem =
       kind: 'bundle';
       bundle: BundleRecord;
       allMembers: AddonSummary[];
+      allKnownMembers: AddonSummary[];
       visibleMembers: AddonSummary[];
       matchedMembers: AddonSummary[];
     };
@@ -344,6 +345,7 @@ export function buildLibraryDisplayItems({
           kind: 'bundle',
           bundle,
           allMembers: unclaimedMembers,
+          allKnownMembers,
           visibleMembers,
           matchedMembers,
         });
@@ -362,7 +364,7 @@ export function buildLibraryDisplayItems({
     if (entry.kind === 'bundle') {
       if (filterCtx && entry.visibleMembers.length > 0) {
         const pres = resolveBundleCoverPresentation(entry.visibleMembers, filterCtx, {
-          allMembers: entry.allMembers,
+          allMembers: entry.allKnownMembers,
           bundleCoverImage: entry.bundle.coverImage,
           bundleName: entry.bundle.name,
           forceShowHiddenCards: !enforceHide,

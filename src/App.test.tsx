@@ -1759,7 +1759,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     );
   });
 
-  it('omits hidden-member bundle.coverImage on UI cards and includes hiddenCard addon changes in ProfilesTab and OrganizeInspectorSheet with redacted names', async () => {
+  it('omits hidden-member bundle.coverImage on UI cards and includes hiddenCard addon changes in PresetDetailPane and BundleInspectorSheet with redacted names', async () => {
     const initial = await previewEngine.getDashboardSnapshot();
     // Make addons[1] (ws:2814105100, in Chernobyl bundle) an explicit NSFW item that will become hiddenCard under hide_card!
     const hiddenMemberCover =

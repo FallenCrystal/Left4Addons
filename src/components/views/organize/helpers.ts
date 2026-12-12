@@ -1,18 +1,28 @@
 import { useEffect, useMemo } from 'react';
 import type { useTranslation } from 'react-i18next';
-import type { AddonSummary, BundleRecord, LoadoutProfile } from '../../../api/ipc';
-import { useContentFilterContext } from '../../../state/ContentFilterContext';
+import type {
+  AddonSummary,
+  BundleRecord,
+  LoadoutProfile,
+  TrackedCollectionRecord,
+} from '../../../api/ipc';
+import {
+  useContentFilterContext,
+  type ContentFilterContextValue,
+} from '../../../state/ContentFilterContext';
 import {
   addonFilterKey,
   formatRedactedAddonLabel,
   resolveAddonVerdict,
-  type resolveBundleCoverPresentation,
+  resolveBundleCoverPresentation,
+  type BundleCoverPresentation,
 } from '../../../utils/contentFilter';
 
 export interface ProfileDiff {
   toEnable: AddonSummary[];
   toDisable: AddonSummary[];
   unchangedEnabled: AddonSummary[];
+  skippedWorkshop: AddonSummary[];
   missingIds: string[];
 }
 
@@ -23,19 +33,22 @@ export interface MemberRowBadge {
 
 export function computeProfileDiff(
   profile: LoadoutProfile,
-  addonsById: Map<string, AddonSummary>,
-  loadingAddons: AddonSummary[],
+  addonsById: ReadonlyMap<string, AddonSummary>,
+  loadingAddons: readonly AddonSummary[],
 ): ProfileDiff {
   const desired = new Set(profile.enabledAddonIds);
   const toEnable: AddonSummary[] = [];
   const toDisable: AddonSummary[] = [];
   const unchangedEnabled: AddonSummary[] = [];
+  const skippedWorkshop: AddonSummary[] = [];
   const missingIds: string[] = [];
 
   for (const id of desired) {
     const found = addonsById.get(id);
     if (!found || found.installState !== 'installed') {
       missingIds.push(id);
+    } else if (found.primaryDir !== 'loading') {
+      skippedWorkshop.push(found);
     }
   }
   for (const addon of loadingAddons) {
@@ -44,12 +57,12 @@ export function computeProfileDiff(
     else if (!want && addon.enabled) toDisable.push(addon);
     else if (want && addon.enabled) unchangedEnabled.push(addon);
   }
-  return { toEnable, toDisable, unchangedEnabled, missingIds };
+  return { toEnable, toDisable, unchangedEnabled, skippedWorkshop, missingIds };
 }
 
 export function resolveFilteredBundleTitle(
   bundle: BundleRecord,
-  coverPres: ReturnType<typeof resolveBundleCoverPresentation> | null,
+  coverPres: BundleCoverPresentation | null,
   visibleMembers: readonly AddonSummary[],
   allMembers: readonly AddonSummary[],
   t: ReturnType<typeof useTranslation>['t'],
@@ -74,6 +87,67 @@ export function countVisibleBundleMaps(
     for (const map of m.maps) codes.add(map.code);
   }
   return codes.size;
+}
+
+export function resolveBundleCardState(
+  bundle: BundleRecord,
+  visibleMembers: readonly AddonSummary[],
+  allKnownMembers: readonly AddonSummary[],
+  filterCtx: ContentFilterContextValue,
+  t: ReturnType<typeof useTranslation>['t'],
+  options?: { forceShowHiddenCards?: boolean },
+): {
+  coverPres: BundleCoverPresentation;
+  displayName: string;
+  visibleMapsCount: number;
+  revealAll: () => void;
+} {
+  const coverPres = resolveBundleCoverPresentation([...visibleMembers], filterCtx, {
+    allMembers: [...allKnownMembers],
+    bundleCoverImage: bundle.coverImage,
+    bundleName: bundle.name,
+    forceShowHiddenCards: options?.forceShowHiddenCards,
+  });
+  const displayName = resolveFilteredBundleTitle(
+    bundle,
+    coverPres,
+    visibleMembers,
+    allKnownMembers,
+    t,
+  );
+  const visibleMapsCount = countVisibleBundleMaps(bundle, visibleMembers, allKnownMembers);
+  const revealAll = () => {
+    for (const member of visibleMembers) {
+      filterCtx.revealCard(addonFilterKey(member.id));
+    }
+  };
+  return { coverPres, displayName, visibleMapsCount, revealAll };
+}
+
+export function getVisibleCollectionWorkshopIds(
+  col: TrackedCollectionRecord,
+  addonsByWorkshopId: ReadonlyMap<string, AddonSummary>,
+  hiddenAddonIds: ReadonlySet<string>,
+): string[] {
+  return col.memberWorkshopIds.filter((wid) => {
+    const local = addonsByWorkshopId.get(wid);
+    return !local || !hiddenAddonIds.has(local.id);
+  });
+}
+
+export function resolveContextMenuPoint(e: {
+  clientX: number;
+  clientY: number;
+  currentTarget: EventTarget | null;
+}): { x: number; y: number } {
+  if (e.clientX === 0 && e.clientY === 0 && e.currentTarget instanceof HTMLElement) {
+    const rect = e.currentTarget.getBoundingClientRect();
+    return {
+      x: Math.round(rect.left + Math.min(24, rect.width / 2)),
+      y: Math.round(rect.bottom - 4),
+    };
+  }
+  return { x: e.clientX, y: e.clientY };
 }
 
 export function usePrioritizeFilterKeys(
