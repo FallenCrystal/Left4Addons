@@ -51,7 +51,13 @@ function normalizeEntries(entries: ContextMenuEntry[]): ContextMenuEntry[] {
 export function ContextMenu({ menu, onClose }: ContextMenuProps) {
   const { t } = useTranslation();
   const menuRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  const closedBySelectRef = useRef(false);
   const [coords, setCoords] = useState<{ left: number; top: number }>({ left: -9999, top: -9999 });
+
+  useLayoutEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const entries = useMemo(() => (menu ? normalizeEntries(menu.entries) : []), [menu]);
   const isOpen = Boolean(menu && entries.length > 0);
@@ -87,17 +93,21 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
 
   useEffect(() => {
     if (!isOpen) return;
+    closedBySelectRef.current = false;
     const token = Symbol('context-menu');
     overlayStack.push(token);
     const menuEl = menuRef.current;
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    menuEl?.focus({ preventScroll: true });
+
+    const closeMenu = () => onCloseRef.current();
 
     const onPointerDown = (e: PointerEvent) => {
       if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
         return;
       }
-      onClose();
+      closeMenu();
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -106,11 +116,11 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
         e.preventDefault();
         e.stopPropagation();
         e.stopImmediatePropagation();
-        onClose();
+        closeMenu();
         return;
       }
       if (e.key === 'Tab') {
-        onClose();
+        closeMenu();
         return;
       }
       const root = menuRef.current;
@@ -141,30 +151,35 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
       if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
         return;
       }
-      onClose();
+      closeMenu();
     };
 
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', onClose);
-    window.addEventListener('blur', onClose);
+    window.addEventListener('resize', closeMenu);
+    window.addEventListener('blur', closeMenu);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
       window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', onClose);
-      window.removeEventListener('blur', onClose);
+      window.removeEventListener('resize', closeMenu);
+      window.removeEventListener('blur', closeMenu);
       const idx = overlayStack.lastIndexOf(token);
       if (idx >= 0) overlayStack.splice(idx, 1);
       const active = document.activeElement;
       const focusLeftBehind =
         !active || active === document.body || Boolean(menuEl?.contains(active));
-      if (focusLeftBehind && overlayStack.length === 0 && previouslyFocused?.isConnected) {
+      if (
+        !closedBySelectRef.current &&
+        focusLeftBehind &&
+        overlayStack.length === 0 &&
+        previouslyFocused?.isConnected
+      ) {
         previouslyFocused.focus({ preventScroll: true });
       }
     };
-  }, [isOpen, onClose]);
+  }, [isOpen]);
 
   if (!menu || entries.length === 0 || typeof document === 'undefined') {
     return null;
@@ -203,7 +218,8 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
             disabled={entry.disabled}
             onClick={(e) => {
               e.stopPropagation();
-              onClose();
+              closedBySelectRef.current = true;
+              onCloseRef.current();
               entry.onSelect();
             }}
           >

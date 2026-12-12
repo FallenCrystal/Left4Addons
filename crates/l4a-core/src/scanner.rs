@@ -383,6 +383,8 @@ pub(crate) fn scan_and_commit<T>(
         }
         for (old_id, new_id) in &exclusion_migrations {
             LocalDb::migrate_filter_exclusion_addon_id_tx(tx, old_id, new_id)?;
+            LocalDb::migrate_load_order_addon_id_tx(tx, old_id, new_id)?;
+            LocalDb::migrate_folder_addon_id_tx(tx, old_id, new_id)?;
         }
         LocalDb::replace_physical_files_tx(tx, &physical_rows)?;
         LocalDb::replace_open_reconcile_issues_tx(tx, &issues)?;

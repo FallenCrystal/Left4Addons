@@ -1,7 +1,7 @@
 use crate::audit::{
     audited, batch_summary, filter_batch_summary, filter_status_summary, folder_toggle_summary,
-    game_status_summary, hotplug_summary, no_summary, profile_summary, reconcile_summary,
-    search_summary, sync_summary, OP_TARGET,
+    game_status_summary, hotplug_summary, load_priority_apply_summary, load_priority_state_summary,
+    no_summary, profile_summary, reconcile_summary, search_summary, sync_summary, OP_TARGET,
 };
 use crate::TauriState;
 use l4a_core::steam::SteamCapabilities;
@@ -12,10 +12,11 @@ use l4a_protocol::{
     BundleRecord, DashboardSnapshot, DependencyCheckResult, DesktopError, DesktopErrorCode,
     FilterCacheClearResult, FilterEvaluationBatchResponse, FilterEvaluationTarget,
     FolderDeletePolicy, FolderId, FolderToggleReport, GameInstanceStatus, HotplugSyncReport,
-    IssueId, LaunchGameRequest, LoadoutProfile, LocalFilterStatus, ProfileApplyReport, ProfileId,
-    ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig,
-    SaveFolderRequest, SearchQuery, SearchResponse, SyncReport, TaskId, TrackedCollectionRecord,
-    UpsertFilterExclusionRequest, WorkshopId, WorkshopItemRecord,
+    IssueId, LaunchGameRequest, LoadPriorityApplyReport, LoadPriorityState, LoadoutProfile,
+    LocalFilterStatus, ProfileApplyReport, ProfileId, ReconcileAction, ReconcileBatchItem,
+    ReconcileBatchReport, RenamePreviewItem, RenameRuleConfig, SaveFolderRequest, SearchQuery,
+    SearchResponse, SyncReport, TaskId, TrackedCollectionRecord, UpsertFilterExclusionRequest,
+    WorkshopId, WorkshopItemRecord,
 };
 use std::io;
 use std::path::{Path, PathBuf};
@@ -894,6 +895,49 @@ pub async fn apply_profile(
         detail,
         profile_summary,
         run_engine_blocking(&state, move |engine| engine.apply_profile(&profile_id)),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn set_addon_load_order(
+    addon_ids: Vec<AddonId>,
+    state: State<'_, TauriState>,
+) -> Result<LoadPriorityApplyReport, DesktopError> {
+    let detail = ids_detail(&addon_ids);
+    audited(
+        "set_addon_load_order",
+        detail,
+        load_priority_apply_summary,
+        run_engine_blocking(&state, move |engine| {
+            engine.set_addon_load_order(&addon_ids)
+        }),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn reset_addon_load_order(
+    state: State<'_, TauriState>,
+) -> Result<LoadPriorityState, DesktopError> {
+    audited(
+        "reset_addon_load_order",
+        String::new(),
+        load_priority_state_summary,
+        run_engine_blocking(&state, |engine| engine.reset_addon_load_order()),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn import_load_order_from_addonlist(
+    state: State<'_, TauriState>,
+) -> Result<LoadPriorityState, DesktopError> {
+    audited(
+        "import_load_order_from_addonlist",
+        String::new(),
+        load_priority_state_summary,
+        run_engine_blocking(&state, |engine| engine.import_load_order_from_addonlist()),
     )
     .await
 }

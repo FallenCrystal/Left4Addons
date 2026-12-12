@@ -416,7 +416,7 @@ export function translateBackendMessage(raw: string, t: BackendTranslateFn): str
     const translated = t(rest);
     return translated && translated !== rest ? translated : trimmed;
   }
-  if (/^(?:game|toast|dialogs|settings|filter)\.[A-Za-z0-9_.]+$/.test(trimmed)) {
+  if (/^(?:game|toast|dialogs|settings|filter|priority)\.[A-Za-z0-9_.]+$/.test(trimmed)) {
     const translated = t(trimmed);
     if (translated && translated !== trimmed) {
       return translated;

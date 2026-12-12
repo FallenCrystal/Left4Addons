@@ -256,7 +256,12 @@ export function useOrganizeActions({
         async () => {
           const folder = await client.saveFolder(request);
           if (initialAddonIds && initialAddonIds.length > 0) {
-            await client.moveAddonsToFolder(initialAddonIds, folder.id);
+            try {
+              await client.moveAddonsToFolder(initialAddonIds, folder.id);
+            } catch (err) {
+              await refresh();
+              throw err;
+            }
           }
           return folder;
         },
@@ -266,7 +271,7 @@ export function useOrganizeActions({
             ? tRef.current('toast.movedToFolder', { count: initialAddonIds.length })
             : tRef.current('common.done'),
       ),
-    [client, runBusyAction, tRef],
+    [client, refresh, runBusyAction, tRef],
   );
 
   const moveFolder = useCallback(
@@ -347,14 +352,21 @@ export function useOrganizeActions({
         const skippedSet = new Set<string>();
         const selectedSet = new Set<string>();
         const items: FolderToggleReport['batch']['items'] = [];
-        for (const fid of folderIds) {
-          const r = await client.rollRandomFolder(fid);
-          enabledCount += r.enabledCount;
-          disabledCount += r.disabledCount;
-          if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
-          for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
-          for (const s of r.selectedAddonIds) selectedSet.add(s);
-          items.push(...r.batch.items);
+        let mutated = false;
+        try {
+          for (const fid of folderIds) {
+            const r = await client.rollRandomFolder(fid);
+            mutated = true;
+            enabledCount += r.enabledCount;
+            disabledCount += r.disabledCount;
+            if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
+            for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
+            for (const s of r.selectedAddonIds) selectedSet.add(s);
+            items.push(...r.batch.items);
+          }
+        } catch (err) {
+          if (mutated) await refresh();
+          throw err;
         }
         return {
           folderId: folderIds[0],
@@ -410,7 +422,7 @@ export function useOrganizeActions({
         };
       });
     },
-    [client, runToggleAction],
+    [client, refresh, runToggleAction],
   );
 
   const importCollectionToFolder = useCallback(
@@ -452,6 +464,81 @@ export function useOrganizeActions({
     [client, runToggleAction],
   );
 
+  const setAddonLoadOrder = useCallback(
+    async (addonIds: string[]) => {
+      setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
+      try {
+        const report = await client.setAddonLoadOrder(addonIds);
+        const refreshed = await refresh();
+        if (!refreshed) return report;
+
+        const hotplugNotified = getHotplugNotifySeq() !== seqBefore;
+        const translatedWarnings = report.warnings
+          .map((w) => translateBackendMessage(w, tRef.current))
+          .filter(Boolean);
+        const hasErrorWarning = report.warnings.some((w) => w.includes('errors.'));
+
+        if (translatedWarnings.length > 0) {
+          if (hasErrorWarning || !hotplugNotified) {
+            const base = report.addonlistSynced
+              ? tRef.current('priority.toastSavedSynced')
+              : tRef.current('priority.toastSavedOnly');
+            notify([base, ...translatedWarnings].join(' · '), {
+              tone: hasErrorWarning ? 'error' : 'default',
+            });
+          }
+          return report;
+        }
+
+        if (report.appliedLive) {
+          if (!hotplugNotified) {
+            notify(tRef.current('priority.toastAppliedLive'));
+          }
+        } else if (report.requiresRestart) {
+          notify(
+            tRef.current(
+              gameStatusRef.current.canAttachHook
+                ? 'priority.toastSavedRestartCanHook'
+                : 'priority.toastSavedRestart',
+            ),
+          );
+        } else if (report.addonlistSynced) {
+          notify(tRef.current('priority.toastSavedSynced'));
+        } else {
+          notify(tRef.current('priority.toastSavedOnly'));
+        }
+        return report;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, gameStatusRef, getHotplugNotifySeq, notify, refresh, setBusy, tRef],
+  );
+
+  const resetAddonLoadOrder = useCallback(
+    () =>
+      runBusyAction(
+        () => client.resetAddonLoadOrder(),
+        null,
+        () => tRef.current('priority.toastReset'),
+      ),
+    [client, runBusyAction, tRef],
+  );
+
+  const importLoadOrderFromAddonlist = useCallback(
+    () =>
+      runBusyAction(
+        () => client.importLoadOrderFromAddonlist(),
+        null,
+        () => tRef.current('priority.toastImported'),
+      ),
+    [client, runBusyAction, tRef],
+  );
+
   return {
     rebuildBundles,
     createManualBundle,
@@ -473,5 +560,8 @@ export function useOrganizeActions({
     saveProfile,
     deleteProfile,
     applyProfile,
+    setAddonLoadOrder,
+    resetAddonLoadOrder,
+    importLoadOrderFromAddonlist,
   };
 }

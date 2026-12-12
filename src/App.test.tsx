@@ -4209,4 +4209,180 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     const firstEnabledRowText = enabledFirstRows[0]?.textContent ?? '';
     expect(firstEnabledRowText).not.toContain('Local Custom Soundboard');
   });
+
+  it('manages addon load priority from Detail Sheet, Organize LoadPriorityPane, and Library priority sort', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 1. Open AddonDetailSheet for Yama -> inspect priority badge and jump directly to Organize -> Load Priority
+    fireEvent.click(await screen.findByRole('button', { name: 'Yama Campaign Remastered' }));
+    const detailDialog = await screen.findByRole('dialog', { name: 'Yama Campaign Remastered' });
+    expect(within(detailDialog).getByText('Load Priority')).toBeTruthy();
+    fireEvent.click(within(detailDialog).getByRole('button', { name: 'Manage Order' }));
+
+    // 2. LoadPriorityPane opens with Default Order and enabled rows
+    expect(await screen.findByRole('heading', { name: 'Addon Load Priority' })).toBeTruthy();
+    expect(screen.getByText('Default Order')).toBeTruthy();
+
+    const priorityList = screen.getByRole('list', { name: 'Addon Load Priority' });
+    const initialRows = within(priorityList).getAllByRole('listitem');
+    expect(initialRows.length).toBeGreaterThanOrEqual(3);
+
+    // Move last enabled row to top -> draft save bar appears with Save & Apply
+    const lastRow = initialRows[initialRows.length - 1];
+    const lastRowTitle = lastRow.querySelector('.md-title-small')?.textContent ?? '';
+    expect(lastRowTitle.length).toBeGreaterThan(0);
+    fireEvent.click(within(lastRow).getByRole('button', { name: 'Move to top' }));
+
+    const saveBtn = await screen.findByRole('button', { name: 'Save & Apply' });
+    fireEvent.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByText('Custom Order')).toBeTruthy();
+      expect(screen.queryByRole('button', { name: 'Save & Apply' })).toBeNull();
+    });
+    const savedRows = within(screen.getByRole('list', { name: 'Addon Load Priority' })).getAllByRole(
+      'listitem',
+    );
+    expect(savedRows[0].textContent).toContain(lastRowTitle);
+
+    // 3. Click #1 rank button -> type "3" and press Enter -> Discard restores saved order
+    fireEvent.click(within(savedRows[0]).getByRole('button', { name: 'Priority rank #1' }));
+    const rankInput = within(
+      screen.getByRole('list', { name: 'Addon Load Priority' }),
+    ).getByRole('textbox', { name: 'Jump to priority rank' });
+    fireEvent.change(rankInput, { target: { value: '3' } });
+    fireEvent.keyDown(rankInput, { key: 'Enter' });
+
+    const discardBtn = await screen.findByRole('button', { name: 'Discard' });
+    fireEvent.click(discardBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Save & Apply' })).toBeNull();
+    });
+
+    // 4. Switch to Library -> sort by Load Priority -> shows #1 rank pill on top item
+    fireEvent.click(screen.getByRole('button', { name: 'Library' }));
+    await screen.findByText('Chernobyl: Chapter One');
+    fireEvent.click(screen.getByRole('combobox', { name: 'Sort' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Load Priority' }));
+    expect(await screen.findByText('#1')).toBeTruthy();
+
+    // 5. Return to Organize via nav rail -> resets back to default view (not stuck on Load Priority)
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(await screen.findByRole('navigation', { name: 'Folder tree navigation' }));
+    expect(screen.queryByRole('list', { name: 'Addon Load Priority' })).toBeNull();
+    fireEvent.click(treeNav.getByRole('button', { name: /Load Priority/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Reset to Default' }));
+    await waitFor(() => {
+      expect(screen.getByText('Default Order')).toBeTruthy();
+    });
+  });
+
+  it('handles addonlistOutOfSync recovery and preserves Hotplug toast when saving load priority live', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const installedEnabled = snapshot.addons
+      .filter((a) => a.installState === 'installed' && a.enabled)
+      .map((a) => a.id);
+    snapshot.config.enableHotplug = true;
+    snapshot.config.enableLiveHotplug = true;
+    let loadPriorityState = {
+      customOrderActive: true,
+      orderedAddonIds: installedEnabled,
+      addonlistFound: true,
+      addonlistOutOfSync: true,
+      addonlistDisabledAddonIds: [] as string[],
+    };
+    snapshot.loadPriority = loadPriorityState;
+    const gameStatus: GameInstanceStatus = {
+      ...createDefaultGameInstanceStatus(),
+      state: 'hook_ready',
+      pid: 4242,
+      hookAttached: true,
+      hookDllStaged: true,
+      insecureMode: true,
+      phase: 'in_game',
+      currentMap: 'c1m1_hotel',
+    };
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
+      if (cmd === 'get_game_instance_status') return structuredClone(gameStatus);
+      if (cmd === 'get_steam_capabilities') {
+        return {
+          steamRunning: false,
+          sdkLoaded: false,
+          subscribedCount: 0,
+          subscribedIds: [],
+          message: 'offline',
+        };
+      }
+      if (cmd === 'set_addon_load_order') {
+        const addonIds = (args?.addonIds as string[]) ?? [];
+        loadPriorityState = {
+          ...loadPriorityState,
+          customOrderActive: addonIds.length > 0,
+          orderedAddonIds: addonIds,
+          addonlistOutOfSync: false,
+        };
+        snapshot.loadPriority = loadPriorityState;
+        eventHandler?.({
+          payload: {
+            type: 'addon_hotplug_applied',
+            report: {
+              applied: true,
+              phase: 'in_game',
+              deferredToMainMenu: true,
+              mountedVpks: ['mod_a.vpk'],
+              unmountedVpks: [],
+              executedCommands: [],
+              warnings: [],
+            },
+          },
+        });
+        return {
+          orderedCount: addonIds.length,
+          addonlistSynced: true,
+          appliedLive: true,
+          requiresRestart: false,
+          warnings: [],
+        };
+      }
+      if (cmd === 'import_load_order_from_addonlist') {
+        loadPriorityState = {
+          ...loadPriorityState,
+          customOrderActive: true,
+          addonlistOutOfSync: false,
+        };
+        snapshot.loadPriority = loadPriorityState;
+        return structuredClone(loadPriorityState);
+      }
+      return structuredClone(snapshot);
+    });
+
+    render(<App />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Organize' }));
+    const treeNav = within(await screen.findByRole('navigation', { name: 'Folder tree navigation' }));
+    fireEvent.click(treeNav.getByRole('button', { name: /Load Priority/ }));
+
+    expect(
+      await screen.findByText('addonlist.txt order differs from saved priority'),
+    ).toBeTruthy();
+
+    // Clicking Reapply Saved Order emits an in-game deferred Hotplug toast; setAddonLoadOrder
+    // must NOT overwrite it with a duplicate "Load priority saved and applied live via Hotplug" toast.
+    fireEvent.click(screen.getByRole('button', { name: 'Reapply Saved Order' }));
+    await waitFor(() => {
+      expect(screen.queryByText('addonlist.txt order differs from saved priority')).toBeNull();
+    });
+    expect(
+      screen.queryByText('Load priority saved and applied live via Hotplug'),
+    ).toBeNull();
+
+    // Import from addonlist.txt clears out-of-sync and displays its confirmation toast.
+    fireEvent.click(screen.getByRole('button', { name: 'Import from addonlist.txt' }));
+    expect(
+      await screen.findByText('Imported current load order from addonlist.txt'),
+    ).toBeTruthy();
+  });
 });

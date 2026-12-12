@@ -655,6 +655,8 @@ impl L4aEngine {
             })
             .collect();
 
+        let load_priority = self.compute_load_priority_state(&config, &addons)?;
+
         Ok(DashboardSnapshot {
             config,
             addons,
@@ -668,6 +670,7 @@ impl L4aEngine {
             cached_filter_verdicts,
             filter_policy_signature,
             filter_cache_generation: filter_cache.generation,
+            load_priority,
         })
     }
 

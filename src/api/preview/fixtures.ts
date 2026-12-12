@@ -533,6 +533,21 @@ export function createInitialSnapshot(): DashboardSnapshot {
         enabledAddonIds: ['hash:7f6e5d4c3b2a1098'],
       },
     ],
+    loadPriority: {
+      customOrderActive: false,
+      orderedAddonIds: [
+        'ws:2814104912',
+        'ws:2814105100',
+        'ws:3011942811',
+        'ws:3209812304',
+        'ws:2991004512',
+        'ws:3120481120',
+        'hash:7f6e5d4c3b2a1098',
+      ],
+      addonlistFound: true,
+      addonlistOutOfSync: false,
+      addonlistDisabledAddonIds: [],
+    },
     openIssues: [
       {
         id: 'overwritten_2814104912@preview1',

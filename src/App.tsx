@@ -36,6 +36,7 @@ import {
   getFolderPathString,
   partitionBatchToggleTargets,
   type FolderBadgeInfo,
+  type OrganizeSelection,
 } from './components/views/organize/treeHelpers';
 import { ReconcileView } from './components/views/ReconcileView';
 import { SettingsView, type SettingsSection } from './components/views/SettingsView';
@@ -55,6 +56,10 @@ import {
 export function App() {
   const { t, i18n } = useTranslation();
   const [destination, setDestination] = useState<NavDestination>('library');
+  const [organizeSelectionReq, setOrganizeSelectionReq] = useState<{
+    selection: OrganizeSelection;
+    nonce: number;
+  }>({ selection: { kind: 'all' }, nonce: 0 });
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('paths');
   const [themePref, setThemePref] = useState<ThemePreference>(() => loadThemePreference());
   const [systemScheme, setSystemScheme] = useState<'light' | 'dark'>(() =>
@@ -64,7 +69,6 @@ export function App() {
     themePref.mode === 'system' ? systemScheme : themePref.mode;
 
   const [externalFilter, setExternalFilter] = useState<ExternalAddonFilter | null>(null);
-  const [pendingOrganizeFolderId, setPendingOrganizeFolderId] = useState<string | null>(null);
   const [detailAddonId, setDetailAddonId] = useState<string | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
   const [tasksTab, setTasksTab] = useState<'queue' | 'sync'>('queue');
@@ -302,6 +306,29 @@ export function App() {
     setDestination('settings');
   }, []);
 
+  const openLoadPriority = useCallback(() => {
+    setOrganizeSelectionReq((prev) => ({
+      selection: { kind: 'priority' },
+      nonce: prev.nonce + 1,
+    }));
+    setDestination('organize');
+  }, []);
+
+  const handleSaveLoadOrder = useCallback(
+    async (addonIds: string[]) => Boolean(await ctrl.setAddonLoadOrder(addonIds)),
+    [ctrl],
+  );
+
+  const handleResetLoadOrder = useCallback(
+    async () => Boolean(await ctrl.resetAddonLoadOrder()),
+    [ctrl],
+  );
+
+  const handleImportLoadOrder = useCallback(
+    async () => Boolean(await ctrl.importLoadOrderFromAddonlist()),
+    [ctrl],
+  );
+
   const filterContextValue = useMemo(
     () => ({
       filterConfig: ctrl.filterConfig,
@@ -392,7 +419,12 @@ export function App() {
 
       <NavigationRail
         active={destination}
-        onSelect={setDestination}
+        onSelect={(next) => {
+          setOrganizeSelectionReq((prev) =>
+            prev.selection.kind === 'all' ? prev : { selection: { kind: 'all' }, nonce: prev.nonce },
+          );
+          setDestination(next);
+        }}
         onScan={() => void ctrl.scan()}
         scanning={ctrl.scanning}
         openIssuesCount={ctrl.snapshot?.openIssues.length ?? 0}
@@ -441,6 +473,7 @@ export function App() {
             addons={ctrl.snapshot.addons}
             bundles={ctrl.snapshot.bundles}
             folders={ctrl.snapshot.folders}
+            loadPriority={ctrl.snapshot.loadPriority}
             namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
             collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
             onToggleCollapseBundles={(next) => {
@@ -471,7 +504,10 @@ export function App() {
             onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
             onOpenInFileManager={handleOpenInFileManager}
             onOpenFolderInOrganize={(folderId) => {
-              setPendingOrganizeFolderId(folderId);
+              setOrganizeSelectionReq((prev) => ({
+                selection: { kind: 'folder', id: folderId },
+                nonce: prev.nonce + 1,
+              }));
               setDestination('organize');
             }}
             onCopy={(text) => void handleCopy(text)}
@@ -495,8 +531,10 @@ export function App() {
             collections={ctrl.snapshot.collections}
             folders={ctrl.snapshot.folders}
             profiles={ctrl.snapshot.profiles}
-            initialFolderId={pendingOrganizeFolderId}
-            onConsumeInitialFolder={() => setPendingOrganizeFolderId(null)}
+            loadPriority={ctrl.snapshot.loadPriority}
+            gameStatus={ctrl.gameStatus}
+            initialSelection={organizeSelectionReq.selection}
+            selectionNonce={organizeSelectionReq.nonce}
             liveDownloads={ctrl.liveDownloads}
             busy={ctrl.busy}
             onRebuildBundles={() => void ctrl.rebuildBundles()}
@@ -527,6 +565,9 @@ export function App() {
             onEditProfile={(profile) => setProfileDialogState({ open: true, initial: profile })}
             onDeleteProfile={(id) => void ctrl.deleteProfile(id)}
             onApplyProfile={(id) => void ctrl.applyProfile(id)}
+            onSaveLoadOrder={handleSaveLoadOrder}
+            onResetLoadOrder={handleResetLoadOrder}
+            onImportLoadOrder={handleImportLoadOrder}
             onBulkToggle={handleBatchToggle}
             onToggleSingle={handleToggleSingle}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
@@ -633,6 +674,7 @@ export function App() {
         bundles={bundles}
         folders={folders}
         folderBadge={activeDetailFolderBadge}
+        loadPriority={ctrl.snapshot?.loadPriority}
         busy={ctrl.busy}
         onClose={() => setDetailAddonId(null)}
         onToggle={handleToggleSingle}
@@ -645,6 +687,8 @@ export function App() {
         onSelectAddon={(addon) => setDetailAddonId(addon.id)}
         onMoveToFolder={(addon) => setMoveToFolderIds([addon.id])}
         onRemoveFromFolder={(addonId) => void ctrl.moveAddonsToFolder([addonId], null)}
+        onSaveLoadOrder={handleSaveLoadOrder}
+        onOpenLoadPriority={openLoadPriority}
         onOpenExternal={(url) => setExternalUrl(url)}
         onOpenInFileManager={handleOpenInFileManager}
         onCopy={(text) => void handleCopy(text)}

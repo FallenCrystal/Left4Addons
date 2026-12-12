@@ -6,6 +6,7 @@ import {
 } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
+  ArrowUpDown,
   Bookmark,
   ChevronDown,
   ChevronRight,
@@ -19,6 +20,7 @@ import {
 import type {
   AddonSummary,
   LoadoutProfile,
+  LoadPriorityState,
   TrackedCollectionRecord,
 } from '../../../api/ipc';
 import { IconButton } from '../../m3/primitives';
@@ -132,6 +134,8 @@ export interface OrganizeTreeSidebarProps {
   tree: FolderTreeIndex;
   dnd: ReturnType<typeof useOrganizeDragDrop>;
   bundlesCount: number;
+  enabledAddonsCount: number;
+  loadPriority?: LoadPriorityState;
   profiles: LoadoutProfile[];
   collections: TrackedCollectionRecord[];
   addonsByWorkshopId: ReadonlyMap<string, AddonSummary>;
@@ -154,6 +158,8 @@ export function OrganizeTreeSidebar({
   tree,
   dnd,
   bundlesCount,
+  enabledAddonsCount,
+  loadPriority,
   profiles,
   collections,
   addonsByWorkshopId,
@@ -293,6 +299,20 @@ export function OrganizeTreeSidebar({
           label={t('organize.bundles')}
           count={bundlesCount}
           onClick={() => onSelect({ kind: 'bundles' })}
+        />
+        <TreeNavRow
+          active={selection.kind === 'priority'}
+          icon={<ArrowUpDown size={15} style={{ flexShrink: 0 }} />}
+          label={t('priority.navTitle')}
+          count={enabledAddonsCount}
+          statusDot={
+            loadPriority?.addonlistOutOfSync
+              ? 'conflict'
+              : loadPriority?.customOrderActive
+                ? 'all'
+                : undefined
+          }
+          onClick={() => onSelect({ kind: 'priority' })}
         />
       </div>
 

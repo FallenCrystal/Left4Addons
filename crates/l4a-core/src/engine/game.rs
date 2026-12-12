@@ -8,10 +8,10 @@ use crate::ops::addon_path;
 use crate::steam::resolve_l4d2_game_paths;
 use l4a_protocol::{
     head_mounted_vpks, normalize_win_vpk_path, strip_win_dir_prefix, win_vpk_match_key,
-    win_vpk_paths_eq, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole, GameInstanceState,
-    GameInstanceStatus, HookRuntimeSnapshot, HotplugApplyOptions, HotplugMapState,
-    HotplugReloadHints, HotplugSyncReport, InstallState, IssueId, LaunchGameRequest,
-    ReconcileAction,
+    win_vpk_paths_eq, AddonDirType, AddonId, AddonSummary, AppConfig, CoreEvent, FileRole,
+    GameInstanceState, GameInstanceStatus, HookRuntimeSnapshot, HotplugApplyOptions,
+    HotplugMapState, HotplugReloadHints, HotplugSyncReport, InstallState, IssueId,
+    LaunchGameRequest, LoadPriorityApplyReport, LoadPriorityState, ReconcileAction,
 };
 use l4a_vpk::{
     inspect_dummy_vpk, inspect_hotplug_vpk_scopes, inspect_vpk_mount_scope,
@@ -296,20 +296,28 @@ fn expand_engine_path_aliases(paths: &[String], cfg: &AppConfig, mod_dir: &str) 
     let norm_loading = normalize_win_vpk_path(&cfg.loading_dir);
     let norm_workshop = normalize_win_vpk_path(&cfg.workshop_dir);
 
-    let same_canon = |a: &str, b: &str| -> bool {
-        if a.is_empty() || b.is_empty() {
+    let same_canon = |raw_a: &Path, raw_b: &Path, norm_a: &str, norm_b: &str| -> bool {
+        if norm_a.is_empty() || norm_b.is_empty() || norm_a.eq_ignore_ascii_case(norm_b) {
             return false;
         }
-        if a.to_lowercase() == b.to_lowercase() {
-            return false;
-        }
-        match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        match (std::fs::canonicalize(raw_a), std::fs::canonicalize(raw_b)) {
             (Ok(ca), Ok(cb)) => ca == cb,
             _ => false,
         }
     };
-    let loading_junctioned = same_canon(&norm_loading, &engine_addons);
-    let workshop_junctioned = same_canon(&norm_workshop, &engine_workshop);
+    let mod_path = Path::new(mod_dir.trim());
+    let loading_junctioned = same_canon(
+        Path::new(cfg.loading_dir.trim()),
+        &mod_path.join("addons"),
+        &norm_loading,
+        &engine_addons,
+    );
+    let workshop_junctioned = same_canon(
+        Path::new(cfg.workshop_dir.trim()),
+        &mod_path.join("addons").join("workshop"),
+        &norm_workshop,
+        &engine_workshop,
+    );
     if !loading_junctioned && !workshop_junctioned {
         return paths.to_vec();
     }
@@ -626,16 +634,36 @@ impl L4aEngine {
 
         if let Some(activated) = &pending.activated {
             let result = self
-                .collect_all_enabled_disk_vpks_ordered(&cfg, &[])
-                .and_then(|paths| {
-                    let paths: Vec<_> = paths
+                .collect_ordered_vpk_inventory(&cfg, &[])
+                .and_then(|inv| {
+                    let paths: Vec<_> = inv
+                        .enabled_disk
                         .into_iter()
                         .filter(|path| is_enabled_vpk_path(Path::new(path)))
                         .collect();
+                    let real: Vec<_> = inv
+                        .enabled_real
+                        .into_iter()
+                        .filter(|path| is_enabled_vpk_path(Path::new(path)))
+                        .collect();
+                    let dummies: Vec<_> = inv
+                        .enabled_dummies
+                        .into_iter()
+                        .filter(|path| is_enabled_vpk_path(Path::new(path)))
+                        .collect();
+                    let priority_order = (!inv.saved_load_order.is_empty())
+                        .then_some((real.as_slice(), dummies.as_slice()));
                     let mut desired = Vec::new();
-                    reconcile_addonlist(&cfg, &paths, activated, &mut desired, false)
-                        .and_then(write_addonlist)
-                        .map_err(CoreError::Io)
+                    reconcile_addonlist(
+                        &cfg,
+                        &paths,
+                        activated,
+                        &mut desired,
+                        false,
+                        priority_order,
+                    )
+                    .and_then(write_addonlist)
+                    .map_err(CoreError::Io)
                 });
             match result {
                 Ok(()) => {
@@ -694,14 +722,8 @@ impl L4aEngine {
                         Err(CoreError::Conflict(ref key)) if key == ADDONLIST_SYNC_FAILED => {
                             let is_invalid_addonlist = resolve_addonlist_context(&cfg, true)
                                 .is_some_and(|(addonlist_path, addons_dir)| {
-                                    let empty_indexed = HashSet::new();
                                     AddonListFile::read_source_with_probe(&addonlist_path, |key| {
-                                        addonlist_key_exists_on_disk(
-                                            key,
-                                            &addons_dir,
-                                            &cfg,
-                                            &empty_indexed,
-                                        )
+                                        addonlist_key_exists(key, &addons_dir, &cfg, None, true)
                                     })
                                     .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
                                 });
@@ -789,6 +811,7 @@ impl L4aEngine {
         let cfg = self.config();
         let startup_set = {
             let _workspace = self.lock_workspace()?;
+            self.sync_addonlist_for_load_order_best_effort(&cfg);
             self.capture_startup_locked_set(&cfg)
         };
         let manager = self.game_manager.clone();
@@ -1269,11 +1292,18 @@ impl L4aEngine {
         }
         if prepared.pre_desired_vpks.is_none() {
             let mut desired = prepared.pre_enabled_vpks.clone();
-            reconcile_addonlist(cfg, &prepared.pre_enabled_vpks, &[], &mut desired, false)
-                .map_err(|err| {
-                    tracing::warn!(pid, error = %err, "Failed to read addonlist.txt before VPK mutation");
-                    CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
-                })?;
+            reconcile_addonlist(
+                cfg,
+                &prepared.pre_enabled_vpks,
+                &[],
+                &mut desired,
+                false,
+                None,
+            )
+            .map_err(|err| {
+                tracing::warn!(pid, error = %err, "Failed to read addonlist.txt before VPK mutation");
+                CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
+            })?;
             prepared.pre_desired_vpks = Some(desired);
         }
 
@@ -1376,13 +1406,13 @@ impl L4aEngine {
             .map(|s| head_mounted_vpks(&s.mounted_vpks))
             .unwrap_or(&[]);
 
-        let Ok(post_enabled_vpks) = self.collect_enabled_real_vpks_ordered(cfg, fallback_head)
-        else {
+        let Ok(inv) = self.collect_ordered_vpk_inventory(cfg, fallback_head) else {
             return;
         };
-        let all_enabled_disk_vpks = self
-            .collect_all_enabled_disk_vpks_ordered(cfg, fallback_head)
-            .unwrap_or_else(|_| post_enabled_vpks.clone());
+        let has_custom_load_order = !inv.saved_load_order.is_empty();
+        let post_enabled_vpks = inv.enabled_real;
+        let all_enabled_disk_vpks = inv.enabled_disk;
+        let dummy_vpks = inv.enabled_dummies;
         let mut desired_vpks = post_enabled_vpks.clone();
 
         let mut unmounted_vpks: Vec<String> = prepared
@@ -1417,25 +1447,30 @@ impl L4aEngine {
             .filter(|path| !path_in_list(&prepared.pre_enabled_vpks, path))
             .cloned()
             .collect();
-        if cfg.enable_hotplug && !prepared.unhooked_running {
+        let priority_order =
+            has_custom_load_order.then_some((post_enabled_vpks.as_slice(), dummy_vpks.as_slice()));
+        if (cfg.enable_hotplug || has_custom_load_order) && !prepared.unhooked_running {
             if let Err(err) = reconcile_addonlist(
                 cfg,
                 &all_enabled_disk_vpks,
                 &activated_vpks,
                 &mut desired_vpks,
-                active_pid.is_none(),
+                active_pid.is_none() && !has_custom_load_order,
+                priority_order,
             )
             .and_then(write_addonlist)
             {
                 tracing::warn!(error = %err, "Deferring addonlist.txt sync after VPK mutation");
-                self.defer_hotplug(
-                    cfg,
-                    active_pid
-                        .filter(|_| !prepared.hook_unavailable)
-                        .map(|pid| DeferredLiveHotplug::sync(pid, prepared.pre_hints.clone())),
-                    Some(activated_vpks),
-                );
-                self.rollback_vpk_hotplug(cfg, &prepared);
+                if cfg.enable_hotplug {
+                    self.defer_hotplug(
+                        cfg,
+                        active_pid
+                            .filter(|_| !prepared.hook_unavailable)
+                            .map(|pid| DeferredLiveHotplug::sync(pid, prepared.pre_hints.clone())),
+                        Some(activated_vpks),
+                    );
+                    self.rollback_vpk_hotplug(cfg, &prepared);
+                }
                 self.events.emit(CoreEvent::AddonHotplugApplied {
                     report: HotplugSyncReport {
                         phase: fallback_snap
@@ -1534,46 +1569,24 @@ impl L4aEngine {
                 &options,
             ) {
                 Ok((mut report, updated_snap)) => {
-                    if !deferred_restricted_vpks.is_empty() || !evicted_restricted_vpks.is_empty() {
-                        let warn = format_server_restriction_warning(snap);
-                        if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
-                            report.warnings.insert(0, warn);
-                        }
-                    }
-                    if !deferred_selective_vpks.is_empty()
-                        && !report
-                            .warnings
-                            .iter()
-                            .any(|w| w == WARNING_SELECTIVE_CAMPAIGN_DEFERRED)
-                    {
-                        report
-                            .warnings
-                            .push(WARNING_SELECTIVE_CAMPAIGN_DEFERRED.to_string());
-                    }
+                    append_in_game_policy_warnings(
+                        &mut report.warnings,
+                        snap,
+                        !deferred_restricted_vpks.is_empty() || !evicted_restricted_vpks.is_empty(),
+                        !deferred_selective_vpks.is_empty(),
+                    );
                     self.game_manager.update_from_snapshot(cfg, &updated_snap);
                     self.events.emit(CoreEvent::AddonHotplugApplied { report });
                 }
-                Err(CoreError::Conflict(message)) if message == HOTPLUG_MAP_CHANGED => {
-                    self.defer_hotplug(
-                        cfg,
-                        Some(DeferredLiveHotplug::sync(pid, prepared.pre_hints)),
-                        None,
-                    );
-                    self.emit_hotplug_queued(snap);
-                }
                 Err(err) => {
-                    tracing::warn!(pid, error = %err, "Failed to apply post-mutation VPK hotplug");
-                    if !matches!(err, CoreError::Unsupported(_) | CoreError::InvalidInput(_)) {
-                        self.defer_hotplug(
-                            cfg,
-                            Some(DeferredLiveHotplug::sync(pid, prepared.pre_hints)),
-                            None,
-                        );
-                        self.emit_hotplug_queued(snap);
-                    }
-                    let _ = self
-                        .game_manager
-                        .refresh_status_with_capture(cfg, || self.capture_startup_locked_set(cfg));
+                    self.handle_hotplug_apply_error(
+                        cfg,
+                        pid,
+                        snap,
+                        prepared.pre_hints,
+                        err,
+                        "Failed to apply post-mutation VPK hotplug",
+                    );
                 }
             }
         }
@@ -1637,7 +1650,7 @@ impl L4aEngine {
             .filter(|path| is_enabled_vpk_path(Path::new(path)))
             .collect();
         let mut desired = on_disk.clone();
-        let current_addonlist = reconcile_addonlist(cfg, &on_disk, &[], &mut desired, false);
+        let current_addonlist = reconcile_addonlist(cfg, &on_disk, &[], &mut desired, false, None);
         if !matches!(
             current_addonlist,
             Ok(Some(AddonListUpdate {
@@ -1698,34 +1711,440 @@ impl L4aEngine {
         Ok(())
     }
 
+    fn collect_ordered_vpk_inventory(
+        &self,
+        cfg: &AppConfig,
+        fallback_head_order: &[String],
+    ) -> Result<OrderedVpkInventory, CoreError> {
+        collect_ordered_vpk_inventory_from_db(&self.db, cfg, fallback_head_order)
+    }
+
     fn collect_enabled_real_vpks_ordered(
         &self,
         cfg: &AppConfig,
         fallback_head_order: &[String],
     ) -> Result<Vec<String>, CoreError> {
-        let rows = self.db.list_physical_files()?;
-        let mut paths: Vec<String> = rows
-            .into_iter()
-            .filter(|r| r.record.enabled && r.record.role == FileRole::RealAddon)
-            .map(|r| r.record.path)
-            .collect();
-        order_vpks_by_addonlist(cfg, &mut paths, fallback_head_order);
-        Ok(paths)
+        Ok(self
+            .collect_ordered_vpk_inventory(cfg, fallback_head_order)?
+            .enabled_real)
     }
 
-    fn collect_all_enabled_disk_vpks_ordered(
+    fn sync_addonlist_for_load_order_best_effort(&self, cfg: &AppConfig) {
+        let Ok(inv) = self.collect_ordered_vpk_inventory(cfg, &[]) else {
+            return;
+        };
+        if inv.saved_load_order.is_empty() {
+            return;
+        }
+        let mut desired = inv.enabled_real.clone();
+        let priority_order = Some((inv.enabled_real.as_slice(), inv.enabled_dummies.as_slice()));
+        if let Err(err) = reconcile_addonlist(
+            cfg,
+            &inv.enabled_disk,
+            &[],
+            &mut desired,
+            false,
+            priority_order,
+        )
+        .and_then(write_addonlist)
+        {
+            tracing::warn!(
+                error = %err,
+                "Failed to pre-sync addonlist.txt with saved load priority before launching game"
+            );
+        }
+    }
+
+    fn handle_hotplug_apply_error(
         &self,
         cfg: &AppConfig,
-        fallback_head_order: &[String],
-    ) -> Result<Vec<String>, CoreError> {
-        let rows = self.db.list_physical_files()?;
-        let mut paths: Vec<String> = rows
-            .into_iter()
-            .filter(|r| r.record.enabled && r.record.role != FileRole::Corrupted)
-            .map(|r| r.record.path)
+        pid: u32,
+        snap: &HookRuntimeSnapshot,
+        hints: HotplugReloadHints,
+        err: CoreError,
+        context: &str,
+    ) -> bool {
+        match err {
+            CoreError::Conflict(message) if message == HOTPLUG_MAP_CHANGED => {
+                self.defer_hotplug(cfg, Some(DeferredLiveHotplug::sync(pid, hints)), None);
+                self.emit_hotplug_queued(snap);
+                true
+            }
+            err => {
+                tracing::warn!(pid, error = %err, "{context}");
+                let should_queue =
+                    !matches!(err, CoreError::Unsupported(_) | CoreError::InvalidInput(_));
+                if should_queue {
+                    self.defer_hotplug(cfg, Some(DeferredLiveHotplug::sync(pid, hints)), None);
+                    self.emit_hotplug_queued(snap);
+                }
+                let _ = self
+                    .game_manager
+                    .refresh_status_with_capture(cfg, || self.capture_startup_locked_set(cfg));
+                should_queue
+            }
+        }
+    }
+
+    pub(crate) fn compute_load_priority_state(
+        &self,
+        cfg: &AppConfig,
+        addons: &[AddonSummary],
+    ) -> Result<LoadPriorityState, CoreError> {
+        let saved_order = self.db.list_load_order()?;
+        let custom_order_active = !saved_order.is_empty();
+        let saved_rank: HashMap<&AddonId, usize> = saved_order
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id, idx))
             .collect();
-        order_vpks_by_addonlist(cfg, &mut paths, fallback_head_order);
-        Ok(paths)
+
+        let physical_rows = self.db.list_physical_files()?;
+        let addonlist_ctx = resolve_addonlist_context(cfg, true);
+        let addonlist_found = addonlist_ctx.is_some();
+        let mapper = AddonlistRelMapper::new(cfg, addonlist_ctx.as_ref().map(|(_, d)| d.as_path()));
+        let indexed = mapper.indexed_from_rows_and_addons(&physical_rows, addons);
+
+        let mut addonlist_unreadable = false;
+        let ranks = if let Some((ref addonlist_path, ref addons_dir)) = addonlist_ctx {
+            match read_addonlist_ranks(addonlist_path, addons_dir, cfg, &indexed) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    addonlist_unreadable = true;
+                    AddonlistRanks::default()
+                }
+            }
+        } else {
+            AddonlistRanks::default()
+        };
+
+        let installed =
+            sort_installed_addons_by_priority(addons, &saved_rank, &ranks.rank_by_key, &mapper);
+        let ordered_addon_ids: Vec<AddonId> = installed.iter().map(|a| a.id.clone()).collect();
+        let mut addonlist_disabled_addon_ids = Vec::new();
+        let mut expected_enabled_keys: Vec<String> = Vec::new();
+        let mut seen_expected = HashSet::new();
+
+        for addon in &installed {
+            if !addon.enabled {
+                continue;
+            }
+            if let Some(ref cp) = addon.current_path {
+                let rel_lower = mapper.rel_lower(cp);
+                if !rel_lower.is_empty() {
+                    if ranks.disabled_keys.contains(&rel_lower) {
+                        addonlist_disabled_addon_ids.push(addon.id.clone());
+                    }
+                    if seen_expected.insert(rel_lower.clone()) {
+                        expected_enabled_keys.push(rel_lower);
+                    }
+                }
+            }
+        }
+
+        let addonlist_out_of_sync = if !custom_order_active || !addonlist_found {
+            false
+        } else if addonlist_unreadable {
+            true
+        } else {
+            let mut prev_rank: Option<usize> = None;
+            let mut max_expected_rank: Option<usize> = None;
+            let mut drift = false;
+            for key in &expected_enabled_keys {
+                let Some(&rank) = ranks.rank_by_key.get(key) else {
+                    drift = true;
+                    break;
+                };
+                if prev_rank.is_some_and(|prev| rank <= prev) {
+                    drift = true;
+                    break;
+                }
+                prev_rank = Some(rank);
+                max_expected_rank = Some(rank);
+            }
+            if !drift {
+                if let Some(max_real) = max_expected_rank {
+                    drift = physical_rows
+                        .iter()
+                        .filter(|r| {
+                            r.record.enabled
+                                && matches!(r.record.role, FileRole::DummyV1 | FileRole::DummyV2)
+                        })
+                        .filter_map(|r| {
+                            ranks
+                                .rank_by_key
+                                .get(&mapper.rel_lower(&r.record.path))
+                                .copied()
+                        })
+                        .any(|dummy_rank| dummy_rank < max_real);
+                }
+            }
+            drift
+        };
+
+        Ok(LoadPriorityState {
+            custom_order_active,
+            ordered_addon_ids,
+            addonlist_found,
+            addonlist_out_of_sync,
+            addonlist_disabled_addon_ids,
+        })
+    }
+
+    pub fn set_addon_load_order(
+        &self,
+        addon_ids: &[AddonId],
+    ) -> Result<LoadPriorityApplyReport, CoreError> {
+        let workspace = self.lock_workspace()?;
+        let cfg = self.config();
+        let known_ids: HashSet<AddonId> = self
+            .db
+            .list_addons()?
+            .into_iter()
+            .map(|addon| addon.id)
+            .collect();
+        let filtered_ids: Vec<AddonId> = addon_ids
+            .iter()
+            .filter(|id| known_ids.contains(*id))
+            .cloned()
+            .collect();
+        self.db.replace_load_order(&filtered_ids)?;
+        let saved_order = self.db.list_load_order()?;
+
+        let discovered = self.game_manager.bridge().probe_running_only();
+        let game_pid = discovered.pid().filter(|_| {
+            self.game_manager
+                .process_uses_managed_addons(&cfg, &discovered)
+        });
+        let is_game_running = game_pid.is_some() || self.game_manager.is_launching();
+        let active_session = if !cfg.enable_hotplug {
+            None
+        } else if cfg.enable_live_hotplug {
+            match self.game_manager.active_hook_session(&cfg) {
+                Ok(session) => session,
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "Failed to establish live game hook session before applying load priority"
+                    );
+                    None
+                }
+            }
+        } else {
+            self.game_manager.attached_hook_session_only(&cfg)
+        };
+        let unhooked_running = is_game_running && active_session.is_none();
+
+        let fallback_head = active_session
+            .as_ref()
+            .map(|(_, snap)| head_mounted_vpks(&snap.mounted_vpks))
+            .unwrap_or(&[]);
+        let inv = self.collect_ordered_vpk_inventory(&cfg, fallback_head)?;
+        let mut desired_vpks = inv.enabled_real.clone();
+
+        let mut report = LoadPriorityApplyReport {
+            ordered_count: saved_order.len(),
+            addonlist_synced: false,
+            applied_live: false,
+            requires_restart: false,
+            warnings: Vec::new(),
+        };
+
+        let priority_order = (!saved_order.is_empty())
+            .then_some((inv.enabled_real.as_slice(), inv.enabled_dummies.as_slice()));
+        let require_existing = saved_order.is_empty() && !cfg.enable_hotplug;
+
+        let write_result = || {
+            let mut desired_try = inv.enabled_real.clone();
+            let plan = reconcile_addonlist(
+                &cfg,
+                &inv.enabled_disk,
+                &[],
+                &mut desired_try,
+                require_existing,
+                priority_order,
+            )?;
+            let had_target = plan.is_some();
+            write_addonlist(plan)?;
+            Ok::<(bool, Vec<String>), io::Error>((had_target, desired_try))
+        };
+
+        let sync_res = match write_result() {
+            Ok(ok) => Ok(ok),
+            Err(err) if err.kind() == io::ErrorKind::Other => write_result(),
+            Err(err) => Err(err),
+        };
+        let addonlist_sync_ok = match sync_res {
+            Ok((synced, updated_desired)) => {
+                report.addonlist_synced = synced;
+                desired_vpks = updated_desired;
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to sync addonlist.txt after load priority update");
+                report.warnings.push(ADDONLIST_SYNC_FAILED.to_string());
+                if cfg.enable_hotplug {
+                    self.defer_hotplug(
+                        &cfg,
+                        active_session.as_ref().map(|(pid, _)| {
+                            DeferredLiveHotplug::sync(*pid, HotplugReloadHints::default())
+                        }),
+                        Some(Vec::new()),
+                    );
+                }
+                false
+            }
+        };
+
+        if !addonlist_sync_ok {
+            // Fail closed: never execute live Hotplug mutations when addonlist.txt could not be
+            // safely read/written (in-game "0" flags would be unknown and Main Menu
+            // `update_addon_paths` would read a stale/unreadable file).
+        } else if let Some((pid, snap)) = active_session {
+            let active_mounted = if snap.is_connected {
+                head_mounted_vpks(&snap.mounted_vpks)
+            } else {
+                snap.mounted_vpks.as_slice()
+            };
+            let reordered_vpks =
+                compute_reordered_vpks(active_mounted, &desired_vpks, &cfg, &snap.mod_dir);
+
+            let mut effective_mounts = reordered_vpks.clone();
+            let mut deferred_selective = Vec::new();
+            let mut deferred_restricted = Vec::new();
+            if snap.is_connected && !reordered_vpks.is_empty() {
+                let scope_mounted =
+                    expand_engine_path_aliases(&snap.mounted_vpks, &cfg, &snap.mod_dir);
+                let plan = plan_in_game_vpk_mounts_with_policy(
+                    &reordered_vpks,
+                    &inv.enabled_real,
+                    &scope_mounted,
+                    &snap.level_name_short,
+                    false,
+                    policy_from_snapshot(&snap),
+                );
+                effective_mounts = plan.mount_vpks;
+                deferred_selective = plan.deferred_selective_vpks;
+                deferred_restricted = plan.deferred_server_restricted_vpks;
+            }
+            let server_restricted_in_game = snap.is_connected
+                && snap.addons_restricted_by_server()
+                && !saved_order.is_empty()
+                && !desired_vpks.is_empty();
+            let should_update_hook = !reordered_vpks.is_empty()
+                || snap.dirty_in_game
+                || (snap.is_connected && !saved_order.is_empty() && !desired_vpks.is_empty());
+
+            if should_update_hook {
+                let mut hints = HotplugReloadHints::default();
+                for path in &effective_mounts {
+                    if let Ok(file_hints) = inspect_vpk_reload_hints(Path::new(path)) {
+                        hints.merge(&file_hints);
+                    }
+                }
+                let options = hotplug_apply_options(
+                    &cfg,
+                    &snap,
+                    &[],
+                    &reordered_vpks,
+                    &desired_vpks,
+                    &inv.enabled_real,
+                );
+                let _mutation_guard = self.game_manager.enter_mutation_rpc();
+                match self.game_manager.bridge().apply_hotplug(
+                    pid,
+                    &[],
+                    &effective_mounts,
+                    &desired_vpks,
+                    &hints,
+                    &options,
+                ) {
+                    Ok((mut hotplug_report, updated_snap)) => {
+                        append_in_game_policy_warnings(
+                            &mut hotplug_report.warnings,
+                            &snap,
+                            !deferred_restricted.is_empty() || server_restricted_in_game,
+                            !deferred_selective.is_empty(),
+                        );
+                        for w in &hotplug_report.warnings {
+                            if !report.warnings.iter().any(|existing| existing == w) {
+                                report.warnings.push(w.clone());
+                            }
+                        }
+                        report.applied_live =
+                            !effective_mounts.is_empty() && !hotplug_report.mounted_vpks.is_empty();
+                        self.game_manager.update_from_snapshot(&cfg, &updated_snap);
+                        if report.applied_live || !hotplug_report.warnings.is_empty() {
+                            self.events.emit(CoreEvent::AddonHotplugApplied {
+                                report: hotplug_report,
+                            });
+                        }
+                    }
+                    Err(err) => {
+                        if self.handle_hotplug_apply_error(
+                            &cfg,
+                            pid,
+                            &snap,
+                            HotplugReloadHints::default(),
+                            err,
+                            "Failed to apply live load priority hotplug",
+                        ) {
+                            report.warnings.push(HOTPLUG_SYNC_QUEUED.to_string());
+                        }
+                    }
+                }
+            }
+        } else if unhooked_running && !saved_order.is_empty() && !inv.enabled_real.is_empty() {
+            report.requires_restart = true;
+        }
+
+        drop(workspace);
+        self.emit_workspace_update();
+        Ok(report)
+    }
+
+    pub fn reset_addon_load_order(&self) -> Result<LoadPriorityState, CoreError> {
+        let workspace = self.lock_workspace()?;
+        let cfg = self.config();
+        self.db.clear_load_order()?;
+        let addons = self.db.list_addons()?;
+        let state = self.compute_load_priority_state(&cfg, &addons)?;
+        drop(workspace);
+        self.emit_workspace_update();
+        Ok(state)
+    }
+
+    pub fn import_load_order_from_addonlist(&self) -> Result<LoadPriorityState, CoreError> {
+        let workspace = self.lock_workspace()?;
+        let cfg = self.config();
+        let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(&cfg, true) else {
+            return Err(CoreError::NotFound(
+                "priority.errors.addonlistNotFound".into(),
+            ));
+        };
+        let addons = self.db.list_addons()?;
+        let physical_rows = self.db.list_physical_files()?;
+        let mapper = AddonlistRelMapper::new(&cfg, Some(&addons_dir));
+        let indexed = mapper.indexed_from_rows_and_addons(&physical_rows, &addons);
+        let ranks = read_addonlist_ranks(&addonlist_path, &addons_dir, &cfg, &indexed).map_err(
+            |err| {
+                tracing::warn!(error = %err, "Failed to read addonlist.txt for load priority import");
+                CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
+            },
+        )?;
+
+        let installed = sort_installed_addons_by_priority(
+            &addons,
+            &HashMap::new(),
+            &ranks.rank_by_key,
+            &mapper,
+        );
+        let ordered_ids: Vec<AddonId> = installed.into_iter().map(|a| a.id.clone()).collect();
+        self.db.replace_load_order(&ordered_ids)?;
+        let state = self.compute_load_priority_state(&cfg, &addons)?;
+        drop(workspace);
+        self.emit_workspace_update();
+        Ok(state)
     }
 
     fn clone_game_sync_ctx(&self) -> GameSyncCtx {
@@ -1737,6 +2156,125 @@ impl L4aEngine {
             deferred_hotplug: self.deferred_hotplug.clone(),
         }
     }
+}
+
+struct OrderedVpkInventory {
+    saved_load_order: Vec<AddonId>,
+    enabled_real: Vec<String>,
+    enabled_disk: Vec<String>,
+    enabled_dummies: Vec<String>,
+}
+
+fn collect_ordered_vpk_inventory_from_db(
+    db: &crate::db::LocalDb,
+    cfg: &AppConfig,
+    fallback_head_order: &[String],
+) -> Result<OrderedVpkInventory, CoreError> {
+    let rows = db.list_physical_files()?;
+    let saved_load_order = db.list_load_order()?;
+
+    let mut enabled_real: Vec<String> = rows
+        .iter()
+        .filter(|r| r.record.enabled && r.record.role == FileRole::RealAddon)
+        .map(|r| r.record.path.clone())
+        .collect();
+    let mut enabled_disk: Vec<String> = rows
+        .iter()
+        .filter(|r| r.record.enabled && r.record.role != FileRole::Corrupted)
+        .map(|r| r.record.path.clone())
+        .collect();
+    let enabled_dummies: Vec<String> = rows
+        .iter()
+        .filter(|r| {
+            r.record.enabled && matches!(r.record.role, FileRole::DummyV1 | FileRole::DummyV2)
+        })
+        .map(|r| r.record.path.clone())
+        .collect();
+
+    order_vpks_by_priority_and_addonlist(
+        cfg,
+        &rows,
+        &saved_load_order,
+        &mut enabled_real,
+        fallback_head_order,
+    );
+    order_vpks_by_priority_and_addonlist(
+        cfg,
+        &rows,
+        &saved_load_order,
+        &mut enabled_disk,
+        fallback_head_order,
+    );
+
+    Ok(OrderedVpkInventory {
+        saved_load_order,
+        enabled_real,
+        enabled_disk,
+        enabled_dummies,
+    })
+}
+
+/// Computes the exact subset of VPK paths in `after` that participated in at least one relative
+/// priority inversion against `before` (junction-aware), in `O(N)` time.
+fn compute_reordered_vpks(
+    before: &[String],
+    after: &[String],
+    cfg: &AppConfig,
+    mod_dir: &str,
+) -> Vec<String> {
+    if before.len() < 2 || after.len() < 2 {
+        return Vec::new();
+    }
+    let mut before_pos: HashMap<String, usize> = HashMap::with_capacity(before.len() * 2);
+    for (idx, path) in before.iter().enumerate() {
+        for alias in expand_engine_path_aliases(std::slice::from_ref(path), cfg, mod_dir) {
+            let key = win_vpk_match_key(&alias);
+            if !key.is_empty() {
+                before_pos.entry(key).or_insert(idx);
+            }
+        }
+    }
+
+    let mut common: Vec<(usize, &String)> = Vec::new();
+    let mut seen_pos: HashSet<usize> = HashSet::new();
+    for path in after {
+        let matched = expand_engine_path_aliases(std::slice::from_ref(path), cfg, mod_dir)
+            .into_iter()
+            .find_map(|alias| before_pos.get(&win_vpk_match_key(&alias)).copied());
+        if let Some(pos) = matched {
+            if seen_pos.insert(pos) {
+                common.push((pos, path));
+            }
+        }
+    }
+    if common.len() < 2 {
+        return Vec::new();
+    }
+
+    let mut inverted = vec![false; common.len()];
+    let mut max_so_far = common[0].0;
+    for i in 1..common.len() {
+        if common[i].0 < max_so_far {
+            inverted[i] = true;
+        } else {
+            max_so_far = common[i].0;
+        }
+    }
+    let mut min_so_far = common[common.len() - 1].0;
+    for i in (0..common.len() - 1).rev() {
+        if common[i].0 > min_so_far {
+            inverted[i] = true;
+        } else {
+            min_so_far = common[i].0;
+        }
+    }
+
+    common
+        .into_iter()
+        .enumerate()
+        .filter(|&(i, _)| inverted[i])
+        .map(|(_, (_, path))| path.clone())
+        .collect()
 }
 
 fn resolve_addonlist_context(
@@ -1785,33 +2323,151 @@ fn relative_addonlist_key(
     }
 }
 
-fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_order: &[String]) {
+fn append_in_game_policy_warnings(
+    warnings: &mut Vec<String>,
+    snap: &HookRuntimeSnapshot,
+    restricted: bool,
+    selective_deferred: bool,
+) {
+    if restricted {
+        let warn = format_server_restriction_warning(snap);
+        if !warn.is_empty() && !warnings.iter().any(|w| w == &warn) {
+            warnings.insert(0, warn);
+        }
+    }
+    if selective_deferred
+        && !warnings
+            .iter()
+            .any(|w| w == WARNING_SELECTIVE_CAMPAIGN_DEFERRED)
+    {
+        warnings.push(WARNING_SELECTIVE_CAMPAIGN_DEFERRED.to_string());
+    }
+}
+
+struct AddonlistRelMapper {
+    addons_prefix: String,
+    loading_prefix: String,
+    workshop_prefix: String,
+}
+
+impl AddonlistRelMapper {
+    fn new(cfg: &AppConfig, addons_dir: Option<&Path>) -> Self {
+        Self {
+            addons_prefix: addons_dir
+                .map(|d| normalize_win_vpk_path(&d.to_string_lossy()))
+                .unwrap_or_default(),
+            loading_prefix: normalize_win_vpk_path(&cfg.loading_dir),
+            workshop_prefix: normalize_win_vpk_path(&cfg.workshop_dir),
+        }
+    }
+
+    fn rel(&self, full: &str) -> String {
+        relative_addonlist_key(
+            full,
+            &self.addons_prefix,
+            &self.loading_prefix,
+            &self.workshop_prefix,
+        )
+    }
+
+    fn rel_lower(&self, full: &str) -> String {
+        self.rel(full).to_lowercase()
+    }
+
+    fn indexed_from_rows_and_addons(
+        &self,
+        physical_rows: &[crate::db::repo::PhysicalFileRow],
+        addons: &[AddonSummary],
+    ) -> HashSet<String> {
+        let mut indexed: HashSet<String> = physical_rows
+            .iter()
+            .map(|r| self.rel_lower(&r.record.path))
+            .collect();
+        for addon in addons {
+            if let Some(ref cp) = addon.current_path {
+                indexed.insert(self.rel_lower(cp));
+            }
+        }
+        indexed
+    }
+}
+
+#[derive(Default)]
+struct AddonlistRanks {
+    rank_by_key: HashMap<String, usize>,
+    disabled_keys: HashSet<String>,
+}
+
+fn read_addonlist_ranks(
+    addonlist_path: &Path,
+    addons_dir: &Path,
+    cfg: &AppConfig,
+    indexed: &HashSet<String>,
+) -> io::Result<AddonlistRanks> {
+    let parsed = AddonListFile::read_with_probe(addonlist_path, |key| {
+        addonlist_key_exists(key, addons_dir, cfg, Some(indexed), true)
+    })?;
+    let mut ranks = AddonlistRanks::default();
+    for (idx, (key, enabled)) in parsed.entries.into_iter().enumerate() {
+        let folded = key.to_lowercase();
+        ranks.rank_by_key.entry(folded.clone()).or_insert(idx);
+        if !enabled {
+            ranks.disabled_keys.insert(folded);
+        }
+    }
+    Ok(ranks)
+}
+
+fn sort_installed_addons_by_priority<'a>(
+    addons: &'a [AddonSummary],
+    saved_rank: &HashMap<&AddonId, usize>,
+    addonlist_rank: &HashMap<String, usize>,
+    mapper: &AddonlistRelMapper,
+) -> Vec<&'a AddonSummary> {
+    let mut installed: Vec<&AddonSummary> = addons
+        .iter()
+        .filter(|a| a.install_state == InstallState::Installed)
+        .collect();
+    installed.sort_by_cached_key(|addon| {
+        let r_saved = saved_rank.get(&addon.id).copied().unwrap_or(usize::MAX);
+        let r_addonlist = addon
+            .enabled
+            .then_some(addon.current_path.as_deref())
+            .flatten()
+            .and_then(|cp| addonlist_rank.get(&mapper.rel_lower(cp)).copied())
+            .unwrap_or(usize::MAX);
+        (
+            r_saved,
+            r_addonlist,
+            u8::from(!addon.enabled),
+            addon.title.to_lowercase(),
+            addon.id.as_str().to_owned(),
+        )
+    });
+    installed
+}
+
+fn order_vpks_by_priority_and_addonlist(
+    cfg: &AppConfig,
+    rows: &[crate::db::repo::PhysicalFileRow],
+    saved_load_order: &[AddonId],
+    paths: &mut [String],
+    fallback_head_order: &[String],
+) {
     if paths.len() <= 1 {
         return;
     }
 
-    let loading_prefix = normalize_win_vpk_path(&cfg.loading_dir);
-    let workshop_prefix = normalize_win_vpk_path(&cfg.workshop_dir);
-
-    let mut addons_prefix = String::new();
-    let mut addonlist_rank: HashMap<String, usize> = HashMap::new();
-    if let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, true) {
-        addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
-        let indexed: HashSet<String> = paths
-            .iter()
-            .map(|full| {
-                relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix)
-                    .to_lowercase()
-            })
-            .collect();
-        if let Ok(parsed) = AddonListFile::read_with_probe(&addonlist_path, |key| {
-            addonlist_key_exists_on_disk(key, &addons_dir, cfg, &indexed)
-        }) {
-            for (idx, (key, _)) in parsed.entries.into_iter().enumerate() {
-                addonlist_rank.entry(key.to_lowercase()).or_insert(idx);
-            }
-        }
-    }
+    let addonlist_ctx = resolve_addonlist_context(cfg, true);
+    let mapper = AddonlistRelMapper::new(cfg, addonlist_ctx.as_ref().map(|(_, d)| d.as_path()));
+    let addonlist_rank = if let Some((ref addonlist_path, ref addons_dir)) = addonlist_ctx {
+        let indexed: HashSet<String> = paths.iter().map(|full| mapper.rel_lower(full)).collect();
+        read_addonlist_ranks(addonlist_path, addons_dir, cfg, &indexed)
+            .map(|r| r.rank_by_key)
+            .unwrap_or_default()
+    } else {
+        HashMap::new()
+    };
 
     let mut fallback_rank: HashMap<String, usize> = HashMap::new();
     if addonlist_rank.is_empty() && fallback_head_order.len() >= 2 {
@@ -1821,9 +2477,39 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
         }
     }
 
+    let has_custom_order = !saved_load_order.is_empty();
+    let mut meta_by_path: HashMap<String, (u8, usize, u8)> = HashMap::new();
+    if has_custom_order {
+        let order_rank: HashMap<&AddonId, usize> = saved_load_order
+            .iter()
+            .enumerate()
+            .map(|(idx, id)| (id, idx))
+            .collect();
+        for row in rows {
+            let is_dummy = u8::from(matches!(
+                row.record.role,
+                FileRole::DummyV1 | FileRole::DummyV2
+            ));
+            let r_saved = row
+                .addon_id
+                .as_ref()
+                .and_then(|id| order_rank.get(id).copied())
+                .unwrap_or(usize::MAX);
+            let dir_rank = if r_saved == usize::MAX || row.record.dir_type == AddonDirType::Loading
+            {
+                0u8
+            } else {
+                1u8
+            };
+            meta_by_path.insert(
+                win_vpk_match_key(&row.record.path),
+                (is_dummy, r_saved, dir_rank),
+            );
+        }
+    }
+
     paths.sort_by_cached_key(|full| {
-        let rel = relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix);
-        let rel_lower = rel.to_lowercase();
+        let rel_lower = mapper.rel_lower(full);
         let full_lower = win_vpk_match_key(full);
         let r_addonlist = addonlist_rank
             .get(&rel_lower)
@@ -1833,7 +2519,23 @@ fn order_vpks_by_addonlist(cfg: &AppConfig, paths: &mut [String], fallback_head_
             .get(&full_lower)
             .copied()
             .unwrap_or(usize::MAX);
-        (r_addonlist, r_fallback, rel_lower, full_lower)
+        let (is_dummy, r_saved, dir_rank) = if has_custom_order {
+            meta_by_path
+                .get(&full_lower)
+                .copied()
+                .unwrap_or((0, usize::MAX, 0))
+        } else {
+            (0, usize::MAX, 0)
+        };
+        (
+            is_dummy,
+            r_saved,
+            dir_rank,
+            r_addonlist,
+            r_fallback,
+            rel_lower,
+            full_lower,
+        )
     });
 }
 
@@ -1843,44 +2545,19 @@ struct AddonListUpdate {
     list: AddonListFile,
 }
 
-fn addonlist_entry_exists(key: &str, addons_dir: &Path, cfg: &AppConfig) -> bool {
-    let mut components = key.split('\\');
-    if components
-        .clone()
-        .any(|part| part.is_empty() || part == "." || part == ".." || part.contains([':', '/']))
-    {
-        return false;
-    }
-    let is_workshop = components
-        .next()
-        .is_some_and(|part| part.eq_ignore_ascii_case("workshop"));
-    let relative: PathBuf = key.split('\\').collect();
-    let exists = |root: &Path, relative: &Path| {
-        !root.as_os_str().is_empty()
-            && match std::fs::metadata(root.join(relative)) {
-                Ok(metadata) => metadata.is_file(),
-                Err(err) => err.kind() != io::ErrorKind::NotFound,
-            }
-    };
-    exists(addons_dir, &relative)
-        || exists(Path::new(&cfg.loading_dir), &relative)
-        || (is_workshop
-            && exists(
-                Path::new(&cfg.workshop_dir),
-                &components.collect::<PathBuf>(),
-            ))
-}
-
-/// Strictly probes whether an `addonlist.txt` key matches an existing addon file, `.vpk.disabled`
-/// file, or unpacked addon directory on disk (used only to disambiguate non-ASCII encodings).
-fn addonlist_key_exists_on_disk(
+/// Probes whether an `addonlist.txt` key matches an existing addon on disk.
+/// When `allow_dirs_and_disabled` is true (encoding disambiguation), also matches unpacked
+/// directories, `.vpk.disabled` files, and `indexed_rel_lower`; when false (VPK retention),
+/// requires a regular file and fails safe on non-`NotFound` metadata errors.
+fn addonlist_key_exists(
     key: &str,
     addons_dir: &Path,
     cfg: &AppConfig,
-    indexed_rel_lower: &HashSet<String>,
+    indexed_rel_lower: Option<&HashSet<String>>,
+    allow_dirs_and_disabled: bool,
 ) -> bool {
     let folded = key.to_lowercase();
-    if indexed_rel_lower.contains(&folded) {
+    if indexed_rel_lower.is_some_and(|idx| idx.contains(&folded)) {
         return true;
     }
     let mut components = key.split('\\');
@@ -1902,17 +2579,24 @@ fn addonlist_key_exists_on_disk(
             return false;
         }
         let candidate = root.join(rel);
-        if std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file() || meta.is_dir()) {
-            return true;
-        }
-        if is_vpk {
-            let mut disabled = candidate.into_os_string();
-            disabled.push(".disabled");
-            if std::fs::metadata(Path::new(&disabled)).is_ok_and(|meta| meta.is_file()) {
+        if allow_dirs_and_disabled {
+            if std::fs::metadata(&candidate).is_ok_and(|meta| meta.is_file() || meta.is_dir()) {
                 return true;
             }
+            if is_vpk {
+                let mut disabled = candidate.into_os_string();
+                disabled.push(".disabled");
+                if std::fs::metadata(Path::new(&disabled)).is_ok_and(|meta| meta.is_file()) {
+                    return true;
+                }
+            }
+            false
+        } else {
+            match std::fs::metadata(&candidate) {
+                Ok(meta) => meta.is_file(),
+                Err(err) => err.kind() != io::ErrorKind::NotFound,
+            }
         }
-        false
     };
 
     exists_in(addons_dir, &relative)
@@ -1926,24 +2610,19 @@ fn reconcile_addonlist(
     activated_full_paths: &[String],
     desired_full_paths: &mut Vec<String>,
     require_existing_file: bool,
+    priority_order: Option<(&[String], &[String])>,
 ) -> io::Result<Option<AddonListUpdate>> {
     let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(cfg, require_existing_file)
     else {
         return Ok(None);
     };
-    let addons_prefix = normalize_win_vpk_path(&addons_dir.to_string_lossy());
-    let loading_prefix = normalize_win_vpk_path(&cfg.loading_dir);
-    let workshop_prefix = normalize_win_vpk_path(&cfg.workshop_dir);
+    let mapper = AddonlistRelMapper::new(cfg, Some(&addons_dir));
 
-    let to_rel = |full: &String| {
-        relative_addonlist_key(full, &addons_prefix, &loading_prefix, &workshop_prefix)
-    };
-
-    let mut rel_on_disk: Vec<_> = on_disk_full_paths.iter().map(to_rel).collect();
-    let rel_activated: Vec<_> = activated_full_paths.iter().map(to_rel).collect();
+    let mut rel_on_disk: Vec<_> = on_disk_full_paths.iter().map(|p| mapper.rel(p)).collect();
+    let rel_activated: Vec<_> = activated_full_paths.iter().map(|p| mapper.rel(p)).collect();
     let indexed: HashSet<_> = rel_on_disk.iter().map(|key| key.to_lowercase()).collect();
     let source = AddonListFile::read_source_with_probe(&addonlist_path, |key| {
-        addonlist_key_exists_on_disk(key, &addons_dir, cfg, &indexed)
+        addonlist_key_exists(key, &addons_dir, cfg, Some(&indexed), true)
     })?;
     let (original, mut list) = match source {
         Some(src) => (Some(src.raw_bytes), AddonListFile::parse(&src.text)),
@@ -1954,17 +2633,22 @@ fn reconcile_addonlist(
         let folded = key.to_lowercase();
         (folded.ends_with(".vpk")
             && !indexed.contains(&folded)
-            && addonlist_entry_exists(key, &addons_dir, cfg))
+            && addonlist_key_exists(key, &addons_dir, cfg, None, false))
         .then(|| key.clone())
     }));
     list.reconcile_vpks(&rel_on_disk, &rel_activated);
+    if let Some((prioritized_real, dummy_paths)) = priority_order {
+        let rel_prioritized: Vec<_> = prioritized_real.iter().map(|p| mapper.rel(p)).collect();
+        let rel_dummies: Vec<_> = dummy_paths.iter().map(|p| mapper.rel(p)).collect();
+        list.reorder_by_priority(&rel_prioritized, &rel_dummies);
+    }
     let disabled: HashSet<_> = list
         .entries
         .iter()
         .filter(|(_, enabled)| !enabled)
         .map(|(key, _)| key.to_lowercase())
         .collect();
-    desired_full_paths.retain(|path| !disabled.contains(&to_rel(path).to_lowercase()));
+    desired_full_paths.retain(|path| !disabled.contains(&mapper.rel_lower(path)));
     Ok(Some(AddonListUpdate {
         path: addonlist_path,
         original,
@@ -2030,21 +2714,13 @@ impl GameSyncCtx {
             snapshot.mounted_vpks.as_slice()
         };
 
-        let all_physical = self.db.list_physical_files()?;
-        let mut all_enabled_disk_vpks: Vec<String> = all_physical
-            .iter()
-            .filter(|r| r.record.enabled && r.record.role != FileRole::Corrupted)
-            .map(|r| r.record.path.clone())
-            .collect();
-        order_vpks_by_addonlist(&self.config, &mut all_enabled_disk_vpks, active_mounted);
-
-        let mut post_enabled_vpks: Vec<String> = all_physical
-            .into_iter()
-            .filter(|r| r.record.enabled && r.record.role == FileRole::RealAddon)
-            .map(|r| r.record.path)
-            .collect();
-        order_vpks_by_addonlist(&self.config, &mut post_enabled_vpks, active_mounted);
+        let inv = collect_ordered_vpk_inventory_from_db(&self.db, &self.config, active_mounted)?;
+        let all_enabled_disk_vpks = inv.enabled_disk;
+        let post_enabled_vpks = inv.enabled_real;
+        let dummy_vpks = inv.enabled_dummies;
         let mut desired_vpks = post_enabled_vpks.clone();
+        let priority_order = (!inv.saved_load_order.is_empty())
+            .then_some((post_enabled_vpks.as_slice(), dummy_vpks.as_slice()));
 
         let addonlist = reconcile_addonlist(
             &self.config,
@@ -2052,6 +2728,7 @@ impl GameSyncCtx {
             &[],
             &mut desired_vpks,
             false,
+            priority_order,
         )
         .map_err(|err| {
             tracing::warn!(pid, error = %err, "Failed to read addonlist.txt for manual hotplug");
@@ -2085,7 +2762,7 @@ impl GameSyncCtx {
         let raw_to_mount: Vec<String> = if force_full_reload {
             desired_vpks.clone()
         } else {
-            desired_vpks
+            let mut missing_or_reordered: Vec<String> = desired_vpks
                 .iter()
                 .filter(|disk_vpk| {
                     !path_in_list_with_junctions(
@@ -2096,7 +2773,16 @@ impl GameSyncCtx {
                     )
                 })
                 .cloned()
-                .collect()
+                .collect();
+            for reordered in compute_reordered_vpks(
+                active_mounted,
+                &desired_vpks,
+                &self.config,
+                &snapshot.mod_dir,
+            ) {
+                push_unique_path(&mut missing_or_reordered, reordered);
+            }
+            missing_or_reordered
         };
 
         let mut deferred_restricted_vpks = Vec::new();
@@ -2218,16 +2904,15 @@ impl GameSyncCtx {
                 &options,
             )?
         };
-        if snapshot.addons_restricted_by_server()
-            && (!deferred_restricted_vpks.is_empty()
-                || !evicted_restricted_vpks.is_empty()
-                || force_full_reload)
-        {
-            let warn = format_server_restriction_warning(snapshot);
-            if !warn.is_empty() && !report.warnings.iter().any(|w| w == &warn) {
-                report.warnings.insert(0, warn);
-            }
-        }
+        append_in_game_policy_warnings(
+            &mut report.warnings,
+            snapshot,
+            snapshot.addons_restricted_by_server()
+                && (!deferred_restricted_vpks.is_empty()
+                    || !evicted_restricted_vpks.is_empty()
+                    || force_full_reload),
+            false,
+        );
         self.game_manager
             .update_from_snapshot(&self.config, &updated_snapshot);
         self.events.emit(CoreEvent::AddonHotplugApplied {
@@ -2253,10 +2938,10 @@ mod tests {
         };
         let disk = vec![addons_dir.join("skin.vpk").to_string_lossy().into_owned()];
         let mut desired = disk.clone();
-        let first = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false).unwrap();
+        let first = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false, None).unwrap();
         write_addonlist(first).unwrap();
 
-        let plan = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false).unwrap();
+        let plan = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false, None).unwrap();
         assert_eq!(desired, disk);
         let saved_by_game = "\"AddonList\"\n{\n\t\"skin.vpk\" \"0\"\n}\n";
         std::fs::write(&addonlist, saved_by_game).unwrap();
@@ -2264,7 +2949,7 @@ mod tests {
         assert!(write_addonlist(plan).is_err());
         assert_eq!(std::fs::read_to_string(&addonlist).unwrap(), saved_by_game);
 
-        let next = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false).unwrap();
+        let next = reconcile_addonlist(&cfg, &disk, &[], &mut desired, false, None).unwrap();
         assert!(desired.is_empty());
         write_addonlist(next).unwrap();
         assert_eq!(
@@ -2621,5 +3306,97 @@ mod tests {
         engine.retry_deferred_hotplug(&ready_status);
         assert_eq!(bridge.take_apply_calls(), 1);
         assert!(engine.deferred_hotplug.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn compute_reordered_vpks_handles_junction_aliases_and_preserves_order() {
+        // 1. Case-insensitive, mixed-slash, and verbatim `\\?\` prefix normalization
+        let win_cfg = AppConfig {
+            loading_dir: r"C:\Games\L4D2\left4dead2\addons".into(),
+            workshop_dir: r"C:\Games\L4D2\left4dead2\addons\workshop".into(),
+            ..AppConfig::default()
+        };
+        let before_norm = vec![
+            r"C:/Games/L4D2/left4dead2/addons/A.VPK".to_string(),
+            r"\\?\c:\games\l4d2\left4dead2\addons\b.vpk".to_string(),
+            r"C:\Games\L4D2\left4dead2\addons\c.vpk".to_string(),
+        ];
+        let after_same_norm = vec![
+            r"c:\games\l4d2\left4dead2\addons\a.vpk".to_string(),
+            r"C:\Games\L4D2\left4dead2\addons\B.vpk".to_string(),
+            r"C:\Games\L4D2\left4dead2\addons\c.vpk".to_string(),
+        ];
+        assert!(compute_reordered_vpks(
+            &before_norm,
+            &after_same_norm,
+            &win_cfg,
+            r"C:\Games\L4D2\left4dead2",
+        )
+        .is_empty());
+
+        let after_swap_norm = vec![
+            r"C:\Games\L4D2\left4dead2\addons\B.vpk".to_string(),
+            r"c:\games\l4d2\left4dead2\addons\a.vpk".to_string(),
+            r"C:\Games\L4D2\left4dead2\addons\c.vpk".to_string(),
+        ];
+        assert_eq!(
+            compute_reordered_vpks(
+                &before_norm,
+                &after_swap_norm,
+                &win_cfg,
+                r"C:\Games\L4D2\left4dead2",
+            ),
+            vec![
+                r"C:\Games\L4D2\left4dead2\addons\B.vpk".to_string(),
+                r"c:\games\l4d2\left4dead2\addons\a.vpk".to_string(),
+            ]
+        );
+
+        // 2. Real symlink/junction alias between `mod_dir/addons` and external `loading_dir`
+        #[cfg(unix)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let ext_loading = dir.path().join("external_addons");
+            let ext_workshop = ext_loading.join("workshop");
+            let mod_dir = dir.path().join("left4dead2");
+            std::fs::create_dir_all(&ext_workshop).unwrap();
+            std::fs::create_dir_all(&mod_dir).unwrap();
+            std::os::unix::fs::symlink(&ext_loading, mod_dir.join("addons")).unwrap();
+
+            let cfg = AppConfig {
+                loading_dir: ext_loading.to_string_lossy().into_owned(),
+                workshop_dir: ext_workshop.to_string_lossy().into_owned(),
+                ..AppConfig::default()
+            };
+            let mod_dir_str = mod_dir.to_string_lossy().into_owned();
+            let before = vec![
+                mod_dir.join("addons/a.vpk").to_string_lossy().into_owned(),
+                mod_dir.join("addons/b.vpk").to_string_lossy().into_owned(),
+                mod_dir.join("addons/c.vpk").to_string_lossy().into_owned(),
+            ];
+            let ext_a = ext_loading.join("a.vpk").to_string_lossy().into_owned();
+            let ext_b = ext_loading.join("b.vpk").to_string_lossy().into_owned();
+            let ext_c = ext_loading.join("c.vpk").to_string_lossy().into_owned();
+
+            assert!(
+                compute_reordered_vpks(
+                    &before,
+                    &[ext_a.clone(), ext_b.clone(), ext_c.clone()],
+                    &cfg,
+                    &mod_dir_str,
+                )
+                .is_empty(),
+                "identical order across symlink/junction aliases must not trigger reloads"
+            );
+            assert_eq!(
+                compute_reordered_vpks(
+                    &before,
+                    &[ext_b.clone(), ext_a.clone(), ext_c],
+                    &cfg,
+                    &mod_dir_str,
+                ),
+                vec![ext_b, ext_a]
+            );
+        }
     }
 }

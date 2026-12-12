@@ -26,6 +26,7 @@ import {
   getSteamCapabilities,
   getSubscribedWorkshopIds,
   importCollectionToFolder,
+  importLoadOrderFromAddonlist,
   IpcError,
   isTauriRuntime,
   launchGame,
@@ -37,6 +38,7 @@ import {
   previewRename,
   readCachedImage,
   rebuildBundles,
+  resetAddonLoadOrder,
   resolveReconcileIssue,
   resolveReconcileIssuesBatch,
   rollRandomFolder,
@@ -47,6 +49,7 @@ import {
   scanWorkspace,
   searchByMapCode,
   searchWorkshop,
+  setAddonLoadOrder,
   setBundleLocked,
   setFolderAddons,
   startLocalFilterService,
@@ -294,6 +297,17 @@ describe('v2 IPC client wrapper', () => {
 
     await deleteProfile('p1');
     expect(invokeMock).toHaveBeenCalledWith('delete_profile', { profileId: 'p1' });
+
+    await setAddonLoadOrder(['ws:2', 'ws:1']);
+    expect(invokeMock).toHaveBeenCalledWith('set_addon_load_order', {
+      addonIds: ['ws:2', 'ws:1'],
+    });
+
+    await resetAddonLoadOrder();
+    expect(invokeMock).toHaveBeenCalledWith('reset_addon_load_order');
+
+    await importLoadOrderFromAddonlist();
+    expect(invokeMock).toHaveBeenCalledWith('import_load_order_from_addonlist');
 
     await safeDeleteObsoleteDependency('2814105100', true, false);
     expect(invokeMock).toHaveBeenCalledWith('safe_delete_obsolete_dependency', {
