@@ -4,6 +4,7 @@ import type {
   AddonSummary,
   RenameRuleConfig,
 } from '../api/ipc';
+import { matchesContentTagSearch } from './contentTags';
 
 const MAX_U64 = 18446744073709551615n;
 
@@ -331,6 +332,7 @@ export interface AddonSearchRedactionOptions {
   redactTitle?: boolean;
   redactDescription?: boolean;
   redactMeta?: boolean;
+  redactTags?: boolean;
 }
 
 export function matchesAddonSearch(
@@ -358,6 +360,14 @@ export function matchesAddonSearch(
     if (parsedId && addon.workshopId === parsedId) return true;
   }
   if (addon.categories.some((c) => c.toLowerCase().includes(q))) return true;
+  if (
+    !redaction?.redactMeta &&
+    !redaction?.redactTitle &&
+    !redaction?.redactTags &&
+    matchesContentTagSearch(addon.contentTags, q)
+  ) {
+    return true;
+  }
   const mapPathNormalized = q.replace(/^(?:.*[\\/])?maps[\\/]/, '');
   const hasMapPathOrExt = mapPathNormalized !== q || mapPathNormalized.endsWith('.bsp');
   const bspStem = hasMapPathOrExt ? mapPathNormalized.replace(/\.bsp$/, '') : null;

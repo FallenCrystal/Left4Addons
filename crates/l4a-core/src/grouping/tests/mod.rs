@@ -46,6 +46,7 @@ fn make_addon(
         cover_image: None,
         local_cover_image: None,
         categories: categories.iter().map(|c| (*c).to_string()).collect(),
+        content_tags: Vec::new(),
         maps: map_codes
             .iter()
             .map(|c| MapEntry {

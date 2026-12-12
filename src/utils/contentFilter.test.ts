@@ -745,11 +745,12 @@ describe('contentFilter pure resolution & calibration logic', () => {
       failedTargetKeys: new Set<string>(),
     };
 
-    // Pending addon under blur_card must redact title/description/meta in unblurred consumers & search
+    // Pending addon under blur_card must redact title/description/meta/tags in unblurred consumers & search
     expect(getAddonSearchRedaction(pendingAddon, pendingCtx)).toEqual({
       redactTitle: true,
       redactDescription: true,
       redactMeta: true,
+      redactTags: true,
     });
     expect(isAddonTitleRedacted(pendingAddon, pendingCtx)).toBe(true);
     expect(isWorkshopKeyTitleRedacted('991009', 'Pending Workshop Title', pendingCtx)).toBe(true);
@@ -1140,6 +1141,7 @@ describe('contentFilter pure resolution & calibration logic', () => {
       redactTitle: true,
       redactDescription: true,
       redactMeta: true,
+      redactTags: true,
     });
   });
 

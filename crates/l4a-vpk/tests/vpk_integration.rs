@@ -347,3 +347,68 @@ fn corrupted_huge_tree_size_is_rejected_without_oom_and_dummy_escapes_quotes() {
         other => panic!("expected valid Dummy v2, got {other:?}"),
     }
 }
+
+#[test]
+fn detects_content_tags_from_real_vpk_and_skips_dummy_vpk() {
+    let dir = tempdir().unwrap();
+    let vpk_path = dir.path().join("rochelle_pack.vpk");
+    let dummy_path = dir.path().join("rochelle_dummy.vpk");
+    let cache = dir.path().join("cache");
+
+    write_vpk(
+        &vpk_path,
+        &[
+            VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: b"\"AddonInfo\" { \"addontitle\" \"Rochelle Pack\" }".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "mdl".into(),
+                path: "models/survivors".into(),
+                filename: "survivor_producer".into(),
+                content: b"IDST".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "wav".into(),
+                path: "sound/player/survivor/voice/producer".into(),
+                filename: "hello".into(),
+                content: b"RIFF".to_vec(),
+            },
+            VpkFileToWrite {
+                ext: "vtf".into(),
+                path: "materials/vgui".into(),
+                filename: "s_panel_producer".into(),
+                content: b"VTF\0".to_vec(),
+            },
+        ],
+    )
+    .unwrap();
+
+    let meta = extract_addon_metadata(&vpk_path, &cache);
+    assert_eq!(
+        meta.content_tags,
+        vec!["survivor:rochelle", "content:model", "content:sound"]
+    );
+    assert_eq!(
+        l4a_vpk::inspect_vpk_content_tags(&vpk_path).unwrap(),
+        meta.content_tags
+    );
+
+    let size = fs::metadata(&vpk_path).unwrap().len();
+    generate_dummy_vpk(
+        &vpk_path,
+        &dummy_path,
+        &DummySpec {
+            workshop_id: WorkshopId::new(10001).unwrap(),
+            original_hash: meta.content_hash,
+            original_size: size,
+            original_time_updated: None,
+        },
+    )
+    .unwrap();
+    assert!(l4a_vpk::inspect_vpk_content_tags(&dummy_path)
+        .unwrap()
+        .is_empty());
+}

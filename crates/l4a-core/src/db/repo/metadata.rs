@@ -127,11 +127,69 @@ pub fn derive_categories_from_info(addon_info: &BTreeMap<String, String>) -> Vec
     cats
 }
 
+pub fn derive_categories_from_content_tags(content_tags: &[String]) -> Vec<String> {
+    let mut cats = Vec::new();
+    let mut push = |cat: &str| {
+        if !cats.iter().any(|c| c == cat) {
+            cats.push(cat.to_string());
+        }
+    };
+    let has_entity_or_map_asset = content_tags.iter().any(|tag| {
+        matches!(
+            tag.as_str(),
+            "content:campaign"
+                | "content:map"
+                | "content:prop"
+                | "content:model"
+                | "content:texture"
+                | "content:sound"
+                | "content:music"
+        )
+    });
+    for tag in content_tags {
+        if tag.starts_with("survivor:") {
+            push("Survivor");
+        } else if tag.starts_with("infected:") {
+            push("Infected");
+        } else if tag.starts_with("weapon:") {
+            push("Weapon");
+        } else {
+            match tag.as_str() {
+                "content:campaign" => push("Campaign"),
+                "content:map" => push("Map"),
+                "content:sound" | "content:music" => push("Audio"),
+                "content:vscript" | "content:script" | "content:mutation" => push("Script"),
+                "content:ui" => {
+                    if !content_tags.iter().any(|t| {
+                        matches!(
+                            t.as_str(),
+                            "content:campaign" | "content:map" | "content:prop"
+                        )
+                    }) {
+                        push("UI");
+                    }
+                }
+                "content:font" | "content:video" => {
+                    if !has_entity_or_map_asset {
+                        push("UI");
+                    }
+                }
+                "content:texture" | "content:decal" | "content:skybox" | "content:flashlight" => {
+                    push("Skin");
+                }
+                _ => {}
+            }
+        }
+    }
+    cats
+}
+
 pub fn merge_categories(
     existing: &[String],
     addon_info: &BTreeMap<String, String>,
     maps: &[MapEntry],
     workshop_tags: &[String],
+    content_tags: &[String],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push_unique = |cat: &str| {
@@ -153,6 +211,9 @@ pub fn merge_categories(
             push_unique("Campaign");
         }
         push_unique("Map");
+    }
+    for cat in derive_categories_from_content_tags(content_tags) {
+        push_unique(&cat);
     }
     for raw_tag in workshop_tags {
         let lower = raw_tag.trim().to_ascii_lowercase();

@@ -781,6 +781,18 @@ export function getFilteredAddonFallbackCover(
     : undefined;
 }
 
+export function shouldRedactAddonContentTags(
+  state: Pick<CardFilterState, 'redactMeta' | 'redactTitle' | 'blurWholeCard' | 'hiddenCard'>,
+  options?: { includeHidden?: boolean },
+): boolean {
+  return (
+    state.redactMeta ||
+    state.redactTitle ||
+    state.blurWholeCard ||
+    Boolean(options?.includeHidden && state.hiddenCard)
+  );
+}
+
 export function getAddonSearchRedaction(
   addon: AddonSummary,
   filterCtx: FilterLookupSource,
@@ -804,6 +816,7 @@ export function getCardSearchRedaction(state: CardFilterState): AddonSearchRedac
     redactTitle,
     redactDescription,
     redactMeta: state.redactMeta || unverifiedCardShielded || unverifiedTitleShielded,
+    redactTags: shouldRedactAddonContentTags(state, { includeHidden: true }),
   };
 }
 

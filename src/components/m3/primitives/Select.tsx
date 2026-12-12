@@ -1,5 +1,6 @@
-import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
-import { useEffect, useId, useRef, useState } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
 import { overlayStack } from './modalBehavior';
 
@@ -39,16 +40,57 @@ export function Select<T extends string>({
   const [open, setOpen] = useState(false);
   const selectedIndex = options.findIndex((opt) => opt.value === value);
   const [activeIndex, setActiveIndex] = useState<number>(() => Math.max(0, selectedIndex));
+  const [menuStyle, setMenuStyle] = useState<CSSProperties>({ left: -9999, top: -9999 });
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
   const listboxId = useId();
+
+  useLayoutEffect(() => {
+    if (!open || !triggerRef.current || !menuRef.current) return;
+    const triggerRect = triggerRef.current.getBoundingClientRect();
+    const menuEl = menuRef.current;
+    const margin = 8;
+    const gap = 4;
+    const vw = window.innerWidth || 1024;
+    const vh = window.innerHeight || 768;
+
+    const minFloor = align === 'start' ? 192 : 168;
+    const maxAllowedWidth = Math.max(120, Math.min(280, vw - margin * 2));
+    const minWidth = Math.min(Math.max(triggerRect.width, minFloor), maxAllowedWidth);
+    const measuredWidth = Math.min(Math.max(menuEl.offsetWidth || minWidth, minWidth), maxAllowedWidth);
+
+    const preferredLeft = align === 'start' ? triggerRect.left : triggerRect.right - measuredWidth;
+    const left = Math.max(margin, Math.min(vw - measuredWidth - margin, preferredLeft));
+
+    const maxCap = vh <= 600 ? 232 : 280;
+    const spaceBelow = vh - triggerRect.bottom - margin - gap;
+    const spaceAbove = triggerRect.top - margin - gap;
+    const openAbove = spaceBelow < 140 && spaceAbove > spaceBelow;
+    const chosenSpace = openAbove ? spaceAbove : spaceBelow;
+    const maxHeight = Math.max(96, Math.min(maxCap, Math.floor(chosenSpace)));
+    const renderedHeight = Math.min(menuEl.scrollHeight || maxHeight, maxHeight);
+    const top = openAbove
+      ? Math.max(margin, triggerRect.top - gap - renderedHeight)
+      : Math.max(margin, Math.min(vh - margin - Math.min(renderedHeight, 96), triggerRect.bottom + gap));
+
+    setMenuStyle({
+      left,
+      top,
+      minWidth,
+      maxWidth: maxAllowedWidth,
+      maxHeight,
+      transformOrigin: `${openAbove ? 'bottom' : 'top'} ${align === 'start' ? 'left' : 'right'}`,
+    });
+  }, [open, align, options.length]);
 
   useEffect(() => {
     if (!open) return;
     const token = Symbol('select');
     overlayStack.push(token);
     const onPointerDown = (e: PointerEvent) => {
-      if (!rootRef.current?.contains(e.target as Node)) {
+      const target = e.target as Node;
+      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) {
         setOpen(false);
       }
     };
@@ -62,11 +104,22 @@ export function Select<T extends string>({
         triggerRef.current?.focus();
       }
     };
+    const onResize = () => setOpen(false);
+    const onScroll = (e: Event) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
+        return;
+      }
+      setOpen(false);
+    };
     window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
+    window.addEventListener('resize', onResize);
+    window.addEventListener('scroll', onScroll, true);
     return () => {
       window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
+      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll, true);
       const idx = overlayStack.lastIndexOf(token);
       if (idx >= 0) overlayStack.splice(idx, 1);
     };
@@ -130,6 +183,52 @@ export function Select<T extends string>({
     el?.scrollIntoView?.({ block: 'nearest' });
   }, [open, activeIndex, listboxId]);
 
+  const menuNode = open ? (
+    <div
+      ref={menuRef}
+      id={listboxId}
+      role="listbox"
+      aria-label={ariaLabel}
+      className="md-select-menu"
+      style={menuStyle}
+    >
+      {options.map((opt, idx) => {
+        const isSelected = opt.value === value;
+        return (
+          <button
+            key={opt.value}
+            id={`${listboxId}-opt-${idx}`}
+            type="button"
+            role="option"
+            tabIndex={-1}
+            aria-selected={isSelected}
+            disabled={opt.disabled}
+            className="md-select-option"
+            data-selected={isSelected ? 'true' : 'false'}
+            data-highlighted={idx === activeIndex ? 'true' : 'false'}
+            onMouseEnter={() => {
+              if (!opt.disabled) setActiveIndex(idx);
+            }}
+            onClick={() => {
+              if (opt.disabled) return;
+              onChange(opt.value);
+              setOpen(false);
+              triggerRef.current?.focus();
+            }}
+          >
+            <span className="md-select-option-check" aria-hidden="true">
+              {isSelected ? <Check size={15} strokeWidth={2.5} /> : opt.icon}
+            </span>
+            <span className="md-select-option-label">{opt.label}</span>
+            {opt.count !== undefined && (
+              <span className="md-select-option-count">{opt.count}</span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  ) : null;
+
   return (
     <div
       ref={rootRef}
@@ -150,6 +249,7 @@ export function Select<T extends string>({
         aria-activedescendant={
           open && activeOption ? `${listboxId}-opt-${activeIndex}` : undefined
         }
+        data-tooltip={variant === 'filter' && active && selectedOption ? selectedOption.label : undefined}
         disabled={disabled}
         className="md-select-trigger"
         onClick={() => {
@@ -173,44 +273,7 @@ export function Select<T extends string>({
         <ChevronDown size={15} className="md-select-caret" aria-hidden="true" />
       </button>
 
-      {open && (
-        <div id={listboxId} role="listbox" aria-label={ariaLabel} className="md-select-menu">
-          {options.map((opt, idx) => {
-            const isSelected = opt.value === value;
-            return (
-              <button
-                key={opt.value}
-                id={`${listboxId}-opt-${idx}`}
-                type="button"
-                role="option"
-                tabIndex={-1}
-                aria-selected={isSelected}
-                disabled={opt.disabled}
-                className="md-select-option"
-                data-selected={isSelected ? 'true' : 'false'}
-                data-highlighted={idx === activeIndex ? 'true' : 'false'}
-                onMouseEnter={() => {
-                  if (!opt.disabled) setActiveIndex(idx);
-                }}
-                onClick={() => {
-                  if (opt.disabled) return;
-                  onChange(opt.value);
-                  setOpen(false);
-                  triggerRef.current?.focus();
-                }}
-              >
-                <span className="md-select-option-check" aria-hidden="true">
-                  {isSelected ? <Check size={15} strokeWidth={2.5} /> : opt.icon}
-                </span>
-                <span className="md-select-option-label">{opt.label}</span>
-                {opt.count !== undefined && (
-                  <span className="md-select-option-count">{opt.count}</span>
-                )}
-              </button>
-            );
-          })}
-        </div>
-      )}
+      {menuNode && typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode}
     </div>
   );
 }

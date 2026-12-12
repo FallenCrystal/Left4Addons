@@ -25,6 +25,7 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
             files_count INTEGER NOT NULL DEFAULT 0,
             cover_image TEXT,
             categories_json TEXT NOT NULL DEFAULT '[]',
+            content_tags_json TEXT NOT NULL DEFAULT '[]',
             maps_json TEXT NOT NULL DEFAULT '[]',
             addon_info_json TEXT NOT NULL DEFAULT '{}',
             has_dummy_bypass INTEGER NOT NULL DEFAULT 0,
@@ -223,6 +224,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     ensure_column_exists(
         &tx,
+        "addons",
+        "content_tags_json",
+        "ALTER TABLE addons ADD COLUMN content_tags_json TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column_exists(
+        &tx,
         "reconcile_issues",
         "state_fingerprint",
         "ALTER TABLE reconcile_issues ADD COLUMN state_fingerprint TEXT NOT NULL DEFAULT ''",
@@ -320,6 +327,18 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
     if !v4_applied {
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (4, datetime('now'))",
+            [],
+        )?;
+    }
+
+    // Force a one-time VPK header rescan so existing installed addons receive detected content_tags.
+    let v5_applied = tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE version = 5")?
+        .exists([])?;
+    if !v5_applied {
+        tx.execute("DELETE FROM physical_files", [])?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (5, datetime('now'))",
             [],
         )?;
     }
@@ -456,5 +475,90 @@ mod tests {
         // Re-opening must be idempotent and preserve existing addon_load_order rows.
         let reopened = LocalDb::open(&db_path).unwrap();
         assert_eq!(reopened.list_load_order().unwrap(), vec![id2, id1]);
+    }
+
+    #[test]
+    fn migration_v4_to_v5_adds_content_tags_column_and_invalidates_physical_files_once() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("v4.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
+                INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
+                INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'));
+                INSERT INTO schema_migrations (version, applied_at) VALUES (4, datetime('now'));
+                CREATE TABLE addons (
+                    id TEXT PRIMARY KEY,
+                    workshop_id INTEGER,
+                    title TEXT NOT NULL,
+                    author TEXT,
+                    version TEXT,
+                    install_state TEXT NOT NULL,
+                    primary_dir TEXT,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    current_file_name TEXT,
+                    current_path TEXT,
+                    content_hash TEXT,
+                    file_size INTEGER NOT NULL DEFAULT 0,
+                    files_count INTEGER NOT NULL DEFAULT 0,
+                    cover_image TEXT,
+                    categories_json TEXT NOT NULL DEFAULT '[]',
+                    maps_json TEXT NOT NULL DEFAULT '[]',
+                    addon_info_json TEXT NOT NULL DEFAULT '{}',
+                    has_dummy_bypass INTEGER NOT NULL DEFAULT 0,
+                    local_time_updated INTEGER,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE physical_files (
+                    path TEXT PRIMARY KEY,
+                    dir_type TEXT NOT NULL,
+                    file_name TEXT NOT NULL,
+                    enabled INTEGER NOT NULL,
+                    role TEXT NOT NULL,
+                    workshop_id INTEGER,
+                    content_hash TEXT,
+                    dummy_original_hash TEXT,
+                    dummy_original_time_updated INTEGER,
+                    file_size INTEGER NOT NULL,
+                    modified_at INTEGER NOT NULL,
+                    addon_id TEXT
+                );
+                INSERT INTO physical_files (
+                    path, dir_type, file_name, enabled, role, file_size, modified_at
+                ) VALUES ('/addons/test.vpk', 'loading', 'test.vpk', 1, 'real_addon', 128, 1);
+                "#,
+            )
+            .unwrap();
+        }
+
+        let db = LocalDb::open(&db_path).unwrap();
+        assert!(db.list_physical_files().unwrap().is_empty());
+        assert!(db.list_addons().unwrap().is_empty());
+
+        // Re-opening after v5 must be idempotent and NOT wipe physical_files again.
+        db.replace_physical_files(&[crate::db::repo::PhysicalFileRow {
+            record: l4a_protocol::PhysicalFileRecord {
+                path: "/addons/test.vpk".into(),
+                dir_type: l4a_protocol::AddonDirType::Loading,
+                file_name: "test.vpk".into(),
+                enabled: true,
+                role: l4a_protocol::FileRole::RealAddon,
+                workshop_id: None,
+                content_hash: None,
+                dummy_original_hash: None,
+                dummy_original_time_updated: None,
+                file_size: 128,
+                modified_at: 1,
+            },
+            addon_id: None,
+        }])
+        .unwrap();
+        drop(db);
+
+        let reopened = LocalDb::open(&db_path).unwrap();
+        assert_eq!(reopened.list_physical_files().unwrap().len(), 1);
     }
 }
