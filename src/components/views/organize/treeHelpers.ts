@@ -8,6 +8,7 @@ export type OrganizeSelection =
   | { kind: 'all' }
   | { kind: 'unorganized' }
   | { kind: 'bundles' }
+  | { kind: 'priority' }
   | { kind: 'folder'; id: string }
   | { kind: 'preset'; id: string }
   | { kind: 'collection'; id: string };
@@ -114,21 +115,29 @@ function groupFoldersByValidParent(
   return childrenMap;
 }
 
+function makeFlattenedOption(
+  folder: AddonFolder,
+  depth: number,
+  pathLabel: string,
+): FlattenedFolderOption {
+  const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
+  return {
+    id: folder.id,
+    folder,
+    depth,
+    label: `${prefix}${folder.name}`,
+    pathLabel,
+  };
+}
+
 function flattenChildrenMap(
   childrenMap: ReadonlyMap<string | null, AddonFolder[]>,
 ): FlattenedFolderOption[] {
   const out: FlattenedFolderOption[] = [];
   const walk = (parentId: string | null, depth: number, ancestors: string[]) => {
     for (const f of childrenMap.get(parentId) ?? []) {
-      const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
       const nextAncestors = [...ancestors, f.name];
-      out.push({
-        id: f.id,
-        folder: f,
-        depth,
-        label: `${prefix}${f.name}`,
-        pathLabel: nextAncestors.join(' / '),
-      });
+      out.push(makeFlattenedOption(f, depth, nextAncestors.join(' / ')));
       walk(f.id, depth + 1, nextAncestors);
     }
   };
@@ -640,23 +649,39 @@ export function partitionBatchToggleTargets(
   return { unruledIds, ruledByFolder };
 }
 
-export function getFolderPathString(
+function walkFolderAncestors(
   folderId: string | null | undefined,
   folders: readonly AddonFolder[],
-): string | null {
-  if (!folderId) return null;
+): AddonFolder[] {
+  if (!folderId) return [];
   const byId = new Map(folders.map((f) => [f.id, f]));
-  const names: string[] = [];
+  const chain: AddonFolder[] = [];
   let curr: string | null | undefined = folderId;
   const seen = new Set<string>();
   while (curr && !seen.has(curr)) {
     seen.add(curr);
     const f = byId.get(curr);
     if (!f) break;
-    names.unshift(f.name);
+    chain.unshift(f);
     curr = f.parentId;
   }
-  return names.length > 0 ? names.join(' / ') : null;
+  return chain;
+}
+
+export function getFolderPathString(
+  folderId: string | null | undefined,
+  folders: readonly AddonFolder[],
+): string | null {
+  const chain = walkFolderAncestors(folderId, folders);
+  return chain.length > 0 ? chain.map((f) => f.name).join(' / ') : null;
+}
+
+export function collectAncestorIds(
+  folders: readonly AddonFolder[],
+  folderId: string | null | undefined,
+): Set<string> {
+  const chain = walkFolderAncestors(folderId, folders);
+  return new Set(chain.slice(0, -1).map((f) => f.id));
 }
 
 export function collectDescendantFolderIds(

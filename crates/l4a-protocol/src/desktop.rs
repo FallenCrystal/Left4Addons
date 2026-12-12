@@ -650,6 +650,32 @@ pub struct TaskRecord {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadPriorityState {
+    #[serde(default)]
+    pub custom_order_active: bool,
+    #[serde(default)]
+    pub ordered_addon_ids: Vec<AddonId>,
+    #[serde(default)]
+    pub addonlist_found: bool,
+    #[serde(default)]
+    pub addonlist_out_of_sync: bool,
+    #[serde(default)]
+    pub addonlist_disabled_addon_ids: Vec<AddonId>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadPriorityApplyReport {
+    pub ordered_count: usize,
+    pub addonlist_synced: bool,
+    pub applied_live: bool,
+    pub requires_restart: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
@@ -669,6 +695,8 @@ pub struct DashboardSnapshot {
     pub filter_policy_signature: String,
     #[serde(default)]
     pub filter_cache_generation: u64,
+    #[serde(default)]
+    pub load_priority: LoadPriorityState,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

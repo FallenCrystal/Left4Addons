@@ -20,6 +20,8 @@ import {
   type HotplugSyncReport,
   type LaunchGameRequest,
   type LoadoutProfile,
+  type LoadPriorityApplyReport,
+  type LoadPriorityState,
   type LocalFilterStatus,
   type ProfileApplyReport,
   type ReconcileAction,
@@ -67,6 +69,7 @@ class PreviewEngine {
   private gameStatus: GameInstanceStatus = createDefaultGameInstanceStatus();
   private cacheGeneration = 0;
   private folderLastEnabled = new Map<string, string[]>();
+  private customLoadOrder: string[] = [];
   private listeners = new Set<EventHandler>();
 
   reset(): void {
@@ -75,7 +78,30 @@ class PreviewEngine {
     this.gameStatus = createDefaultGameInstanceStatus();
     this.cacheGeneration = 0;
     this.folderLastEnabled.clear();
+    this.customLoadOrder = [];
     this.listeners.clear();
+  }
+
+  private buildLoadPriorityState(): LoadPriorityState {
+    const savedRank = new Map<string, number>();
+    this.customLoadOrder.forEach((id, idx) => {
+      if (!savedRank.has(id)) savedRank.set(id, idx);
+    });
+    const installed = this.state.addons.filter((a) => a.installState === 'installed');
+    installed.sort((a, b) => {
+      const ra = savedRank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const rb = savedRank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      if (ra !== rb) return ra - rb;
+      if (a.enabled !== b.enabled) return a.enabled ? -1 : 1;
+      return a.title.toLowerCase().localeCompare(b.title.toLowerCase());
+    });
+    return {
+      customOrderActive: this.customLoadOrder.length > 0,
+      orderedAddonIds: installed.map((a) => a.id),
+      addonlistFound: true,
+      addonlistOutOfSync: false,
+      addonlistDisabledAddonIds: [],
+    };
   }
 
   subscribe(handler: EventHandler): () => void {
@@ -96,6 +122,7 @@ class PreviewEngine {
       httpsOnly: this.state.config.httpsOnly,
     });
     this.state.filterCacheGeneration = this.cacheGeneration;
+    this.state.loadPriority = this.buildLoadPriorityState();
     return structuredClone(this.state);
   }
 
@@ -496,6 +523,7 @@ class PreviewEngine {
       for (const f of this.state.folders) {
         f.addonIds = f.addonIds.filter((id) => !purgeIds.has(id));
       }
+      this.customLoadOrder = this.customLoadOrder.filter((id) => !purgeIds.has(id));
     }
     if (items.some((item) => item.status === 'applied')) {
       this.emit({ type: 'snapshot_updated', externalChange: false });
@@ -1358,6 +1386,45 @@ class PreviewEngine {
       missingAddons,
       batch: { items },
     };
+  }
+
+  async setAddonLoadOrder(addonIds: string[]): Promise<LoadPriorityApplyReport> {
+    const validIds = new Set(this.state.addons.map((a) => a.id));
+    const deduped: string[] = [];
+    const seen = new Set<string>();
+    for (const id of addonIds) {
+      if (validIds.has(id) && !seen.has(id)) {
+        seen.add(id);
+        deduped.push(id);
+      }
+    }
+    this.customLoadOrder = deduped;
+    this.state.loadPriority = this.buildLoadPriorityState();
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    const runningUnhooked =
+      this.gameStatus.state !== 'stopped' && this.gameStatus.state !== 'hook_ready';
+    return {
+      orderedCount: deduped.length,
+      addonlistSynced: true,
+      appliedLive: this.gameStatus.state === 'hook_ready',
+      requiresRestart: runningUnhooked,
+      warnings: [],
+    };
+  }
+
+  async resetAddonLoadOrder(): Promise<LoadPriorityState> {
+    this.customLoadOrder = [];
+    this.state.loadPriority = this.buildLoadPriorityState();
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(this.state.loadPriority);
+  }
+
+  async importLoadOrderFromAddonlist(): Promise<LoadPriorityState> {
+    const state = this.buildLoadPriorityState();
+    this.customLoadOrder = [...state.orderedAddonIds];
+    this.state.loadPriority = this.buildLoadPriorityState();
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(this.state.loadPriority);
   }
 
   async searchByMapCode(query: string): Promise<AddonSummary[]> {

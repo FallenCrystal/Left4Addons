@@ -493,6 +493,22 @@ export interface AppConfig {
   filter: ClientFilterConfig;
 }
 
+export interface LoadPriorityState {
+  customOrderActive: boolean;
+  orderedAddonIds: AddonId[];
+  addonlistFound: boolean;
+  addonlistOutOfSync: boolean;
+  addonlistDisabledAddonIds: AddonId[];
+}
+
+export interface LoadPriorityApplyReport {
+  orderedCount: number;
+  addonlistSynced: boolean;
+  appliedLive: boolean;
+  requiresRestart: boolean;
+  warnings: string[];
+}
+
 export interface DashboardSnapshot {
   config: AppConfig;
   addons: AddonSummary[];
@@ -500,6 +516,7 @@ export interface DashboardSnapshot {
   collections: TrackedCollectionRecord[];
   folders: AddonFolder[];
   profiles: LoadoutProfile[];
+  loadPriority?: LoadPriorityState;
   openIssues: ReconcileIssue[];
   tasks: TaskRecord[];
   filterExclusions: FilterExclusionRecord[];
@@ -937,6 +954,18 @@ export async function deleteProfile(profileId: string): Promise<void> {
 
 export async function applyProfile(profileId: string): Promise<ProfileApplyReport> {
   return invokeCommand<ProfileApplyReport>('apply_profile', { profileId });
+}
+
+export async function setAddonLoadOrder(addonIds: string[]): Promise<LoadPriorityApplyReport> {
+  return invokeCommand<LoadPriorityApplyReport>('set_addon_load_order', { addonIds });
+}
+
+export async function resetAddonLoadOrder(): Promise<LoadPriorityState> {
+  return invokeCommand<LoadPriorityState>('reset_addon_load_order');
+}
+
+export async function importLoadOrderFromAddonlist(): Promise<LoadPriorityState> {
+  return invokeCommand<LoadPriorityState>('import_load_order_from_addonlist');
 }
 
 export async function searchByMapCode(query: string): Promise<AddonSummary[]> {

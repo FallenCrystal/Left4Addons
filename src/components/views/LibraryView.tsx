@@ -7,6 +7,7 @@ import type {
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
+  LoadPriorityState,
 } from '../../api/ipc';
 import type { LiveDownloadState } from '../../state/useAppController';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
@@ -16,6 +17,10 @@ import {
   resolveLibraryAddonCardFilter,
 } from '../../utils/contentFilter';
 import { Button, EmptyState } from '../m3/primitives';
+import {
+  buildPriorityRankMaps,
+  resolveEffectiveLoadOrder,
+} from './organize/priorityHelpers';
 import { buildFolderTree, getFolderBadgeFromTree } from './organize/treeHelpers';
 import { BundleDetailSheet } from './library/BundleDetailSheet';
 import {
@@ -39,6 +44,7 @@ export interface LibraryViewProps {
   addons: AddonSummary[];
   bundles: BundleRecord[];
   folders?: AddonFolder[];
+  loadPriority?: LoadPriorityState;
   namePreference?: AddonNamePreference;
   collapseBundles?: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
@@ -69,6 +75,7 @@ export function LibraryView({
   addons,
   bundles,
   folders = [],
+  loadPriority,
   namePreference = 'workshop_title',
   collapseBundles = true,
   onToggleCollapseBundles,
@@ -186,6 +193,17 @@ export function LibraryView({
     }
   }
 
+  const priorityRankMaps = useMemo(
+    () =>
+      buildPriorityRankMaps(
+        resolveEffectiveLoadOrder(addons, loadPriority),
+        addonsById,
+        showingFilteredCards ? undefined : hiddenAddonIds,
+      ),
+    [addons, loadPriority, addonsById, showingFilteredCards, hiddenAddonIds],
+  );
+  const activePriorityRankById = priorityRankMaps.allRankById;
+
   const { displayItems, visibleAddons, filteredOutCount } = useMemo(
     () =>
       buildLibraryDisplayItems({
@@ -198,6 +216,7 @@ export function LibraryView({
         effectiveCategory,
         trimmedQuery,
         sortBy,
+        priorityRankById: activePriorityRankById,
         namePreference,
         hiddenAddonIds,
         enforceHide: !showingFilteredCards,
@@ -213,6 +232,7 @@ export function LibraryView({
       effectiveCategory,
       trimmedQuery,
       sortBy,
+      activePriorityRankById,
       namePreference,
       hiddenAddonIds,
       showingFilteredCards,
@@ -375,6 +395,22 @@ export function LibraryView({
     [inspectedBundle, folderTree],
   );
 
+  const getPriorityRank =
+    sortBy === 'priority'
+      ? (entry: (typeof displayItems)[number]): number | null => {
+          if (entry.kind === 'addon') {
+            return activePriorityRankById.get(entry.addon.id) ?? null;
+          }
+          let best: number | null = null;
+          for (const m of entry.allMembers) {
+            const rank = activePriorityRankById.get(m.id);
+            if (rank !== undefined && (best === null || rank < best)) {
+              best = rank;
+            }
+          }
+          return best;
+        }
+      : undefined;
   return (
     <div className="l4a-view">
       <LibraryToolbar
@@ -454,6 +490,7 @@ export function LibraryView({
             forceShowHiddenCards={showingFilteredCards}
             getFolderBadge={getFolderBadge}
             onOpenFolder={onOpenFolderInOrganize}
+            getPriorityRank={getPriorityRank}
             onToggleSelect={toggleSelect}
             onToggleSelectMany={toggleSelectMany}
             onSelectAddon={onSelectAddon}
@@ -474,6 +511,7 @@ export function LibraryView({
             forceShowHiddenCards={showingFilteredCards}
             getFolderBadge={getFolderBadge}
             onOpenFolder={onOpenFolderInOrganize}
+            getPriorityRank={getPriorityRank}
             onToggleSelect={toggleSelect}
             onToggleSelectMany={toggleSelectMany}
             onSelectAddon={onSelectAddon}

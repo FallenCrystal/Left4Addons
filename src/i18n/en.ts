@@ -26,6 +26,7 @@ export const en = {
     cancel: 'Cancel',
     cancelling: 'Cancelling',
     save: 'Save',
+    discard: 'Discard',
     apply: 'Apply',
     create: 'Create',
     edit: 'Edit',
@@ -92,6 +93,7 @@ export const en = {
   },
   sort: {
     title: 'Title',
+    priority: 'Load Priority',
     size: 'Size',
     enabled: 'Enabled',
     disabled: 'Disabled',
@@ -869,5 +871,67 @@ export const en = {
       'Enabled {{count}} addon(s). The changes will take effect after restarting the game.',
     toastEnabledWhileUnhookedCanHook:
       'Enabled {{count}} addon(s) (Hotplug is unattached — click the plug icon in the title bar to apply live, or restart the game)',
+  },
+  priority: {
+    navTitle: 'Load Priority',
+    title: 'Addon Load Priority',
+    subtitle:
+      'Higher entries (#1) take precedence over lower ones on file conflicts and stay synced to addonlist.txt.',
+    detailTitle: 'Load Priority',
+    manageInOrganize: 'Manage Order',
+    statusDefault: 'Default Order',
+    statusCustom: 'Custom Order',
+    statusOutOfSync: 'Out of Sync',
+    hotplugLiveBadge: 'Live Hotplug',
+    outOfSyncTitle: 'addonlist.txt order differs from saved priority',
+    outOfSyncDesc:
+      'The game or an external tool changed addonlist.txt. Reapply your saved custom order or import the current addonlist.txt order.',
+    reapplySaved: 'Reapply Saved Order',
+    importAddonlist: 'Import from addonlist.txt',
+    addonlistMissingHint:
+      'left4dead2/addonlist.txt was not found yet; it will be created when you save a custom order or launch the game.',
+    gameRunningRestartHint:
+      'Game is running without Hotplug: saving updates addonlist.txt and takes effect after restarting the game.',
+    gameRunningCanHookHint:
+      'Game is running without Hotplug: saving updates addonlist.txt. Attach Hotplug from the title bar to apply live, or restart the game.',
+    scopeEnabled: 'Enabled',
+    scopeAll: 'All Installed',
+    searchPlaceholder: 'Search addons to locate or jump rank…',
+    sortByFolders: 'Sort by Folders',
+    resetDefault: 'Reset to Default',
+    searchDragPausedHint:
+      'Drag reordering is paused while filtering; use Move to Top/Bottom or click #rank to jump.',
+    emptyEnabled: 'No enabled addons',
+    emptyEnabledDesc: 'Enable addons or switch to All Installed to pre-arrange load priority.',
+    dragToReorder: 'Drag to reorder load priority',
+    clickRankToJump: 'Click to jump to a rank',
+    jumpToRank: 'Jump to priority rank',
+    rankLabel: 'Priority rank #{{rank}}',
+    inGameUnchecked: 'Unchecked in game',
+    inGameUncheckedHint:
+      'Unchecked ("0") in left4dead2/addonlist.txt; reordering preserves your in-game checkbox state.',
+    moveTop: 'Move to top',
+    moveUp: 'Move up',
+    moveDown: 'Move down',
+    moveBottom: 'Move to bottom',
+    boostToTop: 'Move to Top Priority',
+    demoteToBottom: 'Move to Bottom Priority',
+    boostFolderToTop: 'Boost Folder Addons to Top Priority',
+    unsavedChanges: 'Load priority changed (unapplied)',
+    unsavedChangesCount: '{{count}} items reordered',
+    saveApplyLiveHint: 'Writes addonlist.txt and live-reorders active VPKs via Hotplug',
+    saveAndApply: 'Save & Apply',
+    toastAppliedLive: 'Load priority saved and applied live via Hotplug',
+    toastSavedSynced: 'Load priority saved and synced to addonlist.txt',
+    toastSavedOnly: 'Load priority saved',
+    toastSavedRestart: 'Load priority saved to addonlist.txt (restart game to take effect)',
+    toastSavedRestartCanHook:
+      'Load priority saved to addonlist.txt (attach Hotplug to apply live, or restart game)',
+    toastReset: 'Reset to default load order',
+    toastImported: 'Imported current load order from addonlist.txt',
+    errors: {
+      addonlistNotFound:
+        'left4dead2/addonlist.txt was not found. Launch the game once or check your directory settings.',
+    },
   },
 };

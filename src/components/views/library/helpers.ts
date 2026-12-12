@@ -24,7 +24,7 @@ export type LibraryScope =
   | 'updates'
   | 'removed';
 
-export type LibrarySort = 'title' | 'size' | 'enabled' | 'disabled';
+export type LibrarySort = 'title' | 'size' | 'enabled' | 'disabled' | 'priority';
 
 export interface ExternalAddonFilter {
   label: string;
@@ -203,6 +203,7 @@ export interface BuildLibraryDisplayItemsParams {
   effectiveCategory: string;
   trimmedQuery: string;
   sortBy: LibrarySort;
+  priorityRankById?: ReadonlyMap<string, number>;
   namePreference: AddonNamePreference;
   hiddenAddonIds?: ReadonlySet<string>;
   enforceHide?: boolean;
@@ -219,6 +220,7 @@ export function buildLibraryDisplayItems({
   effectiveCategory,
   trimmedQuery,
   sortBy,
+  priorityRankById,
   namePreference,
   hiddenAddonIds,
   enforceHide = true,
@@ -404,7 +406,24 @@ export function buildLibraryDisplayItems({
     return installed.some((m) => m.enabled) ? enabledScore : disabledScore;
   };
 
+  const itemPriorityRank = (entry: LibraryDisplayItem): number => {
+    if (!priorityRankById) return Number.MAX_SAFE_INTEGER;
+    if (entry.kind === 'addon') {
+      return priorityRankById.get(entry.addon.id) ?? Number.MAX_SAFE_INTEGER;
+    }
+    let best = Number.MAX_SAFE_INTEGER;
+    for (const m of entry.allMembers) {
+      const rank = priorityRankById.get(m.id);
+      if (rank !== undefined && rank < best) best = rank;
+    }
+    return best;
+  };
+
   items.sort((a, b) => {
+    if (sortBy === 'priority') {
+      const diff = itemPriorityRank(a) - itemPriorityRank(b);
+      if (diff !== 0) return diff;
+    }
     if (sortBy === 'size') return itemSize(b) - itemSize(a);
     if (sortBy === 'enabled' || sortBy === 'disabled') {
       const disabledFirst = sortBy === 'disabled';
