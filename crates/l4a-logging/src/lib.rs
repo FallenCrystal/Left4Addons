@@ -1,9 +1,7 @@
 //! Shared logging for the Left4Addons desktop engine and the `l4a-server` catalog service.
 //!
-//! * Every session writes timestamped (local date + time) records to `<dir>/latest.log` and,
-//!   optionally, to the console.
-//! * On startup the previous `latest.log` is rolled into `<stem>-YYYY-MM-DD_HH-MM-SS.tar.gz`
-//!   (see [`rotate`]); compression and retention pruning run on a background thread.
+//! * Records (local date + time) are written to `<dir>/<stem>.YYYY-MM-DD.log` and, optionally,
+//!   to the console. Files roll daily via `tracing-appender`, which also prunes the oldest ones.
 //! * [`http`] and [`process`] provide audited wrappers for outbound network requests and
 //!   external commands; [`redact`] masks credentials in URLs and command lines.
 //! * Records emitted through the `log` crate (e.g. by Tauri) are bridged into the same sinks,
@@ -15,27 +13,22 @@
 pub mod http;
 pub mod process;
 pub mod redact;
-pub mod rotate;
 
 use chrono::Local;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write};
-use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::thread::JoinHandle;
+use std::io;
+use std::path::PathBuf;
+use tracing_appender::rolling::{RollingFileAppender, Rotation};
 use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::time::FormatTime;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::EnvFilter;
 
-pub use rotate::{ArchiveReport, ACTIVE_LOG_NAME};
-
 /// Environment variable holding the log filter directives.
 pub const LOG_ENV_VAR: &str = "L4A_LOG";
-/// Default number of compressed session archives to keep.
-pub const DEFAULT_KEEP_ARCHIVES: usize = 30;
+/// Default number of daily log files to keep.
+pub const DEFAULT_KEEP_FILES: usize = 30;
 /// Default filter used when neither `L4A_LOG` nor `RUST_LOG` is set.
 pub const DEFAULT_DIRECTIVES: &str = "info";
 
@@ -50,16 +43,16 @@ pub enum ConsoleTarget {
 /// Options for [`init`].
 #[derive(Debug, Clone)]
 pub struct LogOptions {
-    /// Directory for `latest.log` and the archives. Created if missing.
+    /// Directory for the log files. Created if missing.
     pub dir: PathBuf,
-    /// Archive name prefix, e.g. `l4a` or `l4a-server`.
+    /// Log file name prefix, e.g. `l4a` or `l4a-server`.
     pub file_stem: String,
-    /// Application name and version written into the session header.
+    /// Application name and version, logged at startup.
     pub app_label: String,
     /// Filter directives used when no environment override is present.
     pub default_directives: String,
-    /// Number of `.tar.gz` archives to keep (`0` = unlimited).
-    pub keep_archives: usize,
+    /// Number of daily log files to keep (`0` = unlimited).
+    pub keep_files: usize,
     pub console: ConsoleTarget,
 }
 
@@ -70,7 +63,7 @@ impl LogOptions {
             file_stem: file_stem.into(),
             app_label: String::new(),
             default_directives: DEFAULT_DIRECTIVES.into(),
-            keep_archives: DEFAULT_KEEP_ARCHIVES,
+            keep_files: DEFAULT_KEEP_FILES,
             console: ConsoleTarget::Stderr,
         }
     }
@@ -81,22 +74,10 @@ impl LogOptions {
 pub struct LogSession {
     /// Log directory.
     pub dir: PathBuf,
-    /// File currently being written, if file logging could be enabled.
-    pub active_log: Option<PathBuf>,
-    /// Previous session log that was staged for compression on this start.
-    pub staged_previous: Option<PathBuf>,
+    /// Whether file logging is active (false if the directory was not writable).
+    pub file_logging: bool,
     /// Whether this call installed the global subscriber (false if one already existed).
     pub installed: bool,
-    archiver: Option<JoinHandle<()>>,
-}
-
-impl LogSession {
-    /// Blocks until background compression of previous logs has finished.
-    pub fn wait_for_archiver(&mut self) {
-        if let Some(handle) = self.archiver.take() {
-            let _ = handle.join();
-        }
-    }
 }
 
 /// Local-time timestamps with date, e.g. `2026-11-26 20:55:12.123 -08:00`.
@@ -122,84 +103,15 @@ fn build_filter(default_directives: &str) -> EnvFilter {
     EnvFilter::try_new(default_directives).unwrap_or_else(|_| EnvFilter::new(DEFAULT_DIRECTIVES))
 }
 
-/// Rotates the previous log and opens a fresh active log file.
-///
-/// Returns `(active_path, file, staged_previous)`.
-fn open_session_file(
-    opts: &LogOptions,
-    started_at: &chrono::DateTime<Local>,
-) -> io::Result<(PathBuf, File, Option<PathBuf>)> {
-    fs::create_dir_all(&opts.dir)?;
-    let staged = match rotate::stage_previous_log(&opts.dir, &opts.file_stem) {
-        Ok(staged) => staged,
-        Err(err) => {
-            eprintln!(
-                "[l4a-logging] failed to rotate previous log {}: {err}",
-                opts.dir.join(ACTIVE_LOG_NAME).display()
-            );
-            None
-        }
-    };
-
-    let active = opts.dir.join(ACTIVE_LOG_NAME);
-    let (path, file) = if active.exists() {
-        // Another instance still holds latest.log (rename refused); keep it intact and write to
-        // a timestamped file instead. It is archived on a later start.
-        let fallback = opts.dir.join(format!(
-            "{}-{}-{}.log",
-            opts.file_stem,
-            rotate::format_file_timestamp(started_at),
-            std::process::id()
-        ));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&fallback)?;
-        (fallback, file)
-    } else {
-        let file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&active)?;
-        (active, file)
-    };
-
-    let mut file = file;
-    let details = format!(
-        "app=\"{}\" pid={} os={}/{}",
-        opts.app_label,
-        std::process::id(),
-        std::env::consts::OS,
-        std::env::consts::ARCH
-    );
-    file.write_all(rotate::session_header(started_at, &details).as_bytes())?;
-    Ok((path, file, staged))
-}
-
-fn spawn_archiver(opts: &LogOptions, exclude: Option<PathBuf>) -> Option<JoinHandle<()>> {
-    let dir = opts.dir.clone();
-    let stem = opts.file_stem.clone();
-    let keep = opts.keep_archives;
-    std::thread::Builder::new()
-        .name("l4a-log-archiver".into())
-        .spawn(move || {
-            match rotate::archive_staged_logs(&dir, &stem, keep, exclude.as_deref()) {
-                Ok(report) => {
-                    for archive in &report.archived {
-                        tracing::info!(archive = %archive.display(), "Archived previous log");
-                    }
-                    for pruned in &report.pruned {
-                        tracing::info!(archive = %pruned.display(), "Deleted expired log archive per retention policy");
-                    }
-                    for (path, err) in &report.failed {
-                        tracing::warn!(file = %path.display(), error = %err, "Failed to archive previous log; will retry on next startup");
-                    }
-                }
-                Err(err) => tracing::warn!(dir = %dir.display(), error = %err, "Failed to scan log directory"),
-            }
-        })
-        .ok()
+fn open_appender(opts: &LogOptions) -> Result<RollingFileAppender, String> {
+    let mut builder = RollingFileAppender::builder()
+        .rotation(Rotation::DAILY)
+        .filename_prefix(&opts.file_stem)
+        .filename_suffix("log");
+    if opts.keep_files > 0 {
+        builder = builder.max_log_files(opts.keep_files);
+    }
+    builder.build(&opts.dir).map_err(|err| err.to_string())
 }
 
 fn install_panic_hook() {
@@ -227,28 +139,23 @@ fn install_panic_hook() {
     }));
 }
 
-/// Installs the global subscriber with console + dated file output and rotates old logs.
+/// Installs the global subscriber with console + daily-rolling file output.
 ///
 /// File logging problems never abort startup: they are reported on stderr and in the console
 /// log, and the session continues with console output only.
 pub fn init(opts: LogOptions) -> LogSession {
-    let started_at = Local::now();
-    let (file_info, file_error) = match open_session_file(&opts, &started_at) {
-        Ok(info) => (Some(info), None),
+    let (appender, file_error) = match open_appender(&opts) {
+        Ok(appender) => (Some(appender), None),
         Err(err) => (None, Some(err)),
     };
 
-    let mut active_log = None;
-    let mut staged_previous = None;
-    let file_layer = file_info.map(|(path, file, staged)| {
-        active_log = Some(path);
-        staged_previous = staged;
+    let file_layer = appender.map(|appender| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
             .with_timer(LocalTimer)
             .with_target(true)
             .with_thread_names(true)
-            .with_writer(Mutex::new(file))
+            .with_writer(appender)
     });
     let stdout_layer = (opts.console == ConsoleTarget::Stdout).then(|| {
         tracing_subscriber::fmt::layer()
@@ -284,66 +191,37 @@ pub fn init(opts: LogOptions) -> LogSession {
         pid = std::process::id(),
         os = std::env::consts::OS,
         arch = std::env::consts::ARCH,
-        log_file = %active_log.as_deref().map(Path::display).map(|d| d.to_string()).unwrap_or_default(),
-        previous_log = %staged_previous.as_deref().map(Path::display).map(|d| d.to_string()).unwrap_or_default(),
+        dir = %opts.dir.display(),
         "Logging initialized"
     );
 
-    let archiver = if file_error.is_none() {
-        spawn_archiver(&opts, active_log.clone())
-    } else {
-        None
-    };
-
     LogSession {
         dir: opts.dir,
-        active_log,
-        staged_previous,
+        file_logging: file_error.is_none(),
         installed,
-        archiver,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
-    fn init_rotates_previous_log_and_writes_dated_records() {
+    fn init_writes_dated_records_to_rolling_file() {
         let dir = tempfile::tempdir().unwrap();
-        let started = Local::now() - chrono::Duration::hours(1);
-        fs::write(
-            dir.path().join(ACTIVE_LOG_NAME),
-            format!("{}old session\n", rotate::session_header(&started, "")),
-        )
-        .unwrap();
-
         let mut opts = LogOptions::new(dir.path(), "l4a-test");
         opts.app_label = "test 1.0".into();
         opts.console = ConsoleTarget::None;
-        let mut session = init(opts);
-        session.wait_for_archiver();
+        let session = init(opts);
         assert!(session.installed);
+        assert!(session.file_logging);
         tracing::info!(target: "l4a::test", answer = 42, "hello log");
 
-        let expected_archive = dir.path().join(format!(
-            "l4a-test-{}.tar.gz",
-            rotate::format_file_timestamp(&started)
-        ));
-        assert!(expected_archive.exists(), "missing {expected_archive:?}");
-        assert_eq!(
-            session.active_log.as_deref(),
-            Some(dir.path().join(ACTIVE_LOG_NAME).as_path())
-        );
-
-        let text = fs::read_to_string(dir.path().join(ACTIVE_LOG_NAME)).unwrap();
-        let mut lines = text.lines();
-        assert!(lines
-            .next()
-            .unwrap()
-            .starts_with(rotate::SESSION_HEADER_PREFIX));
-        let record = text.lines().find(|l| l.contains("hello log")).unwrap();
         let today = Local::now().format("%Y-%m-%d").to_string();
+        let path = dir.path().join(format!("l4a-test.{today}.log"));
+        let text = fs::read_to_string(&path).unwrap();
+        let record = text.lines().find(|l| l.contains("hello log")).unwrap();
         assert!(record.starts_with(&today), "record lacks date: {record}");
         assert!(record.contains("l4a::test"));
         assert!(record.contains("answer=42"));

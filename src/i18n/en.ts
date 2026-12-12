@@ -696,7 +696,7 @@ export const en = {
     notice: {
       title: 'Before You Enable Hotplug',
       p1: 'This feature is experimental, modifies game memory, and is very likely to cause game crashes.',
-      p2: 'When Hotplug unmounts or loads addons, the game window will freeze for several to tens of seconds. If the game crashes to desktop, please open a new Issue on GitHub with as much information as possible: such as the latest .mdmp file in your game directory, the map you were playing, the addons you changed, and Left4Addons latest.log.',
+      p2: 'When Hotplug unmounts or loads addons, the game window will freeze for several to tens of seconds. If the game crashes to desktop, please open a new Issue on GitHub with as much information as possible: such as the latest .mdmp file in your game directory, the map you were playing, the addons you changed, and the latest Left4Addons log file (in the logs folder).',
       p3: 'This feature only supports the latest unmodified Left 4 Dead 2 client and DXVK. We try to remain compatible with third-party hooks (such as L4N, Skeeto, etc.), but we do not accept crash reports when those hooks are installed; otherwise we may close your Issue directly without further explanation.',
       backBtn: 'Back',
       enableCountdownBtn: 'Enable ({{seconds}}s)',
@@ -786,7 +786,7 @@ export const en = {
       processNotReady: 'Target game process is not ready or has exited.',
       hookDllMissing:
         'l4a/hooks/l4a-game-hook.dll is missing. Rebuild the hook DLL or verify your installation.',
-      hookAttachFailed: 'Failed to attach Hotplug hook. Check latest.log for diagnostic details.',
+      hookAttachFailed: 'Failed to attach Hotplug hook. Check the latest log file for diagnostic details.',
       hookVtableConflict:
         'Incompatible engine vtable hook detected; aborted Hotplug attach to prevent a crash.',
       hookSelfCheckFailed:
