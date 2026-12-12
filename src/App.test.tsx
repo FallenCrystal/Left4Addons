@@ -84,11 +84,15 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.change(libSearch, { target: { value: '' } });
 
     fireEvent.click(rail.getByRole('button', { name: 'Organize' }));
-    const organizeTabs = within(await workspace.findByRole('tablist'));
-    expect(organizeTabs.getByRole('tab', { name: /Bundles/ })).toBeTruthy();
-    expect(organizeTabs.getByRole('tab', { name: /Collections/ })).toBeTruthy();
-    expect(organizeTabs.getByRole('tab', { name: /Groups/ })).toBeTruthy();
-    expect(organizeTabs.getByRole('tab', { name: /Profiles/ })).toBeTruthy();
+    const treeNav = within(
+      await workspace.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    expect(treeNav.getByRole('button', { name: /All Addons/ })).toBeTruthy();
+    expect(treeNav.getByRole('button', { name: /Unorganized/ })).toBeTruthy();
+    expect(treeNav.getByRole('button', { name: /Bundles/ })).toBeTruthy();
+    expect(treeNav.getByRole('button', { name: /Campaigns/ })).toBeTruthy();
+    expect(treeNav.getByRole('button', { name: /Profiles/ })).toBeTruthy();
+    expect(treeNav.getByRole('button', { name: /Collections/ })).toBeTruthy();
 
     fireEvent.click(rail.getByRole('button', { name: /Reconcile/ }));
     expect((await workspace.findAllByText('Dummy Overwritten')).length).toBeGreaterThan(0);
@@ -337,13 +341,18 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     // Manual scope label replaces misleading Loading tag
     expect(screen.getByRole('button', { name: /Manual/ })).toBeTruthy();
 
-    // Organize inline inspector opens when clicking a group card
+    // Organize folder tree starts collapsed by default; drilling down via subfolder tile reveals the branch
     fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
-    fireEvent.click(await screen.findByRole('tab', { name: /Groups/ }));
-    fireEvent.click(await screen.findByText('Campaigns'));
-    const groupSheet = await screen.findByRole('dialog', { name: 'Campaigns' });
-    expect(within(groupSheet).getByText('Chernobyl: Chapter One')).toBeTruthy();
-    fireEvent.keyDown(window, { key: 'Escape' });
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    expect(treeNav.queryByRole('button', { name: /Featured Maps/ })).toBeNull();
+    fireEvent.click(treeNav.getByRole('button', { name: /Campaigns/ }));
+    expect(await screen.findByText('Chernobyl: Chapter One')).toBeTruthy();
+    const organizeContent = within(document.querySelector('.l4a-organize-content') as HTMLElement);
+    fireEvent.click(organizeContent.getByRole('button', { name: /Featured Maps/ }));
+    expect(await screen.findByText('Yama Campaign Remastered')).toBeTruthy();
+    expect(treeNav.getByRole('button', { name: /Featured Maps/ })).toBeTruthy();
 
     // Reconcile help dialog and batch recommended action
     fireEvent.click(screen.getByRole('button', { name: /Reconcile/ }));
@@ -1750,7 +1759,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     );
   });
 
-  it('omits hidden-member bundle.coverImage on UI cards and includes hiddenCard addon changes in ProfilesTab and OrganizeInspectorSheet with redacted names', async () => {
+  it('omits hidden-member bundle.coverImage on UI cards and includes hiddenCard addon changes in PresetDetailPane and BundleInspectorSheet with redacted names', async () => {
     const initial = await previewEngine.getDashboardSnapshot();
     // Make addons[1] (ws:2814105100, in Chernobyl bundle) an explicit NSFW item that will become hiddenCard under hide_card!
     const hiddenMemberCover =
@@ -1847,31 +1856,27 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     const libBundleCard = bundleTitle.closest('article')!;
     expect(libBundleCard.querySelector('img')).toBeNull();
 
-    // 2. Organize -> Bundles tab also omits the hidden member's cover image!
+    // 2. Organize -> Bundles view also omits the hidden member's cover image!
     fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    fireEvent.click(treeNav.getByRole('button', { name: /Bundles/ }));
     const orgBundleMatches = await screen.findAllByText('Chernobyl: Chapter One');
     const orgBundleCard = orgBundleMatches[0].closest('article')!;
     expect(orgBundleCard.querySelector('img')).toBeNull();
 
-    // 3. Organize -> Profiles tab includes the hidden addon in Enable +1 (NOT 'No changes'!) and redacts its chip name!
-    fireEvent.click(screen.getByRole('tab', { name: /Profiles/ }));
-    const profileTitle = await screen.findByText('Hidden Diff Loadout');
-    const profileCard = profileTitle.closest('article')!;
-    expect(within(profileCard).queryByText('No changes')).toBeNull();
-    expect(within(profileCard).getByText('Enable +1')).toBeTruthy();
+    // 3. Organize -> Profiles sidebar item opens inline PresetDetailPane showing Enable +1 (NOT 'No changes'!) and redacted names!
+    fireEvent.click(treeNav.getByRole('button', { name: /Hidden Diff Loadout/ }));
+    const contentEl = document.querySelector('.l4a-organize-content') as HTMLElement;
+    const content = within(contentEl);
+    expect(await content.findByText('Hidden Diff Loadout')).toBeTruthy();
+    expect(content.queryByText('Already matches current state')).toBeNull();
+    expect(content.getAllByText('Enable +1').length).toBeGreaterThanOrEqual(1);
     expect(
-      within(profileCard).getByText('Sensitive title hidden · #2814105100'),
-    ).toBeTruthy();
-    expect(within(profileCard).queryByText('Explicit R18 Bikini Assets Pack')).toBeNull();
-
-    // 4. Clicking the profile opens OrganizeInspectorSheet showing Enable +1 and the redacted row!
-    fireEvent.click(within(profileCard).getByRole('button', { name: /Hidden Diff Loadout/ }));
-    const inspector = await screen.findByRole('dialog', { name: 'Hidden Diff Loadout' });
-    expect(within(inspector).getAllByText('Enable +1').length).toBeGreaterThanOrEqual(1);
-    expect(
-      within(inspector).getByText('Sensitive title hidden · #2814105100'),
-    ).toBeTruthy();
-    expect(within(inspector).queryByText('Explicit R18 Bikini Assets Pack')).toBeNull();
+      content.getAllByText('Sensitive title hidden · #2814105100').length,
+    ).toBeGreaterThanOrEqual(1);
+    expect(content.queryByText('Explicit R18 Bikini Assets Pack')).toBeNull();
   });
 
   it('preserves invalidated exclusion bindings on display-level change, hides presets in Custom Endpoint mode, and redacts download/update task titles and toasts', async () => {
@@ -2375,12 +2380,19 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       expect(container.querySelector('[data-pending-eval="true"]')).toBeNull();
     });
 
-    // 1. Organize -> Groups -> New Group picker must redact author of unrevealed blur_card flagged addon
+    // 1. Organize -> Campaigns (right-click -> Add Addons) must redact author of unrevealed blur_card flagged addon
     fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
-    fireEvent.click(await screen.findByRole('tab', { name: /Groups/ }));
-    fireEvent.click(await screen.findByRole('button', { name: 'New Group' }));
-    const groupDialog = await screen.findByRole('dialog', { name: 'New Group' });
-    expect(within(groupDialog).queryByText('HiddenPickerAuthor')).toBeNull();
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const campaignsBtn = treeNav.getByRole('button', { name: /Campaigns/ });
+    fireEvent.contextMenu(campaignsBtn);
+    const menu = await screen.findByRole('menu', { name: 'Campaigns' });
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Add Addons' }));
+    const membersDialog = await screen.findByRole('dialog', {
+      name: /Campaigns · Add Addons/,
+    });
+    expect(within(membersDialog).queryByText('HiddenPickerAuthor')).toBeNull();
     fireEvent.keyDown(window, { key: 'Escape' });
 
     // 2. Workshop URL search of a flagged mod shields sensitive text until user clicks reveal button
@@ -3885,5 +3897,316 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Refresh Status' }));
     const elevPill = await screen.findByRole('button', { name: 'Elevation Required' });
     expect(elevPill.getAttribute('data-tone')).toBe('warning');
+  });
+
+  it('supports tree folder creation, random single-select roll, collection import, safe delete policy, and hides Library folder dropdown', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 1. Library toolbar omits the Folder dropdown filter
+    expect(screen.queryByRole('combobox', { name: 'Folder' })).toBeNull();
+
+    // 2. Navigate to Organize and inspect SingleRandom folder + Roll Random
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const content = within(document.querySelector('.l4a-organize-content') as HTMLElement);
+    fireEvent.click(treeNav.getByRole('button', { name: /Audio & Atmosphere/ }));
+    const rollBtn = await content.findByRole('button', { name: 'Roll Random' });
+    fireEvent.click(rollBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/Enabled \d+ · Disabled \d+|No changes/)).toBeTruthy();
+    });
+
+    // 3. Create a nested subfolder under Campaigns via right-click context menu & verify parent color inheritance
+    fireEvent.contextMenu(treeNav.getByRole('button', { name: /Campaigns/ }));
+    const campaignsMenu = await screen.findByRole('menu', { name: 'Campaigns' });
+    fireEvent.click(within(campaignsMenu).getByRole('menuitem', { name: 'New Subfolder' }));
+    const folderDialog = await screen.findByRole('dialog', { name: 'New Folder' });
+    // Campaigns has color #2D6A4F -> new subfolder inherits it by default
+    expect(
+      within(folderDialog).getByRole('button', { name: '#2D6A4F' }).getAttribute('data-selected'),
+    ).toBe('true');
+    const nameInput = within(folderDialog).getByLabelText('Folder Name');
+    fireEvent.change(nameInput, { target: { value: 'Night Campaigns' } });
+    fireEvent.click(within(folderDialog).getByRole('button', { name: /Lockstep/ }));
+    fireEvent.click(within(folderDialog).getByRole('button', { name: 'Save' }));
+
+    await waitFor(() => {
+      expect(treeNav.getByRole('button', { name: /Night Campaigns/ })).toBeTruthy();
+    });
+
+    // Top-level new folder picks randomly from least-used palette colors (not already used by root folders)
+    fireEvent.click(treeNav.getByRole('button', { name: 'New Folder' }));
+    const rootDialog = await screen.findByRole('dialog', { name: 'New Folder' });
+    const selectedRootSwatch = rootDialog.querySelector('.l4a-swatch[data-selected="true"]');
+    expect(selectedRootSwatch).toBeTruthy();
+    expect(['#006399', '#964422']).not.toContain(
+      selectedRootSwatch?.getAttribute('aria-label'),
+    );
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 4. Delete the newly created subfolder via right-click context menu -> DeleteFolderDialog
+    fireEvent.contextMenu(treeNav.getByRole('button', { name: /Night Campaigns/ }));
+    const nightMenu = await screen.findByRole('menu', { name: 'Night Campaigns' });
+    fireEvent.click(within(nightMenu).getByRole('menuitem', { name: 'Delete Folder' }));
+    const delDialog = await screen.findByRole('dialog', {
+      name: /Delete folder "Night Campaigns"/,
+    });
+    expect(within(delDialog).getByText(/No VPK files on disk will be deleted/)).toBeTruthy();
+    fireEvent.click(within(delDialog).getByRole('button', { name: 'Delete' }));
+    await waitFor(() => {
+      expect(treeNav.queryByRole('button', { name: /Night Campaigns/ })).toBeNull();
+    });
+
+    // 5. Tracked Collection 1-click "Organize as Folder" creates & navigates to folder
+    fireEvent.click(treeNav.getByRole('button', { name: /Friday Coop Essential Pack/ }));
+    const importBtn = await content.findByRole('button', { name: 'Organize as Folder' });
+    fireEvent.click(importBtn);
+    await waitFor(() => {
+      expect(
+        treeNav.getAllByRole('button', { name: /Friday Coop Essential Pack/ }).length,
+      ).toBeGreaterThanOrEqual(2);
+    });
+  });
+
+  it('moves addons and un-nests subfolders via M3 pointer drag-and-drop and labels Workshop-only folders accurately', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const content = within(document.querySelector('.l4a-organize-content') as HTMLElement);
+
+    // QoL & Visuals contains a Workshop-directory addon (Minimalist HUD v3): must show "Workshop", never "Empty"!
+    fireEvent.click(treeNav.getByRole('button', { name: /QoL & Visuals/ }));
+    expect(await content.findByText('Minimalist HUD v3')).toBeTruthy();
+    expect(content.getAllByText('Workshop').length).toBeGreaterThanOrEqual(1);
+    expect(content.queryByText('Empty')).toBeNull();
+
+    // Navigate to Unorganized and pointer-drag Tactical M4A1 SOPMOD onto QoL & Visuals in the sidebar
+    fireEvent.click(treeNav.getByRole('button', { name: /Unorganized/ }));
+    const m4Button = await content.findByRole('button', { name: /Tactical M4A1 SOPMOD/ });
+    const m4Row = m4Button.closest('.l4a-draggable-item') as HTMLElement;
+    const qolDropRow = treeNav
+      .getByRole('button', { name: /QoL & Visuals/ })
+      .closest('[data-organize-drop-zone]') as HTMLElement;
+
+    fireEvent.pointerDown(m4Row, { button: 0, pointerId: 1, clientX: 480, clientY: 320 });
+    fireEvent.pointerMove(qolDropRow, { pointerId: 1, clientX: 120, clientY: 260 });
+    expect(document.querySelector('.l4a-drag-ghost')).toBeTruthy();
+    fireEvent.pointerUp(qolDropRow, { pointerId: 1, clientX: 120, clientY: 260 });
+
+    await waitFor(() => {
+      expect(content.queryByText('Tactical M4A1 SOPMOD')).toBeNull();
+    });
+    expect(screen.getByText(/Moved 1 to folder/)).toBeTruthy();
+
+    // Expand Campaigns via its sidebar chevron (tree starts collapsed by default), then un-nest Featured Maps
+    expect(treeNav.queryByRole('button', { name: /Featured Maps/ })).toBeNull();
+    const expandBtn = treeNav.getByRole('button', { name: 'Expand subfolder' });
+    fireEvent.click(expandBtn);
+    const featuredBtn = await treeNav.findByRole('button', { name: /Featured Maps/ });
+    const featuredRow = featuredBtn.closest('.l4a-tree-row') as HTMLElement;
+    fireEvent.pointerDown(featuredRow, { button: 0, pointerId: 2, clientX: 120, clientY: 220 });
+    fireEvent.pointerMove(featuredRow, { pointerId: 2, clientX: 120, clientY: 190 });
+
+    const rootDropBanner = await screen.findByText('Drop here to move to top level');
+    const rootDropZone = rootDropBanner.closest('[data-organize-drop-zone]') as HTMLElement;
+    fireEvent.pointerMove(rootDropZone, { pointerId: 2, clientX: 120, clientY: 175 });
+    fireEvent.pointerUp(rootDropZone, { pointerId: 2, clientX: 120, clientY: 175 });
+
+    await waitFor(async () => {
+      const snap = await previewEngine.getDashboardSnapshot();
+      const featured = snap.folders.find((f) => f.name === 'Featured Maps');
+      expect(featured?.parentId).toBeNull();
+    });
+  });
+
+  it('shows clickable folder badges in Library that jump to Organize, prevents bundle leaks in Organize, removes redundant folder switches, uses radio buttons for single-select folders, and groups bundles in Add Addons picker', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 1. Library Grid displays clickable folder badges on both bundles and standalone addons
+    const featuredFolderBtn = screen.getByRole('button', {
+      name: 'Open folder: Campaigns / Featured Maps',
+    });
+    expect(featuredFolderBtn).toBeTruthy();
+    expect(
+      screen.getByRole('button', { name: 'Open folder: Campaigns' }),
+    ).toBeTruthy();
+
+    // Clicking a card's nested folder badge jumps directly to that folder in Organize and expands its parent
+    fireEvent.click(featuredFolderBtn);
+    const jumpedTreeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const jumpedContent = within(document.querySelector('.l4a-organize-content') as HTMLElement);
+    expect(await jumpedContent.findByPlaceholderText('Search in Featured Maps')).toBeTruthy();
+    expect(await jumpedContent.findByText('Yama Campaign Remastered')).toBeTruthy();
+    expect(
+      jumpedTreeNav
+        .getByRole('button', { name: /Featured Maps/ })
+        .getAttribute('aria-current'),
+    ).toBe('page');
+
+    // Return to Library for BundleDetailSheet check
+    fireEvent.click(screen.getByRole('button', { name: 'Library' }));
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 2. BundleDetailSheet displays the bundle's folder membership
+    fireEvent.click(screen.getByRole('button', { name: 'Chernobyl: Chapter One' }));
+    const bundleSheet = await screen.findByRole('dialog', { name: 'Chernobyl: Chapter One' });
+    expect(within(bundleSheet).getByText('Folder')).toBeTruthy();
+    expect(within(bundleSheet).getByText('Campaigns')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. Navigate to Organize -> All Addons hides folder tiles, and search bar lives in right content pane
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const treeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
+    );
+    const headerEl = document.querySelector('.l4a-organize-header') as HTMLElement;
+    const contentEl = document.querySelector('.l4a-organize-content') as HTMLElement;
+    const content = within(contentEl);
+
+    expect(headerEl.querySelector('input')).toBeNull();
+    expect(content.getByPlaceholderText('Search current page')).toBeTruthy();
+    expect(contentEl.querySelectorAll('.l4a-folder-tile').length).toBe(0);
+
+    // Clicking Campaigns shows Featured Maps subfolder tile (without switch) and clicking its `>` chevron opens it
+    fireEvent.click(treeNav.getByRole('button', { name: /Campaigns/ }));
+    expect(await content.findByPlaceholderText('Search in Campaigns')).toBeTruthy();
+    const subfolderTiles = Array.from(contentEl.querySelectorAll('.l4a-folder-tile'));
+    expect(subfolderTiles.length).toBe(1);
+    expect(subfolderTiles[0].querySelector('[role="switch"]')).toBeNull();
+    const tileChevron = subfolderTiles[0].querySelector('.l4a-folder-tile-chevron') as HTMLElement;
+    expect(tileChevron).toBeTruthy();
+    fireEvent.click(tileChevron);
+    expect(await content.findByText('Yama Campaign Remastered')).toBeTruthy();
+
+    // 4. Unorganized and QoL & Visuals must NOT leak Chernobyl bundle from Campaigns
+    fireEvent.click(treeNav.getByRole('button', { name: /Unorganized/ }));
+    expect(await content.findByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(content.queryByText('Chernobyl: Chapter One')).toBeNull();
+
+    fireEvent.click(treeNav.getByRole('button', { name: /QoL & Visuals/ }));
+    expect(await content.findByText('Minimalist HUD v3')).toBeTruthy();
+    expect(content.queryByText('Chernobyl: Chapter One')).toBeNull();
+
+    // 5. SingleRandom folder uses M3 Radio controls, omits inline CRUD buttons, and exposes Add Addons via right-click
+    fireEvent.click(treeNav.getByRole('button', { name: /Audio & Atmosphere/ }));
+    await content.findByText('Legacy Rain Overhaul');
+    expect(content.queryByText('Chernobyl: Chapter One')).toBeNull();
+    expect(contentEl.querySelectorAll('[role="switch"]').length).toBe(0);
+    expect(content.queryByRole('button', { name: 'Add Addons' })).toBeNull();
+    expect(content.queryByRole('button', { name: 'New Subfolder' })).toBeNull();
+    expect(content.queryByRole('button', { name: 'Edit' })).toBeNull();
+    expect(content.queryByRole('button', { name: 'Delete' })).toBeNull();
+
+    const radios = content.getAllByRole('radio');
+    expect(radios.length).toBe(2);
+    // Select Local Custom Soundboard -> turns off Legacy Rain Overhaul atomically
+    const soundboardRadio = content.getByRole('radio', { name: 'Local Custom Soundboard' });
+    fireEvent.click(soundboardRadio);
+    await waitFor(() => {
+      expect(
+        content.getByRole('radio', { name: 'Local Custom Soundboard' }).getAttribute('aria-checked'),
+      ).toBe('true');
+      expect(
+        content.getByRole('radio', { name: 'Legacy Rain Overhaul' }).getAttribute('aria-checked'),
+      ).toBe('false');
+    });
+
+    // Right-clicking an addon row opens its item context menu
+    const rainRow = content
+      .getByRole('button', { name: /Legacy Rain Overhaul/ })
+      .closest('.l4a-list-row') as HTMLElement;
+    fireEvent.contextMenu(rainRow);
+    const itemMenu = await screen.findByRole('menu', { name: 'Legacy Rain Overhaul' });
+    expect(within(itemMenu).getByRole('menuitem', { name: 'Move to Folder' })).toBeTruthy();
+    expect(within(itemMenu).getByRole('menuitem', { name: 'Remove from folder' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 6. Add Addons dialog (opened via right-click on folder) groups multi-part bundles as 1 row and offers Unorganized filter
+    fireEvent.contextMenu(treeNav.getByRole('button', { name: /Audio & Atmosphere/ }));
+    const audioMenu = await screen.findByRole('menu', { name: /Audio & Atmosphere/ });
+    fireEvent.click(within(audioMenu).getByRole('menuitem', { name: 'Add Addons' }));
+    const addDialog = await screen.findByRole('dialog', { name: /Add Addons/ });
+    expect(within(addDialog).getByText('Chernobyl: Chapter One')).toBeTruthy();
+    expect(within(addDialog).queryByText('Chernobyl Assets Pack')).toBeNull();
+    fireEvent.click(within(addDialog).getByRole('button', { name: /Unorganized/ }));
+    expect(within(addDialog).getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(within(addDialog).queryByText('Chernobyl: Chapter One')).toBeNull();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: /Add Addons/ })).toBeNull();
+
+    // 7. Escape inside an open Select dropdown closes only the dropdown, keeping FolderDialog open
+    fireEvent.click(screen.getByRole('button', { name: 'New Folder' }));
+    const newFolderDialog = await screen.findByRole('dialog', { name: 'New Folder' });
+    fireEvent.click(within(newFolderDialog).getByRole('combobox', { name: 'Parent Folder' }));
+    expect(screen.getByRole('listbox', { name: 'Parent Folder' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('listbox', { name: 'Parent Folder' })).toBeNull();
+    expect(screen.getByRole('dialog', { name: 'New Folder' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(screen.queryByRole('dialog', { name: 'New Folder' })).toBeNull();
+  });
+
+  it('omits ID sort, splits status sort into Enabled and Disabled, hides Uninstalled and zero-count scope filters', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 1. Library scope segmented button has no Uninstalled option, and Workshop is visible while count > 0
+    const scopeGroup = within(screen.getByRole('group', { name: 'Scope' }));
+    expect(scopeGroup.queryByRole('button', { name: /Uninstalled/ })).toBeNull();
+    expect(scopeGroup.getByRole('button', { name: /Workshop/ })).toBeTruthy();
+
+    // Move the only Workshop addon (Minimalist HUD v3) to Manual -> Workshop count becomes 0 and disappears
+    fireEvent.click(screen.getByRole('button', { name: 'Minimalist HUD v3' }));
+    const hudSheet = await screen.findByRole('dialog', { name: 'Minimalist HUD v3' });
+    fireEvent.click(within(hudSheet).getByRole('button', { name: 'Move to Manual' }));
+    await waitFor(() => {
+      expect(scopeGroup.queryByRole('button', { name: /Workshop/ })).toBeNull();
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 2. Library sort dropdown omits ID and offers Enabled & Disabled
+    const libSortBtn = screen.getByRole('combobox', { name: 'Sort' });
+    fireEvent.click(libSortBtn);
+    const libSortMenu = await screen.findByRole('listbox', { name: 'Sort' });
+    expect(within(libSortMenu).queryByRole('option', { name: 'ID' })).toBeNull();
+    expect(within(libSortMenu).queryByRole('option', { name: 'Status' })).toBeNull();
+    expect(within(libSortMenu).getByRole('option', { name: 'Enabled' })).toBeTruthy();
+    expect(within(libSortMenu).getByRole('option', { name: 'Disabled' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. Organize sort dropdown omits ID and splits status into Enabled / Disabled with proper ordering
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const contentEl = document.querySelector('.l4a-organize-content') as HTMLElement;
+    const content = within(contentEl);
+    await content.findByText('Legacy Rain Overhaul');
+
+    const orgSortBtn = content.getByRole('combobox', { name: 'Sort' });
+    fireEvent.click(orgSortBtn);
+    const orgSortMenu = await screen.findByRole('listbox', { name: 'Sort' });
+    expect(within(orgSortMenu).queryByRole('option', { name: 'ID' })).toBeNull();
+    expect(within(orgSortMenu).queryByRole('option', { name: 'Status' })).toBeNull();
+    fireEvent.click(within(orgSortMenu).getByRole('option', { name: 'Disabled' }));
+
+    const disabledFirstRows = Array.from(contentEl.querySelectorAll('.l4a-list-row'));
+    const firstDisabledRowText = disabledFirstRows[0]?.textContent ?? '';
+    expect(firstDisabledRowText).toContain('Local Custom Soundboard');
+
+    fireEvent.click(content.getByRole('combobox', { name: 'Sort' }));
+    const orgSortMenu2 = await screen.findByRole('listbox', { name: 'Sort' });
+    fireEvent.click(within(orgSortMenu2).getByRole('option', { name: 'Enabled' }));
+
+    const enabledFirstRows = Array.from(contentEl.querySelectorAll('.l4a-list-row'));
+    const firstEnabledRowText = enabledFirstRows[0]?.textContent ?? '';
+    expect(firstEnabledRowText).not.toContain('Local Custom Soundboard');
   });
 });

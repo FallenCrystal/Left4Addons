@@ -121,12 +121,37 @@ export interface TrackedCollectionRecord {
   lastSyncedAt?: string;
 }
 
-export interface UserGroup {
+export type FolderMode = 'normal' | 'single' | 'single_random' | 'lockstep';
+export type FolderDeletePolicy = 'promote_children' | 'ungroup_subtree';
+
+export interface AddonFolder {
   id: string;
+  parentId?: string | null;
   name: string;
-  tags: string[];
+  mode: FolderMode;
   color?: string;
+  note: string;
+  sortOrder: number;
   addonIds: string[];
+}
+
+export interface SaveFolderRequest {
+  id?: string | null;
+  parentId?: string | null;
+  name: string;
+  mode: FolderMode;
+  color?: string | null;
+  note: string;
+  sortOrder?: number | null;
+}
+
+export interface FolderToggleReport {
+  folderId: string;
+  enabledCount: number;
+  disabledCount: number;
+  selectedAddonIds: string[];
+  skippedWorkshopOnly: string[];
+  batch: AddonBatchReport;
 }
 
 export interface LoadoutProfile {
@@ -473,7 +498,7 @@ export interface DashboardSnapshot {
   addons: AddonSummary[];
   bundles: BundleRecord[];
   collections: TrackedCollectionRecord[];
-  userGroups: UserGroup[];
+  folders: AddonFolder[];
   profiles: LoadoutProfile[];
   openIssues: ReconcileIssue[];
   tasks: TaskRecord[];
@@ -832,12 +857,74 @@ export async function untrackCollection(collectionId: string): Promise<void> {
   return invokeCommand<void>('untrack_collection', { collectionId });
 }
 
-export async function saveUserGroup(group: UserGroup): Promise<UserGroup> {
-  return invokeCommand<UserGroup>('save_user_group', { group });
+export async function saveFolder(request: SaveFolderRequest): Promise<AddonFolder> {
+  return invokeCommand<AddonFolder>('save_folder', { request });
 }
 
-export async function deleteUserGroup(groupId: string): Promise<void> {
-  return invokeCommand<void>('delete_user_group', { groupId });
+export async function moveFolder(
+  folderId: string,
+  parentId?: string | null,
+  sortOrder?: number | null,
+): Promise<AddonFolder> {
+  return invokeCommand<AddonFolder>('move_folder', {
+    folderId,
+    parentId: parentId ?? null,
+    sortOrder: sortOrder ?? null,
+  });
+}
+
+export async function deleteFolder(
+  folderId: string,
+  policy: FolderDeletePolicy = 'promote_children',
+): Promise<void> {
+  return invokeCommand<void>('delete_folder', { folderId, policy });
+}
+
+export async function moveAddonsToFolder(
+  addonIds: string[],
+  folderId?: string | null,
+): Promise<void> {
+  return invokeCommand<void>('move_addons_to_folder', {
+    addonIds,
+    folderId: folderId ?? null,
+  });
+}
+
+export async function setFolderAddons(
+  folderId: string,
+  addonIds: string[],
+): Promise<AddonFolder> {
+  return invokeCommand<AddonFolder>('set_folder_addons', { folderId, addonIds });
+}
+
+export async function toggleFolder(folderId: string, enabled: boolean): Promise<FolderToggleReport> {
+  return invokeCommand<FolderToggleReport>('toggle_folder', { folderId, enabled });
+}
+
+export async function toggleAddonsInFolder(
+  folderId: string,
+  addonIds: string[],
+  enabled: boolean,
+): Promise<FolderToggleReport> {
+  return invokeCommand<FolderToggleReport>('toggle_addons_in_folder', {
+    folderId,
+    addonIds,
+    enabled,
+  });
+}
+
+export async function rollRandomFolder(folderId: string): Promise<FolderToggleReport> {
+  return invokeCommand<FolderToggleReport>('roll_random_folder', { folderId });
+}
+
+export async function importCollectionToFolder(
+  collectionId: string,
+  parentId?: string | null,
+): Promise<AddonFolder> {
+  return invokeCommand<AddonFolder>('import_collection_to_folder', {
+    collectionId,
+    parentId: parentId ?? null,
+  });
 }
 
 export async function saveProfile(profile: LoadoutProfile): Promise<LoadoutProfile> {

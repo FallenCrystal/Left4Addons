@@ -129,6 +129,27 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
             FOREIGN KEY (group_id) REFERENCES user_groups(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS org_folders (
+            id TEXT PRIMARY KEY,
+            parent_id TEXT,
+            name TEXT NOT NULL,
+            mode TEXT NOT NULL DEFAULT 'normal',
+            color TEXT,
+            note TEXT NOT NULL DEFAULT '',
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            last_enabled_json TEXT NOT NULL DEFAULT '[]',
+            FOREIGN KEY (parent_id) REFERENCES org_folders(id) ON DELETE SET NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_folders_parent ON org_folders(parent_id, sort_order);
+
+        CREATE TABLE IF NOT EXISTS org_folder_addons (
+            addon_id TEXT PRIMARY KEY,
+            folder_id TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0,
+            FOREIGN KEY (folder_id) REFERENCES org_folders(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_org_folder_addons_folder ON org_folder_addons(folder_id, sort_order);
+
         CREATE TABLE IF NOT EXISTS loadout_profiles (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -224,6 +245,69 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
             [],
         )?;
     }
+
+    // Migrate legacy flat user_groups into top-level org_folders while keeping legacy tables untouched.
+    let v3_applied = tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE version = 3")?
+        .exists([])?;
+    if !v3_applied {
+        let legacy_groups = tx
+            .prepare("SELECT id, name, tags_json, color FROM user_groups ORDER BY name COLLATE NOCASE ASC, id ASC")?
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        for (idx, (raw_id, raw_name, tags_json, color)) in legacy_groups.into_iter().enumerate() {
+            let folder_id = raw_id.trim();
+            if folder_id.is_empty() {
+                continue;
+            }
+            let name = match raw_name.trim() {
+                "" => folder_id,
+                trimmed => trimmed,
+            };
+            let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
+            let note = tags
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ");
+            tx.execute(
+                "INSERT OR IGNORE INTO org_folders (id, parent_id, name, mode, color, note, sort_order, last_enabled_json)
+                 VALUES (?1, NULL, ?2, 'normal', ?3, ?4, ?5, '[]')",
+                rusqlite::params![folder_id, name, color, note, idx as i64],
+            )?;
+
+            let member_ids = tx
+                .prepare("SELECT addon_id FROM user_group_addons WHERE group_id = ?1 ORDER BY addon_id ASC")?
+                .query_map(rusqlite::params![&raw_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+
+            for (pos, addon_id) in member_ids.into_iter().enumerate() {
+                let trimmed_aid = addon_id.trim();
+                if !trimmed_aid.is_empty() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO org_folder_addons (addon_id, folder_id, sort_order) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![trimmed_aid, folder_id, pos as i64],
+                    )?;
+                }
+            }
+        }
+
+        crate::db::LocalDb::align_bundle_folders_tx(&tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'))",
+            [],
+        )?;
+    }
+
     tx.commit()?;
 
     Ok(())
@@ -245,4 +329,82 @@ fn ensure_column_exists(
         conn.execute(alter_sql, [])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::db::LocalDb;
+    use l4a_protocol::{AddonId, FolderMode, WorkshopId};
+    use rusqlite::Connection;
+    use tempfile::tempdir;
+
+    #[test]
+    fn migration_v3_imports_legacy_user_groups_into_org_folders_once() {
+        let dir = tempdir().expect("tempdir");
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a pre-v3 schema with legacy user_groups rows
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
+                INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
+                CREATE TABLE user_groups (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    tags_json TEXT NOT NULL,
+                    color TEXT
+                );
+                CREATE TABLE user_group_addons (
+                    group_id TEXT NOT NULL,
+                    addon_id TEXT NOT NULL,
+                    PRIMARY KEY (group_id, addon_id)
+                );
+                CREATE TABLE bundles (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    locked INTEGER NOT NULL DEFAULT 0,
+                    maps_json TEXT NOT NULL DEFAULT '[]',
+                    cover_image TEXT
+                );
+                CREATE TABLE bundle_members (
+                    bundle_id TEXT NOT NULL,
+                    addon_id TEXT NOT NULL,
+                    position INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (bundle_id, addon_id)
+                );
+                INSERT INTO user_groups (id, name, tags_json, color)
+                VALUES ('grp-1', 'Campaigns', '["coop","favorite"]', '#246A4D');
+                INSERT INTO user_group_addons (group_id, addon_id)
+                VALUES ('grp-1', 'ws:100'), ('grp-1', 'ws:200');
+                INSERT INTO bundles (id, name, kind) VALUES ('b-1', 'Two-Part', 'campaign_parts');
+                INSERT INTO bundle_members (bundle_id, addon_id, position)
+                VALUES ('b-1', 'ws:200', 0), ('b-1', 'ws:300', 1);
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening LocalDb runs migration v3 automatically and aligns split bundle members
+        let db = LocalDb::open(&db_path).unwrap();
+        let folders = db.list_folders().unwrap();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].id.0, "grp-1");
+        assert_eq!(folders[0].parent_id, None);
+        assert_eq!(folders[0].name, "Campaigns");
+        assert_eq!(folders[0].mode, FolderMode::Normal);
+        assert_eq!(folders[0].color.as_deref(), Some("#246A4D"));
+        assert_eq!(folders[0].note, "coop, favorite");
+        assert_eq!(
+            folders[0].addon_ids,
+            vec![
+                AddonId::from_workshop_id(WorkshopId::new(100).unwrap()),
+                AddonId::from_workshop_id(WorkshopId::new(200).unwrap()),
+                AddonId::from_workshop_id(WorkshopId::new(300).unwrap()),
+            ]
+        );
+    }
 }

@@ -21,11 +21,10 @@ export type LibraryScope =
   | 'loading'
   | 'workshop'
   | 'disabled'
-  | 'uninstalled'
   | 'updates'
   | 'removed';
 
-export type LibrarySort = 'title' | 'size' | 'workshopId' | 'status';
+export type LibrarySort = 'title' | 'size' | 'enabled' | 'disabled';
 
 export interface ExternalAddonFilter {
   label: string;
@@ -39,6 +38,7 @@ export type LibraryDisplayItem =
       kind: 'bundle';
       bundle: BundleRecord;
       allMembers: AddonSummary[];
+      allKnownMembers: AddonSummary[];
       visibleMembers: AddonSummary[];
       matchedMembers: AddonSummary[];
     };
@@ -48,7 +48,6 @@ export interface LibraryScopeCounts {
   loading: number;
   workshop: number;
   disabled: number;
-  uninstalled: number;
   updates: number;
   removed: number;
 }
@@ -60,9 +59,6 @@ export interface BundleSummaryInfo {
   enabledLoading: AddonSummary[];
   enabledInstalled: AddonSummary[];
   totalSize: number;
-  firstCover: string | undefined;
-  firstLocalCover: string | undefined;
-  firstAuthor: string | undefined;
   firstPath: string | undefined;
   firstWorkshopId: string | undefined;
   hasDummyBypass: boolean;
@@ -122,13 +118,6 @@ export function summarizeBundle(allMembers: AddonSummary[]): BundleSummaryInfo {
   const enabledLoading = loading.filter((m) => m.enabled);
   const enabledInstalled = installed.filter((m) => m.enabled);
   const totalSize = installed.reduce((acc, m) => acc + m.fileSize, 0);
-  const firstCover =
-    allMembers.find((m) => m.maps.length > 0 && m.coverImage)?.coverImage ??
-    allMembers.find((m) => m.coverImage)?.coverImage;
-  const firstLocalCover =
-    allMembers.find((m) => m.maps.length > 0 && m.localCoverImage)?.localCoverImage ??
-    allMembers.find((m) => m.localCoverImage)?.localCoverImage;
-  const firstAuthor = allMembers.find((m) => m.author)?.author;
   const firstPath = installed.find((m) => m.currentPath)?.currentPath;
   const firstWorkshopId = allMembers.find((m) => m.workshopId)?.workshopId;
   const hasDummyBypass = allMembers.some((m) => m.hasDummyBypass);
@@ -150,9 +139,6 @@ export function summarizeBundle(allMembers: AddonSummary[]): BundleSummaryInfo {
     enabledLoading,
     enabledInstalled,
     totalSize,
-    firstCover,
-    firstLocalCover,
-    firstAuthor,
     firstPath,
     firstWorkshopId,
     hasDummyBypass,
@@ -168,7 +154,6 @@ export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts
   let loadingCount = 0;
   let workshopCount = 0;
   let disabledCount = 0;
-  let uninstalledCount = 0;
   let updatesCount = 0;
   let removedCount = 0;
 
@@ -177,8 +162,6 @@ export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts
       if (a.primaryDir === 'loading') loadingCount += 1;
       if (a.primaryDir === 'workshop') workshopCount += 1;
       if (!a.enabled) disabledCount += 1;
-    } else {
-      uninstalledCount += 1;
     }
     if (a.updateAvailable) updatesCount += 1;
     if (isRemoteUnavailable(a)) {
@@ -191,7 +174,6 @@ export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts
     loading: loadingCount,
     workshop: workshopCount,
     disabled: disabledCount,
-    uninstalled: uninstalledCount,
     updates: updatesCount,
     removed: removedCount,
   };
@@ -264,9 +246,6 @@ export function buildLibraryDisplayItems({
     if (scope === 'disabled' && (a.installState !== 'installed' || a.enabled)) {
       return false;
     }
-    if (scope === 'uninstalled' && a.installState === 'installed') {
-      return false;
-    }
     if (scope === 'updates' && !a.updateAvailable) {
       return false;
     }
@@ -306,6 +285,7 @@ export function buildLibraryDisplayItems({
     Boolean(enforceHide && hiddenAddonIds?.has(addon.id));
 
   const items: LibraryDisplayItem[] = [];
+  const scopedAddonIdSet = new Set(addons.map((a) => a.id));
   const claimedAddonIds = new Set<string>();
   const isGeneralBrowse =
     scope === 'all' || scope === 'loading' || scope === 'workshop' || scope === 'disabled';
@@ -313,7 +293,10 @@ export function buildLibraryDisplayItems({
   if (collapseBundles && !externalFilter) {
     for (const bundle of bundles) {
       const unclaimedMembers = getInstalledBundleMembers(bundle, addonsById).filter(
-        (addon) => !claimedAddonIds.has(addon.id) && !isOmittedByFilter(addon),
+        (addon) =>
+          scopedAddonIdSet.has(addon.id) &&
+          !claimedAddonIds.has(addon.id) &&
+          !isOmittedByFilter(addon),
       );
       if (!canCollapseCampaignBundle(unclaimedMembers)) continue;
 
@@ -362,6 +345,7 @@ export function buildLibraryDisplayItems({
           kind: 'bundle',
           bundle,
           allMembers: unclaimedMembers,
+          allKnownMembers,
           visibleMembers,
           matchedMembers,
         });
@@ -380,7 +364,7 @@ export function buildLibraryDisplayItems({
     if (entry.kind === 'bundle') {
       if (filterCtx && entry.visibleMembers.length > 0) {
         const pres = resolveBundleCoverPresentation(entry.visibleMembers, filterCtx, {
-          allMembers: entry.allMembers,
+          allMembers: entry.allKnownMembers,
           bundleCoverImage: entry.bundle.coverImage,
           bundleName: entry.bundle.name,
           forceShowHiddenCards: !enforceHide,
@@ -405,27 +389,26 @@ export function buildLibraryDisplayItems({
         )
       : entry.addon.fileSize;
 
-  const itemWorkshopId = (entry: LibraryDisplayItem): string =>
-    entry.kind === 'bundle'
-      ? (entry.allMembers.find((m) => m.workshopId)?.workshopId ?? '')
-      : (entry.addon.workshopId ?? '');
-
-  const itemStatusScore = (entry: LibraryDisplayItem): number => {
+  const itemStatusScore = (entry: LibraryDisplayItem, disabledFirst: boolean): number => {
+    const enabledScore = disabledFirst ? 1 : 0;
+    const disabledScore = disabledFirst ? 0 : 1;
     if (entry.kind === 'addon') {
-      return entry.addon.installState !== 'installed' ? 2 : entry.addon.enabled ? 0 : 1;
+      return entry.addon.installState !== 'installed'
+        ? 2
+        : entry.addon.enabled
+          ? enabledScore
+          : disabledScore;
     }
     const installed = entry.allMembers.filter((m) => m.installState === 'installed');
     if (installed.length === 0) return 2;
-    return installed.some((m) => m.enabled) ? 0 : 1;
+    return installed.some((m) => m.enabled) ? enabledScore : disabledScore;
   };
 
   items.sort((a, b) => {
     if (sortBy === 'size') return itemSize(b) - itemSize(a);
-    if (sortBy === 'workshopId') {
-      return itemWorkshopId(b).localeCompare(itemWorkshopId(a), undefined, { numeric: true });
-    }
-    if (sortBy === 'status') {
-      const diff = itemStatusScore(a) - itemStatusScore(b);
+    if (sortBy === 'enabled' || sortBy === 'disabled') {
+      const disabledFirst = sortBy === 'disabled';
+      const diff = itemStatusScore(a, disabledFirst) - itemStatusScore(b, disabledFirst);
       if (diff !== 0) return diff;
     }
     return itemTitle(a).localeCompare(itemTitle(b));

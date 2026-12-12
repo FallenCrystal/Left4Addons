@@ -19,11 +19,11 @@ use l4a_protocol::{
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-/// 按四层清晰模型管理：
-/// 1. `Bundle`: 战役/地图多包物理整合（支持 `locked` 保护与跨分包地图/封面聚合）
-/// 2. `TrackedCollection`: 上游工坊合集追踪
-/// 3. `UserGroup`: 多对多自定义分类/标签
-/// 4. `LoadoutProfile`: 一键启用预设
+/// 组织模型职责分工：
+/// - `AddonFolder`: 单父虚拟目录树（支持嵌套、普通/单选互斥/随机单选/联动启停模式）
+/// - `BundleRecord`: 多包整合（支持 `locked` 保护与跨分包地图/封面聚合，在目录树与规则切换中作为原子单元）
+/// - `TrackedCollectionRecord`: 上游工坊合集追踪与一键整理为文件夹
+/// - `LoadoutProfile`: 一键启用预设（跨文件夹组合）
 pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError> {
     let existing = db.list_bundles()?;
     let mut locked_member_ids: HashSet<AddonId> = HashSet::new();
@@ -492,6 +492,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
         }
     }
 
+    db.align_bundle_folders()?;
     db.list_bundles()
 }
 
@@ -556,6 +557,10 @@ pub fn create_manual_bundle(
     name: String,
     member_addon_ids: Vec<AddonId>,
 ) -> Result<BundleRecord, CoreError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(CoreError::InvalidInput("整合包名称不能为空".into()));
+    }
     let addons: HashMap<AddonId, AddonSummary> = db
         .list_addons()?
         .into_iter()
@@ -563,22 +568,15 @@ pub fn create_manual_bundle(
         .collect();
     let bundle = assemble_bundle(
         BundleId::generate(),
-        name,
+        trimmed.to_owned(),
         BundleKind::Manual,
         true,
         member_addon_ids,
         &addons,
     );
     db.save_bundle(&bundle)?;
+    rebuild_auto_bundles(db)?;
     Ok(bundle)
-}
-
-pub fn set_bundle_locked(db: &LocalDb, id: &BundleId, locked: bool) -> Result<(), CoreError> {
-    db.set_bundle_locked(id, locked)
-}
-
-pub fn delete_bundle(db: &LocalDb, id: &BundleId) -> Result<(), CoreError> {
-    db.delete_bundle(id)
 }
 
 fn assemble_bundle(

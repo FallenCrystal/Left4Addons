@@ -1,4 +1,5 @@
 mod campaign_matching;
+mod folders;
 mod partitioning_invariants;
 
 use chrono::Utc;

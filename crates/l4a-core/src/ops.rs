@@ -151,13 +151,13 @@ pub fn preview_batch_rename(
     addon_ids: &[AddonId],
 ) -> Result<Vec<RenamePreviewItem>, CoreError> {
     let addons = db.list_addons()?;
-    let groups = db.list_user_groups()?;
-    let mut first_group_by_addon: HashMap<AddonId, String> = HashMap::new();
-    for g in groups {
-        for aid in g.addon_ids {
-            first_group_by_addon
+    let folders = db.list_folders()?;
+    let mut folder_name_by_addon: HashMap<AddonId, String> = HashMap::new();
+    for f in folders {
+        for aid in f.addon_ids {
+            folder_name_by_addon
                 .entry(aid)
-                .or_insert_with(|| g.name.clone());
+                .or_insert_with(|| f.name.clone());
         }
     }
 
@@ -175,7 +175,7 @@ pub fn preview_batch_rename(
         let Some(ref cur_name) = addon.current_file_name else {
             continue;
         };
-        let group_prefix = first_group_by_addon.get(&addon.id).map(String::as_str);
+        let group_prefix = folder_name_by_addon.get(&addon.id).map(String::as_str);
         let preferred_meta_title = match config.addon_name_preference {
             l4a_protocol::AddonNamePreference::AddonTitle => addon
                 .addon_title

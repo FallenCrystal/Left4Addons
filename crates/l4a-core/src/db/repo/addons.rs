@@ -21,33 +21,31 @@ impl LocalDb {
                     dummy_original_hash, dummy_original_time_updated, file_size, modified_at, addon_id
              FROM physical_files",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let dir_str: String = r.get(1)?;
-            let role_str: String = r.get(4)?;
-            let wid_raw: Option<i64> = r.get(5)?;
-            let addon_raw: Option<String> = r.get(11)?;
-            Ok(PhysicalFileRow {
-                record: PhysicalFileRecord {
-                    path: r.get(0)?,
-                    dir_type: parse_enum(&dir_str, AddonDirType::Loading),
-                    file_name: r.get(2)?,
-                    enabled: r.get::<_, i64>(3)? != 0,
-                    role: parse_enum(&role_str, FileRole::RealAddon),
-                    workshop_id: wid_raw.and_then(|v| WorkshopId::new(v as u64).ok()),
-                    content_hash: r.get(6)?,
-                    dummy_original_hash: r.get(7)?,
-                    dummy_original_time_updated: r.get(8)?,
-                    file_size: r.get::<_, i64>(9)? as u64,
-                    modified_at: r.get(10)?,
-                },
-                addon_id: addon_raw.map(AddonId),
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        let rows = stmt
+            .query_map([], |r| {
+                let dir_str: String = r.get(1)?;
+                let role_str: String = r.get(4)?;
+                let wid_raw: Option<i64> = r.get(5)?;
+                let addon_raw: Option<String> = r.get(11)?;
+                Ok(PhysicalFileRow {
+                    record: PhysicalFileRecord {
+                        path: r.get(0)?,
+                        dir_type: parse_enum(&dir_str, AddonDirType::Loading),
+                        file_name: r.get(2)?,
+                        enabled: r.get::<_, i64>(3)? != 0,
+                        role: parse_enum(&role_str, FileRole::RealAddon),
+                        workshop_id: wid_raw.and_then(|v| WorkshopId::new(v as u64).ok()),
+                        content_hash: r.get(6)?,
+                        dummy_original_hash: r.get(7)?,
+                        dummy_original_time_updated: r.get(8)?,
+                        file_size: r.get::<_, i64>(9)? as u64,
+                        modified_at: r.get(10)?,
+                    },
+                    addon_id: addon_raw.map(AddonId),
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
     }
 
     pub fn replace_physical_files(&self, rows: &[PhysicalFileRow]) -> Result<(), CoreError> {
@@ -105,118 +103,117 @@ impl LocalDb {
                     s.status, s.time_updated, s.preview_url, s.title, s.creator_name, s.tags_json
              FROM addons a LEFT JOIN workshop_snapshots s ON a.workshop_id = s.workshop_id {selection}"
         ))?;
-        let rows = stmt.query_map(params, |r| {
-            let id_str: String = r.get(0)?;
-            let wid_raw: Option<i64> = r.get(1)?;
-            let wid = wid_raw.and_then(|v| WorkshopId::new(v as u64).ok());
-            let state_str: String = r.get(5)?;
-            let dir_str: Option<String> = r.get(6)?;
-            let cats_json: String = r.get(14)?;
-            let maps_json: String = r.get(15)?;
-            let info_json: String = r.get(16)?;
-            let local_ts: Option<i64> = r.get(18)?;
+        let mut out = stmt
+            .query_map(params, |r| {
+                let id_str: String = r.get(0)?;
+                let wid_raw: Option<i64> = r.get(1)?;
+                let wid = wid_raw.and_then(|v| WorkshopId::new(v as u64).ok());
+                let state_str: String = r.get(5)?;
+                let dir_str: Option<String> = r.get(6)?;
+                let cats_json: String = r.get(14)?;
+                let maps_json: String = r.get(15)?;
+                let info_json: String = r.get(16)?;
+                let local_ts: Option<i64> = r.get(18)?;
 
-            let install_state = parse_enum(&state_str, InstallState::Installed);
-            let remote_status = r
-                .get::<_, Option<String>>(19)?
-                .as_deref()
-                .map(|status| parse_enum(status, WorkshopItemStatus::Unknown))
-                .unwrap_or(WorkshopItemStatus::Unknown);
-            let remote_ts = r.get::<_, Option<i64>>(20)?;
-            let update_available = match (install_state, local_ts, remote_ts) {
-                (InstallState::Installed, Some(l), Some(rt)) => rt > l,
-                _ => false,
-            };
-            let stored_cover = r.get::<_, Option<String>>(13)?;
-            let local_cover_image = stored_cover
-                .as_deref()
-                .map(str::trim)
-                .filter(|c| is_valid_local_cover_key(c))
-                .map(str::to_owned);
-            let workshop_cover = r
-                .get::<_, Option<String>>(21)?
-                .as_deref()
-                .and_then(normalize_valid_remote_cover_url);
-            let cover = workshop_cover
-                .or_else(|| {
-                    stored_cover
-                        .as_deref()
-                        .and_then(normalize_valid_remote_cover_url)
+                let install_state = parse_enum(&state_str, InstallState::Installed);
+                let remote_status = r
+                    .get::<_, Option<String>>(19)?
+                    .as_deref()
+                    .map(|status| parse_enum(status, WorkshopItemStatus::Unknown))
+                    .unwrap_or(WorkshopItemStatus::Unknown);
+                let remote_ts = r.get::<_, Option<i64>>(20)?;
+                let update_available = match (install_state, local_ts, remote_ts) {
+                    (InstallState::Installed, Some(l), Some(rt)) => rt > l,
+                    _ => false,
+                };
+                let stored_cover = r.get::<_, Option<String>>(13)?;
+                let local_cover_image = stored_cover
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|c| is_valid_local_cover_key(c))
+                    .map(str::to_owned);
+                let workshop_cover = r
+                    .get::<_, Option<String>>(21)?
+                    .as_deref()
+                    .and_then(normalize_valid_remote_cover_url);
+                let cover = workshop_cover
+                    .or_else(|| {
+                        stored_cover
+                            .as_deref()
+                            .and_then(normalize_valid_remote_cover_url)
+                    })
+                    .or_else(|| local_cover_image.clone());
+
+                let stored_title: String = r.get(2)?;
+                let stored_author: Option<String> = r.get(3)?;
+                let current_file_name: Option<String> = r.get(8)?;
+                let stored_cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
+                let maps: Vec<MapEntry> = serde_json::from_str(&maps_json).unwrap_or_default();
+                let addon_info: BTreeMap<String, String> =
+                    serde_json::from_str(&info_json).unwrap_or_default();
+
+                let addon_title =
+                    clean_addon_title(addon_info.get("addontitle").map(String::as_str));
+                let workshop_title =
+                    clean_workshop_title(r.get::<_, Option<String>>(22)?.as_deref());
+                let creator_name = r.get::<_, Option<String>>(23)?;
+                let title = workshop_title
+                    .clone()
+                    .or_else(|| addon_title.clone())
+                    .or_else(|| clean_addon_title(Some(stored_title.as_str())))
+                    .or_else(|| {
+                        current_file_name
+                            .as_deref()
+                            .map(strip_vpk_file_stem)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or(stored_title);
+                let author = clean_author_name(stored_author.as_deref())
+                    .or_else(|| {
+                        clean_author_name(
+                            addon_info
+                                .get("addonauthor")
+                                .or_else(|| addon_info.get("author"))
+                                .map(String::as_str),
+                        )
+                    })
+                    .or_else(|| clean_author_name(creator_name.as_deref()));
+                let workshop_tags: Vec<String> = r
+                    .get::<_, Option<String>>(24)?
+                    .and_then(|tags| serde_json::from_str(&tags).ok())
+                    .unwrap_or_default();
+                let categories = merge_categories(&stored_cats, &addon_info, &maps, &workshop_tags);
+
+                Ok(AddonSummary {
+                    id: AddonId(id_str),
+                    workshop_id: wid,
+                    title,
+                    addon_title,
+                    workshop_title,
+                    author,
+                    version: r.get(4)?,
+                    install_state,
+                    primary_dir: dir_str.map(|s| parse_enum(&s, AddonDirType::Loading)),
+                    enabled: r.get::<_, i64>(7)? != 0,
+                    current_file_name,
+                    current_path: r.get(9)?,
+                    content_hash: r.get(10)?,
+                    file_size: r.get::<_, i64>(11)? as u64,
+                    files_count: r.get::<_, i64>(12)? as usize,
+                    cover_image: cover,
+                    local_cover_image,
+                    categories,
+                    maps,
+                    dependencies: Vec::new(),
+                    has_dummy_bypass: r.get::<_, i64>(17)? != 0,
+                    remote_status,
+                    local_time_updated: local_ts,
+                    remote_time_updated: remote_ts,
+                    update_available,
+                    addon_info,
                 })
-                .or_else(|| local_cover_image.clone());
-
-            let stored_title: String = r.get(2)?;
-            let stored_author: Option<String> = r.get(3)?;
-            let current_file_name: Option<String> = r.get(8)?;
-            let stored_cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
-            let maps: Vec<MapEntry> = serde_json::from_str(&maps_json).unwrap_or_default();
-            let addon_info: BTreeMap<String, String> =
-                serde_json::from_str(&info_json).unwrap_or_default();
-
-            let addon_title = clean_addon_title(addon_info.get("addontitle").map(String::as_str));
-            let workshop_title = clean_workshop_title(r.get::<_, Option<String>>(22)?.as_deref());
-            let creator_name = r.get::<_, Option<String>>(23)?;
-            let title = workshop_title
-                .clone()
-                .or_else(|| addon_title.clone())
-                .or_else(|| clean_addon_title(Some(stored_title.as_str())))
-                .or_else(|| {
-                    current_file_name
-                        .as_deref()
-                        .map(strip_vpk_file_stem)
-                        .filter(|s| !s.is_empty())
-                })
-                .unwrap_or(stored_title);
-            let author = clean_author_name(stored_author.as_deref())
-                .or_else(|| {
-                    clean_author_name(
-                        addon_info
-                            .get("addonauthor")
-                            .or_else(|| addon_info.get("author"))
-                            .map(String::as_str),
-                    )
-                })
-                .or_else(|| clean_author_name(creator_name.as_deref()));
-            let workshop_tags: Vec<String> = r
-                .get::<_, Option<String>>(24)?
-                .and_then(|tags| serde_json::from_str(&tags).ok())
-                .unwrap_or_default();
-            let categories = merge_categories(&stored_cats, &addon_info, &maps, &workshop_tags);
-
-            Ok(AddonSummary {
-                id: AddonId(id_str),
-                workshop_id: wid,
-                title,
-                addon_title,
-                workshop_title,
-                author,
-                version: r.get(4)?,
-                install_state,
-                primary_dir: dir_str.map(|s| parse_enum(&s, AddonDirType::Loading)),
-                enabled: r.get::<_, i64>(7)? != 0,
-                current_file_name,
-                current_path: r.get(9)?,
-                content_hash: r.get(10)?,
-                file_size: r.get::<_, i64>(11)? as u64,
-                files_count: r.get::<_, i64>(12)? as usize,
-                cover_image: cover,
-                local_cover_image,
-                categories,
-                maps,
-                dependencies: Vec::new(),
-                has_dummy_bypass: r.get::<_, i64>(17)? != 0,
-                remote_status,
-                local_time_updated: local_ts,
-                remote_time_updated: remote_ts,
-                update_available,
-                addon_info,
-            })
-        })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
         drop(stmt);
 
         let workshop_addon_count = out.iter().filter(|a| a.workshop_id.is_some()).count();
@@ -357,18 +354,15 @@ impl LocalDb {
         &self,
     ) -> Result<HashMap<AddonId, Vec<String>>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare("SELECT id, categories_json FROM addons")?;
-        let rows = stmt.query_map([], |r| {
-            let id: String = r.get(0)?;
-            let raw: String = r.get(1)?;
-            let cats: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
-            Ok((AddonId(id), cats))
-        })?;
-        let mut out = HashMap::new();
-        for row in rows {
-            let (id, cats) = row?;
-            out.insert(id, cats);
-        }
+        let out = conn
+            .prepare("SELECT id, categories_json FROM addons")?
+            .query_map([], |r| {
+                Ok((
+                    AddonId(r.get(0)?),
+                    serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
+                ))
+            })?
+            .collect::<Result<HashMap<_, _>, _>>()?;
         Ok(out)
     }
 
@@ -420,27 +414,43 @@ impl LocalDb {
     }
 
     pub fn delete_addon_record(&self, id: &AddonId) -> Result<(), CoreError> {
-        let mut conn = self.lock_conn()?;
-        let tx = conn.transaction()?;
-        tx.execute(
-            "DELETE FROM user_group_addons WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM profile_addons WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM bundle_members WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute(
-            "DELETE FROM filter_exclusions WHERE addon_id = ?1",
-            params![id.as_str()],
-        )?;
-        tx.execute("DELETE FROM addons WHERE id = ?1", params![id.as_str()])?;
-        tx.commit()?;
-        Ok(())
+        self.write(|tx| {
+            for table in [
+                "org_folder_addons",
+                "user_group_addons",
+                "profile_addons",
+                "filter_exclusions",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE addon_id = ?1"),
+                    params![id.as_str()],
+                )?;
+            }
+            if tx.execute("DELETE FROM bundle_members WHERE addon_id = ?1", params![id.as_str()])? > 0 {
+                tx.execute(
+                    "DELETE FROM bundles WHERE NOT EXISTS (SELECT 1 FROM bundle_members bm WHERE bm.bundle_id = bundles.id)",
+                    [],
+                )?;
+            }
+            let remembered_rows = tx
+                .prepare("SELECT id, last_enabled_json FROM org_folders WHERE last_enabled_json != '[]'")?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (fid, raw) in remembered_rows {
+                let mut ids: Vec<AddonId> = serde_json::from_str(&raw).unwrap_or_default();
+                let before = ids.len();
+                ids.retain(|aid| aid != id);
+                if ids.len() != before {
+                    let next = serde_json::to_string(&ids).unwrap_or_else(|_| "[]".into());
+                    tx.execute(
+                        "UPDATE org_folders SET last_enabled_json = ?2 WHERE id = ?1",
+                        params![fid, next],
+                    )?;
+                }
+            }
+            tx.execute("DELETE FROM addons WHERE id = ?1", params![id.as_str()])?;
+            Ok(())
+        })
     }
 
     pub fn update_addon_local_timestamp(
@@ -469,24 +479,5 @@ impl LocalDb {
             )
             .optional()?;
         Ok(raw.and_then(|v| WorkshopId::new(v as u64).ok()))
-    }
-
-    pub fn lookup_addon_title_and_groups(
-        &self,
-    ) -> Result<HashMap<AddonId, (String, Vec<String>)>, CoreError> {
-        let addons = self.list_addons()?;
-        let groups = self.list_user_groups()?;
-        let mut group_names: HashMap<AddonId, Vec<String>> = HashMap::new();
-        for g in groups {
-            for aid in g.addon_ids {
-                group_names.entry(aid).or_default().push(g.name.clone());
-            }
-        }
-        let mut out = HashMap::new();
-        for a in addons {
-            let names = group_names.remove(&a.id).unwrap_or_default();
-            out.insert(a.id, (a.title, names));
-        }
-        Ok(out)
     }
 }

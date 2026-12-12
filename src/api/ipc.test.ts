@@ -13,8 +13,8 @@ import {
   deleteAddons,
   deleteBundle,
   deleteFilterExclusion,
+  deleteFolder,
   deleteProfile,
-  deleteUserGroup,
   detachGameHook,
   detectGameAddonsPath,
   downloadWorkshopItem,
@@ -25,10 +25,13 @@ import {
   getLocalFilterStatus,
   getSteamCapabilities,
   getSubscribedWorkshopIds,
+  importCollectionToFolder,
   IpcError,
   isTauriRuntime,
   launchGame,
   moveAddons,
+  moveAddonsToFolder,
+  moveFolder,
   openExternalUrl,
   openInFileManager,
   previewRename,
@@ -36,14 +39,16 @@ import {
   rebuildBundles,
   resolveReconcileIssue,
   resolveReconcileIssuesBatch,
+  rollRandomFolder,
   safeDeleteObsoleteDependency,
   saveConfig,
+  saveFolder,
   saveProfile,
-  saveUserGroup,
   scanWorkspace,
   searchByMapCode,
   searchWorkshop,
   setBundleLocked,
+  setFolderAddons,
   startLocalFilterService,
   stopLocalFilterService,
   subscribeCoreEvents,
@@ -51,6 +56,8 @@ import {
   syncWorkshop,
   testLocalFilterCommand,
   toggleAddons,
+  toggleAddonsInFolder,
+  toggleFolder,
   trackCollection,
   untrackCollection,
   updateWorkshopItem,
@@ -220,12 +227,66 @@ describe('v2 IPC client wrapper', () => {
       collectionId: '3499001245',
     });
 
-    const group = { id: 'g1', name: 'Coop', tags: ['maps'], addonIds: ['ws:1'] };
-    await saveUserGroup(group);
-    expect(invokeMock).toHaveBeenCalledWith('save_user_group', { group });
+    const folderReq = {
+      id: null,
+      parentId: null,
+      name: 'Campaigns',
+      mode: 'single' as const,
+      color: '#246A4D',
+      note: 'One at a time',
+      sortOrder: 0,
+    };
+    await saveFolder(folderReq);
+    expect(invokeMock).toHaveBeenCalledWith('save_folder', { request: folderReq });
 
-    await deleteUserGroup('g1');
-    expect(invokeMock).toHaveBeenCalledWith('delete_user_group', { groupId: 'g1' });
+    await moveFolder('f1', 'f-parent', 2);
+    expect(invokeMock).toHaveBeenCalledWith('move_folder', {
+      folderId: 'f1',
+      parentId: 'f-parent',
+      sortOrder: 2,
+    });
+
+    await deleteFolder('f1', 'ungroup_subtree');
+    expect(invokeMock).toHaveBeenCalledWith('delete_folder', {
+      folderId: 'f1',
+      policy: 'ungroup_subtree',
+    });
+
+    await moveAddonsToFolder(['ws:1', 'ws:2'], 'f1');
+    expect(invokeMock).toHaveBeenCalledWith('move_addons_to_folder', {
+      addonIds: ['ws:1', 'ws:2'],
+      folderId: 'f1',
+    });
+
+    await setFolderAddons('f1', ['ws:1']);
+    expect(invokeMock).toHaveBeenCalledWith('set_folder_addons', {
+      folderId: 'f1',
+      addonIds: ['ws:1'],
+    });
+
+    await toggleFolder('f1', true);
+    expect(invokeMock).toHaveBeenCalledWith('toggle_folder', {
+      folderId: 'f1',
+      enabled: true,
+    });
+
+    await toggleAddonsInFolder('f1', ['ws:1'], true);
+    expect(invokeMock).toHaveBeenCalledWith('toggle_addons_in_folder', {
+      folderId: 'f1',
+      addonIds: ['ws:1'],
+      enabled: true,
+    });
+
+    await rollRandomFolder('f1');
+    expect(invokeMock).toHaveBeenCalledWith('roll_random_folder', {
+      folderId: 'f1',
+    });
+
+    await importCollectionToFolder('3499001245', 'f-root');
+    expect(invokeMock).toHaveBeenCalledWith('import_collection_to_folder', {
+      collectionId: '3499001245',
+      parentId: 'f-root',
+    });
 
     const profile = { id: 'p1', name: 'Friday', description: '', enabledAddonIds: ['ws:1'] };
     await saveProfile(profile);
@@ -683,5 +744,100 @@ describe('browser preview store behaviors', () => {
     const imported = batchReport.snapshot.addons.find((a) => a.id === 'ws:3209812304');
     expect(imported?.primaryDir).toBe('loading');
     expect(imported?.hasDummyBypass).toBe(true);
+  });
+
+  it('supports virtual folder tree CRUD, single-select mutual exclusion, random roll, and safe delete policies in preview mode', async () => {
+    const { previewEngine } = await import('./previewStore');
+    previewEngine.reset();
+
+    const created = await previewEngine.saveFolder({
+      id: null,
+      parentId: 'fld-campaigns',
+      name: 'Solo Skins',
+      mode: 'single',
+      color: '#6750A4',
+      note: 'Only one active',
+      sortOrder: null,
+    });
+    expect(created.parentId).toBe('fld-campaigns');
+
+    // Move two loading addons into Solo Skins and verify Single mutual exclusion
+    await previewEngine.moveAddonsToFolder(['ws:3011942811', 'ws:3120481120'], created.id);
+    const report = await previewEngine.toggleAddonsInFolder(created.id, ['ws:3120481120'], true);
+    expect(report.selectedAddonIds).toEqual(['ws:3120481120']);
+    const snap1 = await previewEngine.getDashboardSnapshot();
+    expect(snap1.addons.find((a) => a.id === 'ws:3120481120')?.enabled).toBe(true);
+    expect(snap1.addons.find((a) => a.id === 'ws:3011942811')?.enabled).toBe(false);
+
+    // Promote-children delete moves addons up to parent folder without deleting files
+    await previewEngine.deleteFolder(created.id, 'promote_children');
+    const snap2 = await previewEngine.getDashboardSnapshot();
+    expect(snap2.folders.some((f) => f.id === created.id)).toBe(false);
+    const parent = snap2.folders.find((f) => f.id === 'fld-campaigns');
+    expect(parent?.addonIds).toContain('ws:3120481120');
+    expect(snap2.addons.some((a) => a.id === 'ws:3120481120')).toBe(true);
+
+    // Tracked collection 1-click import into a folder
+    const importedFolder = await previewEngine.importCollectionToFolder('3499001245');
+    expect(importedFolder.name).toBe('Friday Coop Essential Pack');
+    expect(importedFolder.addonIds).toContain('ws:2814104912');
+    expect(importedFolder.addonIds).toContain('ws:2814105100');
+
+    // setFolderAddons cohesively removes a multi-part bundle when 1 part is unchecked, and cohesively expands when 1 part is added
+    const removedCohesively = await previewEngine.setFolderAddons(importedFolder.id, [
+      'ws:2814104912',
+    ]);
+    expect(removedCohesively.addonIds).not.toContain('ws:2814104912');
+    expect(removedCohesively.addonIds).not.toContain('ws:2814105100');
+
+    const addedCohesively = await previewEngine.setFolderAddons(importedFolder.id, [
+      'ws:2814104912',
+    ]);
+    expect(addedCohesively.addonIds).toContain('ws:2814104912');
+    expect(addedCohesively.addonIds).toContain('ws:2814105100');
+
+    // toggleAddons refuses workshop-dir files when allowWorkshopDir is false
+    const wsBlocked = await previewEngine.toggleAddons(['ws:3209812304'], false, false);
+    expect(wsBlocked.items[0]).toMatchObject({
+      status: 'failed',
+      error: { code: 'conflict' },
+    });
+
+    // Disabling an active child subfolder updates its Single parent's remembered branch
+    const singleRoot = await previewEngine.saveFolder({
+      id: null,
+      parentId: null,
+      name: 'Single Root',
+      mode: 'single',
+      color: '#006399',
+      note: '',
+      sortOrder: null,
+    });
+    const childA = await previewEngine.saveFolder({
+      id: null,
+      parentId: singleRoot.id,
+      name: 'Branch A',
+      mode: 'lockstep',
+      color: '#006399',
+      note: '',
+      sortOrder: null,
+    });
+    const childB = await previewEngine.saveFolder({
+      id: null,
+      parentId: singleRoot.id,
+      name: 'Branch B',
+      mode: 'lockstep',
+      color: '#006399',
+      note: '',
+      sortOrder: null,
+    });
+    await previewEngine.moveAddonsToFolder(['ws:3011942811'], childA.id);
+    await previewEngine.moveAddonsToFolder(['ws:3120481120'], childB.id);
+    await previewEngine.toggleFolder(childB.id, true);
+    await previewEngine.toggleFolder(childB.id, false);
+    await previewEngine.toggleFolder(singleRoot.id, true);
+    const snapRemembered = await previewEngine.getDashboardSnapshot();
+    expect(snapRemembered.addons.find((a) => a.id === 'ws:3120481120')?.enabled).toBe(true);
+    expect(snapRemembered.addons.find((a) => a.id === 'ws:3011942811')?.enabled).toBe(false);
   });
 });

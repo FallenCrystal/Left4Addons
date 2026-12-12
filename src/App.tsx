@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
-import type { AddonDirType, AddonSummary, LoadoutProfile, UserGroup } from './api/ipc';
+import type { AddonDirType, AddonFolder, AddonSummary, LoadoutProfile } from './api/ipc';
 import { NavigationRail, type NavDestination } from './components/layout/NavigationRail';
 import { TitleBar } from './components/layout/TitleBar';
 import {
@@ -16,18 +16,27 @@ import { AddonDetailSheet } from './components/overlays/AddonDetailSheet';
 import { BatchReportDialog } from './components/overlays/BatchReportDialog';
 import { DeleteDialog } from './components/overlays/DeleteDialog';
 import {
-  AddToGroupDialog,
+  DeleteFolderDialog,
   ExternalLinkDialog,
+  FolderDialog,
+  ManageFolderMembersDialog,
   ManualBundleDialog,
+  MoveToFolderDialog,
   ProfileDialog,
   TrackCollectionDialog,
-  UserGroupDialog,
   WorkshopToggleDialog,
 } from './components/overlays/OrganizeDialogs';
 import { BatchRenameDialog, SingleRenameDialog } from './components/overlays/RenameDialog';
 import { TaskCenterSheet } from './components/overlays/TaskCenterSheet';
 import { LibraryView, type ExternalAddonFilter } from './components/views/LibraryView';
 import { OrganizeView } from './components/views/OrganizeView';
+import {
+  buildCohesiveFolderLookup,
+  findRuleEnforcingFolderId,
+  getFolderPathString,
+  partitionBatchToggleTargets,
+  type FolderBadgeInfo,
+} from './components/views/organize/treeHelpers';
 import { ReconcileView } from './components/views/ReconcileView';
 import { SettingsView, type SettingsSection } from './components/views/SettingsView';
 import { WorkshopView } from './components/views/WorkshopView';
@@ -55,6 +64,7 @@ export function App() {
     themePref.mode === 'system' ? systemScheme : themePref.mode;
 
   const [externalFilter, setExternalFilter] = useState<ExternalAddonFilter | null>(null);
+  const [pendingOrganizeFolderId, setPendingOrganizeFolderId] = useState<string | null>(null);
   const [detailAddonId, setDetailAddonId] = useState<string | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
   const [tasksTab, setTasksTab] = useState<'queue' | 'sync'>('queue');
@@ -62,13 +72,16 @@ export function App() {
   const [singleRenameAddon, setSingleRenameAddon] = useState<AddonSummary | null>(null);
   const [batchRenameIds, setBatchRenameIds] = useState<string[] | null>(null);
   const [deleteTargets, setDeleteTargets] = useState<AddonSummary[]>([]);
-  const [addToGroupIds, setAddToGroupIds] = useState<string[]>([]);
+  const [moveToFolderIds, setMoveToFolderIds] = useState<string[]>([]);
   const [bundleDialogIds, setBundleDialogIds] = useState<string[] | null>(null);
-  const [groupDialogState, setGroupDialogState] = useState<{
+  const [folderDialogState, setFolderDialogState] = useState<{
     open: boolean;
-    initial: UserGroup | null;
-    preselectedIds?: string[];
-  }>({ open: false, initial: null });
+    initial: AddonFolder | null;
+    defaultParentId?: string | null;
+    preselectedAddonIds?: string[];
+  }>({ open: false, initial: null, defaultParentId: null });
+  const [manageMembersFolder, setManageMembersFolder] = useState<AddonFolder | null>(null);
+  const [deleteFolderTarget, setDeleteFolderTarget] = useState<AddonFolder | null>(null);
   const [profileDialogState, setProfileDialogState] = useState<{
     open: boolean;
     initial: LoadoutProfile | null;
@@ -123,6 +136,7 @@ export function App() {
   }, [themePref]);
 
   const addons = useMemo(() => ctrl.snapshot?.addons ?? [], [ctrl.snapshot]);
+  const folders = useMemo(() => ctrl.snapshot?.folders ?? [], [ctrl.snapshot]);
   const addonsById = useMemo(() => {
     const map = new Map<string, AddonSummary>();
     for (const a of addons) map.set(a.id, a);
@@ -155,15 +169,39 @@ export function App() {
     [ctrl, t],
   );
 
+  const bundles = useMemo(() => ctrl.snapshot?.bundles ?? [], [ctrl.snapshot]);
+  const { cohesiveAddonFolder } = useMemo(
+    () => buildCohesiveFolderLookup(folders, bundles, addonsById),
+    [folders, bundles, addonsById],
+  );
+  const activeDetailFolderBadge = useMemo<FolderBadgeInfo | null>(() => {
+    if (!activeDetailAddon) return null;
+    const fid = cohesiveAddonFolder.get(activeDetailAddon.id);
+    const found = fid ? folders.find((f) => f.id === fid) : null;
+    if (!found) return null;
+    return {
+      id: found.id,
+      name: found.name,
+      color: found.color,
+      mode: found.mode,
+      pathLabel: getFolderPathString(found.id, folders) ?? found.name,
+    };
+  }, [activeDetailAddon, cohesiveAddonFolder, folders]);
+
   const handleToggleSingle = useCallback(
     (addon: AddonSummary, enabled: boolean) => {
       if (addon.primaryDir === 'workshop') {
         setWorkshopToggleTarget({ addon, enabled });
         return;
       }
+      const ruleFolderId = findRuleEnforcingFolderId(addon.id, folders, cohesiveAddonFolder);
+      if (ruleFolderId) {
+        void ctrl.toggleAddonsInFolder(ruleFolderId, [addon.id], enabled);
+        return;
+      }
       void ctrl.toggleAddons([addon.id], enabled, false);
     },
-    [ctrl],
+    [cohesiveAddonFolder, ctrl, folders],
   );
 
   const handleMoveSingle = useCallback(
@@ -176,9 +214,26 @@ export function App() {
 
   const handleBatchToggle = useCallback(
     (addonIds: string[], enabled: boolean) => {
-      void ctrl.toggleAddons(addonIds, enabled, false);
+      if (addonIds.length === 0) return;
+      const plan = partitionBatchToggleTargets(
+        addonIds,
+        folders,
+        bundles,
+        cohesiveAddonFolder,
+        enabled,
+      );
+      if (plan.ruledByFolder.size === 0) {
+        void ctrl.toggleAddons(plan.unruledIds, enabled, false);
+        return;
+      }
+      if (plan.unruledIds.length === 0 && plan.ruledByFolder.size === 1) {
+        const [[fid, ids]] = Array.from(plan.ruledByFolder.entries());
+        void ctrl.toggleAddonsInFolder(fid, ids, enabled);
+        return;
+      }
+      void ctrl.batchToggleWithRules(plan, enabled);
     },
-    [ctrl],
+    [bundles, cohesiveAddonFolder, ctrl, folders],
   );
 
   const handleOpenInFileManager = useCallback(
@@ -385,6 +440,7 @@ export function App() {
           <LibraryView
             addons={ctrl.snapshot.addons}
             bundles={ctrl.snapshot.bundles}
+            folders={ctrl.snapshot.folders}
             namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
             collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
             onToggleCollapseBundles={(next) => {
@@ -407,12 +463,17 @@ export function App() {
             onBatchToggle={handleBatchToggle}
             onBatchMove={(ids, dir) => void ctrl.moveAddons(ids, dir)}
             onBatchRename={(ids) => setBatchRenameIds(ids)}
-            onBatchAddToGroup={(ids) => setAddToGroupIds(ids)}
+            onBatchMoveToFolder={(ids) => setMoveToFolderIds(ids)}
+            onBatchRemoveFromFolder={(ids) => void ctrl.moveAddonsToFolder(ids, null)}
             onBatchCreateBundle={(ids) => setBundleDialogIds(ids)}
             onBatchDelete={(items) => setDeleteTargets(items)}
             onDownloadItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
             onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
             onOpenInFileManager={handleOpenInFileManager}
+            onOpenFolderInOrganize={(folderId) => {
+              setPendingOrganizeFolderId(folderId);
+              setDestination('organize');
+            }}
             onCopy={(text) => void handleCopy(text)}
           />
         )}
@@ -421,23 +482,47 @@ export function App() {
           <OrganizeView
             addons={ctrl.snapshot.addons}
             namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
+            collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
+            onToggleCollapseBundles={(next) => {
+              if (!ctrl.snapshot) return;
+              void ctrl.saveConfig(
+                { ...ctrl.snapshot.config, collapseCampaignBundles: next },
+                false,
+                true,
+              );
+            }}
             bundles={ctrl.snapshot.bundles}
             collections={ctrl.snapshot.collections}
-            userGroups={ctrl.snapshot.userGroups}
+            folders={ctrl.snapshot.folders}
             profiles={ctrl.snapshot.profiles}
+            initialFolderId={pendingOrganizeFolderId}
+            onConsumeInitialFolder={() => setPendingOrganizeFolderId(null)}
             liveDownloads={ctrl.liveDownloads}
             busy={ctrl.busy}
             onRebuildBundles={() => void ctrl.rebuildBundles()}
-            onCreateBundle={() => setBundleDialogIds([])}
+            onCreateBundle={(ids) => setBundleDialogIds(ids ?? [])}
             onDeleteBundle={(id) => void ctrl.deleteBundle(id)}
             onToggleBundleLock={(id, locked) => void ctrl.setBundleLocked(id, locked)}
             onTrackCollection={() => setTrackDialogOpen(true)}
             onUntrackCollection={(id) => void ctrl.untrackCollection(id)}
+            onImportCollectionToFolder={(id) => ctrl.importCollectionToFolder(id)}
             onDownloadWorkshopItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
-            onCreateGroup={() => setGroupDialogState({ open: true, initial: null })}
-            onEditGroup={(group) => setGroupDialogState({ open: true, initial: group })}
-            onSaveUserGroup={ctrl.saveUserGroup}
-            onDeleteGroup={(id) => void ctrl.deleteUserGroup(id)}
+            onCreateFolder={(parentId) =>
+              setFolderDialogState({ open: true, initial: null, defaultParentId: parentId })
+            }
+            onEditFolder={(folder) =>
+              setFolderDialogState({ open: true, initial: folder, defaultParentId: folder.parentId })
+            }
+            onDeleteFolder={(folder) => setDeleteFolderTarget(folder)}
+            onManageFolderMembers={(folder) => setManageMembersFolder(folder)}
+            onMoveFolder={(folderId, newParentId) => void ctrl.moveFolder(folderId, newParentId)}
+            onMoveAddonsToFolder={(ids, targetFolderId) =>
+              void ctrl.moveAddonsToFolder(ids, targetFolderId)
+            }
+            onOpenMoveToFolderDialog={(ids) => setMoveToFolderIds(ids)}
+            onToggleFolder={(folderId, enabled) => void ctrl.toggleFolder(folderId, enabled)}
+            onRollRandomFolder={(folderId) => ctrl.rollRandomFolder(folderId)}
+            onRollAllRandomFolders={(folderIds) => void ctrl.rollAllRandomFolders(folderIds)}
             onCreateProfile={() => setProfileDialogState({ open: true, initial: null })}
             onEditProfile={(profile) => setProfileDialogState({ open: true, initial: profile })}
             onDeleteProfile={(id) => void ctrl.deleteProfile(id)}
@@ -545,8 +630,9 @@ export function App() {
         addons={addons}
         liveDownloads={ctrl.liveDownloads}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
-        bundles={ctrl.snapshot?.bundles ?? []}
-        userGroups={ctrl.snapshot?.userGroups ?? []}
+        bundles={bundles}
+        folders={folders}
+        folderBadge={activeDetailFolderBadge}
         busy={ctrl.busy}
         onClose={() => setDetailAddonId(null)}
         onToggle={handleToggleSingle}
@@ -557,13 +643,8 @@ export function App() {
         onUpdate={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
         onCheckDependencies={ctrl.checkWorkshopDependencies}
         onSelectAddon={(addon) => setDetailAddonId(addon.id)}
-        onAddToGroup={(addon) => setAddToGroupIds([addon.id])}
-        onRemoveFromGroup={(group, addonId) => {
-          void ctrl.saveUserGroup({
-            ...group,
-            addonIds: group.addonIds.filter((id) => id !== addonId),
-          });
-        }}
+        onMoveToFolder={(addon) => setMoveToFolderIds([addon.id])}
+        onRemoveFromFolder={(addonId) => void ctrl.moveAddonsToFolder([addonId], null)}
         onOpenExternal={(url) => setExternalUrl(url)}
         onOpenInFileManager={handleOpenInFileManager}
         onCopy={(text) => void handleCopy(text)}
@@ -674,18 +755,61 @@ export function App() {
         onRescan={ctrl.scan}
       />
 
-      <UserGroupDialog
-        key={`user-group:${groupDialogState.open ? (groupDialogState.initial?.id ?? `new-${groupDialogState.preselectedIds?.join(',') ?? ''}`) : 'closed'}`}
-        open={groupDialogState.open}
-        initial={groupDialogState.initial}
-        preselectedIds={groupDialogState.preselectedIds}
+      <FolderDialog
+        key={`folder:${folderDialogState.open ? (folderDialogState.initial?.id ?? `new-${folderDialogState.defaultParentId ?? 'root'}-${folderDialogState.preselectedAddonIds?.join(',') ?? ''}`) : 'closed'}`}
+        open={folderDialogState.open}
+        initial={folderDialogState.initial}
+        defaultParentId={folderDialogState.defaultParentId}
+        folders={folders}
+        preselectedAddonIds={folderDialogState.preselectedAddonIds}
         addons={addons}
+        bundles={bundles}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
-        onClose={() => setGroupDialogState({ open: false, initial: null })}
-        onSave={async (group) => {
-          const ok = await ctrl.saveUserGroup(group);
-          if (ok) setGroupDialogState({ open: false, initial: null });
+        onClose={() =>
+          setFolderDialogState({ open: false, initial: null, defaultParentId: null })
+        }
+        onSave={async (request, initialAddonIds) => {
+          const saved = await ctrl.saveFolder(request, initialAddonIds);
+          if (saved) {
+            setFolderDialogState({ open: false, initial: null, defaultParentId: null });
+          }
+        }}
+      />
+
+      <ManageFolderMembersDialog
+        key={`folder-members:${manageMembersFolder?.id ?? 'closed'}`}
+        folder={
+          manageMembersFolder
+            ? (folders.find((f) => f.id === manageMembersFolder.id) ?? manageMembersFolder)
+            : null
+        }
+        folders={folders}
+        addons={addons}
+        bundles={bundles}
+        namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
+        busy={ctrl.busy}
+        onClose={() => setManageMembersFolder(null)}
+        onSave={async (folderId, addonIds) => {
+          const updated = await ctrl.setFolderAddons(folderId, addonIds);
+          if (updated) setManageMembersFolder(null);
+        }}
+      />
+
+      <DeleteFolderDialog
+        key={`delete-folder:${deleteFolderTarget?.id ?? 'closed'}`}
+        folder={deleteFolderTarget}
+        hasSubfolders={
+          deleteFolderTarget
+            ? folders.some((f) => f.parentId === deleteFolderTarget.id)
+            : false
+        }
+        hasAddons={Boolean(deleteFolderTarget && deleteFolderTarget.addonIds.length > 0)}
+        busy={ctrl.busy}
+        onClose={() => setDeleteFolderTarget(null)}
+        onConfirm={async (folderId, policy) => {
+          const ok = await ctrl.deleteFolder(folderId, policy);
+          if (ok) setDeleteFolderTarget(null);
         }}
       />
 
@@ -719,6 +843,8 @@ export function App() {
         open={profileDialogState.open}
         initial={profileDialogState.initial}
         addons={addons}
+        bundles={bundles}
+        folders={folders}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
         busy={ctrl.busy}
         onClose={() => setProfileDialogState({ open: false, initial: null })}
@@ -728,19 +854,25 @@ export function App() {
         }}
       />
 
-      <AddToGroupDialog
-        addonIds={addToGroupIds}
-        groups={ctrl.snapshot?.userGroups ?? []}
+      <MoveToFolderDialog
+        addonIds={moveToFolderIds}
+        folders={folders}
+        addons={addons}
+        bundles={bundles}
         busy={ctrl.busy}
-        onClose={() => setAddToGroupIds([])}
-        onCreateNew={(ids) => {
-          setAddToGroupIds([]);
-          setGroupDialogState({ open: true, initial: null, preselectedIds: ids });
+        onClose={() => setMoveToFolderIds([])}
+        onCreateNewFolder={(ids) => {
+          setMoveToFolderIds([]);
+          setFolderDialogState({
+            open: true,
+            initial: null,
+            defaultParentId: null,
+            preselectedAddonIds: ids,
+          });
         }}
-        onAssign={async (group, ids) => {
-          const merged = Array.from(new Set([...group.addonIds, ...ids]));
-          const ok = await ctrl.saveUserGroup({ ...group, addonIds: merged });
-          if (ok) setAddToGroupIds([]);
+        onMove={async (ids, targetFolderId) => {
+          const ok = await ctrl.moveAddonsToFolder(ids, targetFolderId);
+          if (ok) setMoveToFolderIds([]);
         }}
       />
 
@@ -754,7 +886,16 @@ export function App() {
           const moved = await ctrl.moveAddons([addon.id], 'loading');
           const moveEntry = moved?.items.find((i) => i.addonId === addon.id);
           if (moveEntry && (moveEntry.status === 'applied' || moveEntry.status === 'unchanged')) {
-            await ctrl.toggleAddons([addon.id], enabled, false);
+            const ruleFolderId = findRuleEnforcingFolderId(
+              addon.id,
+              folders,
+              cohesiveAddonFolder,
+            );
+            if (ruleFolderId) {
+              await ctrl.toggleAddonsInFolder(ruleFolderId, [addon.id], enabled);
+            } else {
+              await ctrl.toggleAddons([addon.id], enabled, false);
+            }
           }
         }}
         onToggleDirectly={async (addon, enabled) => {
@@ -764,6 +905,7 @@ export function App() {
       />
 
       <ExternalLinkDialog
+        key={`ext-link:${externalUrl ?? 'closed'}`}
         url={externalUrl}
         onOpen={ctrl.openExternalUrl}
         onClose={() => setExternalUrl(null)}

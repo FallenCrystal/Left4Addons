@@ -3,6 +3,7 @@ import {
   IpcError,
   type AddonBatchReport,
   type AddonDirType,
+  type AddonFolder,
   type AddonId,
   type AddonSummary,
   type AppConfig,
@@ -13,6 +14,8 @@ import {
   type FilterCacheClearResult,
   type FilterEvaluationBatchResponse,
   type FilterEvaluationTarget,
+  type FolderDeletePolicy,
+  type FolderToggleReport,
   type GameInstanceStatus,
   type HotplugSyncReport,
   type LaunchGameRequest,
@@ -24,16 +27,22 @@ import {
   type ReconcileBatchReport,
   type RenamePreviewItem,
   type RenameRuleConfig,
+  type SaveFolderRequest,
   type SearchQuery,
   type SearchResponse,
   type SteamCapabilities,
   type SyncReport,
   type TrackedCollectionRecord,
   type UpsertFilterExclusionRequest,
-  type UserGroup,
   type WorkshopItemRecord,
 } from './ipc';
 import { computeFilterPolicySignature } from '../utils/contentFilter';
+import {
+  collectDescendantFolderIds,
+  expandBundleAddonIds,
+  resolveBundleFolderId,
+  sortFolders,
+} from '../components/views/organize/treeHelpers';
 import { extractWorkshopIdInput, previewFilenameByRules } from '../utils/format';
 import { createInitialSnapshot, PREVIEW_CATALOG } from './preview/fixtures';
 
@@ -57,6 +66,7 @@ class PreviewEngine {
   private filterStatus: LocalFilterStatus = createInitialFilterStatus();
   private gameStatus: GameInstanceStatus = createDefaultGameInstanceStatus();
   private cacheGeneration = 0;
+  private folderLastEnabled = new Map<string, string[]>();
   private listeners = new Set<EventHandler>();
 
   reset(): void {
@@ -64,6 +74,7 @@ class PreviewEngine {
     this.filterStatus = createInitialFilterStatus();
     this.gameStatus = createDefaultGameInstanceStatus();
     this.cacheGeneration = 0;
+    this.folderLastEnabled.clear();
     this.listeners.clear();
   }
 
@@ -388,7 +399,7 @@ class PreviewEngine {
   async toggleAddons(
     addonIds: string[],
     enabled: boolean,
-    _allowWorkshopDir = false,
+    allowWorkshopDir = false,
   ): Promise<AddonBatchReport> {
     const items = addonIds.map((addonId) => {
       const addon = this.state.addons.find((a) => a.id === addonId);
@@ -397,6 +408,13 @@ class PreviewEngine {
           addonId,
           status: 'failed' as const,
           error: { code: 'not_found' as const, message: 'Not found' },
+        };
+      }
+      if (addon.primaryDir === 'workshop' && !allowWorkshopDir) {
+        return {
+          addonId,
+          status: 'failed' as const,
+          error: { code: 'conflict' as const, message: 'Workshop directory toggle blocked' },
         };
       }
       if (addon.enabled === enabled) return { addonId, status: 'unchanged' as const };
@@ -416,6 +434,7 @@ class PreviewEngine {
         currentFileName: a.currentFileName!,
         targetFileName: previewFilenameByRules(rules, {
           workshopId: a.workshopId,
+          groupName: this.state.folders.find((f) => f.addonIds.includes(a.id))?.name,
           title: a.title,
         }),
       }));
@@ -474,6 +493,9 @@ class PreviewEngine {
     });
     if (purgeIds.size > 0) {
       this.state.addons = this.state.addons.filter((a) => !purgeIds.has(a.id));
+      for (const f of this.state.folders) {
+        f.addonIds = f.addonIds.filter((id) => !purgeIds.has(id));
+      }
     }
     if (items.some((item) => item.status === 'applied')) {
       this.emit({ type: 'snapshot_updated', externalChange: false });
@@ -503,6 +525,7 @@ class PreviewEngine {
       maps: [],
     };
     this.state.bundles.push(bundle);
+    this.alignBundleFolders();
     this.emit({ type: 'snapshot_updated', externalChange: false });
     return structuredClone(bundle);
   }
@@ -541,36 +564,783 @@ class PreviewEngine {
     this.state.collections = this.state.collections.filter((c) => c.collectionId !== collectionId);
   }
 
-  async saveUserGroup(group: UserGroup): Promise<UserGroup> {
-    const idx = this.state.userGroups.findIndex((g) => g.id === group.id);
-    if (idx >= 0) this.state.userGroups[idx] = structuredClone(group);
-    else this.state.userGroups.push(structuredClone(group));
-    return structuredClone(group);
+  private alignBundleFolders(): void {
+    const addonsById = new Map(this.state.addons.map((a) => [a.id, a]));
+    const addonToFolder = new Map<string, string>();
+    for (const f of this.state.folders) {
+      for (const id of f.addonIds) {
+        if (!addonToFolder.has(id)) addonToFolder.set(id, f.id);
+      }
+    }
+    for (const b of this.state.bundles) {
+      if (b.memberAddonIds.length < 2) continue;
+      const winningId = resolveBundleFolderId(b, addonsById, addonToFolder);
+      if (!winningId) continue;
+      const winningFolder = this.state.folders.find((f) => f.id === winningId);
+      if (!winningFolder) continue;
+      const memberSet = new Set(b.memberAddonIds);
+      for (const f of this.state.folders) {
+        if (f.id !== winningId) f.addonIds = f.addonIds.filter((id) => !memberSet.has(id));
+      }
+      for (const id of b.memberAddonIds) {
+        if (!winningFolder.addonIds.includes(id)) winningFolder.addonIds.push(id);
+        addonToFolder.set(id, winningId);
+      }
+    }
   }
 
-  async deleteUserGroup(groupId: string): Promise<void> {
-    this.state.userGroups = this.state.userGroups.filter((g) => g.id !== groupId);
+  private assertValidFolderParent(folderId: string, parentId?: string | null): void {
+    if (!parentId) return;
+    if (parentId === folderId) {
+      throw new IpcError('invalid_input', '不能将文件夹移动到自身下');
+    }
+    if (!this.state.folders.some((f) => f.id === parentId)) {
+      throw new IpcError('not_found', `父文件夹不存在: ${parentId}`);
+    }
+    if (collectDescendantFolderIds(folderId, this.state.folders).has(parentId)) {
+      throw new IpcError('invalid_input', '不能将文件夹移动到其子文件夹下');
+    }
+  }
+
+  private nextSiblingOrder(parentId: string | null, excludeId: string): number {
+    let maxOrder = -1;
+    for (const f of this.state.folders) {
+      if ((f.parentId ?? null) === parentId && f.id !== excludeId && f.sortOrder > maxOrder) {
+        maxOrder = f.sortOrder;
+      }
+    }
+    return maxOrder + 1;
+  }
+
+  private buildVirtualFolders(): {
+    foldersById: Map<string, AddonFolder>;
+    addonFolder: Map<string, string>;
+    addonsById: Map<string, AddonSummary>;
+  } {
+    const addonsById = new Map(this.state.addons.map((a) => [a.id, a]));
+    const foldersById = new Map<string, AddonFolder>();
+    const addonFolder = new Map<string, string>();
+    for (const f of sortFolders(this.state.folders)) {
+      foldersById.set(f.id, { ...f, addonIds: [...f.addonIds] });
+      for (const aid of f.addonIds) {
+        if (!addonFolder.has(aid)) addonFolder.set(aid, f.id);
+      }
+    }
+    for (const b of this.state.bundles) {
+      if (b.memberAddonIds.length < 2) continue;
+      const fid = resolveBundleFolderId(b, addonsById, addonFolder);
+      if (!fid) continue;
+      const folder = foldersById.get(fid);
+      if (!folder) continue;
+      for (const aid of b.memberAddonIds) {
+        if (!addonFolder.has(aid)) {
+          folder.addonIds.push(aid);
+          addonFolder.set(aid, fid);
+        }
+      }
+    }
+    return { foldersById, addonFolder, addonsById };
+  }
+
+  private subtreeDirIds(
+    rootId: string,
+    dir: AddonDirType,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    addonsById: ReadonlyMap<string, AddonSummary>,
+  ): string[] {
+    const subtree = collectDescendantFolderIds(rootId, Array.from(foldersById.values()));
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const f of foldersById.values()) {
+      if (!subtree.has(f.id)) continue;
+      for (const aid of f.addonIds) {
+        const addon = addonsById.get(aid);
+        if (addon?.installState === 'installed' && addon.primaryDir === dir && !seen.has(aid)) {
+          seen.add(aid);
+          out.push(aid);
+        }
+      }
+    }
+    return out;
+  }
+
+  private folderLogicalEntries(
+    folderId: string,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    addonsById: ReadonlyMap<string, AddonSummary>,
+  ): Array<{ kind: 'addon' | 'bundle' | 'subfolder'; folderId?: string; loadingIds: string[] }> {
+    const folder = foldersById.get(folderId);
+    if (!folder) return [];
+    const directLoading = folder.addonIds.filter((id) => {
+      const a = addonsById.get(id);
+      return a?.installState === 'installed' && a.primaryDir === 'loading';
+    });
+    const directSet = new Set(directLoading);
+    const bundleByMember = new Map<string, string[]>();
+    for (const b of this.state.bundles) {
+      const members = b.memberAddonIds.filter((id) => directSet.has(id));
+      if (members.length >= 2) {
+        for (const m of members) bundleByMember.set(m, members);
+      }
+    }
+    const entries: Array<{
+      kind: 'addon' | 'bundle' | 'subfolder';
+      folderId?: string;
+      loadingIds: string[];
+    }> = [];
+    const consumed = new Set<string>();
+    for (const id of directLoading) {
+      if (consumed.has(id)) continue;
+      const bMembers = bundleByMember.get(id);
+      if (bMembers) {
+        for (const m of bMembers) consumed.add(m);
+        entries.push({ kind: 'bundle', loadingIds: [...bMembers] });
+      } else {
+        consumed.add(id);
+        entries.push({ kind: 'addon', loadingIds: [id] });
+      }
+    }
+    for (const child of foldersById.values()) {
+      if ((child.parentId ?? null) !== folderId) continue;
+      const childLoading = this.subtreeDirIds(child.id, 'loading', foldersById, addonsById);
+      if (childLoading.length > 0) {
+        entries.push({ kind: 'subfolder', folderId: child.id, loadingIds: childLoading });
+      }
+    }
+    return entries;
+  }
+
+  private ancestorsWithChild(
+    folderId: string,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+  ): Array<[string, string]> {
+    const chain: Array<[string, string]> = [];
+    let curr = folderId;
+    const seen = new Set<string>();
+    while (true) {
+      const parentId = foldersById.get(curr)?.parentId;
+      if (!parentId || seen.has(parentId) || !foldersById.has(parentId)) break;
+      seen.add(parentId);
+      chain.push([parentId, curr]);
+      curr = parentId;
+    }
+    return chain;
+  }
+
+  private outerLockstep(folderId: string, foldersById: ReadonlyMap<string, AddonFolder>): string | null {
+    let outermost = foldersById.get(folderId)?.mode === 'lockstep' ? folderId : null;
+    for (const [ancId] of this.ancestorsWithChild(folderId, foldersById)) {
+      if (foldersById.get(ancId)?.mode === 'lockstep') outermost = ancId;
+    }
+    return outermost;
+  }
+
+  private pinSingleAncestors(
+    leafId: string,
+    stopAt: string,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    pinned: Map<string, ReturnType<PreviewEngine['folderLogicalEntries']>[number]>,
+  ): boolean {
+    if (leafId === stopAt) return false;
+    let pinnedAny = false;
+    for (const [ancId, activeChildId] of this.ancestorsWithChild(leafId, foldersById)) {
+      const mode = foldersById.get(ancId)?.mode;
+      if (mode === 'single' || mode === 'single_random') {
+        pinnedAny = true;
+        pinned.set(ancId, { kind: 'subfolder', folderId: activeChildId, loadingIds: [] });
+      }
+      if (ancId === stopAt) break;
+    }
+    return pinnedAny;
+  }
+
+  private planEnableScope(
+    scopeId: string,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    addonsById: ReadonlyMap<string, AddonSummary>,
+    opts: {
+      rerollUnder?: ReadonlySet<string>;
+      pinned?: ReadonlyMap<string, ReturnType<PreviewEngine['folderLogicalEntries']>[number]>;
+      normalLeafTargets?: { leafId: string; targets: ReadonlySet<string> };
+      rememberedFilter?: ReadonlySet<string>;
+    } = {},
+    initialSkippedWorkshop: string[] = [],
+  ): FolderToggleReport {
+    const activeEnableFolders = new Set<string>();
+    const rememberUpdates: Array<[string, string[]]> = [];
+
+    const selectSubtree = (fid: string, curOpts: typeof opts): string[] => {
+      const folder = foldersById.get(fid);
+      if (!folder) return [];
+      const expand = (
+        entry: ReturnType<PreviewEngine['folderLogicalEntries']>[number],
+        nextOpts: typeof opts,
+      ): string[] =>
+        entry.kind === 'subfolder' && entry.folderId
+          ? selectSubtree(entry.folderId, nextOpts)
+          : [...entry.loadingIds];
+
+      const pinnedEntry = curOpts.pinned?.get(fid);
+      if (pinnedEntry) {
+        const branch = expand(pinnedEntry, { ...curOpts, rememberedFilter: undefined });
+        rememberUpdates.push([fid, [...branch]]);
+        return branch;
+      }
+
+      const directLoading = folder.addonIds.filter((id) => {
+        const a = addonsById.get(id);
+        return a?.installState === 'installed' && a.primaryDir === 'loading';
+      });
+      const children = Array.from(foldersById.values()).filter((f) => (f.parentId ?? null) === fid);
+
+      if (folder.mode === 'normal') {
+        if (curOpts.normalLeafTargets?.leafId === fid) {
+          const { targets } = curOpts.normalLeafTargets;
+          return Array.from(
+            new Set([
+              ...directLoading.filter((id) => addonsById.get(id)?.enabled || targets.has(id)),
+              ...children
+                .filter((c) =>
+                  this.subtreeDirIds(c.id, 'loading', foldersById, addonsById).some(
+                    (id) => addonsById.get(id)?.enabled,
+                  ),
+                )
+                .flatMap((c) => selectSubtree(c.id, curOpts)),
+            ]),
+          );
+        }
+        if (curOpts.rememberedFilter) {
+          const rem = curOpts.rememberedFilter;
+          const remDirect = directLoading.filter((id) => rem.has(id));
+          const remChildren = children.filter((c) =>
+            this.subtreeDirIds(c.id, 'loading', foldersById, addonsById).some((id) => rem.has(id)),
+          );
+          if (remDirect.length > 0 || remChildren.length > 0) {
+            return Array.from(
+              new Set([...remDirect, ...remChildren.flatMap((c) => selectSubtree(c.id, curOpts))]),
+            );
+          }
+        }
+        activeEnableFolders.add(fid);
+        return Array.from(
+          new Set([...directLoading, ...children.flatMap((c) => selectSubtree(c.id, curOpts))]),
+        );
+      }
+
+      if (folder.mode === 'lockstep') {
+        activeEnableFolders.add(fid);
+        const childOpts = { ...curOpts, rememberedFilter: undefined };
+        return Array.from(
+          new Set([...directLoading, ...children.flatMap((c) => selectSubtree(c.id, childOpts))]),
+        );
+      }
+
+      const entries = this.folderLogicalEntries(fid, foldersById, addonsById);
+      if (entries.length === 0) return [];
+      let chosen = entries[0];
+      let usedRemembered: Set<string> | undefined;
+      if (folder.mode === 'single_random' && curOpts.rerollUnder?.has(fid)) {
+        const inactive = entries.filter(
+          (e) => !e.loadingIds.some((id) => addonsById.get(id)?.enabled),
+        );
+        const pool = entries.length >= 2 && inactive.length > 0 ? inactive : entries;
+        chosen = pool[Math.floor(Math.random() * pool.length)];
+      } else {
+        let idx = entries.findIndex((e) => e.loadingIds.some((id) => addonsById.get(id)?.enabled));
+        if (idx < 0) {
+          const remembered = new Set(this.folderLastEnabled.get(fid) ?? []);
+          if (remembered.size > 0) {
+            idx = entries.findIndex((e) => e.loadingIds.some((id) => remembered.has(id)));
+            if (idx >= 0) usedRemembered = remembered;
+          }
+        }
+        if (idx < 0) {
+          idx = folder.mode === 'single_random' ? Math.floor(Math.random() * entries.length) : 0;
+        }
+        chosen = entries[idx];
+      }
+      const branch = expand(chosen, { ...curOpts, rememberedFilter: usedRemembered });
+      rememberUpdates.push([fid, [...branch]]);
+      return branch;
+    };
+
+    const selected = selectSubtree(scopeId, opts);
+    return this.finishEnablePlan(
+      scopeId,
+      selected,
+      rememberUpdates,
+      initialSkippedWorkshop,
+      activeEnableFolders,
+      true,
+      foldersById,
+      addonsById,
+    );
+  }
+
+  private recordDisabledSingleRemembers(
+    toDisable: readonly string[],
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    addonsById: ReadonlyMap<string, AddonSummary>,
+    rememberUpdates: Array<[string, string[]]>,
+  ): void {
+    if (toDisable.length === 0) return;
+    const disableSet = new Set(toDisable);
+    const recorded = new Set(rememberUpdates.map(([fid]) => fid));
+    for (const f of foldersById.values()) {
+      if (recorded.has(f.id) || (f.mode !== 'single' && f.mode !== 'single_random')) continue;
+      const active = this.subtreeDirIds(f.id, 'loading', foldersById, addonsById).filter(
+        (id) => addonsById.get(id)?.enabled,
+      );
+      if (active.length > 0 && active.every((id) => disableSet.has(id))) {
+        rememberUpdates.push([f.id, active]);
+      }
+    }
+  }
+
+  private finishDisablePlan(
+    scopeId: string,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    addonsById: ReadonlyMap<string, AddonSummary>,
+  ): FolderToggleReport {
+    const toDisable = this.subtreeDirIds(scopeId, 'loading', foldersById, addonsById).filter(
+      (id) => addonsById.get(id)?.enabled,
+    );
+    const skipped = this.subtreeDirIds(scopeId, 'workshop', foldersById, addonsById).filter(
+      (id) => addonsById.get(id)?.enabled,
+    );
+    const rememberUpdates: Array<[string, string[]]> = [];
+    this.recordDisabledSingleRemembers(toDisable, foldersById, addonsById, rememberUpdates);
+    return this.applyFolderToggles(scopeId, [], toDisable, [], skipped, rememberUpdates);
+  }
+
+  private finishEnablePlan(
+    scopeId: string,
+    selectedAddonIds: string[],
+    rememberUpdates: Array<[string, string[]]>,
+    initialSkippedWorkshop: string[],
+    activeEnableFolders: ReadonlySet<string>,
+    disableUnselectedInScope: boolean,
+    foldersById: ReadonlyMap<string, AddonFolder>,
+    addonsById: ReadonlyMap<string, AddonSummary>,
+  ): FolderToggleReport {
+    const uniqueSelected = Array.from(new Set(selectedAddonIds));
+    const selectedSet = new Set(uniqueSelected);
+    const toEnable = uniqueSelected.filter((id) => !addonsById.get(id)?.enabled);
+    const toDisable: string[] = [];
+    const skippedWorkshop = [...initialSkippedWorkshop];
+    const allFolders = Array.from(foldersById.values());
+
+    if (disableUnselectedInScope) {
+      for (const fid of collectDescendantFolderIds(scopeId, allFolders)) {
+        const wantsWsEnabled = activeEnableFolders.has(fid);
+        for (const aid of foldersById.get(fid)?.addonIds ?? []) {
+          const a = addonsById.get(aid);
+          if (a?.installState !== 'installed') continue;
+          if (a.primaryDir === 'loading' && a.enabled && !selectedSet.has(aid)) toDisable.push(aid);
+          else if (a.primaryDir === 'workshop' && a.enabled !== wantsWsEnabled) skippedWorkshop.push(aid);
+        }
+      }
+    }
+
+    for (const [ancestorId, activeChildId] of this.ancestorsWithChild(scopeId, foldersById)) {
+      const anc = foldersById.get(ancestorId);
+      if (!anc || (anc.mode !== 'single' && anc.mode !== 'single_random')) continue;
+      const activeSubtree = collectDescendantFolderIds(activeChildId, allFolders);
+      for (const fid of collectDescendantFolderIds(ancestorId, allFolders)) {
+        if (activeSubtree.has(fid)) continue;
+        for (const aid of foldersById.get(fid)?.addonIds ?? []) {
+          const a = addonsById.get(aid);
+          if (a?.installState !== 'installed' || !a.enabled || selectedSet.has(aid)) continue;
+          if (a.primaryDir === 'loading') toDisable.push(aid);
+          else if (a.primaryDir === 'workshop') skippedWorkshop.push(aid);
+        }
+      }
+      if (uniqueSelected.length > 0) rememberUpdates.push([ancestorId, [...uniqueSelected]]);
+    }
+
+    this.recordDisabledSingleRemembers(toDisable, foldersById, addonsById, rememberUpdates);
+    return this.applyFolderToggles(scopeId, toEnable, toDisable, uniqueSelected, skippedWorkshop, rememberUpdates);
+  }
+
+  private applyFolderToggles(
+    folderId: string,
+    toEnable: string[],
+    toDisable: string[],
+    selectedAddonIds: string[],
+    skippedWorkshopOnly: string[],
+    rememberUpdates: Array<[string, string[]]> = [],
+  ): FolderToggleReport {
+    const addonsById = new Map(this.state.addons.map((a) => [a.id, a]));
+    const items: AddonBatchReport['items'] = [];
+    let enabledCount = 0;
+    let disabledCount = 0;
+
+    // Disable outgoing items BEFORE enabling incoming items (matches Rust execute_folder_toggle_plan).
+    for (const id of Array.from(new Set(toDisable))) {
+      const addon = addonsById.get(id);
+      if (addon?.enabled) {
+        addon.enabled = false;
+        disabledCount += 1;
+        items.push({ addonId: id, status: 'applied' });
+      }
+    }
+    for (const id of Array.from(new Set(toEnable))) {
+      const addon = addonsById.get(id);
+      if (addon && !addon.enabled) {
+        addon.enabled = true;
+        enabledCount += 1;
+        items.push({ addonId: id, status: 'applied' });
+      }
+    }
+    for (const [fid, remembered] of rememberUpdates) {
+      this.folderLastEnabled.set(fid, [...remembered]);
+    }
+
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return {
+      folderId,
+      enabledCount,
+      disabledCount,
+      selectedAddonIds: Array.from(new Set(selectedAddonIds)),
+      skippedWorkshopOnly: Array.from(new Set(skippedWorkshopOnly)),
+      batch: { items },
+    };
+  }
+
+  async saveFolder(request: SaveFolderRequest): Promise<AddonFolder> {
+    const name = request.name.trim();
+    if (!name) throw new IpcError('invalid_input', '文件夹名称不能为空');
+    const id = request.id?.trim() || `fld-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const parentId = request.parentId ?? null;
+    this.assertValidFolderParent(id, parentId);
+
+    const existingIdx = this.state.folders.findIndex((f) => f.id === id);
+    const existing = existingIdx >= 0 ? this.state.folders[existingIdx] : undefined;
+    const folder: AddonFolder = {
+      id,
+      parentId,
+      name,
+      mode: request.mode ?? 'normal',
+      color: request.color?.trim() || undefined,
+      note: request.note.trim(),
+      sortOrder:
+        request.sortOrder ??
+        (existing && (existing.parentId ?? null) === parentId
+          ? existing.sortOrder
+          : this.nextSiblingOrder(parentId, id)),
+      addonIds: existing ? [...existing.addonIds] : [],
+    };
+    if (existingIdx >= 0) this.state.folders[existingIdx] = folder;
+    else this.state.folders.push(folder);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(folder);
+  }
+
+  async moveFolder(
+    folderId: string,
+    parentId?: string | null,
+    sortOrder?: number | null,
+  ): Promise<AddonFolder> {
+    const folder = this.state.folders.find((f) => f.id === folderId);
+    if (!folder) throw new IpcError('not_found', `文件夹不存在: ${folderId}`);
+    const nextParent = parentId ?? null;
+    this.assertValidFolderParent(folderId, nextParent);
+    const parentChanged = (folder.parentId ?? null) !== nextParent;
+    folder.parentId = nextParent;
+    folder.sortOrder =
+      sortOrder ?? (parentChanged ? this.nextSiblingOrder(nextParent, folderId) : folder.sortOrder);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(folder);
+  }
+
+  async deleteFolder(
+    folderId: string,
+    policy: FolderDeletePolicy = 'promote_children',
+  ): Promise<void> {
+    const target = this.state.folders.find((f) => f.id === folderId);
+    if (!target) throw new IpcError('not_found', `文件夹不存在: ${folderId}`);
+    if (policy === 'promote_children') {
+      const nextParentId = target.parentId ?? null;
+      let nextOrder = this.nextSiblingOrder(nextParentId, folderId);
+      const sortedChildren = sortFolders(
+        this.state.folders.filter((f) => (f.parentId ?? null) === folderId),
+      );
+      for (const sorted of sortedChildren) {
+        const child = this.state.folders.find((f) => f.id === sorted.id);
+        if (child) {
+          child.parentId = nextParentId;
+          child.sortOrder = nextOrder++;
+        }
+      }
+      if (nextParentId) {
+        const parent = this.state.folders.find((f) => f.id === nextParentId);
+        if (parent) {
+          parent.addonIds = Array.from(new Set([...parent.addonIds, ...target.addonIds]));
+        }
+      }
+      this.folderLastEnabled.delete(folderId);
+      this.state.folders = this.state.folders.filter((f) => f.id !== folderId);
+    } else {
+      const toRemove = collectDescendantFolderIds(folderId, this.state.folders);
+      for (const id of toRemove) this.folderLastEnabled.delete(id);
+      this.state.folders = this.state.folders.filter((f) => !toRemove.has(f.id));
+    }
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+  }
+
+  async moveAddonsToFolder(addonIds: string[], folderId?: string | null): Promise<void> {
+    const targetId = folderId ?? null;
+    const target = targetId ? this.state.folders.find((f) => f.id === targetId) : undefined;
+    if (targetId && !target) {
+      throw new IpcError('not_found', `文件夹不存在: ${targetId}`);
+    }
+    const expandedIds = expandBundleAddonIds(addonIds, this.state.bundles);
+    const idSet = new Set(expandedIds);
+    for (const f of this.state.folders) {
+      f.addonIds = f.addonIds.filter((id) => !idSet.has(id));
+    }
+    if (target) {
+      for (const id of expandedIds) {
+        if (!target.addonIds.includes(id)) target.addonIds.push(id);
+      }
+    }
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+  }
+
+  async setFolderAddons(folderId: string, addonIds: string[]): Promise<AddonFolder> {
+    const target = this.state.folders.find((f) => f.id === folderId);
+    if (!target) throw new IpcError('not_found', `文件夹不存在: ${folderId}`);
+    const prevSet = new Set(target.addonIds);
+    const rawSet = new Set(addonIds);
+    const removedMembers = new Set<string>();
+    const expandableBundles: BundleRecord[] = [];
+    for (const b of this.state.bundles) {
+      if (b.memberAddonIds.length < 2) continue;
+      const anyRemoved = b.memberAddonIds.some((id) => prevSet.has(id) && !rawSet.has(id));
+      const anyAdded = b.memberAddonIds.some((id) => !prevSet.has(id) && rawSet.has(id));
+      if (anyRemoved && !anyAdded) {
+        for (const m of b.memberAddonIds) removedMembers.add(m);
+      } else {
+        expandableBundles.push(b);
+      }
+    }
+    const nextIds = expandBundleAddonIds(
+      addonIds.filter((id) => !removedMembers.has(id)),
+      expandableBundles,
+    );
+    const nextSet = new Set(nextIds);
+    for (const f of this.state.folders) {
+      if (f.id === folderId) f.addonIds = nextIds;
+      else f.addonIds = f.addonIds.filter((id) => !nextSet.has(id));
+    }
+    this.alignBundleFolders();
+    this.emit({ type: 'snapshot_updated', externalChange: false });
+    return structuredClone(this.state.folders.find((f) => f.id === folderId)!);
+  }
+
+  async toggleFolder(folderId: string, enabled: boolean): Promise<FolderToggleReport> {
+    const { foldersById, addonsById } = this.buildVirtualFolders();
+    if (!foldersById.has(folderId)) throw new IpcError('not_found', `文件夹不存在: ${folderId}`);
+    const scope = this.outerLockstep(folderId, foldersById) ?? folderId;
+    if (!enabled) return this.finishDisablePlan(scope, foldersById, addonsById);
+
+    const pinned = new Map<string, ReturnType<PreviewEngine['folderLogicalEntries']>[number]>();
+    this.pinSingleAncestors(folderId, scope, foldersById, pinned);
+    return this.planEnableScope(scope, foldersById, addonsById, {
+      pinned: pinned.size > 0 ? pinned : undefined,
+    });
+  }
+
+  async toggleAddonsInFolder(
+    folderId: string,
+    addonIds: string[],
+    enabled: boolean,
+  ): Promise<FolderToggleReport> {
+    const { foldersById, addonFolder, addonsById } = this.buildVirtualFolders();
+    const folder = foldersById.get(folderId);
+    if (!folder) throw new IpcError('not_found', `文件夹不存在: ${folderId}`);
+
+    const outerLock = this.outerLockstep(folderId, foldersById);
+    if (!enabled && (folder.mode === 'lockstep' || outerLock)) {
+      return this.finishDisablePlan(outerLock ?? folderId, foldersById, addonsById);
+    }
+
+    const subtreeFolders = collectDescendantFolderIds(folderId, Array.from(foldersById.values()));
+    const subtreePool = new Set<string>();
+    for (const fid of subtreeFolders) {
+      for (const aid of foldersById.get(fid)?.addonIds ?? []) subtreePool.add(aid);
+    }
+    const scopedBundles = this.state.bundles
+      .map((b) => ({ ...b, memberAddonIds: b.memberAddonIds.filter((id) => subtreePool.has(id)) }))
+      .filter((b) => b.memberAddonIds.length >= 2);
+    const expandedIds = expandBundleAddonIds(
+      addonIds.filter((id) => subtreePool.has(id)),
+      scopedBundles,
+    );
+
+    const targetLoading: string[] = [];
+    const skippedWorkshop: string[] = [];
+    for (const aid of expandedIds) {
+      const a = addonsById.get(aid);
+      if (a?.installState !== 'installed') continue;
+      if (a.primaryDir === 'loading') targetLoading.push(aid);
+      else if (a.primaryDir === 'workshop' && a.enabled !== enabled) skippedWorkshop.push(aid);
+    }
+
+    if (!enabled) {
+      const toDisable = targetLoading.filter((id) => addonsById.get(id)?.enabled);
+      const rememberUpdates: Array<[string, string[]]> = [];
+      this.recordDisabledSingleRemembers(toDisable, foldersById, addonsById, rememberUpdates);
+      return this.applyFolderToggles(folderId, [], toDisable, [], skippedWorkshop, rememberUpdates);
+    }
+
+    if (targetLoading.length === 0) {
+      if (folder.mode === 'lockstep' && skippedWorkshop.length === 0) {
+        return this.toggleFolder(folderId, true);
+      }
+      return this.applyFolderToggles(outerLock ?? folderId, [], [], [], skippedWorkshop);
+    }
+
+    const firstTarget = targetLoading[0];
+    const leafId = addonFolder.get(firstTarget) ?? folderId;
+    const leafLock = this.outerLockstep(leafId, foldersById);
+    const leafMode = foldersById.get(leafId)?.mode;
+    const leafIsSingle = leafMode === 'single' || leafMode === 'single_random';
+
+    if (!leafLock && !leafIsSingle && leafId === folderId) {
+      return this.finishEnablePlan(
+        folderId,
+        targetLoading,
+        [],
+        skippedWorkshop,
+        new Set(),
+        false,
+        foldersById,
+        addonsById,
+      );
+    }
+
+    const scope = leafLock ?? folderId;
+    const pinned = new Map<string, ReturnType<PreviewEngine['folderLogicalEntries']>[number]>();
+    if (leafIsSingle) {
+      const match = this.folderLogicalEntries(leafId, foldersById, addonsById).find((e) =>
+        e.loadingIds.includes(firstTarget),
+      );
+      if (match) pinned.set(leafId, match);
+    }
+    const hasSingleBetween = this.pinSingleAncestors(leafId, scope, foldersById, pinned);
+    return this.planEnableScope(
+      scope,
+      foldersById,
+      addonsById,
+      {
+        pinned: pinned.size > 0 ? pinned : undefined,
+        normalLeafTargets:
+          !leafIsSingle && hasSingleBetween && leafMode === 'normal'
+            ? { leafId, targets: new Set(targetLoading) }
+            : undefined,
+      },
+      skippedWorkshop,
+    );
+  }
+
+  async rollRandomFolder(folderId: string): Promise<FolderToggleReport> {
+    const { foldersById, addonsById } = this.buildVirtualFolders();
+    const folder = foldersById.get(folderId);
+    if (!folder) throw new IpcError('not_found', `文件夹不存在: ${folderId}`);
+    if (folder.mode !== 'single_random' && folder.mode !== 'single') {
+      throw new IpcError('invalid_input', '仅单选或随机单选文件夹支持随机抽取');
+    }
+    const entries = this.folderLogicalEntries(folderId, foldersById, addonsById);
+    if (entries.length === 0) {
+      const skipped = this.subtreeDirIds(folderId, 'workshop', foldersById, addonsById).filter(
+        (id) => addonsById.get(id)?.enabled,
+      );
+      return this.applyFolderToggles(folderId, [], [], [], skipped);
+    }
+    const scope = this.outerLockstep(folderId, foldersById) ?? folderId;
+    const inactive = entries.filter((e) => !e.loadingIds.some((id) => addonsById.get(id)?.enabled));
+    const pool = entries.length >= 2 && inactive.length > 0 ? inactive : entries;
+    const chosen = pool[Math.floor(Math.random() * pool.length)];
+    const pinned = new Map([[folderId, chosen]]);
+    this.pinSingleAncestors(folderId, scope, foldersById, pinned);
+    const rerollUnder = collectDescendantFolderIds(folderId, Array.from(foldersById.values()));
+    return this.planEnableScope(scope, foldersById, addonsById, { rerollUnder, pinned });
+  }
+
+  async importCollectionToFolder(
+    collectionId: string,
+    parentId?: string | null,
+  ): Promise<AddonFolder> {
+    const col = this.state.collections.find((c) => c.collectionId === collectionId);
+    if (!col) throw new IpcError('not_found', `未找到追踪合集 #${collectionId}`);
+    const normalizedParent = parentId ?? null;
+    const targetName = col.title.trim() || `Collection #${collectionId}`;
+    const existing = sortFolders(this.state.folders).find(
+      (f) =>
+        (f.parentId ?? null) === normalizedParent &&
+        f.name.toLowerCase() === targetName.toLowerCase(),
+    );
+    const folder =
+      existing ??
+      (await this.saveFolder({
+        parentId: normalizedParent,
+        name: targetName,
+        mode: 'normal',
+        note: `Steam Collection #${collectionId}`,
+      }));
+
+    const matchedIds: string[] = [];
+    for (const wid of col.memberWorkshopIds) {
+      for (const a of this.state.addons) {
+        if (a.workshopId === wid && a.installState === 'installed') {
+          matchedIds.push(a.id);
+        }
+      }
+    }
+    if (matchedIds.length > 0) {
+      await this.moveAddonsToFolder(matchedIds, folder.id);
+    }
+    return structuredClone(this.state.folders.find((f) => f.id === folder.id)!);
   }
 
   async saveProfile(profile: LoadoutProfile): Promise<LoadoutProfile> {
     const idx = this.state.profiles.findIndex((p) => p.id === profile.id);
     if (idx >= 0) this.state.profiles[idx] = structuredClone(profile);
     else this.state.profiles.push(structuredClone(profile));
+    this.emit({ type: 'snapshot_updated', externalChange: false });
     return structuredClone(profile);
   }
 
   async deleteProfile(profileId: string): Promise<void> {
     this.state.profiles = this.state.profiles.filter((p) => p.id !== profileId);
+    this.emit({ type: 'snapshot_updated', externalChange: false });
   }
 
   async applyProfile(profileId: string): Promise<ProfileApplyReport> {
     const profile = this.state.profiles.find((p) => p.id === profileId);
-    const desired = new Set(profile?.enabledAddonIds ?? []);
+    if (!profile) throw new IpcError('not_found', `预设不存在: ${profileId}`);
+    const desired = new Set(profile.enabledAddonIds);
+    const byId = new Map(this.state.addons.map((a) => [a.id, a]));
+    const missingAddons: string[] = [];
+    const skippedWorkshopOnly: string[] = [];
+    for (const aid of desired) {
+      const found = byId.get(aid);
+      if (!found || found.installState !== 'installed') {
+        missingAddons.push(aid);
+      }
+    }
     let enabledCount = 0;
     let disabledCount = 0;
     const items: AddonBatchReport['items'] = [];
     for (const addon of this.state.addons) {
-      if (addon.primaryDir !== 'loading') continue;
+      if (addon.installState !== 'installed') continue;
+      if (addon.primaryDir !== 'loading') {
+        if (desired.has(addon.id) !== addon.enabled) {
+          skippedWorkshopOnly.push(addon.id);
+        }
+        continue;
+      }
       const shouldEnable = desired.has(addon.id);
       if (addon.enabled !== shouldEnable) {
         addon.enabled = shouldEnable;
@@ -584,8 +1354,8 @@ class PreviewEngine {
       profileId,
       enabledCount,
       disabledCount,
-      skippedWorkshopOnly: [],
-      missingAddons: [],
+      skippedWorkshopOnly,
+      missingAddons,
       batch: { items },
     };
   }

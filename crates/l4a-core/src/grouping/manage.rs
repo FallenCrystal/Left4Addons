@@ -4,8 +4,8 @@ use crate::ops::toggle_addons_checked;
 use crate::workshop::WorkshopResolver;
 use chrono::Utc;
 use l4a_protocol::{
-    AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, GroupId, InstallState,
-    LoadoutProfile, ProfileApplyReport, ProfileId, TrackedCollectionRecord, UserGroup, WorkshopId,
+    AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, InstallState, ProfileApplyReport,
+    ProfileId, TrackedCollectionRecord, WorkshopId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -19,9 +19,7 @@ pub async fn track_workshop_collection(
     let (remote, _warnings) = resolver.fetch_collection(collection_id).await?;
     let _workspace = db.lock_workspace()?;
     let mut removed_upstream_ids = db
-        .list_tracked_collections()?
-        .into_iter()
-        .find(|col| col.collection_id == collection_id)
+        .get_tracked_collection(collection_id)?
         .map(|col| col.removed_upstream_ids)
         .unwrap_or_default();
     removed_upstream_ids.retain(|id| !remote.child_ids.contains(id));
@@ -46,32 +44,6 @@ pub async fn track_workshop_collection(
     Ok(record)
 }
 
-pub fn untrack_workshop_collection(
-    db: &LocalDb,
-    collection_id: WorkshopId,
-) -> Result<(), CoreError> {
-    let _workspace = db.lock_workspace()?;
-    db.delete_tracked_collection(collection_id)
-}
-
-pub fn save_user_group(db: &LocalDb, group: UserGroup) -> Result<UserGroup, CoreError> {
-    db.save_user_group(&group)?;
-    Ok(group)
-}
-
-pub fn delete_user_group(db: &LocalDb, id: &GroupId) -> Result<(), CoreError> {
-    db.delete_user_group(id)
-}
-
-pub fn save_profile(db: &LocalDb, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError> {
-    db.save_profile(&profile)?;
-    Ok(profile)
-}
-
-pub fn delete_profile(db: &LocalDb, id: &ProfileId) -> Result<(), CoreError> {
-    db.delete_profile(id)
-}
-
 /// 一键应用预设方案 (仅切换 `loading/` 目录中的模组)。
 /// 跳过 `workshop/` 目录中的模组，以免触发 Steam 重新下载。
 pub fn apply_profile(
@@ -90,8 +62,8 @@ pub(crate) fn apply_profile_checked(
     config: &l4a_protocol::AppConfig,
     check: impl FnMut(&AddonId) -> Result<(), CoreError>,
 ) -> Result<ProfileApplyReport, CoreError> {
-    let profiles = db.list_profiles()?;
-    let profile = profiles
+    let profile = db
+        .list_profiles()?
         .into_iter()
         .find(|p| &p.id == profile_id)
         .ok_or_else(|| CoreError::NotFound(format!("预设不存在: {profile_id}")))?;
@@ -107,15 +79,11 @@ pub(crate) fn apply_profile_checked(
     let mut to_disable = Vec::new();
 
     for aid in &desired {
-        match by_id.get(aid) {
-            None => missing_addons.push(aid.clone()),
-            Some(a) if a.install_state != InstallState::Installed => {
-                missing_addons.push(aid.clone())
-            }
-            Some(a) if a.primary_dir == Some(AddonDirType::Workshop) && !a.enabled => {
-                skipped_workshop_only.push(aid.clone());
-            }
-            _ => {}
+        if by_id
+            .get(aid)
+            .is_none_or(|a| a.install_state != InstallState::Installed)
+        {
+            missing_addons.push(aid.clone());
         }
     }
 
