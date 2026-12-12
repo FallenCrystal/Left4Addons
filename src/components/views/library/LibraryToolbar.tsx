@@ -4,7 +4,6 @@ import {
   CheckSquare,
   CloudOff,
   EyeOff,
-  FolderTree,
   LayoutGrid,
   Layers,
   List,
@@ -45,10 +44,6 @@ export interface LibraryToolbarProps {
   effectiveCategory: string;
   categoryOptions: Array<{ value: string; label: string; count: number }>;
   onCategoryChange: (next: string) => void;
-  hasFolders?: boolean;
-  effectiveFolderFilter?: string;
-  folderOptions?: Array<{ value: string; label: string; count?: number }>;
-  onFolderFilterChange?: (next: string) => void;
   hasCollapsibleBundles: boolean;
   collapseBundles: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
@@ -77,10 +72,6 @@ export function LibraryToolbar({
   effectiveCategory,
   categoryOptions,
   onCategoryChange,
-  hasFolders = false,
-  effectiveFolderFilter = 'all',
-  folderOptions = [],
-  onFolderFilterChange,
   hasCollapsibleBundles,
   collapseBundles,
   onToggleCollapseBundles,
@@ -91,6 +82,14 @@ export function LibraryToolbar({
   onToggleShowFilteredCards,
 }: LibraryToolbarProps) {
   const { t } = useTranslation();
+
+  const allScopeOptions: Array<{ value: LibraryScope; label: string; count: number }> = [
+    { value: 'all', label: t('scope.all'), count: counts.all },
+    { value: 'loading', label: t('scope.loading'), count: counts.loading },
+    { value: 'workshop', label: t('scope.workshop'), count: counts.workshop },
+    { value: 'disabled', label: t('scope.disabled'), count: counts.disabled },
+  ];
+  const scopeOptions = allScopeOptions.filter((opt) => opt.value === 'all' || opt.count > 0);
 
   return (
     <>
@@ -121,8 +120,8 @@ export function LibraryToolbar({
           options={[
             { value: 'title', label: t('sort.title') },
             { value: 'size', label: t('sort.size') },
-            { value: 'workshopId', label: t('sort.workshopId') },
-            { value: 'status', label: t('sort.status') },
+            { value: 'enabled', label: t('sort.enabled') },
+            { value: 'disabled', label: t('sort.disabled') },
           ]}
         />
 
@@ -152,13 +151,7 @@ export function LibraryToolbar({
           ariaLabel={t('common.scope')}
           value={scope === 'updates' || scope === 'removed' ? 'all' : scope}
           onChange={onScopeChange}
-          options={[
-            { value: 'all', label: t('scope.all'), count: counts.all },
-            { value: 'loading', label: t('scope.loading'), count: counts.loading },
-            { value: 'workshop', label: t('scope.workshop'), count: counts.workshop },
-            { value: 'disabled', label: t('scope.disabled'), count: counts.disabled },
-            { value: 'uninstalled', label: t('scope.uninstalled'), count: counts.uninstalled },
-          ]}
+          options={scopeOptions}
         />
 
         {hasCategories && (
@@ -171,19 +164,6 @@ export function LibraryToolbar({
             value={effectiveCategory}
             onChange={onCategoryChange}
             options={categoryOptions}
-          />
-        )}
-
-        {hasFolders && onFolderFilterChange && !externalFilter && (
-          <Select<string>
-            variant="filter"
-            align="start"
-            active={effectiveFolderFilter !== 'all'}
-            ariaLabel={t('library.folder')}
-            icon={<FolderTree size={14} />}
-            value={effectiveFolderFilter}
-            onChange={onFolderFilterChange}
-            options={folderOptions}
           />
         )}
 

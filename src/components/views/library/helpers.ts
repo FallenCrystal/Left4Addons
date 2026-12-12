@@ -21,11 +21,10 @@ export type LibraryScope =
   | 'loading'
   | 'workshop'
   | 'disabled'
-  | 'uninstalled'
   | 'updates'
   | 'removed';
 
-export type LibrarySort = 'title' | 'size' | 'workshopId' | 'status';
+export type LibrarySort = 'title' | 'size' | 'enabled' | 'disabled';
 
 export interface ExternalAddonFilter {
   label: string;
@@ -48,7 +47,6 @@ export interface LibraryScopeCounts {
   loading: number;
   workshop: number;
   disabled: number;
-  uninstalled: number;
   updates: number;
   removed: number;
 }
@@ -155,7 +153,6 @@ export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts
   let loadingCount = 0;
   let workshopCount = 0;
   let disabledCount = 0;
-  let uninstalledCount = 0;
   let updatesCount = 0;
   let removedCount = 0;
 
@@ -164,8 +161,6 @@ export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts
       if (a.primaryDir === 'loading') loadingCount += 1;
       if (a.primaryDir === 'workshop') workshopCount += 1;
       if (!a.enabled) disabledCount += 1;
-    } else {
-      uninstalledCount += 1;
     }
     if (a.updateAvailable) updatesCount += 1;
     if (isRemoteUnavailable(a)) {
@@ -178,7 +173,6 @@ export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts
     loading: loadingCount,
     workshop: workshopCount,
     disabled: disabledCount,
-    uninstalled: uninstalledCount,
     updates: updatesCount,
     removed: removedCount,
   };
@@ -206,7 +200,6 @@ export interface BuildLibraryDisplayItemsParams {
   externalFilter: ExternalAddonFilter | null;
   scope: LibraryScope;
   effectiveCategory: string;
-  folderFilterAddonIds?: ReadonlySet<string> | null;
   trimmedQuery: string;
   sortBy: LibrarySort;
   namePreference: AddonNamePreference;
@@ -223,7 +216,6 @@ export function buildLibraryDisplayItems({
   externalFilter,
   scope,
   effectiveCategory,
-  folderFilterAddonIds,
   trimmedQuery,
   sortBy,
   namePreference,
@@ -243,7 +235,6 @@ export function buildLibraryDisplayItems({
   const matchesScope = (a: AddonSummary): boolean => {
     if (extAddonSet && !extAddonSet.has(a.id)) return false;
     if (extWorkshopSet && (!a.workshopId || !extWorkshopSet.has(a.workshopId))) return false;
-    if (folderFilterAddonIds && !folderFilterAddonIds.has(a.id)) return false;
 
     if (scope === 'loading' && (a.installState !== 'installed' || a.primaryDir !== 'loading')) {
       return false;
@@ -252,9 +243,6 @@ export function buildLibraryDisplayItems({
       return false;
     }
     if (scope === 'disabled' && (a.installState !== 'installed' || a.enabled)) {
-      return false;
-    }
-    if (scope === 'uninstalled' && a.installState === 'installed') {
       return false;
     }
     if (scope === 'updates' && !a.updateAvailable) {
@@ -399,27 +387,26 @@ export function buildLibraryDisplayItems({
         )
       : entry.addon.fileSize;
 
-  const itemWorkshopId = (entry: LibraryDisplayItem): string =>
-    entry.kind === 'bundle'
-      ? (entry.allMembers.find((m) => m.workshopId)?.workshopId ?? '')
-      : (entry.addon.workshopId ?? '');
-
-  const itemStatusScore = (entry: LibraryDisplayItem): number => {
+  const itemStatusScore = (entry: LibraryDisplayItem, disabledFirst: boolean): number => {
+    const enabledScore = disabledFirst ? 1 : 0;
+    const disabledScore = disabledFirst ? 0 : 1;
     if (entry.kind === 'addon') {
-      return entry.addon.installState !== 'installed' ? 2 : entry.addon.enabled ? 0 : 1;
+      return entry.addon.installState !== 'installed'
+        ? 2
+        : entry.addon.enabled
+          ? enabledScore
+          : disabledScore;
     }
     const installed = entry.allMembers.filter((m) => m.installState === 'installed');
     if (installed.length === 0) return 2;
-    return installed.some((m) => m.enabled) ? 0 : 1;
+    return installed.some((m) => m.enabled) ? enabledScore : disabledScore;
   };
 
   items.sort((a, b) => {
     if (sortBy === 'size') return itemSize(b) - itemSize(a);
-    if (sortBy === 'workshopId') {
-      return itemWorkshopId(b).localeCompare(itemWorkshopId(a), undefined, { numeric: true });
-    }
-    if (sortBy === 'status') {
-      const diff = itemStatusScore(a) - itemStatusScore(b);
+    if (sortBy === 'enabled' || sortBy === 'disabled') {
+      const disabledFirst = sortBy === 'disabled';
+      const diff = itemStatusScore(a, disabledFirst) - itemStatusScore(b, disabledFirst);
       if (diff !== 0) return diff;
     }
     return itemTitle(a).localeCompare(itemTitle(b));

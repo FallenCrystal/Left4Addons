@@ -98,8 +98,8 @@ export const zh = {
   sort: {
     title: '名称',
     size: '大小',
-    workshopId: 'ID',
-    status: '状态',
+    enabled: '已开启',
+    disabled: '已关闭',
   },
   library: {
     searchPlaceholder: '名称、作者、ID、地图 ID、文件名',
@@ -125,14 +125,10 @@ export const zh = {
     filterActive: '筛选',
     category: '分类',
     allCategories: '全部分类',
-    folder: '文件夹',
-    allFolders: '全部文件夹',
-    unorganized: '未整理',
     collapseBundles: '聚合分包',
     bundleParts: '{{count}} 分包',
     bundleParts_one: '{{count}} 分包',
     bundleParts_other: '{{count}} 分包',
-    filterByFolder: '按文件夹筛选：{{name}}',
   },
   detail: {
     info: '信息',

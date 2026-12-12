@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useMemo,
   useState,
   type MouseEvent as ReactMouseEvent,
@@ -66,6 +67,23 @@ function isInteractiveContextTarget(target: EventTarget | null): boolean {
   );
 }
 
+function collectAncestorIds(
+  folders: readonly AddonFolder[],
+  folderId: string | null | undefined,
+): Set<string> {
+  const expanded = new Set<string>();
+  if (!folderId) return expanded;
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  let curr = byId.get(folderId)?.parentId ?? null;
+  const seen = new Set<string>([folderId]);
+  while (curr && !seen.has(curr)) {
+    seen.add(curr);
+    expanded.add(curr);
+    curr = byId.get(curr)?.parentId ?? null;
+  }
+  return expanded;
+}
+
 export interface OrganizeViewProps {
   addons: AddonSummary[];
   namePreference?: AddonNamePreference;
@@ -75,6 +93,8 @@ export interface OrganizeViewProps {
   collections: TrackedCollectionRecord[];
   folders: AddonFolder[];
   profiles: LoadoutProfile[];
+  initialFolderId?: string | null;
+  onConsumeInitialFolder?: () => void;
   liveDownloads?: Record<string, LiveDownloadState>;
   busy: boolean;
   onRebuildBundles: () => void;
@@ -117,6 +137,8 @@ export function OrganizeView({
   collections,
   folders,
   profiles,
+  initialFolderId = null,
+  onConsumeInitialFolder,
   liveDownloads,
   busy,
   onRebuildBundles,
@@ -151,15 +173,24 @@ export function OrganizeView({
 }: OrganizeViewProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const [selection, setSelection] = useState<OrganizeSelection>({ kind: 'all' });
+  const [selection, setSelection] = useState<OrganizeSelection>(() =>
+    initialFolderId ? { kind: 'folder', id: initialFolderId } : { kind: 'all' },
+  );
   const [query, setQuery] = useState('');
   const [inspectedBundleId, setInspectedBundleId] = useState<string | null>(null);
   // Start collapsed by default: only expand individual branches on click, ancestor reveal, or drag-hover.
-  const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set());
+  const [expandedIds, setExpandedIds] = useState<Set<string>>(() =>
+    collectAncestorIds(folders, initialFolderId),
+  );
   const [knownFolderIds, setKnownFolderIds] = useState<Set<string>>(
     () => new Set(folders.map((f) => f.id)),
   );
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
+
+  useEffect(() => {
+    if (!initialFolderId) return;
+    onConsumeInitialFolder?.();
+  }, [initialFolderId, onConsumeInitialFolder]);
 
   const addonsById = useMemo(() => {
     const map = new Map<string, AddonSummary>();

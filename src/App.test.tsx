@@ -3899,22 +3899,12 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(elevPill.getAttribute('data-tone')).toBe('warning');
   });
 
-  it('supports tree folder creation, random single-select roll, collection import, safe delete policy, and Library folder filtering', async () => {
+  it('supports tree folder creation, random single-select roll, collection import, safe delete policy, and hides Library folder dropdown', async () => {
     render(<App />);
     await screen.findByText('Chernobyl: Chapter One');
 
-    // 1. Filter Library by Folder dropdown
-    const folderFilterBtn = screen.getByRole('combobox', { name: 'Folder' });
-    fireEvent.click(folderFilterBtn);
-    const audioOption = await screen.findByRole('option', { name: /Audio & Atmosphere/ });
-    fireEvent.click(audioOption);
-    expect(screen.getByText('Legacy Rain Overhaul')).toBeTruthy();
-    expect(screen.queryByText('Chernobyl: Chapter One')).toBeNull();
-
-    // Reset back to All folders
-    fireEvent.click(screen.getByRole('combobox', { name: 'Folder' }));
-    fireEvent.click(await screen.findByRole('option', { name: /All folders/ }));
-    expect(screen.getByText('Chernobyl: Chapter One')).toBeTruthy();
+    // 1. Library toolbar omits the Folder dropdown filter
+    expect(screen.queryByRole('combobox', { name: 'Folder' })).toBeNull();
 
     // 2. Navigate to Organize and inspect SingleRandom folder + Roll Random
     fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
@@ -4036,27 +4026,36 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     });
   });
 
-  it('shows clickable folder badges in Library, prevents bundle leaks in Organize, removes redundant folder switches, uses radio buttons for single-select folders, and groups bundles in Add Addons picker', async () => {
+  it('shows clickable folder badges in Library that jump to Organize, prevents bundle leaks in Organize, removes redundant folder switches, uses radio buttons for single-select folders, and groups bundles in Add Addons picker', async () => {
     render(<App />);
     await screen.findByText('Chernobyl: Chapter One');
 
     // 1. Library Grid displays clickable folder badges on both bundles and standalone addons
     const featuredFolderBtn = screen.getByRole('button', {
-      name: 'Filter by folder: Campaigns / Featured Maps',
+      name: 'Open folder: Campaigns / Featured Maps',
     });
     expect(featuredFolderBtn).toBeTruthy();
     expect(
-      screen.getByRole('button', { name: 'Filter by folder: Campaigns' }),
+      screen.getByRole('button', { name: 'Open folder: Campaigns' }),
     ).toBeTruthy();
 
-    // Clicking a card's folder badge filters Library immediately; clicking again resets
+    // Clicking a card's nested folder badge jumps directly to that folder in Organize and expands its parent
     fireEvent.click(featuredFolderBtn);
-    expect(screen.getByText('Yama Campaign Remastered')).toBeTruthy();
-    expect(screen.queryByText('Legacy Rain Overhaul')).toBeNull();
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Filter by folder: Campaigns / Featured Maps' }),
+    const jumpedTreeNav = within(
+      await screen.findByRole('navigation', { name: 'Folder tree navigation' }),
     );
-    expect(screen.getByText('Legacy Rain Overhaul')).toBeTruthy();
+    const jumpedContent = within(document.querySelector('.l4a-organize-content') as HTMLElement);
+    expect(await jumpedContent.findByPlaceholderText('Search in Featured Maps')).toBeTruthy();
+    expect(await jumpedContent.findByText('Yama Campaign Remastered')).toBeTruthy();
+    expect(
+      jumpedTreeNav
+        .getByRole('button', { name: /Featured Maps/ })
+        .getAttribute('aria-current'),
+    ).toBe('page');
+
+    // Return to Library for BundleDetailSheet check
+    fireEvent.click(screen.getByRole('button', { name: 'Library' }));
+    await screen.findByText('Chernobyl: Chapter One');
 
     // 2. BundleDetailSheet displays the bundle's folder membership
     fireEvent.click(screen.getByRole('button', { name: 'Chernobyl: Chapter One' }));
@@ -4155,5 +4154,59 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(screen.getByRole('dialog', { name: 'New Folder' })).toBeTruthy();
     fireEvent.keyDown(window, { key: 'Escape' });
     expect(screen.queryByRole('dialog', { name: 'New Folder' })).toBeNull();
+  });
+
+  it('omits ID sort, splits status sort into Enabled and Disabled, hides Uninstalled and zero-count scope filters', async () => {
+    render(<App />);
+    await screen.findByText('Chernobyl: Chapter One');
+
+    // 1. Library scope segmented button has no Uninstalled option, and Workshop is visible while count > 0
+    const scopeGroup = within(screen.getByRole('group', { name: 'Scope' }));
+    expect(scopeGroup.queryByRole('button', { name: /Uninstalled/ })).toBeNull();
+    expect(scopeGroup.getByRole('button', { name: /Workshop/ })).toBeTruthy();
+
+    // Move the only Workshop addon (Minimalist HUD v3) to Manual -> Workshop count becomes 0 and disappears
+    fireEvent.click(screen.getByRole('button', { name: 'Minimalist HUD v3' }));
+    const hudSheet = await screen.findByRole('dialog', { name: 'Minimalist HUD v3' });
+    fireEvent.click(within(hudSheet).getByRole('button', { name: 'Move to Manual' }));
+    await waitFor(() => {
+      expect(scopeGroup.queryByRole('button', { name: /Workshop/ })).toBeNull();
+    });
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 2. Library sort dropdown omits ID and offers Enabled & Disabled
+    const libSortBtn = screen.getByRole('combobox', { name: 'Sort' });
+    fireEvent.click(libSortBtn);
+    const libSortMenu = await screen.findByRole('listbox', { name: 'Sort' });
+    expect(within(libSortMenu).queryByRole('option', { name: 'ID' })).toBeNull();
+    expect(within(libSortMenu).queryByRole('option', { name: 'Status' })).toBeNull();
+    expect(within(libSortMenu).getByRole('option', { name: 'Enabled' })).toBeTruthy();
+    expect(within(libSortMenu).getByRole('option', { name: 'Disabled' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // 3. Organize sort dropdown omits ID and splits status into Enabled / Disabled with proper ordering
+    fireEvent.click(screen.getByRole('button', { name: 'Organize' }));
+    const contentEl = document.querySelector('.l4a-organize-content') as HTMLElement;
+    const content = within(contentEl);
+    await content.findByText('Legacy Rain Overhaul');
+
+    const orgSortBtn = content.getByRole('combobox', { name: 'Sort' });
+    fireEvent.click(orgSortBtn);
+    const orgSortMenu = await screen.findByRole('listbox', { name: 'Sort' });
+    expect(within(orgSortMenu).queryByRole('option', { name: 'ID' })).toBeNull();
+    expect(within(orgSortMenu).queryByRole('option', { name: 'Status' })).toBeNull();
+    fireEvent.click(within(orgSortMenu).getByRole('option', { name: 'Disabled' }));
+
+    const disabledFirstRows = Array.from(contentEl.querySelectorAll('.l4a-list-row'));
+    const firstDisabledRowText = disabledFirstRows[0]?.textContent ?? '';
+    expect(firstDisabledRowText).toContain('Local Custom Soundboard');
+
+    fireEvent.click(content.getByRole('combobox', { name: 'Sort' }));
+    const orgSortMenu2 = await screen.findByRole('listbox', { name: 'Sort' });
+    fireEvent.click(within(orgSortMenu2).getByRole('option', { name: 'Enabled' }));
+
+    const enabledFirstRows = Array.from(contentEl.querySelectorAll('.l4a-list-row'));
+    const firstEnabledRowText = enabledFirstRows[0]?.textContent ?? '';
+    expect(firstEnabledRowText).not.toContain('Local Custom Soundboard');
   });
 });
