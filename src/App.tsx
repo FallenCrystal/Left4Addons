@@ -531,6 +531,7 @@ export function App() {
           <OrganizeView
             addons={ctrl.snapshot.addons}
             namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
+            useIdiomaticWeaponNames={ctrl.snapshot.config.useIdiomaticWeaponNames ?? true}
             collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
             onToggleCollapseBundles={(next) => {
               if (!ctrl.snapshot) return;
@@ -583,6 +584,7 @@ export function App() {
             onBulkToggle={handleBatchToggle}
             onToggleSingle={handleToggleSingle}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
+            onSelectContentTag={handleFilterByContentTag}
             onOpenInFileManager={handleOpenInFileManager}
             onOpenFilterInLibrary={(filter) => {
               setExternalFilter(filter);

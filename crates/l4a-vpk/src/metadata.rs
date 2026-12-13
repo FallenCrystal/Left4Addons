@@ -87,7 +87,6 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     };
 
     result.files_count = archive.entries.len();
-    result.content_tags = detect_vpk_content_tags(archive.entries.keys().map(String::as_str));
 
     let mut addoninfo_content = String::new();
     let addoninfo_key = archive
@@ -113,6 +112,10 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
                 addoninfo_content = String::from_utf8_lossy(&bytes).into_owned();
             }
         }
+    }
+
+    if !crate::dummy::is_dummy_addon_info(&result.addon_info) {
+        result.content_tags = detect_vpk_content_tags(archive.entries.keys().map(String::as_str));
     }
 
     result.content_hash = compute_content_fingerprint(&archive.entries, &addoninfo_content);

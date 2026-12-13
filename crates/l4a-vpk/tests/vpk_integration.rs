@@ -408,6 +408,9 @@ fn detects_content_tags_from_real_vpk_and_skips_dummy_vpk() {
         },
     )
     .unwrap();
+    assert!(extract_addon_metadata(&dummy_path, &cache)
+        .content_tags
+        .is_empty());
     assert!(l4a_vpk::inspect_vpk_content_tags(&dummy_path)
         .unwrap()
         .is_empty());

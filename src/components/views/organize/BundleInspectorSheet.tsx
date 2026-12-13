@@ -16,10 +16,12 @@ export interface BundleInspectorSheetProps {
   inspectedBundle: BundleRecord | null;
   addonsById: Map<string, AddonSummary>;
   namePreference: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   busy: boolean;
   folderBadge?: FolderBadgeInfo | null;
   onMoveToFolder?: (addonIds: string[]) => void;
   onRemoveFromFolder?: (addonIds: string[]) => void;
+  onSelectContentTag?: (tag: string) => void;
   onClose: () => void;
   onToggleBundleLock: (bundleId: string, locked: boolean) => void;
   onDeleteBundle: (bundleId: string) => void;
@@ -35,10 +37,12 @@ export function BundleInspectorSheet({
   inspectedBundle,
   addonsById,
   namePreference,
+  useIdiomaticWeaponNames = true,
   busy,
   folderBadge,
   onMoveToFolder,
   onRemoveFromFolder,
+  onSelectContentTag,
   onClose,
   onToggleBundleLock,
   onDeleteBundle,
@@ -66,6 +70,7 @@ export function BundleInspectorSheet({
       bundle={inspectedBundle}
       addonsById={addonsById}
       namePreference={namePreference}
+      useIdiomaticWeaponNames={useIdiomaticWeaponNames}
       busy={busy}
       activeTab={bundleSheetTab}
       onTabChange={setBundleSheetTab}
@@ -73,6 +78,7 @@ export function BundleInspectorSheet({
       folderBadge={folderBadge}
       onMoveToFolder={onMoveToFolder}
       onRemoveFromFolder={onRemoveFromFolder}
+      onSelectContentTag={onSelectContentTag}
       onClose={onClose}
       onSelectAddon={onSelectAddon}
       onToggleSingle={onToggleSingle}

@@ -1,114 +1,174 @@
 import type { TFunction } from 'i18next';
+import { en } from '../i18n/en';
+import { zh } from '../i18n/zh';
 
 export type ContentTagKind = 'survivor' | 'infected' | 'weapon' | 'item' | 'content' | 'other';
 
 export type ContentTagTone = 'primary' | 'tertiary' | 'secondary' | 'surface';
 
-const EXTRA_SEARCH_ALIASES: Record<string, readonly string[]> = {
-  'survivor:nick': ['nick', 'gambler'],
-  'survivor:rochelle': ['rochelle', 'producer'],
-  'survivor:coach': ['coach'],
-  'survivor:ellis': ['ellis', 'mechanic'],
-  'survivor:bill': ['bill', 'namvet'],
-  'survivor:zoey': ['zoey', 'teenangst', 'teengirl'],
-  'survivor:louis': ['louis', 'manager'],
-  'survivor:francis': ['francis', 'biker'],
-  'infected:tank': ['tank', 'hulk', '坦克'],
-  'infected:witch': ['witch', '女巫', '妹子'],
-  'infected:hunter': ['hunter', '猎手'],
-  'infected:smoker': ['smoker', '烟鬼', '舌头'],
-  'infected:boomer': ['boomer', 'boomette', '胖子'],
-  'infected:charger': ['charger', '牛'],
-  'infected:jockey': ['jockey', '猴子'],
-  'infected:spitter': ['spitter', '口水'],
-  'infected:common': ['common', 'common infected', '普通感染者', '普感', '小丧尸'],
-  'weapon:pump_shotgun': ['木喷', '单喷', '泵式', '泵式霰弹枪', 'pump', 'pump shotgun'],
-  'weapon:chrome_shotgun': ['铁喷', '单喷', '铬式', '铬式霰弹枪', 'chrome', 'chrome shotgun'],
-  'weapon:auto_shotgun': [
-    '一代连喷',
-    '连喷',
-    'm1014',
-    '自动霰弹枪',
-    'tactical',
-    'tactical shotgun',
-    'auto shotgun',
-  ],
-  'weapon:combat_shotgun': [
-    '二代连喷',
-    '连喷',
-    'spas',
-    'spas12',
-    '多功能霰弹枪',
-    '战斗霰弹枪',
-    'combat',
-    'combat shotgun',
-  ],
-  'weapon:smg': ['机冲', '乌兹', 'uzi', '冲锋枪', 'smg'],
-  'weapon:smg_silenced': ['微冲', 'mac10', '消音冲锋枪', 'silenced smg', 'smg silenced'],
-  'weapon:smg_mp5': ['mp5', 'mp5 冲锋枪'],
-  'weapon:rifle_m16': ['m16', 'm16a2', '突击步枪', 'assault rifle'],
-  'weapon:rifle_ak47': ['ak', 'ak47', 'ak-47', '突击步枪'],
-  'weapon:rifle_desert': ['三连发', 'scar', 'scar-l', '战斗步枪', 'combat rifle', 'desert rifle'],
-  'weapon:rifle_sg552': ['sg552', '552', '突击步枪'],
-  'weapon:rifle_m60': ['m60', '机枪'],
-  'weapon:hunting_rifle': ['木狙', '猎枪', 'mini14', 'hunting rifle'],
-  'weapon:sniper_military': ['连狙', '军狙', 'g3sg1', '军用狙击步枪', 'military sniper'],
-  'weapon:sniper_scout': ['鸟狙', 'scout', '侦察狙击步枪'],
-  'weapon:sniper_awp': ['大狙', 'awp', 'awp 狙击步枪'],
-  'weapon:grenade_launcher': ['榴弹', '榴弹发射器', 'm79', 'grenade launcher'],
-  'weapon:chainsaw': ['电锯', '链锯', 'chainsaw'],
-  'weapon:pistol': ['小手枪', '手枪', '双枪', 'p220', 'pistol'],
-  'weapon:pistol_magnum': ['沙鹰', '马格南', '马格南手枪', 'deagle', 'magnum', 'desert eagle'],
-  'weapon:melee_fireaxe': ['消防斧', '斧头', 'fire axe', 'axe'],
-  'weapon:melee_katana': ['武士刀', '太刀', 'katana'],
-  'weapon:melee_machete': ['砍刀', '开山刀', 'machete'],
-  'weapon:melee_crowbar': ['撬棍', '物理学圣剑', 'crowbar'],
-  'weapon:melee_bat': ['棒球棍', '棒球棒', 'baseball bat', 'bat'],
-  'weapon:melee_cricket_bat': ['板球拍', '板球棒', 'cricket bat'],
-  'weapon:melee_frying_pan': ['平底锅', '煎锅', 'frying pan', 'pan'],
-  'weapon:melee_guitar': ['吉他', '电吉他', 'electric guitar', 'guitar'],
-  'weapon:melee_tonfa': ['警棍', '拐棍', 'tonfa', 'nightstick'],
-  'weapon:melee_golfclub': ['高尔夫球杆', '高尔夫', 'golf club'],
-  'weapon:melee_knife': ['小刀', '匕首', 'knife'],
-  'weapon:melee_pitchfork': ['草叉', '干草叉', 'pitchfork'],
-  'weapon:melee_shovel': ['铁铲', '铲子', 'shovel'],
-  'weapon:melee_riotshield': ['防暴盾', '防爆盾', '防暴盾牌', 'riot shield'],
-  'item:medkit': ['医疗包', '急救包', 'medkit', 'first aid kit'],
-  'item:defibrillator': ['电击器', '除颤器', 'defib', 'defibrillator'],
-  'item:pain_pills': ['止痛药', '药丸', 'pills', 'pain pills'],
-  'item:adrenaline': ['肾上腺素', '针', 'adrenaline'],
-  'item:molotov': ['火瓶', '燃烧瓶', 'molotov'],
-  'item:pipe_bomb': ['土雷', '土制炸弹', 'pipe bomb'],
-  'item:bile_jar': ['胆汁', '胆汁炸弹', 'bile', 'vomitjar'],
-  'item:ammo_upgrade': ['弹药包', '升级弹药包', '燃烧弹', '高爆弹', 'ammo upgrade'],
-  'item:gascan': ['油桶', '汽油桶', 'gascan', 'gas can'],
-  'item:gnome': ['侏儒', '花园地精', 'gnome'],
-  'item:cola': ['可乐', '可乐瓶', 'cola'],
-  'content:campaign': ['战役', 'campaign'],
-  'content:map': ['地图', 'map'],
-  'content:model': ['模型', 'model'],
-  'content:sound': ['声音包', '音效', '语音', 'sound', 'sound pack', 'audio'],
-  'content:music': ['音乐', 'bgm', 'music'],
-  'content:texture': ['贴图', '皮肤', '材质', 'texture', 'skin'],
-  'content:animation': ['动画', '动作', 'animation'],
-  'content:vscript': ['vscript', '脚本'],
-  'content:mutation': ['突变', '突变模式', 'mutation'],
-  'content:script': ['脚本', 'script'],
-  'content:ui': ['界面', 'hud', 'ui', '准星'],
-  'content:particle': ['特效', '粒子', 'particle', 'effects'],
-  'content:skybox': ['天空盒', 'skybox'],
-  'content:color_correction': ['调色', '滤镜', 'color correction'],
-  'content:flashlight': ['手电筒', 'flashlight'],
-  'content:video': ['背景视频', 'video', 'menu video'],
-  'content:font': ['字体', 'font'],
-  'content:localization': ['字幕', '文本', '汉化', 'localization', 'captions'],
-  'content:decal': ['涂鸦', '贴花', 'decal'],
-  'content:prop': ['场景道具', '道具', 'prop', 'props'],
+export const INVARIANT_ENTITY_LABELS: Readonly<Record<string, string>> = {
+  'survivor:nick': 'Nick',
+  'survivor:rochelle': 'Rochelle',
+  'survivor:coach': 'Coach',
+  'survivor:ellis': 'Ellis',
+  'survivor:bill': 'Bill',
+  'survivor:zoey': 'Zoey',
+  'survivor:louis': 'Louis',
+  'survivor:francis': 'Francis',
+  'infected:tank': 'Tank',
+  'infected:witch': 'Witch',
+  'infected:hunter': 'Hunter',
+  'infected:smoker': 'Smoker',
+  'infected:boomer': 'Boomer',
+  'infected:charger': 'Charger',
+  'infected:jockey': 'Jockey',
+  'infected:spitter': 'Spitter',
 };
 
+// Chinese community idiomatic nicknames for weapons and items whose colloquial name differs from the literal label.
+export const ZH_IDIOMATIC_LABELS: Readonly<Record<string, string>> = {
+  'weapon:pump_shotgun': '木喷',
+  'weapon:chrome_shotgun': '铁喷',
+  'weapon:auto_shotgun': '一代连喷',
+  'weapon:combat_shotgun': '二代连喷',
+  'weapon:smg': '机冲',
+  'weapon:smg_silenced': '微冲',
+  'weapon:smg_mp5': 'MP5',
+  'weapon:rifle_m16': 'M16',
+  'weapon:rifle_ak47': 'AK47',
+  'weapon:rifle_desert': '三连发',
+  'weapon:rifle_sg552': 'SG552',
+  'weapon:rifle_m60': 'M60',
+  'weapon:hunting_rifle': '木狙',
+  'weapon:sniper_military': '连狙',
+  'weapon:sniper_scout': '鸟狙',
+  'weapon:sniper_awp': '大狙',
+  'weapon:grenade_launcher': '榴弹',
+  'weapon:chainsaw': '电锯',
+  'weapon:pistol': '小手枪',
+  'weapon:pistol_magnum': '沙鹰',
+  'weapon:melee_machete': '砍刀',
+  'weapon:melee_bat': '棒球棍',
+  'weapon:melee_cricket_bat': '板球拍',
+  'weapon:melee_frying_pan': '平底锅',
+  'weapon:melee_guitar': '吉他',
+  'weapon:melee_tonfa': '警棍',
+  'weapon:melee_knife': '小刀',
+  'weapon:melee_pitchfork': '草叉',
+  'weapon:melee_shovel': '铁铲',
+  'weapon:melee_riotshield': '防暴盾',
+  'item:medkit': '医疗包',
+  'item:defibrillator': '电击器',
+  'item:molotov': '火瓶',
+  'item:pipe_bomb': '土雷',
+  'item:bile_jar': '胆汁',
+  'item:ammo_upgrade': '弹药包',
+  'item:gascan': '油桶',
+  'item:gnome': '侏儒',
+  'item:cola': '可乐',
+};
+
+// Extra internal codenames and community slang not already covered by en/zh UI labels.
+const EXTRA_SLANG_ALIASES: Record<string, readonly string[]> = {
+  'survivor:nick': ['gambler'],
+  'survivor:rochelle': ['producer'],
+  'survivor:ellis': ['mechanic'],
+  'survivor:bill': ['namvet'],
+  'survivor:zoey': ['teenangst', 'teengirl'],
+  'survivor:louis': ['manager'],
+  'survivor:francis': ['biker'],
+  'infected:tank': ['hulk', '坦克'],
+  'infected:witch': ['女巫', '妹子'],
+  'infected:hunter': ['猎手'],
+  'infected:smoker': ['烟鬼', '舌头'],
+  'infected:boomer': ['boomette', '胖子'],
+  'infected:charger': ['牛'],
+  'infected:jockey': ['猴子'],
+  'infected:spitter': ['口水'],
+  'infected:common': ['普感', '小丧尸'],
+  'weapon:pump_shotgun': ['单喷'],
+  'weapon:chrome_shotgun': ['单喷'],
+  'weapon:auto_shotgun': ['连喷', 'm1014', 'auto shotgun'],
+  'weapon:combat_shotgun': ['连喷', 'spas', 'spas12', '战斗霰弹枪'],
+  'weapon:smg': ['乌兹', 'uzi'],
+  'weapon:smg_silenced': ['mac10', 'smg silenced'],
+  'weapon:rifle_m16': ['m16a2', 'assault rifle'],
+  'weapon:rifle_ak47': ['ak', 'ak47'],
+  'weapon:rifle_desert': ['scar', 'scar-l', 'desert rifle'],
+  'weapon:rifle_sg552': ['552'],
+  'weapon:hunting_rifle': ['mini14'],
+  'weapon:sniper_military': ['军狙', 'g3sg1'],
+  'weapon:grenade_launcher': ['m79'],
+  'weapon:pistol': ['双枪', 'p220'],
+  'weapon:pistol_magnum': ['deagle', 'desert eagle'],
+  'weapon:melee_fireaxe': ['斧头', 'axe'],
+  'weapon:melee_katana': ['太刀'],
+  'weapon:melee_crowbar': ['物理学圣剑'],
+  'weapon:melee_tonfa': ['tonfa'],
+  'weapon:melee_golfclub': ['高尔夫'],
+  'weapon:melee_riotshield': ['防爆盾'],
+  'item:medkit': ['medkit'],
+  'item:defibrillator': ['defib'],
+  'item:pain_pills': ['药丸', 'pills'],
+  'item:adrenaline': ['针'],
+  'item:bile_jar': ['vomitjar'],
+  'item:ammo_upgrade': ['燃烧弹', '高爆弹'],
+  'item:gascan': ['gascan'],
+  'content:sound': ['音效', '语音', 'audio'],
+  'content:music': ['bgm'],
+  'content:texture': ['皮肤', '材质', 'skin'],
+  'content:animation': ['动作'],
+  'content:ui': ['准星'],
+  'content:particle': ['粒子', 'particle'],
+  'content:color_correction': ['滤镜'],
+  'content:localization': ['汉化', 'localization'],
+};
+
+export const CANONICAL_CONTENT_TAGS: readonly string[] = [
+  ...Object.keys(INVARIANT_ENTITY_LABELS),
+  'infected:common',
+  ...Object.keys(en.contentTags.weapon).map((k) => `weapon:${k}`),
+  ...Object.keys(en.contentTags.item).map((k) => `item:${k}`),
+  ...Object.keys(en.contentTags.content).map((k) => `content:${k}`),
+];
+
 const TAG_ORDER_INDEX = new Map<string, number>(
-  Object.keys(EXTRA_SEARCH_ALIASES).map((tag, index) => [tag, index]),
+  CANONICAL_CONTENT_TAGS.map((tag, index) => [tag, index]),
 );
+
+const SEARCH_TOKENS_BY_TAG: ReadonlyMap<string, readonly string[]> = (() => {
+  const map = new Map<string, readonly string[]>();
+
+  for (const tag of CANONICAL_CONTENT_TAGS) {
+    const tokens = new Set<string>();
+    const add = (value: string | undefined) => {
+      const lower = value?.trim().toLowerCase();
+      if (lower) tokens.add(lower);
+    };
+    const { kind, key } = parseContentTag(tag);
+    add(key);
+    add(INVARIANT_ENTITY_LABELS[tag]);
+    add(ZH_IDIOMATIC_LABELS[tag]);
+    if (kind === 'infected' && key === 'common') {
+      add(en.contentTags.infected.common);
+      add(zh.contentTags.infected.common);
+    } else if (kind === 'weapon') {
+      add((en.contentTags.weapon as Record<string, string | undefined>)[key]);
+      add((zh.contentTags.weapon as Record<string, string | undefined>)[key]);
+    } else if (kind === 'item') {
+      add((en.contentTags.item as Record<string, string | undefined>)[key]);
+      add((zh.contentTags.item as Record<string, string | undefined>)[key]);
+    } else if (kind === 'content') {
+      add((en.contentTags.content as Record<string, string | undefined>)[key]);
+      add((zh.contentTags.content as Record<string, string | undefined>)[key]);
+    }
+    for (const alias of EXTRA_SLANG_ALIASES[tag] ?? []) {
+      add(alias);
+    }
+    map.set(tag, Array.from(tokens));
+  }
+  return map;
+})();
 
 export function parseContentTag(tag: string): { kind: ContentTagKind; key: string } {
   const idx = tag.indexOf(':');
@@ -166,41 +226,38 @@ export function formatContentTag(
   t: TFunction,
   useIdiomaticWeaponNames: boolean = true,
 ): string {
+  const invariant = INVARIANT_ENTITY_LABELS[tag];
+  if (invariant) return invariant;
   const { kind, key } = parseContentTag(tag);
-  if (kind === 'weapon') {
-    const branch = useIdiomaticWeaponNames ? 'weaponIdiomatic' : 'weaponLiteral';
-    return t(`contentTags.${branch}.${key}`, {
-      defaultValue: t(`contentTags.weaponLiteral.${key}`, { defaultValue: key }),
-    });
+  if (kind === 'weapon' || kind === 'item') {
+    if (useIdiomaticWeaponNames && t('contentTags.infected.common') === zh.contentTags.infected.common) {
+      const idiomatic = ZH_IDIOMATIC_LABELS[tag];
+      if (idiomatic) return idiomatic;
+    }
+    return t(`contentTags.${kind}.${key}`, { defaultValue: key });
   }
-  if (kind === 'item') {
-    const branch = useIdiomaticWeaponNames ? 'itemIdiomatic' : 'itemLiteral';
-    return t(`contentTags.${branch}.${key}`, {
-      defaultValue: t(`contentTags.itemLiteral.${key}`, { defaultValue: key }),
-    });
-  }
-  if (kind === 'survivor' || kind === 'infected' || kind === 'content') {
+  if (kind === 'infected' || kind === 'content') {
     return t(`contentTags.${kind}.${key}`, { defaultValue: key });
   }
   return key;
 }
 
 export function getContentTagSearchTokens(tag: string): readonly string[] {
-  const known = EXTRA_SEARCH_ALIASES[tag];
+  const known = SEARCH_TOKENS_BY_TAG.get(tag);
   if (known) return known;
-  const { key } = parseContentTag(tag);
-  return [key.toLowerCase()];
+  return [parseContentTag(tag).key.toLowerCase()];
 }
 
-export function matchesContentTagSearch(tags: readonly string[] | undefined, queryLower: string): boolean {
+export function matchesContentTagSearch(
+  tags: readonly string[] | undefined,
+  queryLower: string,
+): boolean {
   if (!tags || tags.length === 0) return false;
   const includeNamespace = queryLower.includes(':');
   for (const tag of tags) {
     if (includeNamespace && tag.toLowerCase().includes(queryLower)) return true;
-    const { key } = parseContentTag(tag);
-    if (key.toLowerCase().includes(queryLower)) return true;
-    const aliases = getContentTagSearchTokens(tag);
-    if (aliases.some((alias) => alias.toLowerCase().includes(queryLower))) {
+    const tokens = getContentTagSearchTokens(tag);
+    if (tokens.some((token) => token.includes(queryLower))) {
       return true;
     }
   }

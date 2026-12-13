@@ -247,7 +247,7 @@ export function LibraryView({
   const extFilterKey = externalFilter
     ? `${externalFilter.label}|${externalFilter.addonIds?.join(',') ?? ''}|${externalFilter.workshopIds?.join(',') ?? ''}`
     : '';
-  const filterResetKey = `${effectiveScope}|${effectiveCategory}|${effectiveContentTag}|${extFilterKey}`;
+  const filterResetKey = `${effectiveScope}|${effectiveCategory}|${extFilterKey}`;
   const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
   if (trackedFilterResetKey !== filterResetKey) {
     setTrackedFilterResetKey(filterResetKey);

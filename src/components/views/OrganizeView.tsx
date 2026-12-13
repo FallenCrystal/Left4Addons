@@ -91,6 +91,7 @@ function isInteractiveContextTarget(target: EventTarget | null): boolean {
 export interface OrganizeViewProps {
   addons: AddonSummary[];
   namePreference?: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   collapseBundles?: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
   bundles: BundleRecord[];
@@ -130,6 +131,7 @@ export interface OrganizeViewProps {
   onBulkToggle: (addonIds: string[], enabled: boolean) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
   onSelectAddon: (addon: AddonSummary) => void;
+  onSelectContentTag?: (tag: string) => void;
   onOpenInFileManager: (path: string) => void;
   onOpenFilterInLibrary: (filter: ExternalAddonFilter) => void;
   onCopy: (text: string) => void;
@@ -138,6 +140,7 @@ export interface OrganizeViewProps {
 export function OrganizeView({
   addons,
   namePreference = 'workshop_title',
+  useIdiomaticWeaponNames = true,
   collapseBundles = true,
   onToggleCollapseBundles,
   bundles,
@@ -177,6 +180,7 @@ export function OrganizeView({
   onBulkToggle,
   onToggleSingle,
   onSelectAddon,
+  onSelectContentTag,
   onOpenInFileManager,
   onOpenFilterInLibrary,
   onCopy,
@@ -1035,6 +1039,7 @@ export function OrganizeView({
         inspectedBundle={inspectedBundle}
         addonsById={addonsById}
         namePreference={namePreference}
+        useIdiomaticWeaponNames={useIdiomaticWeaponNames}
         busy={busy}
         folderBadge={
           inspectedBundle
@@ -1043,6 +1048,7 @@ export function OrganizeView({
         }
         onMoveToFolder={onOpenMoveToFolderDialog}
         onRemoveFromFolder={(ids) => onMoveAddonsToFolder(ids, null)}
+        onSelectContentTag={onSelectContentTag}
         onClose={() => setInspectedBundleId(null)}
         onToggleBundleLock={onToggleBundleLock}
         onDeleteBundle={onDeleteBundle}

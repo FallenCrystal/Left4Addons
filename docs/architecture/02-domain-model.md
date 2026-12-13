@@ -7,7 +7,7 @@ v1 最大的数据结构缺陷是把「逻辑上的模组记录」和「磁盘�
 2. 同一模组同时在 `addons/` 和 `addons/workshop/` 存在真实文件（例如游戏更新覆写 Dummy）时，无法表达冲突状态。
 
 v2 严格区分为两张表：
-- **`addons`（逻辑实体）**：主键为 `ws:<workshop_id>` 或 `hash:<content_sha256>`。承载标题、作者、地图列表、安装状态 (`installed | uninstalled_known | missing_file`)、`local_time_updated` 等逻辑属性。
+- **`addons`（逻辑实体）**：主键为 `ws:<workshop_id>` 或 `hash:<content_sha256>`。承载标题、作者、地图列表、VPK 目录树内容标签 (`content_tags_json`)、安装状态 (`installed | uninstalled_known | missing_file`)、`local_time_updated` 等逻辑属性。
 - **`physical_files`（磁盘观测真相）**：主键为完整磁盘路径。记录所有 `.vpk` / `.vpk.disabled` 文件（包含 `RealAddon`、`DummyV1`、`DummyV2`、`Corrupted`），供扫描器增量跳过未修改文件，并作为 Dummy v2 对账引擎的唯一输入。
 
 ## 2. 本地 SQLite 数据库 ER 图
@@ -30,6 +30,6 @@ erDiagram
 
 ## 3. 配置文件分离原则
 
-- **`config/settings.toml`**：用户配置（目录路径、并发数、Dummy 策略、Catalog Server 地址、重命名规则），人类可读可手工编辑。
+- **`config/settings.toml`**：用户配置（目录路径、并发数、Dummy 策略、Catalog Server 地址、重命名规则、武器标签地道简称开关 `useIdiomaticWeaponNames` 等），人类可读可手工编辑。
 - **`config/mirrors.json`**：沿用 v1 兼容的高级镜像/反代规则（见 [mirrors-configuration.md](../guides/mirrors-configuration.md)）。
 - **`l4a_v2.db` (SQLite WAL)**：全部高频写入与关联查询数据，事务保证不会在崩溃时破坏数据库完整性。

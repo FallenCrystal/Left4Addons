@@ -8,6 +8,9 @@ import {
   getAddonSearchRedaction,
   isAddonTitleRedacted,
   resolveBundleCoverPresentation,
+  resolveLibraryAddonCardFilter,
+  shouldRedactAddonContentTags,
+  type BundleCoverPresentation,
   type FilterLookupSource,
 } from '../../../utils/contentFilter';
 import { compareContentTags } from '../../../utils/contentTags';
@@ -228,6 +231,26 @@ export function collectBundleContentTags(members: readonly AddonSummary[]): stri
   return out.sort(compareContentTags);
 }
 
+export function resolveFilteredBundleContentTags(
+  visibleMembers: readonly AddonSummary[],
+  coverPres: Pick<BundleCoverPresentation, 'redactAuthor' | 'redactTitle' | 'blurWholeCard'>,
+  filterCtx: FilterLookupSource,
+  forceShowHiddenCards: boolean = false,
+): string[] {
+  if (coverPres.redactAuthor || coverPres.redactTitle || coverPres.blurWholeCard) {
+    return [];
+  }
+  return collectBundleContentTags(
+    visibleMembers.filter(
+      (member) =>
+        !shouldRedactAddonContentTags(
+          resolveLibraryAddonCardFilter(member, filterCtx, { forceShowHiddenCards }),
+          { includeHidden: !forceShowHiddenCards },
+        ),
+    ),
+  );
+}
+
 export interface BuildLibraryDisplayItemsParams {
   addons: AddonSummary[];
   addonsById: Map<string, AddonSummary>;
@@ -310,11 +333,14 @@ export function buildLibraryDisplayItems({
     return Boolean(a.contentTags?.includes(effectiveContentTag));
   };
 
-  const matchesQuery = (a: AddonSummary): boolean => {
+  const matchesQueryWithVisibility = (a: AddonSummary, forceShowHiddenCards: boolean): boolean => {
     if (!trimmedQuery) return true;
-    const redaction = filterCtx ? getAddonSearchRedaction(a, filterCtx) : undefined;
+    const redaction = filterCtx
+      ? getAddonSearchRedaction(a, filterCtx, { forceShowHiddenCards })
+      : undefined;
     return matchesAddonSearch(a, trimmedQuery, redaction);
   };
+  const matchesQuery = (a: AddonSummary): boolean => matchesQueryWithVisibility(a, !enforceHide);
 
   let filteredOutCount = 0;
   for (const addon of addons) {
@@ -323,7 +349,7 @@ export function buildLibraryDisplayItems({
       matchesScope(addon) &&
       matchesCategory(addon) &&
       matchesContentTag(addon) &&
-      matchesQuery(addon)
+      matchesQueryWithVisibility(addon, false)
     ) {
       filteredOutCount += 1;
     }

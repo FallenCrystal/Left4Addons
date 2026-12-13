@@ -762,8 +762,9 @@ export function shouldRedactAddonContentTags(
 export function getAddonSearchRedaction(
   addon: AddonSummary,
   filterCtx: FilterLookupSource,
+  options?: { forceShowHiddenCards?: boolean },
 ): AddonSearchRedactionOptions {
-  return getCardSearchRedaction(resolveLibraryAddonCardFilter(addon, filterCtx));
+  return getCardSearchRedaction(resolveLibraryAddonCardFilter(addon, filterCtx, options));
 }
 
 export function getCardSearchRedaction(state: CardFilterState): AddonSearchRedactionOptions {

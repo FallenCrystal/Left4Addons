@@ -48,6 +48,7 @@ import {
   resolveBundleCoverPresentation,
   resolveLibraryAddonCardFilter,
   resolveLibraryAddonDetailFilter,
+  shouldRedactAddonContentTags,
   workshopFilterKey,
 } from '../../utils/contentFilter';
 import {
@@ -696,7 +697,12 @@ export function AddonDetailSheet({
                 <ContentTagChips
                   tags={addon.contentTags}
                   useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-                  interactive={Boolean(onSelectContentTag)}
+                  interactive={
+                    Boolean(onSelectContentTag) &&
+                    !shouldRedactAddonContentTags(resolveLibraryAddonCardFilter(addon, filterCtx), {
+                      includeHidden: true,
+                    })
+                  }
                   selectionMode="action"
                   onSelectTag={
                     onSelectContentTag

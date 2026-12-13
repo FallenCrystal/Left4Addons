@@ -248,22 +248,13 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
     )?;
 
     // Force the next scan to re-extract metadata with the corrected VPK parser.
-    let applied = tx
-        .prepare("SELECT 1 FROM schema_migrations WHERE version = 2")?
-        .exists([])?;
-    if !applied {
+    run_versioned_migration(&tx, 2, |tx| {
         tx.execute("DELETE FROM physical_files", [])?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'))",
-            [],
-        )?;
-    }
+        Ok(())
+    })?;
 
     // Migrate legacy flat user_groups into top-level org_folders while keeping legacy tables untouched.
-    let v3_applied = tx
-        .prepare("SELECT 1 FROM schema_migrations WHERE version = 3")?
-        .exists([])?;
-    if !v3_applied {
+    run_versioned_migration(&tx, 3, |tx| {
         let legacy_groups = tx
             .prepare("SELECT id, name, tags_json, color FROM user_groups ORDER BY name COLLATE NOCASE ASC, id ASC")?
             .query_map([], |r| {
@@ -314,37 +305,42 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
             }
         }
 
-        crate::db::LocalDb::align_bundle_folders_tx(&tx)?;
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'))",
-            [],
-        )?;
-    }
+        crate::db::LocalDb::align_bundle_folders_tx(tx)?;
+        Ok(())
+    })?;
 
-    let v4_applied = tx
-        .prepare("SELECT 1 FROM schema_migrations WHERE version = 4")?
-        .exists([])?;
-    if !v4_applied {
-        tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (4, datetime('now'))",
-            [],
-        )?;
-    }
+    run_versioned_migration(&tx, 4, |_| Ok(()))?;
 
-    // Force a one-time VPK header rescan so existing installed addons receive detected content_tags.
-    let v5_applied = tx
-        .prepare("SELECT 1 FROM schema_migrations WHERE version = 5")?
-        .exists([])?;
-    if !v5_applied {
-        tx.execute("DELETE FROM physical_files", [])?;
+    // Force a one-time VPK metadata rescan on real addons while keeping physical_files inventory
+    // and unchanged Dummy VPK cache rows intact before the first post-upgrade scan completes.
+    run_versioned_migration(&tx, 5, |tx| {
         tx.execute(
-            "INSERT INTO schema_migrations (version, applied_at) VALUES (5, datetime('now'))",
+            "UPDATE physical_files SET modified_at = -1 WHERE role = 'real_addon'",
             [],
         )?;
-    }
+        Ok(())
+    })?;
 
     tx.commit()?;
 
+    Ok(())
+}
+
+fn run_versioned_migration(
+    tx: &Transaction<'_>,
+    version: i64,
+    apply: impl FnOnce(&Transaction<'_>) -> Result<(), CoreError>,
+) -> Result<(), CoreError> {
+    let applied = tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE version = ?1")?
+        .exists([version])?;
+    if !applied {
+        apply(tx)?;
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, datetime('now'))",
+            [version],
+        )?;
+    }
     Ok(())
 }
 
@@ -368,8 +364,11 @@ fn ensure_column_exists(
 
 #[cfg(test)]
 mod tests {
+    use crate::db::repo::PhysicalFileRow;
     use crate::db::LocalDb;
-    use l4a_protocol::{AddonId, FolderMode, WorkshopId};
+    use l4a_protocol::{
+        AddonDirType, AddonId, FileRole, FolderMode, PhysicalFileRecord, WorkshopId,
+    };
     use rusqlite::Connection;
     use tempfile::tempdir;
 
@@ -478,87 +477,76 @@ mod tests {
     }
 
     #[test]
-    fn migration_v4_to_v5_adds_content_tags_column_and_invalidates_physical_files_once() {
+    fn migration_v4_to_v5_adds_content_tags_column_and_marks_only_real_addons_stale() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("v4.db");
+        let file_row = |path: &str, role: FileRole, modified_at: i64| PhysicalFileRow {
+            record: PhysicalFileRecord {
+                path: path.into(),
+                dir_type: AddonDirType::Loading,
+                file_name: "test.vpk".into(),
+                enabled: true,
+                role,
+                workshop_id: None,
+                content_hash: None,
+                dummy_original_hash: None,
+                dummy_original_time_updated: None,
+                file_size: 128,
+                modified_at,
+            },
+            addon_id: None,
+        };
+
+        {
+            let db = LocalDb::open(&db_path).unwrap();
+            db.replace_physical_files(&[
+                file_row("/addons/real.vpk", FileRole::RealAddon, 42),
+                file_row("/addons/workshop/100.vpk", FileRole::DummyV2, 99),
+            ])
+            .unwrap();
+        }
         {
             let conn = Connection::open(&db_path).unwrap();
             conn.execute_batch(
                 r#"
-                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-                INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
-                INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
-                INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'));
-                INSERT INTO schema_migrations (version, applied_at) VALUES (4, datetime('now'));
-                CREATE TABLE addons (
-                    id TEXT PRIMARY KEY,
-                    workshop_id INTEGER,
-                    title TEXT NOT NULL,
-                    author TEXT,
-                    version TEXT,
-                    install_state TEXT NOT NULL,
-                    primary_dir TEXT,
-                    enabled INTEGER NOT NULL DEFAULT 1,
-                    current_file_name TEXT,
-                    current_path TEXT,
-                    content_hash TEXT,
-                    file_size INTEGER NOT NULL DEFAULT 0,
-                    files_count INTEGER NOT NULL DEFAULT 0,
-                    cover_image TEXT,
-                    categories_json TEXT NOT NULL DEFAULT '[]',
-                    maps_json TEXT NOT NULL DEFAULT '[]',
-                    addon_info_json TEXT NOT NULL DEFAULT '{}',
-                    has_dummy_bypass INTEGER NOT NULL DEFAULT 0,
-                    local_time_updated INTEGER,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE physical_files (
-                    path TEXT PRIMARY KEY,
-                    dir_type TEXT NOT NULL,
-                    file_name TEXT NOT NULL,
-                    enabled INTEGER NOT NULL,
-                    role TEXT NOT NULL,
-                    workshop_id INTEGER,
-                    content_hash TEXT,
-                    dummy_original_hash TEXT,
-                    dummy_original_time_updated INTEGER,
-                    file_size INTEGER NOT NULL,
-                    modified_at INTEGER NOT NULL,
-                    addon_id TEXT
-                );
-                INSERT INTO physical_files (
-                    path, dir_type, file_name, enabled, role, file_size, modified_at
-                ) VALUES ('/addons/test.vpk', 'loading', 'test.vpk', 1, 'real_addon', 128, 1);
+                ALTER TABLE addons DROP COLUMN content_tags_json;
+                INSERT INTO addons (id, title, install_state, updated_at)
+                VALUES ('ws:100', 'Legacy Addon', 'installed', datetime('now'));
+                DELETE FROM schema_migrations WHERE version = 5;
                 "#,
             )
             .unwrap();
         }
 
         let db = LocalDb::open(&db_path).unwrap();
-        assert!(db.list_physical_files().unwrap().is_empty());
-        assert!(db.list_addons().unwrap().is_empty());
+        let addons = db.list_addons().unwrap();
+        assert_eq!(addons.len(), 1);
+        assert!(addons[0].content_tags.is_empty());
 
-        // Re-opening after v5 must be idempotent and NOT wipe physical_files again.
-        db.replace_physical_files(&[crate::db::repo::PhysicalFileRow {
-            record: l4a_protocol::PhysicalFileRecord {
-                path: "/addons/test.vpk".into(),
-                dir_type: l4a_protocol::AddonDirType::Loading,
-                file_name: "test.vpk".into(),
-                enabled: true,
-                role: l4a_protocol::FileRole::RealAddon,
-                workshop_id: None,
-                content_hash: None,
-                dummy_original_hash: None,
-                dummy_original_time_updated: None,
-                file_size: 128,
-                modified_at: 1,
-            },
-            addon_id: None,
-        }])
-        .unwrap();
+        let files = db.list_physical_files().unwrap();
+        assert_eq!(files.len(), 2);
+        let real = files
+            .iter()
+            .find(|f| f.record.path == "/addons/real.vpk")
+            .unwrap();
+        let dummy = files
+            .iter()
+            .find(|f| f.record.path == "/addons/workshop/100.vpk")
+            .unwrap();
+        assert_eq!(real.record.modified_at, -1);
+        assert_eq!(dummy.record.modified_at, 99);
+
+        // Re-opening after v5 must be idempotent and preserve new timestamps.
+        db.replace_physical_files(&[file_row("/addons/real.vpk", FileRole::RealAddon, 777)])
+            .unwrap();
         drop(db);
 
         let reopened = LocalDb::open(&db_path).unwrap();
-        assert_eq!(reopened.list_physical_files().unwrap().len(), 1);
+        assert_eq!(
+            reopened.list_physical_files().unwrap()[0]
+                .record
+                .modified_at,
+            777
+        );
     }
 }

@@ -1,23 +1,19 @@
 import { useTranslation } from 'react-i18next';
 import { Map as MapIcon } from 'lucide-react';
 import type { AddonSummary } from '../../../api/ipc';
-import { useContentFilterContext } from '../../../state/ContentFilterContext';
-import {
-  resolveLibraryAddonCardFilter,
-  shouldRedactAddonContentTags,
-} from '../../../utils/contentFilter';
 import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { ContentTagChips } from '../../m3/ContentTagChips';
 import { FilterCardOverlay } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox } from '../../m3/primitives';
 import { FolderBadgeChip } from '../organize/OrganizeShared';
-import { collectBundleContentTags, type LibraryDisplayItem } from './helpers';
+import type { LibraryDisplayItem } from './helpers';
 import {
   AddonActionControls,
   AddonStatusPills,
   BundleStatusPills,
   BundleTrailingControls,
+  LibraryCardContentTags,
+  PriorityRankPill,
 } from './LibraryItemShared';
 import {
   useLibraryAddonItemState,
@@ -55,7 +51,6 @@ function BundleListRow({
     onOpenInFileManager,
   } = ctx;
   const { t } = useTranslation();
-  const filterCtx = useContentFilterContext();
   const {
     summary,
     visibleSummary,
@@ -68,6 +63,7 @@ function BundleListRow({
     bundleDisplayName,
     visibleMapsCount,
     authorText,
+    contentTags,
     revealAll,
   } = useLibraryBundleItemState({
     bundle,
@@ -77,6 +73,11 @@ function BundleListRow({
     validSelectedIds,
     forceShowHiddenCards,
   });
+
+  const handleOpenOrSelect = () => {
+    if (batchMode) onToggleSelectMany(visibleIds);
+    else onInspectBundle(bundle.id);
+  };
 
   return (
     <div
@@ -104,7 +105,11 @@ function BundleListRow({
           label={bundleDisplayName}
           onChange={() => onToggleSelectMany(visibleIds)}
         />
-        <div className="l4a-list-thumb">
+        <div
+          className="l4a-list-thumb"
+          style={{ cursor: 'pointer' }}
+          onClick={handleOpenOrSelect}
+        >
           <AddonCover
             compact
             src={coverPres.src}
@@ -116,23 +121,9 @@ function BundleListRow({
           />
         </div>
         <div className="l4a-list-main">
-          <button
-            type="button"
-            className="l4a-card-trigger"
-            onClick={() => {
-              if (batchMode) onToggleSelectMany(visibleIds);
-              else onInspectBundle(bundle.id);
-            }}
-          >
+          <button type="button" className="l4a-card-trigger" onClick={handleOpenOrSelect}>
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              {priorityRank !== null && (
-                <span
-                  className="md-pill md-mono"
-                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
-                >
-                  #{priorityRank}
-                </span>
-              )}
+              <PriorityRankPill rank={priorityRank} />
               <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
               <BundleStatusPills
                 coverPres={coverPres}
@@ -157,26 +148,13 @@ function BundleListRow({
               )}
             </div>
           </button>
-          {!coverPres.redactAuthor && !coverPres.redactTitle && !coverPres.blurWholeCard && (
-            <ContentTagChips
-              tags={collectBundleContentTags(
-                visibleMembers.filter(
-                  (member) =>
-                    !shouldRedactAddonContentTags(
-                      resolveLibraryAddonCardFilter(member, filterCtx, { forceShowHiddenCards }),
-                      { includeHidden: !forceShowHiddenCards },
-                    ),
-                ),
-              )}
-              useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-              maxVisible={3}
-              compact
-              interactive={Boolean(onSelectContentTag)}
-              activeTag={activeContentTag}
-              onSelectTag={onSelectContentTag}
-              onOverflowClick={() => onInspectBundle(bundle.id)}
-            />
-          )}
+          <LibraryCardContentTags
+            tags={contentTags}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+            activeTag={activeContentTag}
+            onSelectTag={onSelectContentTag}
+            onOverflowClick={() => onInspectBundle(bundle.id)}
+          />
         </div>
         <div className="l4a-list-trailing">
           {folderBadge && (
@@ -246,9 +224,15 @@ function AddonListRow({
     displayName,
     authorText,
     description,
+    contentTags,
     installed,
     reveal,
   } = useLibraryAddonItemState({ addon, namePreference, forceShowHiddenCards });
+
+  const handleOpenOrSelect = () => {
+    if (batchMode) onToggleSelect(addon.id);
+    else onSelectAddon(addon);
+  };
 
   return (
     <div
@@ -276,7 +260,11 @@ function AddonListRow({
           label={displayName}
           onChange={() => onToggleSelect(addon.id)}
         />
-        <div className="l4a-list-thumb">
+        <div
+          className="l4a-list-thumb"
+          style={{ cursor: 'pointer' }}
+          onClick={handleOpenOrSelect}
+        >
           <AddonCover
             compact
             src={addon.coverImage}
@@ -288,23 +276,9 @@ function AddonListRow({
           />
         </div>
         <div className="l4a-list-main">
-          <button
-            type="button"
-            className="l4a-card-trigger"
-            onClick={() => {
-              if (batchMode) onToggleSelect(addon.id);
-              else onSelectAddon(addon);
-            }}
-          >
+          <button type="button" className="l4a-card-trigger" onClick={handleOpenOrSelect}>
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              {priorityRank !== null && (
-                <span
-                  className="md-pill md-mono"
-                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
-                >
-                  #{priorityRank}
-                </span>
-              )}
+              <PriorityRankPill rank={priorityRank} />
               <span className="md-title-small l4a-truncate">{displayName}</span>
               <AddonStatusPills
                 addon={addon}
@@ -332,18 +306,13 @@ function AddonListRow({
               </div>
             )}
           </button>
-          {!shouldRedactAddonContentTags(cardFilter) && (
-            <ContentTagChips
-              tags={addon.contentTags}
-              useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-              maxVisible={3}
-              compact
-              interactive={Boolean(onSelectContentTag)}
-              activeTag={activeContentTag}
-              onSelectTag={onSelectContentTag}
-              onOverflowClick={() => onSelectAddon(addon)}
-            />
-          )}
+          <LibraryCardContentTags
+            tags={contentTags}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+            activeTag={activeContentTag}
+            onSelectTag={onSelectContentTag}
+            onOverflowClick={() => onSelectAddon(addon)}
+          />
         </div>
         <div className="l4a-list-trailing">
           {cardFilter.isBlurCardRevealed && (

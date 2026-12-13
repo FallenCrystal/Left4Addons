@@ -3,6 +3,8 @@ import i18n, { setAppLanguage } from '../i18n';
 import { en } from '../i18n/en';
 import { zh } from '../i18n/zh';
 import {
+  CANONICAL_CONTENT_TAGS,
+  ZH_IDIOMATIC_LABELS,
   compareContentTags,
   formatContentTag,
   getContentTagTone,
@@ -63,6 +65,8 @@ describe('contentTags formatting and search', () => {
       ['weapon:sniper_scout', '鸟狙', '侦察狙击步枪'],
       ['weapon:sniper_awp', '大狙', 'AWP 狙击步枪'],
       ['weapon:pistol_magnum', '沙鹰', '马格南手枪'],
+      ['weapon:melee_katana', '武士刀', '武士刀'],
+      ['weapon:melee_riotshield', '防暴盾', '防暴盾牌'],
       ['item:molotov', '火瓶', '燃烧瓶'],
       ['item:pipe_bomb', '土雷', '土制炸弹'],
       ['item:bile_jar', '胆汁', '胆汁炸弹'],
@@ -73,16 +77,13 @@ describe('contentTags formatting and search', () => {
       expect(formatContentTag(tag, tZh, false)).toBe(literal);
     }
 
-    expect(formatContentTag('weapon:melee_riotshield', tZh, true)).toBe('防暴盾');
-    expect(formatContentTag('weapon:melee_riotshield', tZh, false)).toBe('防暴盾牌');
-
     const tEn = i18n.getFixedT('en');
     expect(formatContentTag('weapon:pump_shotgun', tEn, true)).toBe('Pump Shotgun');
     expect(formatContentTag('weapon:pump_shotgun', tEn, false)).toBe('Pump Shotgun');
     expect(formatContentTag('weapon:smg_silenced', tEn, true)).toBe('Silenced SMG');
   });
 
-  it('matches idiomatic, literal, English, and canonical queries without namespace over-matching', () => {
+  it('matches every rendered en/zh tag label plus slang aliases without namespace over-matching', () => {
     const tags = ['survivor:rochelle', 'weapon:pump_shotgun', 'weapon:smg_silenced', 'content:sound'];
 
     expect(matchesContentTagSearch(tags, 'rochelle')).toBe(true);
@@ -93,7 +94,6 @@ describe('contentTags formatting and search', () => {
     expect(matchesContentTagSearch(tags, 'silenced smg')).toBe(true);
     expect(matchesContentTagSearch(tags, '声音包')).toBe(true);
     expect(matchesContentTagSearch(tags, 'weapon:pump')).toBe(true);
-    // Namespace prefixes without ':' must not match every tagged addon
     expect(matchesContentTagSearch(tags, 'con')).toBe(false);
     expect(matchesContentTagSearch(tags, 'we')).toBe(false);
     expect(matchesContentTagSearch(['infected:tank'], 'in')).toBe(false);
@@ -101,14 +101,23 @@ describe('contentTags formatting and search', () => {
     expect(matchesContentTagSearch(tags, 'tank')).toBe(false);
     expect(matchesContentTagSearch([], '木喷')).toBe(false);
     expect(matchesContentTagSearch(undefined, '木喷')).toBe(false);
+
+    // Every rendered label across all 82 canonical tags in en and zh (idiomatic & literal) must match itself
+    expect(CANONICAL_CONTENT_TAGS.length).toBe(82);
+    for (const lang of ['en', 'zh'] as const) {
+      const t = i18n.getFixedT(lang);
+      for (const idiomatic of [true, false]) {
+        for (const tag of CANONICAL_CONTENT_TAGS) {
+          const rendered = formatContentTag(tag, t, idiomatic).toLowerCase();
+          expect(matchesContentTagSearch([tag], rendered)).toBe(true);
+        }
+      }
+    }
   });
 
-  it('parses namespaces, entity classification, canonical sorting, tones, and unknown tags safely', () => {
+  it('parses namespaces, entity classification, canonical sorting, tones, and keeps zh/en dictionaries aligned', () => {
     expect(parseContentTag('survivor:zoey')).toEqual({ kind: 'survivor', key: 'zoey' });
-    expect(parseContentTag('weapon:pump_shotgun')).toEqual({
-      kind: 'weapon',
-      key: 'pump_shotgun',
-    });
+    expect(parseContentTag('weapon:pump_shotgun')).toEqual({ kind: 'weapon', key: 'pump_shotgun' });
     expect(parseContentTag('custom_tag')).toEqual({ kind: 'other', key: 'custom_tag' });
 
     expect(isEntityContentTag('survivor:bill')).toBe(true);
@@ -129,23 +138,14 @@ describe('contentTags formatting and search', () => {
     expect(getContentTagTone('item:adrenaline')).toBe('tertiary');
     expect(getContentTagTone('content:music')).toBe('secondary');
     expect(getContentTagTone('custom_tag')).toBe('surface');
-  });
 
-  it('keeps zh and en contentTags dictionaries in exact key parity', () => {
-    const sections = [
-      'survivor',
-      'infected',
-      'weaponIdiomatic',
-      'weaponLiteral',
-      'itemIdiomatic',
-      'itemLiteral',
-      'content',
-    ] as const;
-
-    for (const section of sections) {
-      const zhKeys = Object.keys(zh.contentTags[section]).sort();
-      const enKeys = Object.keys(en.contentTags[section]).sort();
-      expect(zhKeys).toEqual(enKeys);
+    for (const section of ['infected', 'weapon', 'item', 'content'] as const) {
+      expect(Object.keys(zh.contentTags[section]).sort()).toEqual(
+        Object.keys(en.contentTags[section]).sort(),
+      );
+    }
+    for (const tag of Object.keys(ZH_IDIOMATIC_LABELS)) {
+      expect(CANONICAL_CONTENT_TAGS.includes(tag)).toBe(true);
     }
   });
 });

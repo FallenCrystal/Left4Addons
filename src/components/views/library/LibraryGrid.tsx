@@ -1,24 +1,20 @@
 import { useTranslation } from 'react-i18next';
 import { Folder, Map as MapIcon, Store } from 'lucide-react';
 import type { AddonSummary } from '../../../api/ipc';
-import { useContentFilterContext } from '../../../state/ContentFilterContext';
-import {
-  resolveLibraryAddonCardFilter,
-  shouldRedactAddonContentTags,
-} from '../../../utils/contentFilter';
 import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { ContentTagChips } from '../../m3/ContentTagChips';
 import { FilterCardOverlay } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox, LinearProgress } from '../../m3/primitives';
 import { FolderBadgeChip } from '../organize/OrganizeShared';
-import { collectBundleContentTags, type LibraryDisplayItem } from './helpers';
+import type { LibraryDisplayItem } from './helpers';
 import {
   AddonActionControls,
   AddonStatusPills,
   BundlePartialStatusPill,
   BundleStatusPills,
   BundleTrailingControls,
+  LibraryCardContentTags,
+  PriorityRankPill,
 } from './LibraryItemShared';
 import {
   useLibraryAddonItemState,
@@ -61,7 +57,6 @@ function BundleGridCard({
     onOpenInFileManager,
   } = ctx;
   const { t } = useTranslation();
-  const filterCtx = useContentFilterContext();
   const {
     summary,
     visibleSummary,
@@ -74,6 +69,7 @@ function BundleGridCard({
     bundleDisplayName,
     visibleMapsCount,
     authorText,
+    contentTags,
     revealAll,
   } = useLibraryBundleItemState({
     bundle,
@@ -138,14 +134,7 @@ function BundleGridCard({
               />
             </div>
             <div className="l4a-status-pills">
-              {priorityRank !== null && (
-                <span
-                  className="md-pill md-mono"
-                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
-                >
-                  #{priorityRank}
-                </span>
-              )}
+              <PriorityRankPill rank={priorityRank} />
               <BundleStatusPills
                 coverPres={coverPres}
                 partsCount={allMembers.length}
@@ -192,26 +181,13 @@ function BundleGridCard({
             </div>
           )}
 
-          {!coverPres.redactAuthor && !coverPres.redactTitle && !coverPres.blurWholeCard && (
-            <ContentTagChips
-              tags={collectBundleContentTags(
-                visibleMembers.filter(
-                  (member) =>
-                    !shouldRedactAddonContentTags(
-                      resolveLibraryAddonCardFilter(member, filterCtx, { forceShowHiddenCards }),
-                      { includeHidden: !forceShowHiddenCards },
-                    ),
-                ),
-              )}
-              useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-              maxVisible={3}
-              compact
-              interactive={Boolean(onSelectContentTag)}
-              activeTag={activeContentTag}
-              onSelectTag={onSelectContentTag}
-              onOverflowClick={() => onInspectBundle(bundle.id)}
-            />
-          )}
+          <LibraryCardContentTags
+            tags={contentTags}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+            activeTag={activeContentTag}
+            onSelectTag={onSelectContentTag}
+            onOverflowClick={() => onInspectBundle(bundle.id)}
+          />
 
           <div className="l4a-addon-card-footer">
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
@@ -289,6 +265,7 @@ function AddonGridCard({
     displayName,
     authorText,
     description,
+    contentTags,
     installed,
     reveal,
   } = useLibraryAddonItemState({ addon, namePreference, forceShowHiddenCards });
@@ -347,14 +324,7 @@ function AddonGridCard({
               />
             </div>
             <div className="l4a-status-pills">
-              {priorityRank !== null && (
-                <span
-                  className="md-pill md-mono"
-                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
-                >
-                  #{priorityRank}
-                </span>
-              )}
+              <PriorityRankPill rank={priorityRank} />
               <AddonStatusPills
                 addon={addon}
                 cardFilter={cardFilter}
@@ -409,18 +379,13 @@ function AddonGridCard({
             </div>
           )}
 
-          {!shouldRedactAddonContentTags(cardFilter) && (
-            <ContentTagChips
-              tags={addon.contentTags}
-              useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-              maxVisible={3}
-              compact
-              interactive={Boolean(onSelectContentTag)}
-              activeTag={activeContentTag}
-              onSelectTag={onSelectContentTag}
-              onOverflowClick={() => onSelectAddon(addon)}
-            />
-          )}
+          <LibraryCardContentTags
+            tags={contentTags}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+            activeTag={activeContentTag}
+            onSelectTag={onSelectContentTag}
+            onOverflowClick={() => onSelectAddon(addon)}
+          />
 
           {cardFilter.isBlurCardRevealed && (
             <div className="l4a-revealed-desc">

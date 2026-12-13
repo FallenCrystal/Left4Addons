@@ -101,10 +101,6 @@ body:not([data-l4a-dragging='true']) .md-card[data-clickable='true']:hover {
   border-radius: var(--md-sys-shape-corner-small);
 }
 
-.l4a-addon-cover-wrap > .l4a-card-trigger:focus-visible {
-  outline-offset: -2px;
-}
-
 .l4a-addon-cover-wrap {
   position: relative;
   aspect-ratio: 16 / 9;
@@ -644,104 +640,57 @@ body:not([data-l4a-dragging='true']) .l4a-list-row:hover {
 }
 
 .l4a-content-tag[data-tone='primary'] {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-primary-container) 78%,
-    var(--md-sys-color-surface-container-high)
-  );
-  color: var(--md-sys-color-on-primary-container);
+  --tag-bg: color-mix(in srgb, var(--md-sys-color-primary-container) 78%, var(--md-sys-color-surface-container-high));
+  --tag-solid-bg: var(--md-sys-color-primary-container);
+  --tag-active-bg: var(--md-sys-color-primary-container);
+  --tag-fg: var(--md-sys-color-on-primary-container);
+  --tag-hover-fg: var(--md-sys-color-on-primary-container);
+  --tag-ring: var(--md-sys-color-primary);
 }
 
 .l4a-content-tag[data-tone='tertiary'] {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-tertiary-container) 78%,
-    var(--md-sys-color-surface-container-high)
-  );
-  color: var(--md-sys-color-on-tertiary-container);
+  --tag-bg: color-mix(in srgb, var(--md-sys-color-tertiary-container) 78%, var(--md-sys-color-surface-container-high));
+  --tag-solid-bg: var(--md-sys-color-tertiary-container);
+  --tag-active-bg: var(--md-sys-color-tertiary-container);
+  --tag-fg: var(--md-sys-color-on-tertiary-container);
+  --tag-hover-fg: var(--md-sys-color-on-tertiary-container);
+  --tag-ring: var(--md-sys-color-tertiary);
 }
 
 .l4a-content-tag[data-tone='secondary'] {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-secondary-container) 56%,
-    var(--md-sys-color-surface-container-high)
-  );
-  color: var(--md-sys-color-on-secondary-container);
+  --tag-bg: color-mix(in srgb, var(--md-sys-color-secondary-container) 56%, var(--md-sys-color-surface-container-high));
+  --tag-solid-bg: var(--md-sys-color-secondary-container);
+  --tag-active-bg: var(--md-sys-color-secondary-container);
+  --tag-fg: var(--md-sys-color-on-secondary-container);
+  --tag-hover-fg: var(--md-sys-color-on-secondary-container);
+  --tag-ring: var(--md-sys-color-secondary);
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--md-sys-color-outline-variant) 65%, transparent);
 }
 
 .l4a-content-tag[data-tone='surface'] {
-  background-color: var(--md-sys-color-surface-container-high);
-  color: var(--md-sys-color-on-surface-variant);
+  --tag-bg: var(--md-sys-color-surface-container-high);
+  --tag-solid-bg: var(--md-sys-color-surface-container-high);
+  --tag-active-bg: var(--md-sys-color-surface-container-highest);
+  --tag-fg: var(--md-sys-color-on-surface-variant);
+  --tag-hover-fg: var(--md-sys-color-on-surface);
+  --tag-ring: var(--md-sys-color-outline);
+}
+
+.l4a-content-tag[data-tone] {
+  background-color: var(--tag-bg);
+  color: var(--tag-fg);
 }
 
 .l4a-content-tag[data-interactive='true'] {
   cursor: pointer;
 }
 
-.l4a-content-tag[data-interactive='true'][data-tone='primary']:hover {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-primary-container) 8%,
-    var(--md-sys-color-primary-container)
-  );
+.l4a-content-tag[data-interactive='true']:hover {
+  background-color: color-mix(in srgb, var(--tag-hover-fg) 8%, var(--tag-solid-bg));
 }
 
-.l4a-content-tag[data-interactive='true'][data-tone='primary']:active {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-primary-container) 12%,
-    var(--md-sys-color-primary-container)
-  );
-}
-
-.l4a-content-tag[data-interactive='true'][data-tone='tertiary']:hover {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-tertiary-container) 8%,
-    var(--md-sys-color-tertiary-container)
-  );
-}
-
-.l4a-content-tag[data-interactive='true'][data-tone='tertiary']:active {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-tertiary-container) 12%,
-    var(--md-sys-color-tertiary-container)
-  );
-}
-
-.l4a-content-tag[data-interactive='true'][data-tone='secondary']:hover {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-secondary-container) 8%,
-    var(--md-sys-color-secondary-container)
-  );
-}
-
-.l4a-content-tag[data-interactive='true'][data-tone='secondary']:active {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-secondary-container) 12%,
-    var(--md-sys-color-secondary-container)
-  );
-}
-
-.l4a-content-tag[data-interactive='true'][data-tone='surface']:hover {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-surface) 8%,
-    var(--md-sys-color-surface-container-high)
-  );
-}
-
-.l4a-content-tag[data-interactive='true'][data-tone='surface']:active {
-  background-color: color-mix(
-    in srgb,
-    var(--md-sys-color-on-surface) 12%,
-    var(--md-sys-color-surface-container-high)
-  );
+.l4a-content-tag[data-interactive='true']:active {
+  background-color: color-mix(in srgb, var(--tag-hover-fg) 12%, var(--tag-solid-bg));
 }
 
 .l4a-content-tag[data-interactive='true']:focus-visible,
@@ -750,24 +699,9 @@ body:not([data-l4a-dragging='true']) .l4a-list-row:hover {
   outline-offset: 1px;
 }
 
-.l4a-content-tag[data-active='true'][data-tone='primary'] {
-  background-color: var(--md-sys-color-primary-container);
-  box-shadow: inset 0 0 0 1.5px var(--md-sys-color-primary);
-}
-
-.l4a-content-tag[data-active='true'][data-tone='tertiary'] {
-  background-color: var(--md-sys-color-tertiary-container);
-  box-shadow: inset 0 0 0 1.5px var(--md-sys-color-tertiary);
-}
-
-.l4a-content-tag[data-active='true'][data-tone='secondary'] {
-  background-color: var(--md-sys-color-secondary-container);
-  box-shadow: inset 0 0 0 1.5px var(--md-sys-color-secondary);
-}
-
-.l4a-content-tag[data-active='true'][data-tone='surface'] {
-  background-color: var(--md-sys-color-surface-container-highest);
-  box-shadow: inset 0 0 0 1.5px var(--md-sys-color-outline);
+.l4a-content-tag[data-active='true'] {
+  background-color: var(--tag-active-bg);
+  box-shadow: inset 0 0 0 1.5px var(--tag-ring);
 }
 
 .l4a-content-tags-row .l4a-content-tag.l4a-content-tag-more {

@@ -4623,7 +4623,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
   });
 
-  it('redacts contentTags on blurred/hidden/redacted cards, dropdown counts, and search when Content Filter is active', async () => {
+  it('redacts contentTags on hidden cards and keeps revealed hidden card tags searchable and filterable', async () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
     const target = snapshot.addons.find((a) => a.title === 'Tactical M4A1 SOPMOD')!;
@@ -4634,44 +4634,38 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       flaggedAction: 'hide_card',
       subdivideModalities: true,
     };
-    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
-      httpsOnly: snapshot.config.httpsOnly,
-    });
-    snapshot.filterPolicySignature = policySig;
-    const nowIso = new Date().toISOString();
+    const policySignature = computeFilterPolicySignature(snapshot.config.filter);
+    snapshot.filterPolicySignature = policySignature;
+    const evaluatedAt = new Date().toISOString();
 
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
-      if (cmd === 'get_dashboard_snapshot') return structuredClone(snapshot);
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
         return {
-          policySignature: policySig,
+          policySignature,
           cacheGeneration: 0,
-          items: targets.map((t) => {
-            const isFlagged = t.targetKey === `addon:${target.id}`;
+          items: targets.map(({ targetKey, revisionHint }) => {
+            const flagged = targetKey === `addon:${target.id}`;
+            const score = flagged ? 0.94 : 0.01;
             return {
-              targetKey: t.targetKey,
+              targetKey,
               status: 'completed' as const,
               complete: true,
               verdict: {
-                targetKey: t.targetKey,
-                revisionHint: t.revisionHint,
-                flagged: isFlagged,
-                decisionSource: isFlagged ? ('model_direct_flag' as const) : ('model_safe' as const),
-                evaluatedScore: isFlagged ? 0.94 : 0.01,
-                probabilities: {
-                  prob: isFlagged ? 0.94 : 0.01,
-                  goreProb: 0.01,
-                  nsfwProb: isFlagged ? 0.94 : 0.005,
-                },
+                targetKey,
+                revisionHint,
+                flagged,
+                decisionSource: flagged ? ('model_direct_flag' as const) : ('model_safe' as const),
+                evaluatedScore: score,
+                probabilities: { prob: score, goreProb: 0.01, nsfwProb: flagged ? 0.94 : 0.005 },
                 textSensitive: false,
                 titleSensitive: false,
                 descriptionSensitive: false,
-                imageSensitive: isFlagged,
-                sensitiveImageIndices: isFlagged ? [0] : [],
-                evaluatedImageIndices: isFlagged ? [0] : [],
+                imageSensitive: flagged,
+                sensitiveImageIndices: flagged ? [0] : [],
+                evaluatedImageIndices: flagged ? [0] : [],
                 complete: true,
-                evaluatedAt: nowIso,
+                evaluatedAt,
               },
             };
           }),
@@ -4685,11 +4679,8 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     const workspace = within(screen.getByRole('main'));
     expect(await workspace.findByText('Local Custom Soundboard')).toBeTruthy();
 
-    // Flagged Tactical M4A1 SOPMOD becomes hidden once filter verdicts resolve;
-    // its unique weapon tags must not appear in cards or the Content dropdown.
     await waitFor(() => expect(workspace.queryByText('Tactical M4A1 SOPMOD')).toBeNull());
-    const contentSelect = workspace.getByRole('combobox', { name: 'Content' });
-    fireEvent.click(contentSelect);
+    fireEvent.click(workspace.getByRole('combobox', { name: 'Content' }));
     const listbox = await screen.findByRole('listbox');
     expect(within(listbox).queryByText('Pump Shotgun')).toBeNull();
     expect(within(listbox).queryByText('Silenced SMG')).toBeNull();
@@ -4701,5 +4692,27 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     fireEvent.change(searchInput, { target: { value: '木喷' } });
     expect(workspace.queryByText('Tactical M4A1 SOPMOD')).toBeNull();
     expect(workspace.queryByText(/filtered/i)).toBeNull();
+    fireEvent.change(searchInput, { target: { value: '' } });
+
+    // Show filtered cards and reveal the blurred card: its tags become searchable and clickable without hiding it
+    fireEvent.click(await workspace.findByRole('button', { name: /1 filtered/i }));
+    fireEvent.click(await workspace.findByRole('button', { name: /click to show text/i }));
+    expect(await workspace.findByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+
+    fireEvent.change(searchInput, { target: { value: '木喷' } });
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: '' } });
+
+    fireEvent.click(workspace.getByRole('button', { name: 'Filter by tag: Pump Shotgun' }));
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+
+    // Detail sheet renders tags read-only when the addon is hidden in default Library browse
+    fireEvent.click(workspace.getByRole('button', { name: 'Tactical M4A1 SOPMOD' }));
+    const detailSheet = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    expect(within(detailSheet).getByText('Pump Shotgun')).toBeTruthy();
+    expect(
+      within(detailSheet).queryByRole('button', { name: 'Filter by tag: Pump Shotgun' }),
+    ).toBeNull();
   });
 });

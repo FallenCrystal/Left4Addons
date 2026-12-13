@@ -1,20 +1,13 @@
 import { useTranslation } from 'react-i18next';
-import { ArrowRightLeft, FolderOpen, Layers, Pencil, Tag, Trash2 } from 'lucide-react';
+import { ArrowRightLeft, FolderOpen, Layers, Pencil, Trash2 } from 'lucide-react';
 import type {
   AddonDirType,
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
 } from '../../../api/ipc';
-import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../../state/useAppController';
-import {
-  resolveBundleCoverPresentation,
-  resolveLibraryAddonCardFilter,
-  shouldRedactAddonContentTags,
-} from '../../../utils/contentFilter';
 import { formatBytes } from '../../../utils/format';
-import { ContentTagChips } from '../../m3/ContentTagChips';
 import { Button, Switch } from '../../m3/primitives';
 import {
   BundleSheetBase,
@@ -22,7 +15,6 @@ import {
   HiddenMemberCountPill,
 } from '../organize/OrganizeShared';
 import type { FolderBadgeInfo } from '../organize/treeHelpers';
-import { collectBundleContentTags } from './helpers';
 
 export interface BundleDetailSheetProps {
   bundle: BundleRecord | null;
@@ -76,13 +68,13 @@ export function BundleDetailSheet({
   onCopy,
 }: BundleDetailSheetProps) {
   const { t } = useTranslation();
-  const filterCtx = useContentFilterContext();
 
   return (
     <BundleSheetBase
       bundle={bundle}
       addonsById={addonsById}
       namePreference={namePreference}
+      useIdiomaticWeaponNames={useIdiomaticWeaponNames}
       busy={busy}
       activeTab={bundleTab}
       onTabChange={onBundleTabChange}
@@ -94,6 +86,7 @@ export function BundleDetailSheet({
       closeOnSelectAddon
       onMoveToFolder={onMoveToFolder}
       onRemoveFromFolder={onRemoveFromFolder}
+      onSelectContentTag={onSelectContentTag}
       onClose={onClose}
       onSelectAddon={onSelectAddon}
       onToggleSingle={onToggleSingle}
@@ -110,70 +103,19 @@ export function BundleDetailSheet({
           />
         ) : undefined
       }
-      renderSummaryRow={({
-        bundle: currentBundle,
-        summary,
-        allMembers,
-        visibleMembers,
-        hiddenMemberCount,
-      }) => {
-        const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
-          allMembers,
-          bundleCoverImage: currentBundle.coverImage,
-          bundleName: currentBundle.name,
-          forceShowHiddenCards,
-        });
-        const bundleContentTags = collectBundleContentTags(
-          visibleMembers.filter(
-            (member) =>
-              !shouldRedactAddonContentTags(
-                resolveLibraryAddonCardFilter(member, filterCtx, { forceShowHiddenCards }),
-                { includeHidden: !forceShowHiddenCards },
-              ),
-          ),
-        );
-        return (
-          <>
-            <div className="md-chip-row">
-              <span className="md-pill" data-tone="secondary">
-                <Layers size={12} />
-                {t('library.bundleParts', { count: visibleMembers.length })}
-              </span>
-              <span className="md-pill" data-tone="surface">
-                {formatBytes(summary.totalSize)}
-              </span>
-              <HiddenMemberCountPill count={hiddenMemberCount} />
-              {summary.loading.length > 0 && <GroupStatusPill summary={summary} />}
-            </div>
-
-            {bundleContentTags.length > 0 &&
-              !coverPres.redactAuthor &&
-              !coverPres.redactTitle &&
-              !coverPres.blurWholeCard && (
-                <div className="l4a-detail-tags-section">
-                  <span className="l4a-detail-tags-label">
-                    <Tag size={12} />
-                    {t('detail.detectedContent')}
-                  </span>
-                  <ContentTagChips
-                    tags={bundleContentTags}
-                    useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-                    interactive={Boolean(onSelectContentTag)}
-                    selectionMode="action"
-                    onSelectTag={
-                      onSelectContentTag
-                        ? (tag) => {
-                            onClose();
-                            onSelectContentTag(tag);
-                          }
-                        : undefined
-                    }
-                  />
-                </div>
-              )}
-          </>
-        );
-      }}
+      renderSummaryRow={({ summary, visibleMembers, hiddenMemberCount }) => (
+        <div className="md-chip-row">
+          <span className="md-pill" data-tone="secondary">
+            <Layers size={12} />
+            {t('library.bundleParts', { count: visibleMembers.length })}
+          </span>
+          <span className="md-pill" data-tone="surface">
+            {formatBytes(summary.totalSize)}
+          </span>
+          <HiddenMemberCountPill count={hiddenMemberCount} />
+          {summary.loading.length > 0 && <GroupStatusPill summary={summary} />}
+        </div>
+      )}
       renderFooter={({ summary, visibleMembers, loadingIds, workshopIds }) => (
         <>
           {summary.firstPath && (
