@@ -1381,7 +1381,15 @@ mod tests {
     #[test]
     fn apply_renames_preserves_dir_suffix_when_clamping_multi_volume_vpk() {
         let dir = tempfile::tempdir().unwrap();
-        let nested = dir.path().join("a".repeat(75)).join("addons");
+        let base_len = dir.path().to_string_lossy().len();
+        // Keep `nested` around ~98 bytes regardless of host temp dir length so `<stem>_dir.vpk`
+        // triggers clamping while still leaving room within L4D2_MAX_ADDON_PATH_BYTES (127).
+        let pad_len = 90usize.saturating_sub(base_len);
+        let nested = if pad_len > 0 {
+            dir.path().join("a".repeat(pad_len)).join("addons")
+        } else {
+            dir.path().join("addons")
+        };
         let workshop = dir.path().join("workshop");
         let cache = dir.path().join("cache");
         fs::create_dir_all(&nested).unwrap();
@@ -1420,6 +1428,10 @@ mod tests {
         assert!(fname.ends_with("_dir.vpk"));
         let full_path = nested.join(fname);
         assert!(full_path.is_file());
+        assert!(
+            measure_path_bytes(&full_path, cfg.rename_rules.measure_utf8_path_limit)
+                <= L4D2_MAX_ADDON_PATH_BYTES
+        );
         assert!(full_path.to_string_lossy().len() <= L4D2_MAX_ADDON_PATH_BYTES);
 
         // Also ensure max_filename_length preserves _dir when renaming a multi-volume VPK.

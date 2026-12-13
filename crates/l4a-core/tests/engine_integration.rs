@@ -2817,9 +2817,12 @@ async fn search_workshop_deduplicates_dependencies_and_hydrates_cached_titles() 
 #[tokio::test]
 async fn auto_rename_enforces_l4d2_128_byte_path_limit_and_host_os_snapshot() {
     let dir = tempdir().unwrap();
-    let loading_dir = dir
-        .path()
-        .join("steamapps/common/Left 4 Dead 2/left4dead2/addons");
+    let loading_dir = if dir.path().to_string_lossy().len() <= 70 {
+        dir.path()
+            .join("steamapps/common/Left 4 Dead 2/left4dead2/addons")
+    } else {
+        dir.path().join("addons")
+    };
     let workshop_dir = loading_dir.join("workshop");
     std::fs::create_dir_all(&workshop_dir).unwrap();
 
@@ -2860,17 +2863,40 @@ async fn auto_rename_enforces_l4d2_128_byte_path_limit_and_host_os_snapshot() {
         assert!(saved.rename_rules.measure_utf8_path_limit);
     }
 
+    // Preview with measure_utf8_path_limit = false obeys the host's effective limit
+    // (CP_ACP on Windows, locked UTF-8 on non-Windows).
     let mut rules = saved.rename_rules.clone();
     rules.measure_utf8_path_limit = false;
-    let preview = engine
+    let acp_or_locked_preview = engine
         .preview_rename(&rules, std::slice::from_ref(&aid))
+        .unwrap();
+    assert_eq!(acp_or_locked_preview.len(), 1);
+    assert!(acp_or_locked_preview[0].conflict.is_none());
+    let acp_target_path = loading_dir.join(&acp_or_locked_preview[0].target_file_name);
+    assert!(
+        l4a_core::ops::measure_path_bytes(
+            &acp_target_path,
+            saved.rename_rules.measure_utf8_path_limit,
+        ) <= l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES,
+        "target path {} exceeded {} bytes under active path limit",
+        acp_target_path.display(),
+        l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES
+    );
+
+    // Enabling measure_utf8_path_limit enforces <= 127 UTF-8 bytes on all platforms including Windows.
+    let mut utf8_cfg = engine.config();
+    utf8_cfg.rename_rules.measure_utf8_path_limit = true;
+    let utf8_saved = engine.save_config(utf8_cfg).unwrap();
+    assert!(utf8_saved.rename_rules.measure_utf8_path_limit);
+    let preview = engine
+        .preview_rename(&utf8_saved.rename_rules, std::slice::from_ref(&aid))
         .unwrap();
     assert_eq!(preview.len(), 1);
     assert!(preview[0].conflict.is_none());
     let target_path = loading_dir.join(&preview[0].target_file_name);
     assert!(
         target_path.to_string_lossy().len() <= l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES,
-        "target path {} exceeded {} bytes",
+        "target path {} exceeded {} UTF-8 bytes",
         target_path.display(),
         l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES
     );

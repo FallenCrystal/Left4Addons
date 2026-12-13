@@ -250,7 +250,7 @@ export function isWindowsHost(hostOs?: string): boolean {
   if (typeof navigator !== 'undefined') {
     const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
     const platform = nav.userAgentData?.platform || nav.platform || nav.userAgent || '';
-    return /win/i.test(platform);
+    return /^(?:win(?:32|64|dows)?)\b|\bwindows\b/i.test(platform);
   }
   return false;
 }

@@ -347,6 +347,7 @@ describe('format utilities', () => {
 
     expect(isWindowsHost('windows')).toBe(true);
     expect(isWindowsHost('linux')).toBe(false);
+    expect(isWindowsHost('darwin')).toBe(false);
     expect(normalizeRenameRules({ ...rules, measureUtf8PathLimit: false }, 'linux').measureUtf8PathLimit).toBe(true);
     expect(normalizeRenameRules({ ...rules, measureUtf8PathLimit: false }, 'windows').measureUtf8PathLimit).toBe(false);
     expect(isValidMaxFilenameLength(0)).toBe(true);

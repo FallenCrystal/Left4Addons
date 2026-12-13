@@ -54,11 +54,15 @@ pub(crate) struct LegacyFilterMigration {
     pub(crate) legacy_catalog_mode: bool,
     pub(crate) legacy_llm_only_routing: bool,
     pub(crate) legacy_local_deployment: bool,
+    pub(crate) rename_utf8_limit_normalized: bool,
 }
 
 impl LegacyFilterMigration {
     pub(crate) fn any(self) -> bool {
-        self.legacy_catalog_mode || self.legacy_llm_only_routing || self.legacy_local_deployment
+        self.legacy_catalog_mode
+            || self.legacy_llm_only_routing
+            || self.legacy_local_deployment
+            || self.rename_utf8_limit_normalized
     }
 }
 
@@ -133,7 +137,10 @@ pub(crate) fn load_config_with_migration(
         }
     }
     cfg.filter.max_images = cfg.filter.max_images.clamp(1, 8);
+    let prev_measure_utf8 = cfg.rename_rules.measure_utf8_path_limit;
     crate::ops::normalize_rename_rules(&mut cfg.rename_rules);
+    migration.rename_utf8_limit_normalized =
+        prev_measure_utf8 != cfg.rename_rules.measure_utf8_path_limit;
     Ok((cfg, migration))
 }
 
