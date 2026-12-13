@@ -68,6 +68,7 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 encoding_rs = "0.8"
 tikv-jemallocator = { version = "0.7", features = ["override_allocator_on_supported_platforms"] }
+moka = { version = "0.12", default-features = false, features = ["sync"] }
 
 l4a-protocol = { path = "crates/l4a-protocol" }
 l4a-logging = { path = "crates/l4a-logging" }

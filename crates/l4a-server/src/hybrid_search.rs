@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, mpsc, Mutex, OnceCell, Semaphore};
 
-const MAX_SEARCH_CACHE_ENTRIES: usize = 512;
+const MAX_SEARCH_CACHE_ENTRIES: u64 = 512;
 const MAX_INFLIGHT_SEARCHES: usize = 64;
 const MAX_WARM_QUEUE_BATCHES: usize = 16;
 const WARM_WRITE_CHUNK_SIZE: usize = 25;
@@ -80,6 +80,7 @@ struct SharedSteamPage {
     restrictions_outcome: OnceCell<Result<(), SteamSearchError>>,
 }
 
+#[derive(Clone)]
 struct CachedSteamPage {
     page: Arc<SharedSteamPage>,
     cached_at: Instant,
@@ -256,14 +257,13 @@ struct WarmBatch {
 }
 
 #[derive(Default)]
-struct SearchCacheState {
+struct InflightSearchState {
     next_inflight_id: u64,
-    cache: HashMap<SteamSearchRequest, CachedSteamPage>,
     inflight: HashMap<SteamSearchRequest, (u64, broadcast::Receiver<SharedPageResult>)>,
     inflight_exact: HashMap<WorkshopId, (u64, broadcast::Receiver<SharedExactResult>)>,
 }
 
-impl SearchCacheState {
+impl InflightSearchState {
     fn next_id(&mut self) -> u64 {
         self.next_inflight_id = self.next_inflight_id.wrapping_add(1);
         self.next_inflight_id
@@ -291,7 +291,7 @@ impl SearchCacheState {
 }
 
 struct PageInflightGuard {
-    state: Arc<Mutex<SearchCacheState>>,
+    state: Arc<Mutex<InflightSearchState>>,
     entry: Option<(SteamSearchRequest, u64)>,
 }
 
@@ -322,7 +322,7 @@ impl Drop for PageInflightGuard {
 }
 
 struct ExactInflightGuard {
-    state: Arc<Mutex<SearchCacheState>>,
+    state: Arc<Mutex<InflightSearchState>>,
     entry: Option<(WorkshopId, u64)>,
 }
 
@@ -382,7 +382,8 @@ pub struct HybridSearchService {
     config_store: Arc<CatalogConfigStore>,
     repo: Arc<ServerRepo>,
     upstream: Arc<dyn WorkshopUpstream>,
-    cache_state: Arc<Mutex<SearchCacheState>>,
+    page_cache: moka::sync::Cache<SteamSearchRequest, CachedSteamPage>,
+    inflight_state: Arc<Mutex<InflightSearchState>>,
     steam_rpc_gate: Arc<Semaphore>,
     local_search_gate: Arc<Semaphore>,
     visibility_write_gate: Arc<Semaphore>,
@@ -416,7 +417,8 @@ impl HybridSearchService {
             config_store,
             repo,
             upstream,
-            cache_state: Arc::new(Mutex::new(SearchCacheState::default())),
+            page_cache: moka::sync::Cache::new(MAX_SEARCH_CACHE_ENTRIES),
+            inflight_state: Arc::new(Mutex::new(InflightSearchState::default())),
             steam_rpc_gate: Arc::new(Semaphore::new(search_steam_permits)),
             local_search_gate: Arc::new(Semaphore::new(local_search_permits)),
             visibility_write_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_VISIBILITY_WRITES)),
@@ -934,7 +936,7 @@ impl HybridSearchService {
             .map_err(|err| SteamSearchError::Unavailable(err.to_string()))?;
 
         let mut rx = {
-            let mut state = self.cache_state.lock().await;
+            let mut state = self.inflight_state.lock().await;
             if let Some((_, existing)) = state
                 .inflight_exact
                 .get(&wid)
@@ -953,10 +955,10 @@ impl HybridSearchService {
                     .inflight_exact
                     .insert(wid, (inflight_id, rx.resubscribe()));
                 let svc = Arc::clone(self);
-                let cache_state = Arc::clone(&self.cache_state);
+                let inflight_state = Arc::clone(&self.inflight_state);
                 tokio::spawn(async move {
                     let mut guard = ExactInflightGuard {
-                        state: cache_state,
+                        state: inflight_state,
                         entry: Some((wid, inflight_id)),
                     };
                     let fetch_result = match tokio::time::timeout(
@@ -997,7 +999,7 @@ impl HybridSearchService {
                     };
 
                     {
-                        let mut state = svc.cache_state.lock().await;
+                        let mut state = svc.inflight_state.lock().await;
                         let final_result = final_result.and_then(|observation| {
                             if ctx.restriction_generation
                                 != svc.repo.search_restriction_generation()
@@ -1054,7 +1056,7 @@ impl HybridSearchService {
         if tx.receiver_count() > 1 {
             return false;
         }
-        let mut state = self.cache_state.lock().await;
+        let mut state = self.inflight_state.lock().await;
         if tx.receiver_count() <= 1 {
             if let Some(id) = guard.id() {
                 state.remove_inflight_exact_if_matches(&wid, id);
@@ -1458,6 +1460,37 @@ impl HybridSearchService {
         Ok(out)
     }
 
+    fn lookup_cached_page(
+        &self,
+        request: &SteamSearchRequest,
+        ctx: SteamFetchCtx,
+    ) -> Option<Arc<SharedSteamPage>> {
+        if ctx.cache_ttl.is_zero() {
+            return None;
+        }
+        let entry = self.page_cache.get(request)?;
+        if entry.cached_at.elapsed() < ctx.cache_ttl
+            && entry.page.restriction_generation == ctx.restriction_generation
+        {
+            return Some(entry.page);
+        }
+        self.invalidate_cached_page_if_same(request, &entry.page);
+        None
+    }
+
+    fn invalidate_cached_page_if_same(
+        &self,
+        request: &SteamSearchRequest,
+        page: &Arc<SharedSteamPage>,
+    ) {
+        self.page_cache
+            .entry_by_ref(request)
+            .and_compute_with(|maybe_entry| match maybe_entry {
+                Some(cur) if Arc::ptr_eq(&cur.value().page, page) => moka::ops::compute::Op::Remove,
+                _ => moka::ops::compute::Op::Nop,
+            });
+    }
+
     async fn fetch_steam_page_cached(
         self: &Arc<Self>,
         request: &SteamSearchRequest,
@@ -1466,25 +1499,19 @@ impl HybridSearchService {
         let wait_budget = remaining_timeout(ctx.deadline)
             .map_err(|err| SteamSearchError::Unavailable(err.to_string()))?;
 
+        if let Some(page) = self.lookup_cached_page(request, ctx) {
+            self.save_page_restrictions(request, &page, ctx.app_id)
+                .await?;
+            return Ok(page);
+        }
+
         let mut rx = {
-            let mut state = self.cache_state.lock().await;
-            if !ctx.cache_ttl.is_zero() {
-                match state.cache.get(request) {
-                    Some(entry)
-                        if entry.cached_at.elapsed() < ctx.cache_ttl
-                            && entry.page.restriction_generation == ctx.restriction_generation =>
-                    {
-                        let page = entry.page.clone();
-                        drop(state);
-                        self.save_page_restrictions(request, &page, ctx.app_id)
-                            .await?;
-                        return Ok(page);
-                    }
-                    Some(_) => {
-                        state.cache.remove(request);
-                    }
-                    None => {}
-                }
+            let mut state = self.inflight_state.lock().await;
+            if let Some(page) = self.lookup_cached_page(request, ctx) {
+                drop(state);
+                self.save_page_restrictions(request, &page, ctx.app_id)
+                    .await?;
+                return Ok(page);
             }
 
             if let Some((_, existing)) = state
@@ -1505,11 +1532,11 @@ impl HybridSearchService {
                     .inflight
                     .insert(request.clone(), (inflight_id, rx.resubscribe()));
                 let svc = Arc::clone(self);
-                let cache_state = Arc::clone(&self.cache_state);
+                let inflight_state = Arc::clone(&self.inflight_state);
                 let req = request.clone();
                 tokio::spawn(async move {
                     let mut guard = PageInflightGuard {
-                        state: cache_state,
+                        state: inflight_state,
                         entry: Some((req.clone(), inflight_id)),
                     };
                     let result = match tokio::time::timeout(
@@ -1531,17 +1558,18 @@ impl HybridSearchService {
                     };
 
                     {
-                        let mut state = svc.cache_state.lock().await;
+                        let mut state = svc.inflight_state.lock().await;
                         if let Ok(page) = &result {
                             if !ctx.cache_ttl.is_zero()
                                 && page.restriction_generation
                                     == svc.repo.search_restriction_generation()
                             {
-                                insert_cached_page_locked(
-                                    &mut state.cache,
+                                svc.page_cache.insert(
                                     req.clone(),
-                                    page.clone(),
-                                    ctx.cache_ttl,
+                                    CachedSteamPage {
+                                        page: Arc::clone(page),
+                                        cached_at: Instant::now(),
+                                    },
                                 );
                             }
                         }
@@ -1626,7 +1654,7 @@ impl HybridSearchService {
         if tx.receiver_count() > 1 {
             return false;
         }
-        let mut state = self.cache_state.lock().await;
+        let mut state = self.inflight_state.lock().await;
         if tx.receiver_count() <= 1 {
             if let Some(id) = guard.id() {
                 state.remove_inflight_if_matches(req, id);
@@ -1649,14 +1677,7 @@ impl HybridSearchService {
             .await
             .clone();
         if outcome.is_err() {
-            let mut state = self.cache_state.lock().await;
-            if state
-                .cache
-                .get(request)
-                .is_some_and(|entry| Arc::ptr_eq(&entry.page, page))
-            {
-                state.cache.remove(request);
-            }
+            self.invalidate_cached_page_if_same(request, page);
         }
         outcome
     }
@@ -1776,34 +1797,6 @@ impl HybridSearchService {
             tracing::debug!("Steam search warm cache queue full; skipping this warm-up batch");
         }
     }
-}
-
-fn insert_cached_page_locked(
-    cache: &mut HashMap<SteamSearchRequest, CachedSteamPage>,
-    request: SteamSearchRequest,
-    page: Arc<SharedSteamPage>,
-    cache_ttl: Duration,
-) {
-    cache.retain(|_, entry| {
-        entry.cached_at.elapsed() < cache_ttl
-            && entry.page.restriction_generation == page.restriction_generation
-    });
-    if !cache.contains_key(&request) && cache.len() >= MAX_SEARCH_CACHE_ENTRIES {
-        if let Some(oldest_key) = cache
-            .iter()
-            .min_by_key(|(_, entry)| entry.cached_at)
-            .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
-        }
-    }
-    cache.insert(
-        request,
-        CachedSteamPage {
-            page,
-            cached_at: Instant::now(),
-        },
-    );
 }
 
 fn remaining_timeout(deadline: Instant) -> anyhow::Result<Duration> {
@@ -2862,7 +2855,7 @@ mod tests {
             tokio::spawn(async move { svc2.search(&make_query("DropWhileQueued"), None).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !svc
-                .cache_state
+                .inflight_state
                 .lock()
                 .await
                 .inflight
@@ -2882,7 +2875,7 @@ mod tests {
         let q3 = tokio::spawn(async move { svc3.search(&make_query("StillWaiting"), None).await });
         tokio::time::timeout(Duration::from_secs(2), async {
             while !svc
-                .cache_state
+                .inflight_state
                 .lock()
                 .await
                 .inflight
@@ -2902,7 +2895,7 @@ mod tests {
         assert_eq!(out3.mode, SearchExecutionMode::Hybrid);
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !svc.cache_state.lock().await.inflight.is_empty() {
+            while !svc.inflight_state.lock().await.inflight.is_empty() {
                 tokio::task::yield_now().await;
             }
         })
@@ -2924,7 +2917,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_inflight_guard_drop_does_not_remove_replacement_entry() {
-        let state = Arc::new(Mutex::new(SearchCacheState::default()));
+        let state = Arc::new(Mutex::new(InflightSearchState::default()));
         let req = SteamSearchRequest {
             query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
             file_type: MATCHING_FILE_TYPE_ITEMS,
@@ -3429,5 +3422,111 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(zero_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn moka_page_cache_bounds_capacity_expires_stale_and_guards_invalidation() {
+        use crate::config::CatalogConfig;
+        use crate::upstream::MockWorkshopUpstream;
+
+        let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
+        let svc = HybridSearchService::new(
+            Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+            repo.clone(),
+            Arc::new(MockWorkshopUpstream::new()),
+        );
+        let gen0 = repo.search_restriction_generation();
+        let make_req = |kw: &str| SteamSearchRequest {
+            query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+            file_type: MATCHING_FILE_TYPE_ITEMS,
+            page: 1,
+            num_per_page: 30,
+            search_text: Some(kw.to_owned()),
+            required_tags: Vec::new(),
+            language: 0,
+            days: None,
+            search_text_target: None,
+        };
+        let make_page = |total, restriction_generation| {
+            Arc::new(SharedSteamPage {
+                raw: WorkshopQueryPage {
+                    total,
+                    next_cursor: None,
+                    outcomes: Vec::new(),
+                },
+                restriction_generation,
+                restrictions_outcome: OnceCell::new(),
+            })
+        };
+        let make_ctx = |cache_ttl| SteamFetchCtx {
+            app_id: 550,
+            cache_ttl,
+            steam_timeout: Duration::from_secs(4),
+            deadline: Instant::now() + Duration::from_secs(4),
+            cache_steam_results: true,
+            restriction_generation: gen0,
+        };
+
+        for idx in 0..(MAX_SEARCH_CACHE_ENTRIES + 64) {
+            svc.page_cache.insert(
+                make_req(&format!("cap_{idx}")),
+                CachedSteamPage {
+                    page: make_page(idx, gen0),
+                    cached_at: Instant::now(),
+                },
+            );
+        }
+        svc.page_cache.run_pending_tasks();
+        assert!(svc.page_cache.entry_count() <= MAX_SEARCH_CACHE_ENTRIES);
+
+        // Zero TTL bypasses without deleting; expired or stale-generation entries are evicted on lookup.
+        let stale_req = make_req("stale");
+        svc.page_cache.insert(
+            stale_req.clone(),
+            CachedSteamPage {
+                page: make_page(1, gen0),
+                cached_at: Instant::now() - Duration::from_secs(10),
+            },
+        );
+        assert!(svc
+            .lookup_cached_page(&stale_req, make_ctx(Duration::ZERO))
+            .is_none());
+        assert!(svc
+            .lookup_cached_page(&stale_req, make_ctx(Duration::from_secs(60)))
+            .is_some());
+        assert!(svc
+            .lookup_cached_page(&stale_req, make_ctx(Duration::from_secs(5)))
+            .is_none());
+        assert!(!svc.page_cache.contains_key(&stale_req));
+
+        svc.page_cache.insert(
+            stale_req.clone(),
+            CachedSteamPage {
+                page: make_page(2, gen0.wrapping_add(1)),
+                cached_at: Instant::now(),
+            },
+        );
+        assert!(svc
+            .lookup_cached_page(&stale_req, make_ctx(Duration::from_secs(60)))
+            .is_none());
+        assert!(!svc.page_cache.contains_key(&stale_req));
+
+        // Pointer-guarded invalidation preserves a newer replacement entry.
+        let ptr_req = make_req("ptr_guard");
+        let (old_page, new_page) = (make_page(10, gen0), make_page(20, gen0));
+        svc.page_cache.insert(
+            ptr_req.clone(),
+            CachedSteamPage {
+                page: Arc::clone(&new_page),
+                cached_at: Instant::now(),
+            },
+        );
+        svc.invalidate_cached_page_if_same(&ptr_req, &old_page);
+        let kept = svc
+            .lookup_cached_page(&ptr_req, make_ctx(Duration::from_secs(60)))
+            .unwrap();
+        assert!(Arc::ptr_eq(&kept, &new_page));
+        svc.invalidate_cached_page_if_same(&ptr_req, &new_page);
+        assert!(!svc.page_cache.contains_key(&ptr_req));
     }
 }

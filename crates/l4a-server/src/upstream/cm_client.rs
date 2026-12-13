@@ -16,7 +16,7 @@ use chrono::{DateTime, Utc};
 use l4a_protocol::{
     CatalogSteamStatus, SteamAuthFlowStatus, SteamAuthMode, SteamConnectionState, WorkshopId,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -27,7 +27,7 @@ use steam_vent_proto_steam::steammessages_publishedfile_steamclient::{
 };
 use tokio::sync::{Mutex, RwLock, Semaphore};
 
-const MAX_PERSONA_CACHE_ENTRIES: usize = 10_000;
+const MAX_PERSONA_CACHE_ENTRIES: u64 = 10_000;
 const SEARCH_PERSONA_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
@@ -98,7 +98,7 @@ pub(super) struct SteamCmInner {
     pub(super) meta: Arc<RwLock<ConnectionMeta>>,
     pub(super) auth_flow: Mutex<AuthFlowSlot>,
     pub(super) guard_file_lock: Arc<StdMutex<()>>,
-    pub(super) persona_cache: RwLock<HashMap<u64, String>>,
+    pub(super) persona_cache: moka::sync::Cache<u64, String>,
     search_persona_gate: Arc<Semaphore>,
     request_gate: Arc<Semaphore>,
     total_requests: AtomicU64,
@@ -124,7 +124,7 @@ impl SteamCmClient {
                 })),
                 auth_flow: Mutex::new(AuthFlowSlot::default()),
                 guard_file_lock: Arc::new(StdMutex::new(())),
-                persona_cache: RwLock::new(HashMap::new()),
+                persona_cache: moka::sync::Cache::new(MAX_PERSONA_CACHE_ENTRIES),
                 search_persona_gate: Arc::new(Semaphore::new(1)),
                 request_gate: Arc::new(Semaphore::new(concurrency)),
                 total_requests: AtomicU64::new(0),
@@ -320,12 +320,11 @@ impl SteamCmInner {
             return;
         }
         let missing: Vec<u64> = {
-            let cache = self.persona_cache.read().await;
             let mut seen = HashSet::with_capacity(steam_ids.len());
             steam_ids
                 .iter()
                 .copied()
-                .filter(|id| *id > 0 && !cache.contains_key(id) && seen.insert(*id))
+                .filter(|id| *id > 0 && !self.persona_cache.contains_key(id) && seen.insert(*id))
                 .collect()
         };
         if missing.is_empty() {
@@ -340,7 +339,6 @@ impl SteamCmInner {
             if let Ok(resp) =
                 service_method_lossy(conn, req, GET_PLAYER_LINK_DETAILS_RESPONSE_SCHEMA).await
             {
-                let mut cache = self.persona_cache.write().await;
                 if self.config_store.get().steam.mode != SteamAuthMode::Account {
                     return;
                 }
@@ -349,15 +347,11 @@ impl SteamCmInner {
                     if let Some(ref name) = acc.public_data.persona_name {
                         let trimmed = name.trim();
                         if sid > 0 && !trimmed.is_empty() {
-                            if !cache.contains_key(&sid) && cache.len() >= MAX_PERSONA_CACHE_ENTRIES
-                            {
-                                let drop_n = (MAX_PERSONA_CACHE_ENTRIES / 4).max(1);
-                                let keys: Vec<u64> = cache.keys().take(drop_n).copied().collect();
-                                for key in keys {
-                                    cache.remove(&key);
-                                }
+                            if self.config_store.get().steam.mode != SteamAuthMode::Account {
+                                self.persona_cache.invalidate_all();
+                                return;
                             }
-                            cache.insert(sid, trimmed.to_string());
+                            self.persona_cache.insert(sid, trimmed.to_string());
                         }
                     }
                 }
@@ -373,20 +367,18 @@ impl SteamCmInner {
     ) -> Vec<WorkshopObservation> {
         self.resolve_persona_names(conn, &detail_creator_ids(details))
             .await;
-        self.map_cached_details(details, observed_at).await
+        self.map_cached_details(details, observed_at)
     }
 
-    async fn map_cached_details(
+    fn map_cached_details(
         &self,
         details: &[PublishedFileDetails],
         observed_at: DateTime<Utc>,
     ) -> Vec<WorkshopObservation> {
-        let persona_map = self.persona_cache.read().await;
-
         details
             .iter()
             .filter_map(|d| {
-                let creator_name = d.creator.and_then(|cid| persona_map.get(&cid).cloned());
+                let creator_name = d.creator.and_then(|cid| self.persona_cache.get(&cid));
                 map_detail(d, creator_name, observed_at)
             })
             .collect()
@@ -655,8 +647,7 @@ impl WorkshopUpstream for SteamCmClient {
 
             let outcomes = self
                 .inner
-                .map_cached_details(&resp.publishedfiledetails, observed_at)
-                .await;
+                .map_cached_details(&resp.publishedfiledetails, observed_at);
             if !resp.publishedfiledetails.is_empty() && outcomes.is_empty() {
                 let msg = "Steam CM search_files 未核验任何返回的条目".to_string();
                 self.inner.record_request_failure(msg.clone()).await;
@@ -784,8 +775,6 @@ mod tests {
         client
             .inner
             .persona_cache
-            .write()
-            .await
             .insert(11, "Cached creator".into());
         let details = [11, 22].map(|creator| PublishedFileDetails {
             publishedfileid: Some(creator),
@@ -795,7 +784,7 @@ mod tests {
             ..Default::default()
         });
 
-        let outcomes = client.inner.map_cached_details(&details, Utc::now()).await;
+        let outcomes = client.inner.map_cached_details(&details, Utc::now());
         assert_eq!(outcomes.len(), 2);
         for (outcome, expected) in outcomes.into_iter().zip([Some("Cached creator"), None]) {
             let WorkshopFetchOutcome::Found { item } = outcome.outcome else {
@@ -803,5 +792,32 @@ mod tests {
             };
             assert_eq!(item.creator_name.as_deref(), expected);
         }
+    }
+
+    #[test]
+    fn persona_cache_bounds_capacity_and_retains_hot_entries() {
+        let client = SteamCmClient::new(Arc::new(CatalogConfigStore::new(
+            None,
+            CatalogConfig::default(),
+        )));
+        client.inner.persona_cache.insert(1, "Hot Creator".into());
+        for _ in 0..8 {
+            assert_eq!(
+                client.inner.persona_cache.get(&1).as_deref(),
+                Some("Hot Creator")
+            );
+        }
+        for id in 2..=(MAX_PERSONA_CACHE_ENTRIES + 500) {
+            client
+                .inner
+                .persona_cache
+                .insert(id, format!("Creator {id}"));
+        }
+        client.inner.persona_cache.run_pending_tasks();
+        assert!(client.inner.persona_cache.entry_count() <= MAX_PERSONA_CACHE_ENTRIES);
+        assert_eq!(
+            client.inner.persona_cache.get(&1).as_deref(),
+            Some("Hot Creator")
+        );
     }
 }

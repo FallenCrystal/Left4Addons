@@ -129,12 +129,7 @@ async fn cancelling_anonymous_switch_during_config_commit_clears_the_session() {
     config.steam.refresh_token = Some("fixture-token".into());
     let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
     let steam = SteamCmClient::new(store.clone());
-    steam
-        .inner
-        .persona_cache
-        .write()
-        .await
-        .insert(1, "Fixture".into());
+    steam.inner.persona_cache.insert(1, "Fixture".into());
 
     let (locked, wait_for_lock) = tokio::sync::oneshot::channel();
     let (release, wait_for_release) = tokio::sync::oneshot::channel();
@@ -167,7 +162,8 @@ async fn cancelling_anonymous_switch_during_config_commit_clears_the_session() {
     assert_eq!(status.connection_state, SteamConnectionState::Disconnected);
     assert!(status.account_name.is_none());
     assert_eq!(steam.inner.connection.lock().await.generation, 1);
-    assert!(steam.inner.persona_cache.read().await.is_empty());
+    assert!(!steam.inner.persona_cache.contains_key(&1));
+    assert_eq!(steam.inner.persona_cache.entry_count(), 0);
     let (disk, _) = CatalogConfig::load_or_init(&path).unwrap();
     assert_eq!(disk.steam.mode, SteamAuthMode::Anonymous);
     assert!(disk.steam.account_name.is_none());
