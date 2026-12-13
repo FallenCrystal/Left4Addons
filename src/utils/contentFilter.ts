@@ -22,17 +22,6 @@ import {
 
 export type CoverFilterMode = 'none' | 'lazy' | 'blur' | 'hide';
 
-export const FILTER_REMOTE_VERDICT_MAX_AGE_MS = 60 * 60 * 1000;
-
-export function filterVerdictExpiresAt(
-  verdict: FilterItemVerdict,
-  mode: ClientFilterConfig['mode'],
-): number {
-  if (mode === 'local') return Infinity;
-  const evaluatedAt = Date.parse(verdict.evaluatedAt);
-  return Number.isFinite(evaluatedAt) ? evaluatedAt + FILTER_REMOTE_VERDICT_MAX_AGE_MS : 0;
-}
-
 export function isAutomaticFilterTargetEnabled(
   targetKey: string,
   config: Pick<ClientFilterConfig, 'enabled' | 'applyToLibrary' | 'applyToWorkshop'>,
@@ -88,8 +77,6 @@ export interface DetailFilterState extends EffectiveModalities, FilterEvaluation
 export function createDefaultFilterConfig(): ClientFilterConfig {
   return {
     enabled: false,
-    mode: 'local',
-    customEndpointUrl: null,
     applyToWorkshop: true,
     applyToLibrary: true,
     localCommand: '',
@@ -255,10 +242,6 @@ function fmtF32Fixed4(v: number): string {
   return normalized.toFixed(4);
 }
 
-function trimTrailingSlashes(s: string): string {
-  return s.trim().replace(/\/+$/, '');
-}
-
 function rustDebugScoreTarget(target: FilterScoreTarget): string {
   switch (target) {
     case 'gore':
@@ -273,29 +256,12 @@ function rustDebugScoreTarget(target: FilterScoreTarget): string {
   }
 }
 
-export interface FilterPolicySignatureOptions {
-  httpsOnly?: boolean;
-}
-
-export function computeFilterPolicySignature(
-  filter: ClientFilterConfig,
-  options?: FilterPolicySignatureOptions,
-): string {
+export function computeFilterPolicySignature(filter: ClientFilterConfig): string {
   const maxImages = Number.isFinite(filter.maxImages)
     ? Math.min(8, Math.max(1, Math.round(filter.maxImages)))
     : 2;
-  const httpsOnly = options?.httpsOnly ?? true;
 
-  let modePart: string;
-  switch (filter.mode) {
-    case 'custom_endpoint':
-      modePart = `custom:url=${trimTrailingSlashes(filter.customEndpointUrl ?? '')}:https=${httpsOnly}:max=${maxImages}`;
-      break;
-    case 'local':
-    default:
-      modePart = `local:cmd=${fnv1aHex((filter.localCommand ?? '').trim())}:cwd=${fnv1aHex((filter.localWorkingDir ?? '').trim())}:max=${maxImages}`;
-      break;
-  }
+  const modePart = `local:cmd=${fnv1aHex((filter.localCommand ?? '').trim())}:cwd=${fnv1aHex((filter.localWorkingDir ?? '').trim())}:max=${maxImages}`;
 
   const raw = `v6|${modePart}|st=${rustDebugScoreTarget(filter.scoreTarget)}|df=${filter.enableDirectFlag}:${fmtF32Fixed4(filter.flagThreshold)}|sub=${filter.subdivideModalities}:${fmtF32Fixed4(filter.modalityThreshold)}`;
   return `pol_${fnv1aHex(raw)}`;

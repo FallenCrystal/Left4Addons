@@ -1,5 +1,5 @@
 use crate::error::CoreError;
-use l4a_protocol::{AppConfig, ClientFilterSourceMode};
+use l4a_protocol::AppConfig;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -109,7 +109,7 @@ pub(crate) fn load_config_with_migration(
                 cfg.filter.enabled = false;
                 migration.legacy_catalog_mode = true;
                 tracing::warn!(
-                    "Legacy filter mode = \"catalog\" was removed; pausing content filtering until a Local command or Custom Endpoint is configured"
+                    "Legacy filter mode = \"catalog\" was removed; pausing content filtering until a local --stdio command is configured"
                 );
             }
             if was_enabled && legacy_llm_enabled && !cfg.filter.enable_direct_flag {
@@ -122,7 +122,6 @@ pub(crate) fn load_config_with_migration(
             if was_enabled
                 && !legacy_catalog
                 && (legacy_git_deploy || cfg.filter.local_command.trim().is_empty())
-                && cfg.filter.mode == ClientFilterSourceMode::Local
                 && cfg.filter.local_command.trim().is_empty()
             {
                 cfg.filter.enabled = false;
@@ -199,7 +198,6 @@ mode = "catalog"
         .unwrap();
         let (cfg, mig) = load_config_with_migration(&catalog_mode).unwrap();
         assert!(!cfg.filter.enabled);
-        assert_eq!(cfg.filter.mode, ClientFilterSourceMode::Local);
         assert!(mig.legacy_catalog_mode);
 
         let legacy_deploy = dir.path().join("legacy_deploy.toml");

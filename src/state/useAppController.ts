@@ -26,8 +26,8 @@ export type {
 
 function samePolicy(a: AppConfig, b: AppConfig): boolean {
   return (
-    computeFilterPolicySignature(a.filter, { httpsOnly: a.httpsOnly }) ===
-    computeFilterPolicySignature(b.filter, { httpsOnly: b.httpsOnly })
+    computeFilterPolicySignature(a.filter) ===
+    computeFilterPolicySignature(b.filter)
   );
 }
 
@@ -126,7 +126,7 @@ export function useAppController(onOpenReconcile?: () => void) {
         cachedFilterVerdicts: policyUnchanged ? current.cachedFilterVerdicts : [],
         filterPolicySignature: policyUnchanged
           ? current.filterPolicySignature
-          : computeFilterPolicySignature(config.filter, { httpsOnly: config.httpsOnly }),
+          : computeFilterPolicySignature(config.filter),
       });
     },
     [nextSnapshotSeq, publishSnapshot],

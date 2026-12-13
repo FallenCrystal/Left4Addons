@@ -2,9 +2,6 @@ use crate::ids::{AddonId, WorkshopId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub const CATALOG_FILTER_MAX_BODY_BYTES: usize = 48 * 1024 * 1024;
-pub const FILTER_REMOTE_VERDICT_MAX_AGE_SECS: i64 = 3_600;
-
 // Stock Left4Filters 1.1 reports corpse scores and the routed overall score.
 // Its default thresholds are needed when it supplies no separate routing metadata.
 const STOCK_CORPSE_THRESHOLD: f32 = 0.3854;
@@ -194,34 +191,6 @@ impl FilterProbabilities {
     }
 }
 
-/// Request contract for custom JSON prediction endpoints.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct FilterPredictRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub workshop_id: Option<WorkshopId>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub tags: Vec<String>,
-    #[serde(
-        alias = "image_base64",
-        default,
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub image_base64: Option<String>,
-    #[serde(
-        alias = "images_base64",
-        default,
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub images_base64: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub image_urls: Vec<String>,
-}
-
 /// Wire request DTO for raw `Left4Filters` endpoints (`deploy/server.py` & `deploy/jsonl_api.py`),
 /// which expect `snake_case` image fields (`image_base64`, `images_base64`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -242,15 +211,6 @@ pub struct RawFilterPredictRequest {
 // ============================================================================
 // Desktop Client Filter Configuration, Local Stdio Worker & Exclusions
 // ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum ClientFilterSourceMode {
-    #[default]
-    #[serde(alias = "catalog")]
-    Local,
-    CustomEndpoint,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -297,10 +257,6 @@ pub enum ExclusionDisplayLevel {
 pub struct ClientFilterConfig {
     #[serde(default)]
     pub enabled: bool,
-    #[serde(default)]
-    pub mode: ClientFilterSourceMode,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub custom_endpoint_url: Option<String>,
     #[serde(default = "default_true")]
     pub apply_to_workshop: bool,
     #[serde(default = "default_true")]
@@ -339,8 +295,6 @@ impl Default for ClientFilterConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: ClientFilterSourceMode::Local,
-            custom_endpoint_url: None,
             apply_to_workshop: true,
             apply_to_library: true,
             local_command: String::new(),
@@ -517,32 +471,20 @@ pub struct FilterEvaluationBatchResponse {
 
 impl ClientFilterConfig {
     /// Canonical deterministic policy identifier shared across native engine, IPC events, and UI.
-    pub fn canonical_policy_signature(&self, https_only: bool) -> String {
+    pub fn canonical_policy_signature(&self) -> String {
         let max_images = self.max_images.clamp(1, 8);
-        let mode_part = match self.mode {
-            ClientFilterSourceMode::Local => format!(
-                "local:cmd={}:cwd={}:max={}",
-                fnv1a_hex(self.local_command.trim().as_bytes()),
-                fnv1a_hex(
-                    self.local_working_dir
-                        .as_deref()
-                        .unwrap_or("")
-                        .trim()
-                        .as_bytes()
-                ),
-                max_images
-            ),
-            ClientFilterSourceMode::CustomEndpoint => format!(
-                "custom:url={}:https={}:max={}",
-                self.custom_endpoint_url
+        let mode_part = format!(
+            "local:cmd={}:cwd={}:max={}",
+            fnv1a_hex(self.local_command.trim().as_bytes()),
+            fnv1a_hex(
+                self.local_working_dir
                     .as_deref()
                     .unwrap_or("")
                     .trim()
-                    .trim_end_matches('/'),
-                https_only,
-                max_images
+                    .as_bytes()
             ),
-        };
+            max_images
+        );
         let raw = format!(
             "v6|{mode_part}|st={:?}|df={}:{:.4}|sub={}:{:.4}",
             self.score_target,
@@ -604,19 +546,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_catalog_filter_mode_deserializes_to_local() {
-        let parsed: ClientFilterSourceMode = serde_json::from_str("\"catalog\"").unwrap();
-        assert_eq!(parsed, ClientFilterSourceMode::Local);
-    }
-
-    #[test]
     fn failure_display_defaults_to_notice_and_does_not_change_the_policy() {
         let mut cfg: ClientFilterConfig = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(cfg.failure_display, FilterFailureDisplay::Notice);
-        let signature = cfg.canonical_policy_signature(true);
+        let signature = cfg.canonical_policy_signature();
 
         cfg.failure_display = FilterFailureDisplay::AsFlagged;
-        assert_eq!(cfg.canonical_policy_signature(true), signature);
+        assert_eq!(cfg.canonical_policy_signature(), signature);
         assert_eq!(
             serde_json::to_value(&cfg).unwrap()["failureDisplay"],
             "as_flagged"
@@ -627,7 +563,6 @@ mod tests {
     fn canonical_policy_signature_tracks_local_command_cwd_and_max_images() {
         let base = ClientFilterConfig {
             enabled: true,
-            mode: ClientFilterSourceMode::Local,
             local_command: "python deploy/l4filter.py --stdio".into(),
             local_working_dir: Some("/opt/l4f".into()),
             max_images: 2,
@@ -647,21 +582,20 @@ mod tests {
         };
 
         assert_ne!(
-            base.canonical_policy_signature(true),
-            diff_cmd.canonical_policy_signature(true)
+            base.canonical_policy_signature(),
+            diff_cmd.canonical_policy_signature()
         );
         assert_ne!(
-            base.canonical_policy_signature(true),
-            diff_cwd.canonical_policy_signature(true)
+            base.canonical_policy_signature(),
+            diff_cwd.canonical_policy_signature()
         );
         assert_ne!(
-            base.canonical_policy_signature(true),
-            diff_max.canonical_policy_signature(true)
+            base.canonical_policy_signature(),
+            diff_max.canonical_policy_signature()
         );
 
         let golden = ClientFilterConfig {
             enabled: true,
-            mode: ClientFilterSourceMode::Local,
             local_command: r#""C:\工具\Left4Filters\python.exe" "C:\数据\l4filter.py" --stdio"#
                 .into(),
             local_working_dir: Some(r"C:\工具\Left4Filters\deploy".into()),
@@ -674,7 +608,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            golden.canonical_policy_signature(true),
+            golden.canonical_policy_signature(),
             "pol_45337b612a6f65a08ca286c5c447ea32"
         );
     }

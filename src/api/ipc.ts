@@ -217,7 +217,6 @@ export type GameUpdateDummyPolicy =
 export const LEFT4FILTERS_DOCS_URL =
   'https://github.com/FallenCrystal/Left4Filters/blob/main/deploy/README.md';
 
-export type ClientFilterSourceMode = 'local' | 'custom_endpoint';
 export type FilterScoreTarget = 'overall' | 'gore' | 'nsfw' | 'max_category';
 export type FlaggedItemAction = 'mark_only' | 'hide_image' | 'blur_card' | 'hide_card';
 export type FilterFailureDisplay = 'notice' | 'as_flagged';
@@ -256,8 +255,6 @@ export interface FilterProbabilities {
 
 export interface ClientFilterConfig {
   enabled: boolean;
-  mode: ClientFilterSourceMode;
-  customEndpointUrl?: string | null;
   applyToWorkshop: boolean;
   applyToLibrary: boolean;
   localCommand: string;

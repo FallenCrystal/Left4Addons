@@ -7,22 +7,17 @@ use crate::error::CoreError;
 use crate::filter::image_prep::{
     self, PreparedImage, FILTER_MAX_IMAGE_BYTES as MAX_INLINE_IMAGE_BYTES,
 };
-use crate::filter::stdio::{
-    merge_raw_max, split_images_by_raw_budget, MAX_RAW_PREDICT_IMAGE_BATCH_BYTES,
-};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
-use chrono::{TimeDelta, Utc};
+use chrono::Utc;
 use futures_util::stream::{self, StreamExt};
 use l4a_logging::http::AuditedSend;
 use l4a_protocol::{
-    AddonId, AddonSummary, AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent,
-    FilterDecisionSource, FilterEvaluationBatchResponse, FilterEvaluationItemResult,
-    FilterEvaluationTarget, FilterItemVerdict, FilterPredictRequest, FilterProbabilities,
-    FilterScoreTarget, FilterTargetOutcome, RawFilterPredictRequest, CATALOG_FILTER_MAX_BODY_BYTES,
-    FILTER_REMOTE_VERDICT_MAX_AGE_SECS,
+    AddonId, AddonSummary, AppConfig, ClientFilterConfig, CoreEvent, FilterDecisionSource,
+    FilterEvaluationBatchResponse, FilterEvaluationItemResult, FilterEvaluationTarget,
+    FilterItemVerdict, FilterProbabilities, FilterScoreTarget, FilterTargetOutcome,
+    RawFilterPredictRequest,
 };
-use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::sync::MutexGuard;
@@ -39,15 +34,6 @@ pub(crate) fn is_loopback_url(raw: &str) -> bool {
                 h.eq_ignore_ascii_case("localhost") || matches!(h, "127.0.0.1" | "::1" | "[::1]")
             })
     })
-}
-
-pub(crate) fn remote_verdict_cache_max_age(cfg: &ClientFilterConfig) -> Option<TimeDelta> {
-    match cfg.mode {
-        ClientFilterSourceMode::Local => None,
-        ClientFilterSourceMode::CustomEndpoint => {
-            Some(TimeDelta::seconds(FILTER_REMOTE_VERDICT_MAX_AGE_SECS))
-        }
-    }
 }
 
 pub fn collect_addon_image_sources(addon: &AddonSummary) -> Vec<String> {
@@ -321,9 +307,7 @@ pub async fn evaluate_targets(
     };
 
     let policy = EvaluationPolicy {
-        signature: app_cfg
-            .filter
-            .canonical_policy_signature(app_cfg.https_only),
+        signature: app_cfg.filter.canonical_policy_signature(),
         cache_generation: generation,
         max_images: effective_max_images(&app_cfg.filter),
         automatic,
@@ -363,7 +347,6 @@ async fn evaluate_on_policy(
     policy: &EvaluationPolicy,
 ) -> Result<Vec<FilterEvaluationItemResult>, CoreError> {
     let cfg = &app_cfg.filter;
-    let max_age = remote_verdict_cache_max_age(cfg);
     let batch_started = std::time::Instant::now();
 
     let mut addons = HashMap::new();
@@ -412,7 +395,7 @@ async fn evaluate_on_policy(
                 &content_sig,
                 &policy.signature,
                 expected_addon_sig.as_deref(),
-                max_age,
+                None,
             )? {
                 cached.complete = true;
                 cached_hits.push(CachedHit {
@@ -464,8 +447,7 @@ async fn evaluate_on_policy(
     emit_cached_verdicts_if_still_valid(engine, policy, cached_hits);
 
     if !miss_groups.is_empty() {
-        let prestart_err = if cfg.mode == ClientFilterSourceMode::Local
-            && !engine.local_filter().is_running()
+        let prestart_err = if !engine.local_filter().is_running()
             && cfg.auto_start_local_service
             && engine.local_filter().is_configured()
         {
@@ -503,7 +485,6 @@ async fn evaluate_on_policy(
         }
     }
     tracing::info!(
-        mode = ?cfg.mode,
         automatic = policy.automatic,
         targets = targets.len(),
         cache_hits = cache_hit_count,
@@ -564,7 +545,6 @@ async fn run_deduplicated_misses(
                     tracing::info!(
                         target_key = %group.target.target_key,
                         title = %l4a_logging::redact::truncate(&group.target.title, 80),
-                        mode = ?app_cfg.filter.mode,
                         flagged = verdict.flagged,
                         source = ?verdict.decision_source,
                         score = verdict.evaluated_score,
@@ -724,18 +704,6 @@ enum ValidatedRemoteImage {
     Mirrored(String),
 }
 
-#[derive(Debug, Clone)]
-struct CustomEndpointUsed {
-    url: String,
-    is_raw_predict: bool,
-}
-
-#[derive(Debug, Clone)]
-enum BackendPredictor {
-    LocalStdio { auto_start: bool },
-    CustomEndpoint(CustomEndpointUsed),
-}
-
 async fn evaluate_single_target(
     engine: &L4aEngine,
     app_cfg: &AppConfig,
@@ -750,7 +718,7 @@ async fn evaluate_single_target(
     let submitted_slot_indices: Vec<usize> = imgs.iter().map(|(idx, _)| *idx).collect();
     let images_b64: Vec<String> = imgs.into_iter().map(|(_, b64)| b64).collect();
     policy.check_target(engine, target)?;
-    let (mut probs, backend) = fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
+    let (mut probs, auto_start) = fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
 
     let evaluated_score = probs.score_for(cfg.score_target);
     let direct_flag_score = match cfg.score_target {
@@ -774,7 +742,7 @@ async fn evaluate_single_target(
     // issue follow-up unimodal predict calls when flagged & subdivide_modalities is true.
     if flagged && cfg.subdivide_modalities {
         policy.check_target(engine, target)?;
-        populate_missing_unimodal_scores(engine, &backend, target, &images_b64, &mut probs).await;
+        populate_missing_unimodal_scores(engine, auto_start, target, &images_b64, &mut probs).await;
     }
 
     let evaluated_image_indices = compute_evaluated_image_indices(&submitted_slot_indices, &probs);
@@ -1132,338 +1100,47 @@ async fn fetch_loopback_image(
     Ok((fmt.to_mime_type().to_string(), bytes))
 }
 
-pub(crate) fn resolve_filter_endpoint_url(
-    raw_base: &str,
-    append_suffix: &str,
-    preserve_if_ends_with: &[&str],
-    label: &str,
-) -> Result<String, CoreError> {
-    let mut parsed = url::Url::parse(raw_base.trim())
-        .map_err(|_| CoreError::InvalidInput(format!("{label}不是有效的 URL")))?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || parsed.host_str().is_none()
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-    {
-        return Err(CoreError::InvalidInput(format!(
-            "{label}仅支持不带内联凭据的 HTTP/HTTPS 协议"
-        )));
-    }
-    let clean_path = parsed.path().trim_end_matches('/').to_string();
-    if preserve_if_ends_with
-        .iter()
-        .any(|sfx| clean_path.ends_with(sfx))
-    {
-        parsed.set_path(&clean_path);
-    } else {
-        parsed.set_path(&format!("{clean_path}{append_suffix}"));
-    }
-    parsed.set_fragment(None);
-    Ok(parsed.into())
-}
-
 async fn fetch_probabilities(
     engine: &L4aEngine,
     app_cfg: &AppConfig,
     target: &FilterEvaluationTarget,
     images_b64: &[String],
-) -> Result<(FilterProbabilities, BackendPredictor), CoreError> {
+) -> Result<(FilterProbabilities, bool), CoreError> {
     let cfg = &app_cfg.filter;
-    match cfg.mode {
-        ClientFilterSourceMode::Local => {
-            let probs = engine
-                .local_filter()
-                .predict_local(
-                    &target.title,
-                    target.description.as_deref(),
-                    &target.tags,
-                    images_b64,
-                    cfg.auto_start_local_service,
-                )
-                .await?;
-            Ok((
-                probs,
-                BackendPredictor::LocalStdio {
-                    auto_start: cfg.auto_start_local_service,
-                },
-            ))
-        }
-        ClientFilterSourceMode::CustomEndpoint => {
-            let base = cfg
-                .custom_endpoint_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    CoreError::Config("未配置自定义过滤服务端点 (customEndpointUrl)".into())
-                })?;
-
-            let parsed_base = url::Url::parse(base)
-                .map_err(|_| CoreError::InvalidInput("自定义过滤服务端点不是有效的 URL".into()))?;
-            let clean_path = parsed_base.path().trim_end_matches('/');
-
-            if clean_path.ends_with("/api/v1/filter/predict") {
-                let direct_catalog_url = resolve_filter_endpoint_url(
-                    base,
-                    "",
-                    &["/api/v1/filter/predict"],
-                    "自定义过滤服务端点",
-                )?;
-                let req = FilterPredictRequest {
-                    workshop_id: target.workshop_id,
-                    title: Some(target.title.clone()),
-                    description: target.description.clone(),
-                    tags: target.tags.clone(),
-                    image_base64: None,
-                    images_base64: images_b64.to_vec(),
-                    image_urls: Vec::new(),
-                };
-                let probs = post_catalog_predict(engine, &direct_catalog_url, &req)
-                    .await
-                    .map_err(|err| err.into_core_error(&direct_catalog_url))?;
-                return Ok((
-                    probs,
-                    BackendPredictor::CustomEndpoint(CustomEndpointUsed {
-                        url: direct_catalog_url,
-                        is_raw_predict: false,
-                    }),
-                ));
-            }
-
-            if clean_path.ends_with("/predict") {
-                let direct_raw_url =
-                    resolve_filter_endpoint_url(base, "", &["/predict"], "自定义过滤服务端点")?;
-                let probs =
-                    post_raw_predict_subbatched(engine, &direct_raw_url, target, images_b64)
-                        .await?;
-                return Ok((
-                    probs,
-                    BackendPredictor::CustomEndpoint(CustomEndpointUsed {
-                        url: direct_raw_url,
-                        is_raw_predict: true,
-                    }),
-                ));
-            }
-
-            let catalog_style_url = resolve_filter_endpoint_url(
-                base,
-                "/api/v1/filter/predict",
-                &[],
-                "自定义过滤服务端点",
-            )?;
-            let catalog_req = FilterPredictRequest {
-                workshop_id: target.workshop_id,
-                title: Some(target.title.clone()),
-                description: target.description.clone(),
-                tags: target.tags.clone(),
-                image_base64: None,
-                images_base64: images_b64.to_vec(),
-                image_urls: Vec::new(),
-            };
-            match post_catalog_predict(engine, &catalog_style_url, &catalog_req).await {
-                Ok(probs) => Ok((
-                    probs,
-                    BackendPredictor::CustomEndpoint(CustomEndpointUsed {
-                        url: catalog_style_url,
-                        is_raw_predict: false,
-                    }),
-                )),
-                Err(PredictHttpOutcome::NotFound) => {
-                    let raw_predict_url =
-                        resolve_filter_endpoint_url(base, "/predict", &[], "自定义过滤服务端点")?;
-                    let probs =
-                        post_raw_predict_subbatched(engine, &raw_predict_url, target, images_b64)
-                            .await?;
-                    Ok((
-                        probs,
-                        BackendPredictor::CustomEndpoint(CustomEndpointUsed {
-                            url: raw_predict_url,
-                            is_raw_predict: true,
-                        }),
-                    ))
-                }
-                Err(PredictHttpOutcome::PayloadTooLarge(size_err)) => {
-                    let raw_predict_url =
-                        resolve_filter_endpoint_url(base, "/predict", &[], "自定义过滤服务端点")?;
-                    match post_raw_predict_subbatched(engine, &raw_predict_url, target, images_b64)
-                        .await
-                    {
-                        Ok(probs) => Ok((
-                            probs,
-                            BackendPredictor::CustomEndpoint(CustomEndpointUsed {
-                                url: raw_predict_url,
-                                is_raw_predict: true,
-                            }),
-                        )),
-                        Err(_) => Err(size_err),
-                    }
-                }
-                Err(err) => Err(err.into_core_error(&catalog_style_url)),
-            }
-        }
-    }
-}
-
-async fn post_raw_predict_subbatched(
-    engine: &L4aEngine,
-    url: &str,
-    target: &FilterEvaluationTarget,
-    images_b64: &[String],
-) -> Result<FilterProbabilities, CoreError> {
-    let sub_batches = split_images_by_raw_budget(images_b64, MAX_RAW_PREDICT_IMAGE_BATCH_BYTES);
-    let mut parts: Vec<(usize, FilterProbabilities)> = Vec::with_capacity(sub_batches.len());
-    for sub_imgs in sub_batches {
-        let count = sub_imgs.len();
-        let req = RawFilterPredictRequest {
-            title: Some(target.title.clone()),
-            description: target.description.clone(),
-            tags: target.tags.clone(),
-            image_base64: None,
-            images_base64: sub_imgs,
-        };
-        let mut probs = post_predict_request(engine, url, &req).await?;
-        probs.infer_stock_corpse_review(count);
-        parts.push((count, probs));
-    }
-    Ok(merge_raw_max(parts))
-}
-
-enum PredictHttpOutcome {
-    NotFound,
-    PayloadTooLarge(CoreError),
-    Other(CoreError),
-}
-
-impl PredictHttpOutcome {
-    fn into_core_error(self, url: &str) -> CoreError {
-        match self {
-            Self::NotFound => CoreError::NotFound(format!("过滤预测接口不存在 (404): {url}")),
-            Self::PayloadTooLarge(err) | Self::Other(err) => err,
-        }
-    }
-}
-
-fn serialize_catalog_request(req: &FilterPredictRequest) -> Result<Vec<u8>, PredictHttpOutcome> {
-    let body = serde_json::to_vec(req)
-        .map_err(|e| PredictHttpOutcome::Other(CoreError::InvalidInput(e.to_string())))?;
-    if body.len() > CATALOG_FILTER_MAX_BODY_BYTES {
-        return Err(PredictHttpOutcome::PayloadTooLarge(
-            CoreError::InvalidInput("内容过滤请求超过 48 MiB 体积限制".into()),
-        ));
-    }
-    Ok(body)
-}
-
-async fn post_catalog_predict(
-    engine: &L4aEngine,
-    url: &str,
-    request: &FilterPredictRequest,
-) -> Result<FilterProbabilities, PredictHttpOutcome> {
-    let body = serialize_catalog_request(request)?;
-    let builder = engine
-        .prepare_routed_post(url, Duration::from_secs(30))
-        .map_err(PredictHttpOutcome::Other)?;
-    send_predict_request(
-        builder
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(body),
-    )
-    .await
-}
-
-async fn post_predict_with_status<T: Serialize + ?Sized>(
-    engine: &L4aEngine,
-    url: &str,
-    req_body: &T,
-) -> Result<FilterProbabilities, PredictHttpOutcome> {
-    let builder = engine
-        .prepare_routed_post(url, Duration::from_secs(30))
-        .map_err(PredictHttpOutcome::Other)?;
-    send_predict_request(builder.json(req_body)).await
-}
-
-async fn send_predict_request(
-    builder: reqwest::RequestBuilder,
-) -> Result<FilterProbabilities, PredictHttpOutcome> {
-    let resp = builder
-        .send_audited("filter.predict")
-        .await
-        .map_err(|e| PredictHttpOutcome::Other(CoreError::Network(e.to_string())))?;
-
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Err(PredictHttpOutcome::NotFound);
-    }
-    if !status.is_success() {
-        return Err(PredictHttpOutcome::Other(CoreError::Network(format!(
-            "过滤服务端点返回 HTTP {status}"
-        ))));
-    }
-    resp.json::<FilterProbabilities>()
-        .await
-        .map_err(|e| PredictHttpOutcome::Other(CoreError::Network(e.to_string())))
-}
-
-async fn post_predict_request<T: Serialize + ?Sized>(
-    engine: &L4aEngine,
-    url: &str,
-    req_body: &T,
-) -> Result<FilterProbabilities, CoreError> {
-    post_predict_with_status(engine, url, req_body)
-        .await
-        .map_err(|err| err.into_core_error(url))
+    let probs = engine
+        .local_filter()
+        .predict_local(
+            &target.title,
+            target.description.as_deref(),
+            &target.tags,
+            images_b64,
+            cfg.auto_start_local_service,
+        )
+        .await?;
+    Ok((probs, cfg.auto_start_local_service))
 }
 
 async fn post_unimodal_predict(
     engine: &L4aEngine,
-    backend: &BackendPredictor,
+    auto_start: bool,
     title: Option<String>,
     description: Option<String>,
     tags: Vec<String>,
     images_base64: Vec<String>,
 ) -> Result<FilterProbabilities, CoreError> {
-    match backend {
-        BackendPredictor::LocalStdio { auto_start } => {
-            let req = RawFilterPredictRequest {
-                title,
-                description,
-                tags,
-                image_base64: None,
-                images_base64,
-            };
-            engine.local_filter().predict_raw(&req, *auto_start).await
-        }
-        BackendPredictor::CustomEndpoint(ep) => {
-            if ep.is_raw_predict {
-                let req = RawFilterPredictRequest {
-                    title,
-                    description,
-                    tags,
-                    image_base64: None,
-                    images_base64,
-                };
-                let mut probs = post_predict_request(engine, &ep.url, &req).await?;
-                probs.infer_stock_corpse_review(req.images_base64.len());
-                Ok(probs)
-            } else {
-                let req = FilterPredictRequest {
-                    workshop_id: None,
-                    title,
-                    description,
-                    tags,
-                    image_base64: None,
-                    images_base64,
-                    image_urls: Vec::new(),
-                };
-                post_predict_request(engine, &ep.url, &req).await
-            }
-        }
-    }
+    let req = RawFilterPredictRequest {
+        title,
+        description,
+        tags,
+        image_base64: None,
+        images_base64,
+    };
+    engine.local_filter().predict_raw(&req, auto_start).await
 }
 
 async fn populate_missing_unimodal_scores(
     engine: &L4aEngine,
-    backend: &BackendPredictor,
+    auto_start: bool,
     target: &FilterEvaluationTarget,
     images_b64: &[String],
     probs: &mut FilterProbabilities,
@@ -1495,7 +1172,7 @@ async fn populate_missing_unimodal_scores(
     if has_text && probs.text_prob.is_none() && !server_omitted_text_scores {
         if let Ok(tp) = post_unimodal_predict(
             engine,
-            backend,
+            auto_start,
             Some(target.title.clone()),
             target.description.clone(),
             target.tags.clone(),
@@ -1513,7 +1190,7 @@ async fn populate_missing_unimodal_scores(
                 probs.title_prob = probs.text_prob;
             } else if let Ok(tr) = post_unimodal_predict(
                 engine,
-                backend,
+                auto_start,
                 Some(target.title.clone()),
                 None,
                 target.tags.clone(),
@@ -1530,7 +1207,7 @@ async fn populate_missing_unimodal_scores(
                 probs.description_prob = probs.text_prob;
             } else if let Ok(dr) = post_unimodal_predict(
                 engine,
-                backend,
+                auto_start,
                 None,
                 target.description.clone(),
                 Vec::new(),
@@ -1555,8 +1232,15 @@ async fn populate_missing_unimodal_scores(
         let mut corpse_indices = Vec::new();
         let mut all_ok = true;
         for (index, b64) in images_b64.iter().enumerate() {
-            match post_unimodal_predict(engine, backend, None, None, Vec::new(), vec![b64.clone()])
-                .await
+            match post_unimodal_predict(
+                engine,
+                auto_start,
+                None,
+                None,
+                Vec::new(),
+                vec![b64.clone()],
+            )
+            .await
             {
                 Ok(ir) => {
                     let score = ir.fusion_score();
@@ -1854,30 +1538,6 @@ mod tests {
             validate_filter_image_redirect_hop(&hop),
             Err(CoreError::InvalidInput(_))
         ));
-    }
-
-    #[test]
-    fn endpoint_url_append_preserves_query_parameters() {
-        assert_eq!(
-            resolve_filter_endpoint_url(
-                "https://filter.example.com/base?token=abc&v=2",
-                "/api/v1/filter/predict",
-                &["/api/v1/filter/predict"],
-                "endpoint"
-            )
-            .unwrap(),
-            "https://filter.example.com/base/api/v1/filter/predict?token=abc&v=2"
-        );
-        assert_eq!(
-            resolve_filter_endpoint_url(
-                "https://filter.example.com/predict/?token=abc",
-                "",
-                &["/predict"],
-                "endpoint"
-            )
-            .unwrap(),
-            "https://filter.example.com/predict?token=abc"
-        );
     }
 
     #[test]

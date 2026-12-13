@@ -1069,7 +1069,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     // 4. localCommand / localWorkingDir trimming and maxImages changes affect computeFilterPolicySignature
     const sigBase = computeFilterPolicySignature(
       makeEnabledConfig({
-        mode: 'local',
         localCommand: 'python l4filter.py --stdio',
         localWorkingDir: null,
         maxImages: 2,
@@ -1077,7 +1076,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     );
     const sigWhitespace = computeFilterPolicySignature(
       makeEnabledConfig({
-        mode: 'local',
         localCommand: '  python l4filter.py --stdio  ',
         localWorkingDir: '   ',
         maxImages: 2,
@@ -1085,7 +1083,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     );
     const sigDifferentCmd = computeFilterPolicySignature(
       makeEnabledConfig({
-        mode: 'local',
         localCommand: 'python l4filter.py --stdio --vision-provider cuda',
         localWorkingDir: null,
         maxImages: 2,
@@ -1093,7 +1090,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     );
     const sigDifferentCwd = computeFilterPolicySignature(
       makeEnabledConfig({
-        mode: 'local',
         localCommand: 'python l4filter.py --stdio',
         localWorkingDir: '/opt/Left4Filters/deploy',
         maxImages: 2,
@@ -1101,7 +1097,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     );
     const sigDifferentMaxImages = computeFilterPolicySignature(
       makeEnabledConfig({
-        mode: 'local',
         localCommand: 'python l4filter.py --stdio',
         localWorkingDir: null,
         maxImages: 4,
@@ -1116,7 +1111,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
     expect(
       computeFilterPolicySignature(
         makeEnabledConfig({
-          mode: 'local',
           localCommand: '"C:\\工具\\Left4Filters\\python.exe" "C:\\数据\\l4filter.py" --stdio',
           localWorkingDir: 'C:\\工具\\Left4Filters\\deploy',
           maxImages: 4,
@@ -1126,7 +1120,6 @@ describe('contentFilter pure resolution & calibration logic', () => {
           subdivideModalities: true,
           modalityThreshold: 0.45,
         }),
-        { httpsOnly: true },
       ),
     ).toBe('pol_45337b612a6f65a08ca286c5c447ea32');
 

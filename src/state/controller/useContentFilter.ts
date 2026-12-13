@@ -16,7 +16,6 @@ import {
   buildAddonFilterTarget,
   buildAddonRevisionHint,
   buildWorkshopFilterTarget,
-  filterVerdictExpiresAt,
   isAutomaticFilterTargetEnabled,
   computeFilterPolicySignature,
   createDefaultFilterConfig,
@@ -204,18 +203,13 @@ export function useContentFilter({
 }: UseContentFilterParams) {
   const defaultConfig = useMemo(() => createDefaultFilterConfig(), []);
   const filterConfig: ClientFilterConfig = snapshot?.config.filter ?? defaultConfig;
-  const httpsOnly = snapshot?.config.httpsOnly;
 
   const computedPolicySignature = useMemo(
-    () =>
-      computeFilterPolicySignature(filterConfig, {
-        httpsOnly,
-      }),
-    [filterConfig, httpsOnly],
+    () => computeFilterPolicySignature(filterConfig),
+    [filterConfig],
   );
   const policySignature = snapshot?.filterPolicySignature?.trim() || computedPolicySignature;
   const [cacheGenerationFloor, setCacheGenerationFloor] = useState(0);
-  const [verdictsExpiredThrough, setVerdictsExpiredThrough] = useState(() => Date.now());
   const snapshotCacheGeneration = snapshot?.filterCacheGeneration ?? 0;
   const cacheGeneration = Math.max(cacheGenerationFloor, snapshotCacheGeneration);
 
@@ -307,7 +301,6 @@ export function useContentFilter({
       if (snapshot) {
         for (const key of Object.keys(nextMap)) {
           if (
-            filterVerdictExpiresAt(nextMap[key], filterConfig.mode) <= verdictsExpiredThrough ||
             (key.startsWith('addon:') && nextMap[key].revisionHint !== currentRevByKey.get(key))
           ) {
             delete nextMap[key];
@@ -328,11 +321,7 @@ export function useContentFilter({
 
       for (const v of cached) {
         if (v.targetKey.startsWith('sandbox:')) continue;
-        if (
-          v.complete === false ||
-          v.revisionHint == null ||
-          filterVerdictExpiresAt(v, filterConfig.mode) <= verdictsExpiredThrough
-        ) continue;
+        if (v.complete === false || v.revisionHint == null) continue;
         const currentRev = currentRevByKey.get(v.targetKey);
         if (currentRev === undefined || v.revisionHint !== currentRev) {
           continue;
@@ -523,13 +512,10 @@ export function useContentFilter({
   }, [snapshotRef]);
 
   const mergeVerdicts = useCallback((incoming: FilterItemVerdict[]) => {
-    const mode = filterConfigRef.current.mode;
-    const now = Date.now();
     const relevant = incoming.filter((verdict) =>
       !verdict.targetKey.startsWith('sandbox:') &&
       targetStillEligible(verdict.targetKey, verdict.revisionHint) &&
-      (verdict.complete !== false || verdict.flagged) &&
-      filterVerdictExpiresAt(verdict, mode) > now,
+      (verdict.complete !== false || verdict.flagged),
     );
     if (relevant.length === 0) return;
 
@@ -541,7 +527,7 @@ export function useContentFilter({
       const complete = verdict.complete !== false;
       if (existing && existing.revisionHint === verdict.revisionHint) {
         const existingComplete = existing.complete !== false;
-        if (existingComplete && !complete && filterVerdictExpiresAt(existing, mode) > now) continue;
+        if (existingComplete && !complete) continue;
         if (
           existingComplete === complete &&
           Date.parse(existing.evaluatedAt) > Date.parse(verdict.evaluatedAt)
@@ -585,8 +571,7 @@ export function useContentFilter({
   const isCurrentEvaluation = useCallback((targetKey: string, revision: string) => {
     const verdict = filterVerdictsRef.current[targetKey];
     return evaluatedRevisionsRef.current[targetKey] === revision &&
-      verdict && verdict.complete !== false &&
-      filterVerdictExpiresAt(verdict, filterConfigRef.current.mode) > Date.now();
+      verdict && verdict.complete !== false;
   }, []);
 
   const isTargetInFlight = useCallback((sigNow: string, targetKey: string, rev: string) => {
@@ -595,52 +580,6 @@ export function useContentFilter({
       (inFlightTargetRevsRef.current.get(`${targetKey}::${rev}`) ?? 0) > 0
     );
   }, []);
-
-  useEffect(() => {
-    if (filterConfig.mode === 'local') return;
-    const expireVerdicts = () => {
-      const now = Date.now();
-      const expired = Object.keys(filterVerdictsRef.current).filter((key) =>
-        filterVerdictExpiresAt(filterVerdictsRef.current[key], filterConfig.mode) <= now,
-      );
-      if (expired.length === 0) return;
-      for (const key of expired) {
-        const verdict = filterVerdictsRef.current[key];
-        failedSigsRef.current.delete(`${policySigRef.current}::${key}::${verdict.revisionHint ?? ''}`);
-        delete filterVerdictsRef.current[key];
-        delete evaluatedRevisionsRef.current[key];
-      }
-      setVerdictsExpiredThrough(now);
-      const sig = policySigRef.current;
-      const generation = cacheGenerationRef.current;
-      const expiredKeys = new Set(expired);
-      setFailedStore((prev) => removeTargetKeys(prev, sig, expiredKeys));
-      setVerdictStore((prev) => {
-        if (prev.policySig !== sig || prev.cacheGeneration !== generation) return prev;
-        const map = { ...prev.map };
-        const revisions = { ...prev.revisions };
-        for (const key of expired) {
-          if (!map[key] || filterVerdictExpiresAt(map[key], filterConfig.mode) > now) continue;
-          delete map[key];
-          delete revisions[key];
-        }
-        return { ...prev, map, revisions };
-      });
-      setEvalRetryNonce((n) => n + 1);
-    };
-
-    const deadline = Object.values(filterVerdicts).reduce(
-      (soonest, verdict) => Math.min(soonest, filterVerdictExpiresAt(verdict, filterConfig.mode)),
-      Infinity,
-    );
-    if (!Number.isFinite(deadline)) return;
-    const timer = window.setTimeout(expireVerdicts, Math.max(0, deadline - Date.now()));
-    document.addEventListener('visibilitychange', expireVerdicts);
-    return () => {
-      window.clearTimeout(timer);
-      document.removeEventListener('visibilitychange', expireVerdicts);
-    };
-  }, [filterConfig.mode, filterVerdicts]);
 
   const flushEvaluationQueue = useCallback(() => {
     if (flushTimerRef.current !== null) {
@@ -1101,15 +1040,12 @@ export function useContentFilter({
   const handleFilterVerdictsUpdated = useCallback(
     (verdicts: FilterItemVerdict[], eventPolicySignature?: string, generation = 0) => {
       if (eventPolicySignature === policySigRef.current && generation === cacheGenerationRef.current) {
-        const mode = filterConfigRef.current.mode;
-        const now = Date.now();
         const completedKeys: string[] = [];
         for (const verdict of verdicts) {
           if (
             verdict.targetKey.startsWith('sandbox:') ||
             verdict.complete === false ||
-            !targetStillEligible(verdict.targetKey, verdict.revisionHint) ||
-            filterVerdictExpiresAt(verdict, mode) <= now
+            !targetStillEligible(verdict.targetKey, verdict.revisionHint)
           ) {
             continue;
           }

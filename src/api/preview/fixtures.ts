@@ -561,9 +561,6 @@ export function createInitialSnapshot(): DashboardSnapshot {
         ...createDefaultFilterConfig(),
         localCommand: 'python /opt/Left4Filters/deploy/l4filter.py --stdio',
       },
-      {
-        httpsOnly: true,
-      },
     ),
   };
 }

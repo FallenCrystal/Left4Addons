@@ -184,11 +184,10 @@ export function SettingsView({
   const normalizeFilterConfigForDirtyCheck = (
     f: AppConfig['filter'],
   ): AppConfig['filter'] => {
-    const { localWorkingDir, customEndpointUrl, ...rest } = f;
+    const { localWorkingDir, ...rest } = f;
     return {
       ...rest,
       localWorkingDir: localWorkingDir ?? null,
-      customEndpointUrl: customEndpointUrl ?? null,
     };
   };
 

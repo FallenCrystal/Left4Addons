@@ -253,13 +253,12 @@ pub async fn save_config(
     let saved = audited(
         "save_config",
         format!(
-            "loading_dir={:?} workshop_dir={:?} catalog_server={:?} https_only={} steamworks_disabled={} filter_mode={:?}",
+            "loading_dir={:?} workshop_dir={:?} catalog_server={:?} https_only={} steamworks_disabled={}",
             config.loading_dir,
             config.workshop_dir,
             config.catalog_server_url.as_deref().map(redact_url_str),
             config.https_only,
-            config.disable_steamworks_sdk,
-            config.filter.mode
+            config.disable_steamworks_sdk
         ),
         no_summary,
         async move { engine.save_config_nonblocking(config).await },

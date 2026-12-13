@@ -30,7 +30,7 @@ use crate::watcher::AddonWatcher;
 use crate::workshop::{ResilientDownloader, WorkshopResolver};
 pub(crate) use filter::FilterCacheState;
 use filter::{sanitize_filter_config, sanitize_filter_config_for_startup};
-use l4a_protocol::{AppConfig, ClientFilterSourceMode, CoreEvent, DashboardSnapshot, WorkshopId};
+use l4a_protocol::{AppConfig, CoreEvent, DashboardSnapshot, WorkshopId};
 use std::collections::HashMap;
 use std::fs;
 use std::io;
@@ -301,6 +301,7 @@ impl L4aEngine {
         &self.loopback_http_client
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare_routed_post(
         &self,
         url: &str,
@@ -323,7 +324,7 @@ impl L4aEngine {
     }
 
     pub(crate) fn current_filter_policy_signature(&self, cfg: &AppConfig) -> String {
-        cfg.filter.canonical_policy_signature(cfg.https_only)
+        cfg.filter.canonical_policy_signature()
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -414,7 +415,6 @@ impl L4aEngine {
                 guard.loading_dir != next.loading_dir || guard.workshop_dir != next.workshop_dir;
             let worker_changed = guard.filter.local_command != next.filter.local_command
                 || guard.filter.local_working_dir != next.filter.local_working_dir
-                || guard.filter.mode != next.filter.mode
                 || (guard.filter.enabled && !next.filter.enabled);
             let detach_hook = (guard.enable_hotplug && !next.enable_hotplug)
                 || (next.enable_hotplug && guard.enable_live_hotplug && !next.enable_live_hotplug);
@@ -491,8 +491,7 @@ impl L4aEngine {
     pub fn save_config(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
         let (saved, filter_worker_changed) = self.apply_saved_config(next)?;
         if filter_worker_changed {
-            let keep_running =
-                saved.filter.enabled && saved.filter.mode == ClientFilterSourceMode::Local;
+            let keep_running = saved.filter.enabled;
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let lf = self.local_filter.clone();
                 handle.spawn(async move {
@@ -506,8 +505,7 @@ impl L4aEngine {
     pub async fn save_config_async(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
         let (saved, filter_worker_changed) = self.apply_saved_config(next)?;
         if filter_worker_changed {
-            let keep_running =
-                saved.filter.enabled && saved.filter.mode == ClientFilterSourceMode::Local;
+            let keep_running = saved.filter.enabled;
             self.local_filter
                 .stop_if_launch_mismatched(keep_running)
                 .await;
@@ -525,8 +523,7 @@ impl L4aEngine {
                 .await
                 .map_err(|err| CoreError::Io(io::Error::other(err)))??;
         if filter_worker_changed {
-            let keep_running =
-                saved.filter.enabled && saved.filter.mode == ClientFilterSourceMode::Local;
+            let keep_running = saved.filter.enabled;
             self.local_filter
                 .stop_if_launch_mismatched(keep_running)
                 .await;
@@ -626,10 +623,9 @@ impl L4aEngine {
         let config = self.config();
         let addons = self.db.list_addons()?;
         let filter_policy_signature = self.current_filter_policy_signature(&config);
-        let max_age = crate::filter::evaluator::remote_verdict_cache_max_age(&config.filter);
         let raw_verdict_rows = self
             .db
-            .list_filter_verdicts_for_policy(&filter_policy_signature, max_age)?;
+            .list_filter_verdicts_for_policy(&filter_policy_signature, None)?;
 
         let addon_sigs_by_key: HashMap<String, String> = addons
             .iter()

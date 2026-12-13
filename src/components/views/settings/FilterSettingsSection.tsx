@@ -23,7 +23,6 @@ import {
   type AddonSummary,
   type AppConfig,
   type ClientFilterConfig,
-  type ClientFilterSourceMode,
   type ExclusionDisplayLevel,
   type FilterEvaluationTarget,
   type FilterExclusionRecord,
@@ -44,7 +43,6 @@ import { formatAddonDisplayName, formatTimestamp } from '../../../utils/format';
 import {
   Button,
   IconButton,
-  SegmentedButton,
   Select,
   Switch,
   TextField,
@@ -375,35 +373,6 @@ export function FilterSettingsSection({
             onChange={(next) => onUpdateFilter((curr) => ({ ...curr, applyToLibrary: next }))}
           />
         </div>
-
-        <div className="l4a-divider" />
-
-        <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-          <span className="md-title-small">{t('filter.settings.sourceMode')}</span>
-          <SegmentedButton<ClientFilterSourceMode>
-            ariaLabel={t('filter.settings.sourceMode')}
-            value={filter.mode}
-            onChange={(next) => onUpdateFilter((curr) => ({ ...curr, mode: next }))}
-            options={[
-              { value: 'local', label: t('filter.settings.modes.local') },
-              { value: 'custom_endpoint', label: t('filter.settings.modes.custom_endpoint') },
-            ]}
-          />
-        </div>
-
-        {filter.mode === 'custom_endpoint' && (
-          <TextField
-            label={t('filter.settings.customEndpointUrl')}
-            placeholder="http://127.0.0.1:18790/predict"
-            value={filter.customEndpointUrl ?? ''}
-            onChange={(e) =>
-              onUpdateFilter((curr) => ({
-                ...curr,
-                customEndpointUrl: e.target.value || null,
-              }))
-            }
-          />
-        )}
 
         <div className="l4a-divider" />
 
