@@ -11,7 +11,7 @@
 | 桌面端 | `<运行目录>/l4a/logs/`（不可写时回退到系统 AppData） | `l4a.YYYY-MM-DD.log` |
 | `l4a-server` | 配置文件所在目录下的 `logs/`（`--log-dir` / `L4A_SERVER_LOG_DIR` 可覆盖） | `l4a-server.YYYY-MM-DD.log` |
 
-- 日期为本地时间，每天（或跨天后的首条日志）自动新建文件，同一天内多次启动追加到同一文件。
+- 文件名日期与切分边界为 **UTC**（`tracing-appender` 按 UTC 0 点按天新建文件，行内日志时间戳仍为本地时间），同一天内多次启动追加到同一文件。
 - 默认保留最近 **30** 个日志文件，超出的最旧文件会被自动删除（服务端可用 `--log-keep` / `L4A_SERVER_LOG_KEEP` 调整，`0` 表示不限制）。
 
 ## 日志格式与级别

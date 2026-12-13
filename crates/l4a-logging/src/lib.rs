@@ -1,7 +1,8 @@
 //! Shared logging for the Left4Addons desktop engine and the `l4a-server` catalog service.
 //!
-//! * Records (local date + time) are written to `<dir>/<stem>.YYYY-MM-DD.log` and, optionally,
-//!   to the console. Files roll daily via `tracing-appender`, which also prunes the oldest ones.
+//! * Records (local date + time) are written to `<dir>/<stem>.YYYY-MM-DD.log` (UTC date) and,
+//!   optionally, to the console. Files roll daily at 00:00 UTC via `tracing-appender`, which
+//!   also prunes the oldest ones.
 //! * [`http`] and [`process`] provide audited wrappers for outbound network requests and
 //!   external commands; [`redact`] masks credentials in URLs and command lines.
 //! * Records emitted through the `log` crate (e.g. by Tauri) are bridged into the same sinks,
@@ -210,6 +211,9 @@ mod tests {
     #[test]
     fn init_writes_dated_records_to_rolling_file() {
         let dir = tempfile::tempdir().unwrap();
+        let utc_before = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let local_before = Local::now().format("%Y-%m-%d").to_string();
+
         let mut opts = LogOptions::new(dir.path(), "l4a-test");
         opts.app_label = "test 1.0".into();
         opts.console = ConsoleTarget::None;
@@ -218,11 +222,21 @@ mod tests {
         assert!(session.file_logging);
         tracing::info!(target: "l4a::test", answer = 42, "hello log");
 
-        let today = Local::now().format("%Y-%m-%d").to_string();
-        let path = dir.path().join(format!("l4a-test.{today}.log"));
+        let utc_after = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let local_after = Local::now().format("%Y-%m-%d").to_string();
+        let path_after = dir.path().join(format!("l4a-test.{utc_after}.log"));
+        let path_before = dir.path().join(format!("l4a-test.{utc_before}.log"));
+        let path = if path_after.exists() {
+            path_after
+        } else {
+            path_before
+        };
         let text = fs::read_to_string(&path).unwrap();
         let record = text.lines().find(|l| l.contains("hello log")).unwrap();
-        assert!(record.starts_with(&today), "record lacks date: {record}");
+        assert!(
+            record.starts_with(&local_after) || record.starts_with(&local_before),
+            "record lacks local date ({local_before} / {local_after}): {record}"
+        );
         assert!(record.contains("l4a::test"));
         assert!(record.contains("answer=42"));
         assert!(
