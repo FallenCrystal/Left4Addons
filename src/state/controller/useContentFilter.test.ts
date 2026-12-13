@@ -7,7 +7,6 @@ import i18n from '../../i18n';
 import {
   buildAddonFilterTarget,
   computeFilterPolicySignature,
-  FILTER_REMOTE_VERDICT_MAX_AGE_MS,
   resolveDetailFilterState,
 } from '../../utils/contentFilter';
 import { getClient, type DesktopClient } from './types';
@@ -33,9 +32,7 @@ function safeVerdict(target: FilterEvaluationTarget, evaluatedAt = Date.now()): 
 }
 
 function policy(snapshot: DashboardSnapshot): string {
-  return computeFilterPolicySignature(snapshot.config.filter, {
-    httpsOnly: snapshot.config.httpsOnly,
-  });
+  return computeFilterPolicySignature(snapshot.config.filter);
 }
 
 function setup(snapshot: DashboardSnapshot, clientOverrides: Partial<DesktopClient>) {
@@ -99,14 +96,13 @@ describe('automatic content filter lifecycle', () => {
     },
   );
 
-  it('expires an in-memory remote verdict and rejects events from before a cache clear', async () => {
+  it('rejects events from before a cache clear', async () => {
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.filter.enabled = true;
-    snapshot.config.filter.mode = 'custom_endpoint';
     snapshot.addons = snapshot.addons.slice(0, 1);
     snapshot.filterPolicySignature = policy(snapshot);
     const target = buildAddonFilterTarget(snapshot.addons[0]);
-    const saved = safeVerdict(target, Date.now() - FILTER_REMOTE_VERDICT_MAX_AGE_MS + 100);
+    const saved = safeVerdict(target);
     snapshot.cachedFilterVerdicts = [saved];
     const sig = snapshot.filterPolicySignature;
     const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) => ({
@@ -123,11 +119,6 @@ describe('automatic content filter lifecycle', () => {
       clearFilterCache: async () => ({ count: 1, cacheGeneration: 1 }),
     });
     expect(result.current.filterVerdicts[target.targetKey]).toEqual(saved);
-    await act(() => vi.advanceTimersByTimeAsync(100));
-    expect(result.current.filterVerdicts[target.targetKey]).toBeUndefined();
-    await act(() => vi.advanceTimersByTimeAsync(50));
-    expect(evaluate).toHaveBeenCalledTimes(1);
-    expect(result.current.filterVerdicts[target.targetKey]).toBeDefined();
 
     await act(async () => { await result.current.clearFilterCache(); });
     act(() => result.current.handleFilterVerdictsUpdated([safeVerdict(target)], sig, 0));
@@ -192,7 +183,6 @@ describe('automatic content filter lifecycle', () => {
   it('clears failedTargetKeys and revealedCardIds for an addon when its revision changes', async () => {
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.filter.enabled = true;
-    snapshot.config.filter.mode = 'local';
     snapshot.config.filter.flaggedAction = 'blur_card';
     snapshot.addons = [snapshot.addons[0]];
     const target = buildAddonFilterTarget(snapshot.addons[0]);

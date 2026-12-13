@@ -17,10 +17,10 @@ use l4a_core::steam::MockSteamBridge;
 use l4a_core::workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
 use l4a_core::{AppPaths, EventSink, L4aEngine, NullEventSink};
 use l4a_protocol::{
-    AppConfig, ClientFilterConfig, ClientFilterSourceMode, CoreEvent, ExclusionDisplayLevel,
-    FilterDecisionSource, FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict,
-    FilterPredictRequest, FilterProbabilities, FilterTargetOutcome, LocalFilterServiceState,
-    RawFilterPredictRequest, UpsertFilterExclusionRequest,
+    AppConfig, ClientFilterConfig, CoreEvent, ExclusionDisplayLevel, FilterDecisionSource,
+    FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict, FilterProbabilities,
+    FilterTargetOutcome, LocalFilterServiceState, RawFilterPredictRequest,
+    UpsertFilterExclusionRequest,
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
@@ -43,6 +43,89 @@ fn python_executable() -> &'static str {
         }
     }
     panic!("python3 or python is required for stdio filter integration tests")
+}
+
+/// Local `--stdio` worker that forwards predict requests to a mock HTTP server.
+///
+/// Production only supports local stdio workers; these tests keep their axum mocks as the
+/// "model" and bridge them through a real JSONL subprocess. A base URL without a `/predict`
+/// path is probed at `/api/v1/filter/predict` first and then `/predict`.
+fn http_bridge_command(dir: &std::path::Path, url: &str) -> String {
+    let script = dir.join("http_bridge_worker.py");
+    std::fs::write(
+        &script,
+        r#"import json, sys, urllib.request, urllib.error
+from urllib.parse import urlparse
+URL = sys.argv[1]
+if urlparse(URL).path.rstrip("/").endswith("/predict"):
+    CANDIDATES = [URL]
+else:
+    base = URL.rstrip("/")
+    CANDIDATES = [base + "/api/v1/filter/predict", base + "/predict"]
+
+def post(url, body):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        return json.loads(resp.read())
+
+def predict(body):
+    last = None
+    for url in CANDIDATES:
+        try:
+            return post(url, body)
+        except urllib.error.HTTPError as err:
+            last = err
+            if err.code != 404:
+                break
+    raise last
+
+print(json.dumps({"event": "ready", "model": "HttpBridge", "version": "0", "vision_provider": "cpu"}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    op = req.get("op", "predict")
+    if op == "health":
+        print(json.dumps({"id": req_id, "status": "ok", "model": "HttpBridge", "version": "0", "vision_provider": "cpu"}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({"id": req_id, "status": "shutting_down"}), flush=True)
+        break
+    else:
+        body = {k: v for k, v in req.items() if k not in ("id", "op")}
+        try:
+            out = predict(body)
+            out["id"] = req_id
+            print(json.dumps(out), flush=True)
+        except Exception as err:
+            print(json.dumps({"id": req_id, "error": "bridge: %s" % err}), flush=True)
+"#,
+    )
+    .unwrap();
+    format!(
+        "\"{}\" \"{}\" \"{url}\"",
+        python_executable(),
+        script.display()
+    )
+}
+
+/// Request body accepted by the mocked prediction handlers (snake_case or camelCase keys).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[allow(dead_code)]
+struct FilterPredictRequest {
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default, alias = "imageBase64")]
+    image_base64: Option<String>,
+    #[serde(default, alias = "imagesBase64")]
+    images_base64: Vec<String>,
+    #[serde(default, alias = "imageUrls")]
+    image_urls: Vec<String>,
 }
 
 fn unwrap_verdicts(batch: FilterEvaluationBatchResponse) -> Vec<FilterItemVerdict> {
@@ -217,8 +300,7 @@ async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
         https_only: false,
         filter: ClientFilterConfig {
             enabled: true,
-            mode: ClientFilterSourceMode::CustomEndpoint,
-            custom_endpoint_url: Some(base_url.clone()),
+            local_command: http_bridge_command(dir.path(), &base_url.clone()),
             enable_direct_flag: true,
             flag_threshold: 0.72,
             subdivide_modalities: true,
@@ -458,90 +540,6 @@ fn library_exclusions_and_vpk_fingerprint_invalidation() {
 }
 
 #[tokio::test]
-async fn custom_endpoint_raw_predict_fallback_and_unimodal_followup() {
-    let img_safe = make_tiny_jpeg(10, 200, 10);
-    let img_nsfw = make_tiny_jpeg(220, 10, 200);
-    let img_nsfw_b64 = STANDARD.encode(&img_nsfw);
-    let img_safe_data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&img_safe));
-    let img_nsfw_data_url = format!("data:image/jpeg;base64,{img_nsfw_b64}");
-
-    let raw_calls = Arc::new(AtomicUsize::new(0));
-    let calls_ref = raw_calls.clone();
-    // Raw Left4Filters /predict server: does NOT expose /api/v1/filter/predict and returns ONLY {prob, gore_prob, nsfw_prob}
-    let app = Router::new().route(
-        "/predict",
-        post(move |Json(req): Json<RawFilterPredictRequest>| {
-            let calls_ref = calls_ref.clone();
-            let img_nsfw_b64 = img_nsfw_b64.clone();
-            async move {
-                calls_ref.fetch_add(1, Ordering::SeqCst);
-                let has_nsfw_img = req.images_base64.iter().any(|b| b == &img_nsfw_b64);
-                let p = if has_nsfw_img { 0.87 } else { 0.03 };
-                Json(json!({
-                    "prob": p,
-                    "gore_prob": 0.01,
-                    "nsfw_prob": p,
-                }))
-            }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: true, // Loopback custom endpoint must still work with https_only=true
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}")),
-                subdivide_modalities: true,
-                modality_threshold: 0.30,
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:9001".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Clean Survivor Title".into(),
-                description: Some("Clean description".into()),
-                tags: vec!["Survivors".into()],
-                image_sources: vec![img_safe_data_url, img_nsfw_data_url],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
-            .await
-            .unwrap(),
-    );
-
-    assert_eq!(verdicts.len(), 1);
-    assert!(verdicts[0].flagged);
-    assert!(!verdicts[0].text_sensitive);
-    assert!(verdicts[0].image_sensitive);
-    assert_eq!(verdicts[0].evaluated_image_indices, vec![0, 1]);
-    assert_eq!(verdicts[0].sensitive_image_indices, vec![1]);
-    // 1 joint call + follow-up text/title/desc + 2 per-image calls >= 4
-    assert!(raw_calls.load(Ordering::SeqCst) >= 4);
-}
-
-#[tokio::test]
 async fn oversized_preview_images_are_downscaled_before_reaching_the_filter() {
     // Wider than the runner's 4096 px cap, which Pillow would reject as a decompression bomb.
     let big: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(5000, 400, Rgb([30, 60, 90]));
@@ -583,8 +581,7 @@ async fn oversized_preview_images_are_downscaled_before_reaching_the_filter() {
             loading_dir: loading_dir.to_str().unwrap().into(),
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}")),
+                local_command: http_bridge_command(dir.path(), &format!("http://{addr}")),
                 ..Default::default()
             },
             ..Default::default()
@@ -655,8 +652,7 @@ async fn direct_flag_disabled_returns_model_safe() {
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(base_url),
+                local_command: http_bridge_command(dir.path(), &base_url),
                 enable_direct_flag: false,
                 flag_threshold: 0.72,
                 ..Default::default()
@@ -786,8 +782,7 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
             https_only: true,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("{base_url}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
                 ..Default::default()
             },
             ..Default::default()
@@ -1192,8 +1187,7 @@ preset = "strict"
             https_only: true,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("{base_url}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
                 ..Default::default()
             },
             ..Default::default()
@@ -1228,7 +1222,7 @@ preset = "strict"
 }
 
 #[tokio::test]
-async fn raw_predict_snake_case_wire_format_in_local_and_custom_endpoint_modes() {
+async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
     let safe_jpeg = make_tiny_jpeg(10, 200, 10);
     let nsfw_jpeg = make_tiny_jpeg(245, 12, 195);
     let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
@@ -1299,8 +1293,7 @@ async fn raw_predict_snake_case_wire_format_in_local_and_custom_endpoint_modes()
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}")),
+                local_command: http_bridge_command(dir.path(), &format!("http://{addr}")),
                 subdivide_modalities: true,
                 modality_threshold: 0.30,
                 ..Default::default()
@@ -1364,7 +1357,6 @@ for raw in sys.stdin:
     std::fs::write(&worker_py, py_script).unwrap();
 
     let mut local_cfg = engine.config();
-    local_cfg.filter.mode = ClientFilterSourceMode::Local;
     local_cfg.filter.local_command = format!("\"{py}\" \"{}\"", worker_py.display());
     local_cfg.filter.max_images = 4;
     engine.save_config_async(local_cfg).await.unwrap();
@@ -1440,8 +1432,7 @@ async fn in_place_addon_vpk_rescan_invalidates_snapshot_cached_filter_verdict() 
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
                 ..Default::default()
             },
             ..Default::default()
@@ -1584,8 +1575,7 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("{base_url}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
                 subdivide_modalities: true,
                 modality_threshold: 0.30,
                 ..Default::default()
@@ -1740,8 +1730,7 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(base_url.clone()),
+                local_command: http_bridge_command(dir.path(), &base_url.clone()),
                 subdivide_modalities: true,
                 modality_threshold: 0.30,
                 ..Default::default()
@@ -1774,97 +1763,6 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
         verdicts[0].sensitive_image_indices,
         vec![1],
         "slot 1 (inline NSFW) must not shift ahead of slot 0 (remote safe)"
-    );
-}
-
-#[tokio::test]
-async fn remote_endpoint_verdicts_expire_after_max_age_ttl() {
-    let predict_hits = Arc::new(AtomicUsize::new(0));
-    let hits_pred = predict_hits.clone();
-
-    let app = Router::new().route(
-        "/api/v1/filter/predict",
-        post(move |Json(_req): Json<FilterPredictRequest>| {
-            let hits_pred = hits_pred.clone();
-            async move {
-                hits_pred.fetch_add(1, Ordering::SeqCst);
-                Json(FilterProbabilities {
-                    prob: 0.91,
-                    gore_prob: 0.01,
-                    nsfw_prob: 0.91,
-                    text_prob: Some(0.91),
-                    title_prob: Some(0.91),
-                    ..Default::default()
-                })
-            }
-        }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(base_url),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    let target = FilterEvaluationTarget {
-        target_key: "ws:remote-ttl-1".into(),
-        addon_id: None,
-        workshop_id: None,
-        title: "Mod Sensitive Under Remote Endpoint".into(),
-        description: None,
-        tags: vec![],
-        image_sources: vec![],
-        revision_hint: Some("v1".into()),
-        bypass_cache: false,
-    };
-
-    let batch = engine
-        .evaluate_filter_items(vec![target.clone()])
-        .await
-        .unwrap();
-    let sig = batch.policy_signature.clone();
-    let verdicts = unwrap_verdicts(batch);
-    assert!(verdicts[0].flagged);
-    assert_eq!(predict_hits.load(Ordering::SeqCst), 1);
-    assert_eq!(engine.snapshot().unwrap().cached_filter_verdicts.len(), 1);
-
-    // Verify 1-hour max-age expiry on remote verdicts even when policy_sig is unchanged
-    let mut aged = verdicts[0].clone();
-    aged.evaluated_at = chrono::Utc::now() - chrono::TimeDelta::minutes(61);
-    let content_sig = l4a_core::filter::evaluator::compute_content_signature(&target, 4);
-    engine
-        .db()
-        .put_cached_filter_verdict(&target.target_key, &content_sig, None, &sig, &sig, &aged)
-        .unwrap();
-    assert!(
-        engine.snapshot().unwrap().cached_filter_verdicts.is_empty(),
-        "remote verdict older than 1 hour must expire from snapshot"
-    );
-    let _ = engine.evaluate_filter_items(vec![target]).await.unwrap();
-    assert_eq!(
-        predict_hits.load(Ordering::SeqCst),
-        2,
-        "expired >1h remote verdict must trigger fresh backend evaluation"
     );
 }
 
@@ -1915,8 +1813,7 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
                 flag_threshold: 0.72,
                 ..Default::default()
             },
@@ -1950,26 +1847,32 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
     next_cfg.filter.flag_threshold = 0.55;
     engine.save_config_async(next_cfg).await.unwrap();
 
-    let fast_batch = engine
-        .evaluate_filter_items(vec![FilterEvaluationTarget {
-            target_key: "ws:fast-new".into(),
-            addon_id: None,
-            workshop_id: None,
-            title: "Active Policy Item".into(),
-            description: None,
-            tags: vec![],
-            image_sources: vec![],
-            revision_hint: None,
-            bypass_cache: false,
-        }])
-        .await
-        .unwrap();
-    let active_sig = fast_batch.policy_signature.clone();
-    assert_eq!(engine.snapshot().unwrap().cached_filter_verdicts.len(), 1);
+    // The single stdio worker is busy with the old-policy item, so the active-policy item queues
+    // behind it and completes right after the old evaluation finishes late.
+    let engine_fast = engine.clone();
+    let fast_task = tokio::spawn(async move {
+        engine_fast
+            .evaluate_filter_items(vec![FilterEvaluationTarget {
+                target_key: "ws:fast-new".into(),
+                addon_id: None,
+                workshop_id: None,
+                title: "Active Policy Item".into(),
+                description: None,
+                tags: vec![],
+                image_sources: vec![],
+                revision_hint: None,
+                bypass_cache: false,
+            }])
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
 
     // Now allow the old-policy evaluation to finish late
     slow_release.notify_one();
     let slow_batch = slow_task.await.unwrap();
+    let fast_batch = fast_task.await.unwrap();
+    let active_sig = fast_batch.policy_signature.clone();
     assert_ne!(slow_batch.policy_signature, active_sig);
 
     // Active policy's cached verdict MUST remain intact, and old-policy verdict MUST NOT be persisted!
@@ -2054,8 +1957,7 @@ async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
                 ..Default::default()
             },
             ..Default::default()
@@ -2169,8 +2071,7 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/predict")),
+                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
                 ..Default::default()
             },
             ..Default::default()
@@ -2221,7 +2122,6 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
         std::fs::set_permissions(&failing_cmd, std::fs::Permissions::from_mode(0o700)).unwrap();
 
         let mut local_cfg = engine.config();
-        local_cfg.filter.mode = ClientFilterSourceMode::Local;
         local_cfg.filter.local_command = format!("\"{}\"", failing_cmd.display());
         local_cfg.filter.auto_start_local_service = true;
         engine.save_config_async(local_cfg).await.unwrap();
@@ -2274,7 +2174,7 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
 }
 
 #[tokio::test]
-async fn custom_endpoint_image_disabled_does_not_fabricate_zero_image_scores() {
+async fn image_disabled_does_not_fabricate_zero_image_scores() {
     use axum::{routing::post, Json, Router};
     use serde_json::json;
     use std::sync::{
@@ -2331,8 +2231,10 @@ async fn custom_endpoint_image_disabled_does_not_fabricate_zero_image_scores() {
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/api/v1/filter/predict")),
+                local_command: http_bridge_command(
+                    dir.path(),
+                    &format!("http://{addr}/api/v1/filter/predict"),
+                ),
                 enable_direct_flag: true,
                 flag_threshold: 0.72,
                 subdivide_modalities: true,
@@ -2386,7 +2288,7 @@ async fn custom_endpoint_image_disabled_does_not_fabricate_zero_image_scores() {
 }
 
 #[tokio::test]
-async fn streaming_evaluation_emits_fast_and_cached_cards_without_waiting_for_slow_cards() {
+async fn streaming_evaluation_emits_cached_cards_without_waiting_for_slow_cards() {
     let slow_started = Arc::new(tokio::sync::Notify::new());
     let slow_release = Arc::new(tokio::sync::Notify::new());
     let slow_started_srv = slow_started.clone();
@@ -2445,8 +2347,10 @@ async fn streaming_evaluation_emits_fast_and_cached_cards_without_waiting_for_sl
             https_only: false,
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/api/v1/filter/predict")),
+                local_command: http_bridge_command(
+                    dir.path(),
+                    &format!("http://{addr}/api/v1/filter/predict"),
+                ),
                 ..Default::default()
             },
             ..Default::default()
@@ -2477,15 +2381,10 @@ async fn streaming_evaluation_emits_fast_and_cached_cards_without_waiting_for_sl
     );
     while rx.try_recv().is_ok() {}
 
-    // Put the slow blocker at index 0 followed by 5 fast uncached cards (> EVAL_CONCURRENCY=4)
-    // and 1 cached card to prove both immediate emission and zero head-of-line blocking.
+    // The single local stdio worker serves one prediction at a time, so only the cached card can
+    // stream while the slow blocker occupies the worker.
     let batch_targets = vec![
         make_target("ws:slow-0", "[SLOW_BLOCKER] Slow Card"),
-        make_target("ws:fast-1", "Fast Safe 1"),
-        make_target("ws:fast-2", "[FLAG] Fast Flagged 2"),
-        make_target("ws:fast-3", "Fast Safe 3"),
-        make_target("ws:fast-4", "Fast Safe 4"),
-        make_target("ws:fast-5", "Fast Safe 5"),
         cached_target,
     ];
 
@@ -2502,13 +2401,13 @@ async fn streaming_evaluation_emits_fast_and_cached_cards_without_waiting_for_sl
         .await
         .expect("slow card should start evaluating");
 
-    // Collect all 6 non-blocked cards BEFORE releasing the slow card!
+    // Collect the cached card BEFORE releasing the slow card!
     let mut arrived_before_slow: Vec<String> = Vec::new();
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while arrived_before_slow.len() < 6 {
+    while arrived_before_slow.is_empty() {
         let ev = tokio::time::timeout_at(deadline, rx.recv())
             .await
-            .expect("fast & cached cards must emit before slow card completes")
+            .expect("cached card must emit before slow card completes")
             .expect("event channel should stay open");
         if let CoreEvent::FilterVerdictsUpdated { verdicts, .. } = ev {
             for verdict in verdicts {
@@ -2525,19 +2424,10 @@ async fn streaming_evaluation_emits_fast_and_cached_cards_without_waiting_for_sl
         !arrived_before_slow.contains(&"ws:slow-0".to_string()),
         "slow card has not been released yet"
     );
-    for expected in [
-        "ws:cached-0",
-        "ws:fast-1",
-        "ws:fast-2",
-        "ws:fast-3",
-        "ws:fast-4",
-        "ws:fast-5",
-    ] {
-        assert!(
-            arrived_before_slow.contains(&expected.to_string()),
-            "expected {expected} to stream before slow card finishes; got {arrived_before_slow:?}"
-        );
-    }
+    assert!(
+        arrived_before_slow.contains(&"ws:cached-0".to_string()),
+        "expected ws:cached-0 to stream before slow card finishes; got {arrived_before_slow:?}"
+    );
 
     // Release slow card and verify batch response preserves exact original input order.
     slow_release.notify_one();
@@ -2547,18 +2437,7 @@ async fn streaming_evaluation_emits_fast_and_cached_cards_without_waiting_for_sl
         .iter()
         .map(|item| item.target_key.as_str())
         .collect();
-    assert_eq!(
-        returned_keys,
-        vec![
-            "ws:slow-0",
-            "ws:fast-1",
-            "ws:fast-2",
-            "ws:fast-3",
-            "ws:fast-4",
-            "ws:fast-5",
-            "ws:cached-0",
-        ]
-    );
+    assert_eq!(returned_keys, vec!["ws:slow-0", "ws:cached-0"]);
 
     let slow_event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
         while let Some(ev) = rx.recv().await {
@@ -2648,8 +2527,10 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
                 enabled: true,
                 apply_to_library: true,
                 apply_to_workshop: true,
-                mode: ClientFilterSourceMode::CustomEndpoint,
-                custom_endpoint_url: Some(format!("http://{addr}/api/v1/filter/predict")),
+                local_command: http_bridge_command(
+                    dir.path(),
+                    &format!("http://{addr}/api/v1/filter/predict"),
+                ),
                 ..Default::default()
             },
             ..Default::default()
@@ -2849,7 +2730,6 @@ for raw in sys.stdin:
                 .into_owned(),
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::Local,
                 local_command: cmd_a.clone(),
                 local_working_dir: Some(dir.path().to_string_lossy().into_owned()),
                 ..Default::default()
@@ -2985,7 +2865,6 @@ for raw in sys.stdin:
                 .into_owned(),
             filter: ClientFilterConfig {
                 enabled: true,
-                mode: ClientFilterSourceMode::Local,
                 local_command: format!("\"{py}\" \"{}\"", worker_py.display()),
                 auto_start_local_service: true,
                 subdivide_modalities: false,

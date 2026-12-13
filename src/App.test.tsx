@@ -936,9 +936,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       subdivideModalities: true,
       maxImages: 4,
     };
-    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
-      httpsOnly: snapshot.config.httpsOnly,
-    });
+    const policySig = computeFilterPolicySignature(snapshot.config.filter);
     snapshot.filterPolicySignature = policySig;
 
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
@@ -1077,9 +1075,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       enabled: true,
       applyToLibrary: true,
     };
-    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
-      httpsOnly: snapshot.config.httpsOnly,
-    });
+    const policySig = computeFilterPolicySignature(snapshot.config.filter);
     snapshot.filterPolicySignature = policySig;
 
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
@@ -1366,9 +1362,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     snapshot.config.filter.enabled = true;
     snapshot.config.filter.applyToLibrary = true;
     snapshot.config.filter.flaggedAction = 'blur_card';
-    const canonicalSig = computeFilterPolicySignature(snapshot.config.filter, {
-      httpsOnly: snapshot.config.httpsOnly,
-    });
+    const canonicalSig = computeFilterPolicySignature(snapshot.config.filter);
     expect(canonicalSig).toMatch(/^pol_[0-9a-f]{32}$/);
     snapshot.filterPolicySignature = canonicalSig;
 
@@ -1683,9 +1677,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
         }
         if (cmd === 'evaluate_filter_items') {
           return {
-            policySignature: computeFilterPolicySignature(snapshot.config.filter, {
-              httpsOnly: snapshot.config.httpsOnly,
-            }),
+            policySignature: computeFilterPolicySignature(snapshot.config.filter),
             items: (args?.targets ?? []).map((t) => ({
               targetKey: t.targetKey,
               status: 'completed' as const,
@@ -1791,9 +1783,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     initial.config.filter.enabled = true;
     initial.config.filter.applyToLibrary = true;
     initial.config.filter.flaggedAction = 'hide_card';
-    const sig = computeFilterPolicySignature(initial.config.filter, {
-      httpsOnly: initial.config.httpsOnly,
-    });
+    const sig = computeFilterPolicySignature(initial.config.filter);
     initial.filterPolicySignature = sig;
 
     invokeMock.mockImplementation(
@@ -1874,7 +1864,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     expect(within(inspector).queryByText('Explicit R18 Bikini Assets Pack')).toBeNull();
   });
 
-  it('preserves invalidated exclusion bindings on display-level change, hides presets in Custom Endpoint mode, and redacts download/update task titles and toasts', async () => {
+  it('preserves invalidated exclusion bindings on display-level change, and redacts download/update task titles and toasts', async () => {
     setTauriMode(true);
     const initial = await previewEngine.getDashboardSnapshot();
     const targetAddon = {
@@ -1906,7 +1896,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       filter: {
         ...initial.config.filter,
         enabled: true,
-        mode: 'custom_endpoint',
         applyToLibrary: true,
         flaggedAction: 'blur_card',
       },
@@ -2018,7 +2007,6 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     snapshot.config.filter.enabled = true;
     snapshot.config.filter.applyToWorkshop = true;
     snapshot.config.filter.flaggedAction = 'blur_card';
-    snapshot.config.filter.mode = 'local';
 
     const saveCalls: Array<{ config: AppConfig; forceRescan?: boolean }> = [];
     let scanCalls = 0;
@@ -2190,9 +2178,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       flaggedAction: 'blur_card',
       failureDisplay,
     };
-    const policySig = computeFilterPolicySignature(snapshot.config.filter, {
-      httpsOnly: snapshot.config.httpsOnly,
-    });
+    const policySig = computeFilterPolicySignature(snapshot.config.filter);
     snapshot.filterPolicySignature = policySig;
     const workshopId = '66778899';
     const title = 'Direct Inspect Preview';
@@ -2295,9 +2281,7 @@ describe('Left4Addons v2 Material 3 frontend', () => {
     snapshot.config.filter.applyToWorkshop = true;
     snapshot.config.filter.flaggedAction = 'blur_card';
     snapshot.addons[3].author = 'HiddenPickerAuthor';
-    const sig = computeFilterPolicySignature(snapshot.config.filter, {
-      httpsOnly: snapshot.config.httpsOnly,
-    });
+    const sig = computeFilterPolicySignature(snapshot.config.filter);
     snapshot.filterPolicySignature = sig;
 
     invokeMock.mockImplementation(

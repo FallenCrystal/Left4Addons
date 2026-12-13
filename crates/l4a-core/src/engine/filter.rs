@@ -33,13 +33,6 @@ fn sanitize_filter_basics(cfg: &mut ClientFilterConfig) {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
-
-    cfg.custom_endpoint_url = cfg
-        .custom_endpoint_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
 }
 
 pub(crate) fn sanitize_filter_config(cfg: &mut ClientFilterConfig) -> Result<(), CoreError> {

@@ -575,15 +575,9 @@ export const en = {
       enabled: 'Enable Sensitive Content Filter',
       applyToWorkshop: 'Apply to Workshop Browse & Search',
       applyToLibrary: 'Apply to Library, Organize & Details',
-      sourceMode: 'Filter Inference Source',
       logsTitle: 'Filter Logs',
       logsEmpty: 'No evaluation failures this session.',
       recheckFailed: 'Recheck failed items',
-      modes: {
-        local: 'Local Service',
-        custom_endpoint: 'Custom Endpoint',
-      },
-      customEndpointUrl: 'Custom Filter Endpoint URL',
       localCommandTitle: 'Local Command Runner (Left4Filters stdio)',
       localCommandHint:
         'Install Left4Filters in your own Python environment following the setup guide, then enter the command to launch its --stdio worker. Left4Addons communicates over stdin/stdout JSONL directly without managing Git or venv.',

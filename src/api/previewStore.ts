@@ -81,9 +81,7 @@ class PreviewEngine {
   }
 
   async getDashboardSnapshot(): Promise<DashboardSnapshot> {
-    this.state.filterPolicySignature = computeFilterPolicySignature(this.state.config.filter, {
-      httpsOnly: this.state.config.httpsOnly,
-    });
+    this.state.filterPolicySignature = computeFilterPolicySignature(this.state.config.filter);
     this.state.filterCacheGeneration = this.cacheGeneration;
     return structuredClone(this.state);
   }
@@ -663,9 +661,7 @@ class PreviewEngine {
     targets: FilterEvaluationTarget[],
     _automatic = false,
   ): Promise<FilterEvaluationBatchResponse> {
-    const policySignature = computeFilterPolicySignature(this.state.config.filter, {
-      httpsOnly: this.state.config.httpsOnly,
-    });
+    const policySignature = computeFilterPolicySignature(this.state.config.filter);
     const now = new Date().toISOString();
     return {
       policySignature,

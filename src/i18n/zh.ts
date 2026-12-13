@@ -574,15 +574,9 @@ export const zh = {
       enabled: '启用敏感内容过滤',
       applyToWorkshop: '应用于创意工坊浏览与搜索',
       applyToLibrary: '应用于本地组件库、组织与详情',
-      sourceMode: '推理过滤源',
       logsTitle: '过滤器日志',
       logsEmpty: '本次运行暂无检测失败记录。',
       recheckFailed: '重新检测失败项',
-      modes: {
-        local: '本地推理服务',
-        custom_endpoint: '自定义端点',
-      },
-      customEndpointUrl: '自定义过滤端点 URL',
       localCommandTitle: '本地命令行推理 (Left4Filters stdio)',
       localCommandHint:
         '请先按文档在独立 Python 环境中安装 Left4Filters，再填写启动其 --stdio 模式的完整命令。客户端通过 stdin/stdout JSONL 直接通信，不再内置管理 Git 或虚拟环境。',
