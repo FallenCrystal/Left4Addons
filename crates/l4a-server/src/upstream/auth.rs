@@ -131,7 +131,8 @@ impl SteamCmInner {
                 Self::set_connected_meta(&mut meta, conn);
             } else {
                 *meta = Default::default();
-                inner.persona_cache.write().await.clear();
+                inner.persona_cache.invalidate_all();
+                inner.persona_cache.run_pending_tasks();
             }
             connection.generation += 1;
             connection.conn = conn;
