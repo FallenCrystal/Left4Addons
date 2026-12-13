@@ -1,12 +1,18 @@
 import { useTranslation } from 'react-i18next';
 import { Folder, Map as MapIcon, Store } from 'lucide-react';
 import type { AddonSummary } from '../../../api/ipc';
+import { useContentFilterContext } from '../../../state/ContentFilterContext';
+import {
+  resolveLibraryAddonCardFilter,
+  shouldRedactAddonContentTags,
+} from '../../../utils/contentFilter';
 import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
+import { ContentTagChips } from '../../m3/ContentTagChips';
 import { FilterCardOverlay } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox, LinearProgress } from '../../m3/primitives';
 import { FolderBadgeChip } from '../organize/OrganizeShared';
-import type { LibraryDisplayItem } from './helpers';
+import { collectBundleContentTags, type LibraryDisplayItem } from './helpers';
 import {
   AddonActionControls,
   AddonStatusPills,
@@ -40,18 +46,22 @@ function BundleGridCard({
 }) {
   const { bundle, allMembers, allKnownMembers, visibleMembers } = entry;
   const {
+    useIdiomaticWeaponNames = true,
     validSelectedIds,
     batchMode,
     showBatchBar,
     busy,
     forceShowHiddenCards = false,
+    activeContentTag,
     onOpenFolder,
+    onSelectContentTag,
     onToggleSelectMany,
     onInspectBundle,
     onBatchToggle,
     onOpenInFileManager,
   } = ctx;
   const { t } = useTranslation();
+  const filterCtx = useContentFilterContext();
   const {
     summary,
     visibleSummary,
@@ -182,6 +192,27 @@ function BundleGridCard({
             </div>
           )}
 
+          {!coverPres.redactAuthor && !coverPres.redactTitle && !coverPres.blurWholeCard && (
+            <ContentTagChips
+              tags={collectBundleContentTags(
+                visibleMembers.filter(
+                  (member) =>
+                    !shouldRedactAddonContentTags(
+                      resolveLibraryAddonCardFilter(member, filterCtx, { forceShowHiddenCards }),
+                      { includeHidden: !forceShowHiddenCards },
+                    ),
+                ),
+              )}
+              useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+              maxVisible={3}
+              compact
+              interactive={Boolean(onSelectContentTag)}
+              activeTag={activeContentTag}
+              onSelectTag={onSelectContentTag}
+              onOverflowClick={() => onInspectBundle(bundle.id)}
+            />
+          )}
+
           <div className="l4a-addon-card-footer">
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
               {visibleSummary.primaryDir && (
@@ -232,13 +263,16 @@ function AddonGridCard({
 }) {
   const {
     namePreference,
+    useIdiomaticWeaponNames = true,
     validSelectedIds,
     batchMode,
     showBatchBar,
     liveDownloads,
     busy,
     forceShowHiddenCards = false,
+    activeContentTag,
     onOpenFolder,
+    onSelectContentTag,
     onToggleSelect,
     onSelectAddon,
     onToggleSingle,
@@ -373,6 +407,19 @@ function AddonGridCard({
                 onClick={() => onOpenFolder?.(folderBadge.id)}
               />
             </div>
+          )}
+
+          {!shouldRedactAddonContentTags(cardFilter) && (
+            <ContentTagChips
+              tags={addon.contentTags}
+              useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+              maxVisible={3}
+              compact
+              interactive={Boolean(onSelectContentTag)}
+              activeTag={activeContentTag}
+              onSelectTag={onSelectContentTag}
+              onOverflowClick={() => onSelectAddon(addon)}
+            />
           )}
 
           {cardFilter.isBlurCardRevealed && (

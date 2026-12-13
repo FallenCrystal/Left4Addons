@@ -254,6 +254,37 @@ pub fn inspect_dummy_vpk<P: AsRef<Path>>(path: P) -> DummyInspection {
     }
 }
 
+/// 在已解析的 VPK 归档上判定是否为 Left4Addons Dummy 占位包，避免重复解析 VPK 目录树。
+pub(crate) fn is_dummy_archive(path: &Path, archive: &mut crate::reader::VpkArchive) -> bool {
+    let Some(key) = archive
+        .entries
+        .keys()
+        .find(|k| {
+            let lower = k.to_ascii_lowercase();
+            lower == "addoninfo.txt"
+                || lower.ends_with("/addoninfo.txt")
+                || lower.ends_with("\\addoninfo.txt")
+        })
+        .cloned()
+    else {
+        return false;
+    };
+
+    let Some(entry) = archive.entries.get(&key) else {
+        return false;
+    };
+    let Ok(bytes) = read_vpk_entry_from_path(path, &mut archive.file, entry) else {
+        return false;
+    };
+    let addoninfo_text = String::from_utf8_lossy(&bytes);
+    let info_map = flatten_kv_strings(&parse_key_values(&addoninfo_text));
+    let marker = info_map.get("l4adummy").map(|v| v.trim());
+    let is_legacy_desc = info_map
+        .get("addondescription")
+        .is_some_and(|d| d.trim() == LEGACY_DUMMY_DESCRIPTION);
+    matches!(marker, Some("1") | Some("2")) || (marker.is_none() && is_legacy_desc)
+}
+
 fn strip_vpk_suffixes(name: &str) -> &str {
     let lower = name.to_ascii_lowercase();
     if lower.ends_with(".vpk.disabled") {

@@ -40,6 +40,7 @@ import {
   normalizeRenameRules,
 } from '../../utils/format';
 import { THEME_SEEDS, type ThemeMode, type ThemePreference } from '../../utils/theme';
+import { ContentTagChips } from '../m3/ContentTagChips';
 import {
   Button,
   IconButton,
@@ -50,6 +51,14 @@ import {
 import { FilterSettingsSection } from './settings/FilterSettingsSection';
 import { GameHookSettingsSection } from './settings/GameHookSettingsSection';
 import { RenameSettingsSection } from './settings/RenameSettingsSection';
+
+const WEAPON_NAMING_PREVIEW_TAGS = [
+  'weapon:pump_shotgun',
+  'weapon:chrome_shotgun',
+  'weapon:auto_shotgun',
+  'weapon:combat_shotgun',
+  'weapon:smg_silenced',
+] as const;
 
 export type SettingsSection =
   | 'paths'
@@ -201,12 +210,20 @@ export function SettingsView({
   const configsEqual = useCallback(
     (a: AppConfig, b: AppConfig): boolean => {
       const normalize = (cfg: AppConfig): AppConfig => {
-        const { gameExePath, catalogServerUrl, filter, renameRules, ...rest } = cfg;
+        const {
+          gameExePath,
+          catalogServerUrl,
+          filter,
+          renameRules,
+          useIdiomaticWeaponNames,
+          ...rest
+        } = cfg;
         return {
           ...rest,
           gameExePath: gameExePath ?? null,
           catalogServerUrl: catalogServerUrl ?? null,
           renameRules: normalizeRenameRules(renameRules, hostOs),
+          useIdiomaticWeaponNames: useIdiomaticWeaponNames ?? true,
           filter: normalizeFilterConfigForDirtyCheck(filter),
         };
       };
@@ -930,6 +947,32 @@ export function SettingsView({
                     onChange={(v) =>
                       updateDraft((d) => ({ ...d, collapseCampaignBundles: v }))
                     }
+                  />
+                </div>
+                <div className="l4a-divider" />
+                <div className="l4a-setting-stack">
+                  <div className="l4a-setting-row l4a-setting-row-top">
+                    <div className="l4a-setting-row-copy">
+                      <span className="md-title-small">
+                        {t('settings.useIdiomaticWeaponNames')}
+                      </span>
+                      <span className="md-body-small l4a-setting-hint">
+                        {t('settings.useIdiomaticWeaponNamesHint')}
+                      </span>
+                    </div>
+                    <Switch
+                      checked={effective.useIdiomaticWeaponNames ?? true}
+                      label={t('settings.useIdiomaticWeaponNames')}
+                      onChange={(v) =>
+                        updateDraft((d) => ({ ...d, useIdiomaticWeaponNames: v }))
+                      }
+                    />
+                  </div>
+                  <ContentTagChips
+                    tags={WEAPON_NAMING_PREVIEW_TAGS}
+                    useIdiomaticWeaponNames={effective.useIdiomaticWeaponNames ?? true}
+                    forceLocale="zh"
+                    className="l4a-setting-preview-tags"
                   />
                 </div>
               </section>

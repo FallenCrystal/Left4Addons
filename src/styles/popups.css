@@ -47,6 +47,10 @@
   cursor: not-allowed;
 }
 
+.md-select-trigger > svg {
+  flex-shrink: 0;
+}
+
 .md-select-value {
   flex: 1;
   text-align: left;
@@ -66,10 +70,9 @@
 }
 
 .md-select-menu {
-  position: absolute;
-  top: calc(100% + 4px);
-  right: 0;
-  min-width: max(100%, 168px);
+  position: fixed;
+  min-width: 168px;
+  max-width: min(280px, calc(100vw - 16px));
   max-height: 280px;
   overflow-y: auto;
   padding: 4px 0;
@@ -78,7 +81,7 @@
   box-shadow:
     var(--md-sys-elevation-2),
     inset 0 0 0 1px color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
-  z-index: 60;
+  z-index: 260;
   display: flex;
   flex-direction: column;
   transform-origin: top right;
@@ -154,6 +157,7 @@
 .md-select[data-variant='filter'] .md-select-trigger {
   height: 36px;
   min-width: 0;
+  max-width: 196px;
   gap: 6px;
   padding: 0 10px 0 12px;
   border-radius: var(--md-sys-shape-corner-small);
@@ -192,13 +196,6 @@
   box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
 }
 
-.md-select[data-align='start'] .md-select-menu {
-  left: 0;
-  right: auto;
-  min-width: max(100%, 192px);
-  transform-origin: top left;
-}
-
 .md-select-option-label {
   flex: 1;
   overflow: hidden;
@@ -227,16 +224,6 @@
 .md-field > .md-select > .md-select-trigger:focus-visible,
 .md-field > .md-select[data-open='true'] > .md-select-trigger {
   box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
-}
-
-.md-field > .md-select > .md-select-menu {
-  left: 0;
-  right: 0;
-  transform-origin: top center;
-}
-
-.md-dialog .md-select-menu {
-  max-height: min(200px, 38vh);
 }
 
 .md-tooltip {
@@ -381,6 +368,7 @@
 
   .md-select[data-variant='filter'] .md-select-trigger {
     height: 30px;
+    max-width: 148px;
     padding: 0 8px 0 10px;
     font-size: 12px;
   }

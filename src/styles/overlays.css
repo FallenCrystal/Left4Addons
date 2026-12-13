@@ -138,6 +138,29 @@
     padding: 12px;
   }
 
+  .md-side-sheet {
+    width: min(420px, 92vw);
+  }
+
+  .md-sheet-header {
+    padding: 12px 12px 8px 18px;
+    gap: 8px;
+  }
+
+  .md-sheet-body {
+    padding: 10px 18px 18px;
+    gap: 12px;
+  }
+
+  .md-sheet-footer {
+    padding: 10px 18px 12px;
+    gap: 6px;
+  }
+
+  .md-side-sheet .l4a-addon-cover-wrap {
+    max-height: 176px;
+  }
+
   .md-dialog {
     max-height: 92vh;
   }

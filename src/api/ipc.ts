@@ -60,6 +60,7 @@ export interface AddonSummary {
   coverImage?: string;
   localCoverImage?: string;
   categories: string[];
+  contentTags?: string[];
   maps: MapEntry[];
   dependencies?: WorkshopDependency[];
   hasDummyBypass: boolean;
@@ -492,6 +493,7 @@ export interface AppConfig {
   renameRules: RenameRuleConfig;
   addonNamePreference?: AddonNamePreference;
   collapseCampaignBundles?: boolean;
+  useIdiomaticWeaponNames?: boolean;
   filter: ClientFilterConfig;
 }
 

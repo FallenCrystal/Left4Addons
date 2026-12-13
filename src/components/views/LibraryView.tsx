@@ -15,7 +15,9 @@ import {
   addonFilterKey,
   resolveAddonVerdict,
   resolveLibraryAddonCardFilter,
+  shouldRedactAddonContentTags,
 } from '../../utils/contentFilter';
+import { formatContentTag } from '../../utils/contentTags';
 import { Button, EmptyState } from '../m3/primitives';
 import {
   buildPriorityRankMaps,
@@ -27,6 +29,7 @@ import {
   buildLibraryDisplayItems,
   canCollapseCampaignBundle,
   computeAvailableCategories,
+  computeAvailableContentTags,
   computeLibraryCounts,
   getInstalledBundleMembers,
   type ExternalAddonFilter,
@@ -46,6 +49,8 @@ export interface LibraryViewProps {
   folders?: AddonFolder[];
   loadPriority?: LoadPriorityState;
   namePreference?: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
+  requestedContentTag?: { tag: string; nonce: number } | null;
   collapseBundles?: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
   liveDownloads: Record<string, LiveDownloadState>;
@@ -77,6 +82,8 @@ export function LibraryView({
   folders = [],
   loadPriority,
   namePreference = 'workshop_title',
+  useIdiomaticWeaponNames = true,
+  requestedContentTag = null,
   collapseBundles = true,
   onToggleCollapseBundles,
   liveDownloads,
@@ -105,12 +112,24 @@ export function LibraryView({
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<LibraryScope>('all');
   const [category, setCategory] = useState<string>('All');
+  const [contentTag, setContentTag] = useState<string>(() => requestedContentTag?.tag ?? 'All');
+  const [trackedContentTagNonce, setTrackedContentTagNonce] = useState<number>(
+    requestedContentTag?.nonce ?? 0,
+  );
   const [sortBy, setSortBy] = useState<LibrarySort>('title');
   const [layout, setLayout] = useState<'grid' | 'list'>('grid');
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [inspectedBundleId, setInspectedBundleId] = useState<string | null>(null);
   const [bundleTab, setBundleTab] = useState<'members' | 'maps'>('members');
+
+  if (requestedContentTag && requestedContentTag.nonce !== trackedContentTagNonce) {
+    setTrackedContentTagNonce(requestedContentTag.nonce);
+    setContentTag(requestedContentTag.tag);
+    setScope('all');
+    setCategory('All');
+    setQuery('');
+  }
 
   const trimmedQuery = query.trim();
 
@@ -176,6 +195,50 @@ export function LibraryView({
     return hidden;
   }, [addons, filterConfig.applyToLibrary, filterConfig.enabled, filterCtx]);
 
+  const redactedTagAddonIds = useMemo(() => {
+    const redacted = new Set<string>();
+    for (const addon of addons) {
+      const state = resolveLibraryAddonCardFilter(addon, filterCtx, {
+        forceShowHiddenCards: showingFilteredCards,
+      });
+      if (shouldRedactAddonContentTags(state, { includeHidden: !showingFilteredCards })) {
+        redacted.add(addon.id);
+      }
+    }
+    return redacted;
+  }, [addons, filterCtx, showingFilteredCards]);
+
+  const availableContentTags = useMemo(
+    () => computeAvailableContentTags(addons, redactedTagAddonIds),
+    [addons, redactedTagAddonIds],
+  );
+
+  const effectiveContentTag = useMemo(() => {
+    if (contentTag === 'All') return 'All';
+    return availableContentTags.some(([tag]) => tag === contentTag) ? contentTag : 'All';
+  }, [contentTag, availableContentTags]);
+
+  const contentTagOptions = useMemo(() => {
+    const visibleAllCount = showingFilteredCards
+      ? addons.length
+      : addons.length - hiddenAddonIds.size;
+    return [
+      { value: 'All', label: t('library.allContentTags'), count: visibleAllCount },
+      ...availableContentTags.map(([tag, count]) => ({
+        value: tag,
+        label: formatContentTag(tag, t, useIdiomaticWeaponNames),
+        count,
+      })),
+    ];
+  }, [
+    addons.length,
+    availableContentTags,
+    hiddenAddonIds.size,
+    showingFilteredCards,
+    t,
+    useIdiomaticWeaponNames,
+  ]);
+
   const folderTree = useMemo(
     () => buildFolderTree(folders, addons, addonsById, bundles, collapseBundles),
     [folders, addons, addonsById, bundles, collapseBundles],
@@ -184,7 +247,7 @@ export function LibraryView({
   const extFilterKey = externalFilter
     ? `${externalFilter.label}|${externalFilter.addonIds?.join(',') ?? ''}|${externalFilter.workshopIds?.join(',') ?? ''}`
     : '';
-  const filterResetKey = `${effectiveScope}|${effectiveCategory}|${extFilterKey}`;
+  const filterResetKey = `${effectiveScope}|${effectiveCategory}|${effectiveContentTag}|${extFilterKey}`;
   const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
   if (trackedFilterResetKey !== filterResetKey) {
     setTrackedFilterResetKey(filterResetKey);
@@ -214,6 +277,8 @@ export function LibraryView({
         externalFilter,
         scope: effectiveScope,
         effectiveCategory,
+        effectiveContentTag,
+        redactedTagAddonIds,
         trimmedQuery,
         sortBy,
         priorityRankById: activePriorityRankById,
@@ -230,6 +295,8 @@ export function LibraryView({
       externalFilter,
       effectiveScope,
       effectiveCategory,
+      effectiveContentTag,
+      redactedTagAddonIds,
       trimmedQuery,
       sortBy,
       activePriorityRankById,
@@ -395,6 +462,18 @@ export function LibraryView({
     [inspectedBundle, folderTree],
   );
 
+  const handleSelectContentTag = (tag: string) => {
+    setContentTag((prev) => (prev === tag ? 'All' : tag));
+  };
+
+  const handleApplyContentTag = (tag: string) => {
+    if (externalFilter) onClearExternalFilter();
+    setScope('all');
+    setCategory('All');
+    setQuery('');
+    setContentTag(tag);
+  };
+
   const getPriorityRank =
     sortBy === 'priority'
       ? (entry: (typeof displayItems)[number]): number | null => {
@@ -434,6 +513,10 @@ export function LibraryView({
         effectiveCategory={effectiveCategory}
         categoryOptions={categoryOptions}
         onCategoryChange={setCategory}
+        hasContentTags={availableContentTags.length > 0}
+        effectiveContentTag={effectiveContentTag}
+        contentTagOptions={contentTagOptions}
+        onContentTagChange={setContentTag}
         hasCollapsibleBundles={hasCollapsibleBundles}
         collapseBundles={collapseBundles}
         onToggleCollapseBundles={onToggleCollapseBundles}
@@ -482,15 +565,18 @@ export function LibraryView({
           <LibraryGrid
             displayItems={displayItems}
             namePreference={namePreference}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
             validSelectedIds={validSelectedIds}
             batchMode={batchMode}
             showBatchBar={showBatchBar}
             liveDownloads={liveDownloads}
             busy={busy}
             forceShowHiddenCards={showingFilteredCards}
+            activeContentTag={effectiveContentTag !== 'All' ? effectiveContentTag : undefined}
             getFolderBadge={getFolderBadge}
             onOpenFolder={onOpenFolderInOrganize}
             getPriorityRank={getPriorityRank}
+            onSelectContentTag={handleSelectContentTag}
             onToggleSelect={toggleSelect}
             onToggleSelectMany={toggleSelectMany}
             onSelectAddon={onSelectAddon}
@@ -504,14 +590,17 @@ export function LibraryView({
           <LibraryList
             displayItems={displayItems}
             namePreference={namePreference}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
             validSelectedIds={validSelectedIds}
             batchMode={batchMode}
             liveDownloads={liveDownloads}
             busy={busy}
             forceShowHiddenCards={showingFilteredCards}
+            activeContentTag={effectiveContentTag !== 'All' ? effectiveContentTag : undefined}
             getFolderBadge={getFolderBadge}
             onOpenFolder={onOpenFolderInOrganize}
             getPriorityRank={getPriorityRank}
+            onSelectContentTag={handleSelectContentTag}
             onToggleSelect={toggleSelect}
             onToggleSelectMany={toggleSelectMany}
             onSelectAddon={onSelectAddon}
@@ -530,8 +619,10 @@ export function LibraryView({
         folderBadge={inspectedBundleFolderBadge}
         onMoveToFolder={onBatchMoveToFolder}
         onRemoveFromFolder={onBatchRemoveFromFolder}
+        onSelectContentTag={handleApplyContentTag}
         addonsById={addonsById}
         namePreference={namePreference}
+        useIdiomaticWeaponNames={useIdiomaticWeaponNames}
         liveDownloads={liveDownloads}
         busy={busy}
         bundleTab={bundleTab}
