@@ -27,10 +27,10 @@
 }
 
 .md-side-sheet {
-  width: min(440px, 92vw);
+  width: min(472px, 92vw);
   height: 100%;
   background-color: var(--md-sys-color-surface-container-low);
-  border-radius: var(--md-sys-shape-corner-large) 0 0 var(--md-sys-shape-corner-large);
+  border-radius: var(--md-sys-shape-corner-extra-large) 0 0 var(--md-sys-shape-corner-extra-large);
   box-shadow: var(--md-sys-elevation-3);
   display: flex;
   flex-direction: column;

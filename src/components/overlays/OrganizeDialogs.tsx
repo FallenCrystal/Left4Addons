@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Check,
@@ -139,9 +139,7 @@ function AddonPicker({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-        <span className="md-field-label">
-          {t('organize.pickAddons')} ({selected.size})
-        </span>
+        <span className="md-field-label">{t('organize.pickAddons')}</span>
         <div className="l4a-row-wrap" style={{ gap: 4 }}>
           {onSelectMany && visible.length > 0 && (
             <Button
@@ -624,11 +622,13 @@ export function MoveToFolderDialog({
                 style={{ paddingLeft: 12 + opt.depth * 18 }}
                 onClick={() => void onMove(addonIds, opt.id)}
               >
-                <FolderModeIcon
-                  mode={opt.folder.mode}
-                  size={15}
-                  color={opt.folder.color || 'var(--md-sys-color-primary)'}
-                />
+                <span
+                  className="l4a-tree-folder-glyph"
+                  style={{ '--folder-accent': opt.folder.color || undefined } as CSSProperties}
+                  aria-hidden="true"
+                >
+                  <FolderModeIcon mode={opt.folder.mode} size={14} />
+                </span>
                 <span className="md-body-medium l4a-truncate" style={{ flex: 1 }}>
                   {opt.folder.name}
                 </span>

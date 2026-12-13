@@ -205,7 +205,7 @@
   text-overflow: ellipsis;
 }
 
-.md-select-option-count {
+  .md-select-option-count {
   font-size: 11px;
   font-family: var(--md-sys-typescale-font-mono);
   opacity: 0.72;
@@ -213,10 +213,33 @@
   flex-shrink: 0;
 }
 
+.md-field > .md-select {
+  width: 100%;
+}
+
+.md-field > .md-select > .md-select-trigger {
+  width: 100%;
+  height: 42px;
+  background-color: var(--md-sys-color-surface-container-lowest);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--md-sys-color-outline) 72%, transparent);
+}
+
+.md-field > .md-select > .md-select-trigger:focus-visible,
+.md-field > .md-select[data-open='true'] > .md-select-trigger {
+  box-shadow: inset 0 0 0 2px var(--md-sys-color-primary);
+}
+
+.md-field > .md-select > .md-select-menu {
+  left: 0;
+  right: 0;
+  transform-origin: top center;
+}
+
 .l4a-bundle-card {
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 28%, var(--md-sys-color-outline-variant));
   box-shadow:
-    inset 0 0 0 1px color-mix(in srgb, var(--md-sys-color-primary) 26%, transparent),
-    0 3px 0 0 var(--md-sys-color-surface-container-highest);
+    0 3px 0 -1px var(--md-sys-color-surface-container-high),
+    0 4px 0 -1px color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
 }
 
 .md-tooltip {

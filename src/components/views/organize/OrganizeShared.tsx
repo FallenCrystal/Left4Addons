@@ -19,6 +19,13 @@ export function GroupStatusPill({ summary }: { summary: GroupMemberSummary }) {
   const { t } = useTranslation();
 
   if (summary.loading.length === 0) {
+    if (summary.installed.length > 0) {
+      return (
+        <span className="md-pill" data-tone="secondary">
+          {t('organize.statusWorkshop')}
+        </span>
+      );
+    }
     return (
       <span className="md-pill" data-tone="surface">
         {t('organize.statusEmpty')}

@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Dices, FolderPlus, Plus, RefreshCw, Search, X } from 'lucide-react';
+import { BookmarkPlus, Dices, Plus, RefreshCw, Search, X } from 'lucide-react';
 import type {
   AddonFolder,
   AddonNamePreference,
@@ -25,6 +25,7 @@ import { FolderExplorerPane } from './organize/FolderExplorerPane';
 import { OrganizeTreeSidebar } from './organize/OrganizeTreeSidebar';
 import { PresetDetailPane } from './organize/PresetDetailPane';
 import { buildFolderTree, type OrganizeSelection } from './organize/treeHelpers';
+import { useOrganizeDragDrop } from './organize/useOrganizeDragDrop';
 
 export interface OrganizeViewProps {
   addons: AddonSummary[];
@@ -151,7 +152,6 @@ export function OrganizeView({
     [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds],
   );
 
-  // Folders default to expanded so the user immediately sees their tree hierarchy.
   const expandedIds = useMemo(() => {
     const next = new Set<string>();
     for (const f of folders) {
@@ -160,16 +160,33 @@ export function OrganizeView({
     return next;
   }, [folders, collapsedIds]);
 
-  const toggleExpand = (folderId: string) => {
+  const toggleExpand = useCallback((folderId: string) => {
     setCollapsedIds((prev) => {
       const next = new Set(prev);
       if (next.has(folderId)) next.delete(folderId);
       else next.add(folderId);
       return next;
     });
-  };
+  }, []);
 
-  // Resolve selection gracefully if the selected folder/preset/collection was deleted.
+  const expandFolder = useCallback((folderId: string) => {
+    setCollapsedIds((prev) => {
+      if (!prev.has(folderId)) return prev;
+      const next = new Set(prev);
+      next.delete(folderId);
+      return next;
+    });
+  }, []);
+
+  const dnd = useOrganizeDragDrop({
+    folders,
+    expandedIds,
+    busy,
+    onExpandFolder: expandFolder,
+    onDropAddonsToFolder: onMoveAddonsToFolder,
+    onDropFolderToParent: onMoveFolder,
+  });
+
   const effectiveSelection = useMemo<OrganizeSelection>(() => {
     if (selection.kind === 'folder' && !tree.byId.has(selection.id)) {
       return { kind: 'all' };
@@ -264,14 +281,14 @@ export function OrganizeView({
     <div className="l4a-view">
       <header className="l4a-view-header">
         <h1 className="md-headline-small">{t('nav.organize')}</h1>
-        <div className="md-search-bar" style={{ maxWidth: 360, height: 40, minWidth: 180 }}>
+        <div className="md-search-bar" style={{ maxWidth: 380, height: 40, minWidth: 180 }}>
           <Search
             size={16}
             style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
           />
           <input
             className="md-search-input"
-            style={{ fontSize: 13 }}
+            style={{ fontSize: 13.5 }}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t('organize.searchPlaceholder')}
@@ -285,48 +302,56 @@ export function OrganizeView({
         </div>
         <div className="l4a-spacer" />
 
-        {effectiveSelection.kind === 'bundles' ? (
-          <>
-            <Button
-              variant="outlined"
-              disabled={busy}
-              icon={<RefreshCw size={15} />}
-              onClick={onRebuildBundles}
-            >
-              {t('organize.rebuild')}
-            </Button>
-            <Button variant="filled" icon={<Plus size={16} />} onClick={() => onCreateBundle([])}>
-              {t('organize.newBundle')}
-            </Button>
-          </>
-        ) : (
-          <>
-            {randomFolders.length > 0 && (
-              <Button
-                variant="tonal"
-                disabled={busy}
-                icon={<Dices size={15} />}
-                onClick={() => void handleRollAllRandom()}
-              >
-                {t('organize.rollAllRandom')}
-              </Button>
-            )}
-            <Button
-              variant="filled"
-              disabled={busy}
-              icon={<FolderPlus size={16} />}
-              onClick={() =>
-                onCreateFolder(
-                  effectiveSelection.kind === 'folder' ? effectiveSelection.id : null,
-                )
-              }
-            >
-              {effectiveSelection.kind === 'folder'
-                ? t('organize.newSubfolder')
-                : t('organize.newFolder')}
-            </Button>
-          </>
+        {effectiveSelection.kind === 'bundles' && (
+          <Button
+            variant="tonal"
+            size="sm"
+            disabled={busy}
+            icon={<RefreshCw size={14} />}
+            onClick={onRebuildBundles}
+          >
+            {t('organize.rebuild')}
+          </Button>
         )}
+
+        {effectiveSelection.kind === 'preset' && (
+          <Button
+            variant="tonal"
+            size="sm"
+            disabled={busy}
+            icon={<Plus size={15} />}
+            onClick={onCreateProfile}
+          >
+            {t('organize.newProfile')}
+          </Button>
+        )}
+
+        {effectiveSelection.kind === 'collection' && (
+          <Button
+            variant="tonal"
+            size="sm"
+            disabled={busy}
+            icon={<BookmarkPlus size={15} />}
+            onClick={onTrackCollection}
+          >
+            {t('organize.newCollection')}
+          </Button>
+        )}
+
+        {(effectiveSelection.kind === 'all' ||
+          effectiveSelection.kind === 'unorganized' ||
+          effectiveSelection.kind === 'folder') &&
+          randomFolders.length > 0 && (
+            <Button
+              variant="tonal"
+              size="sm"
+              disabled={busy}
+              icon={<Dices size={15} />}
+              onClick={() => void handleRollAllRandom()}
+            >
+              {t('organize.rollAllRandom')}
+            </Button>
+          )}
       </header>
 
       <div className="l4a-organize-layout">
@@ -334,6 +359,7 @@ export function OrganizeView({
           selection={effectiveSelection}
           onSelect={setSelection}
           tree={tree}
+          dnd={dnd}
           totalAddonsCount={visibleAddonsCount}
           bundlesCount={accessibleBundles.length}
           profiles={profiles}
@@ -343,10 +369,7 @@ export function OrganizeView({
           onToggleExpand={toggleExpand}
           busy={busy}
           onCreateFolder={onCreateFolder}
-          onEditFolder={onEditFolder}
           onRollFolder={onRollRandomFolder}
-          onDropAddonsToFolder={onMoveAddonsToFolder}
-          onDropFolderToParent={onMoveFolder}
           onCreateProfile={onCreateProfile}
           onApplyProfile={onApplyProfile}
           onTrackCollection={onTrackCollection}
@@ -359,6 +382,7 @@ export function OrganizeView({
             <FolderExplorerPane
               selection={effectiveSelection}
               tree={tree}
+              dnd={dnd}
               addons={addons}
               addonsById={addonsById}
               bundles={bundles}
@@ -378,7 +402,6 @@ export function OrganizeView({
               onRollFolder={onRollRandomFolder}
               onMoveAddonsToFolder={onMoveAddonsToFolder}
               onOpenMoveDialog={onOpenMoveToFolderDialog}
-              onMoveFolderToParent={onMoveFolder}
               onCreateBundle={(ids) => onCreateBundle(ids)}
               onToggleSingle={onToggleSingle}
               onBulkToggle={onBulkToggle}
@@ -397,6 +420,7 @@ export function OrganizeView({
               bundleFolderLabels={bundleFolderLabels}
               namePreference={namePreference}
               busy={busy}
+              onCreateBundle={onCreateBundle}
               onInspectBundle={(id) => setInspectedBundleId(id)}
               onToggleBundleLock={onToggleBundleLock}
               onBulkToggle={onBulkToggle}
@@ -447,6 +471,8 @@ export function OrganizeView({
           )}
         </div>
       </div>
+
+      {dnd.dragGhostPortal}
 
       <BundleInspectorSheet
         inspectedBundle={inspectedBundle}

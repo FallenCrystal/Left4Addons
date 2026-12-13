@@ -488,7 +488,7 @@ export function ReconcileView({
                               <Button
                                 key={act}
                                 size="sm"
-                                variant={isRecommended ? 'filled' : isIgnore ? 'text' : 'outlined'}
+                                variant={isRecommended ? 'tonal' : isIgnore ? 'text' : 'outlined'}
                                 tone={isDeleteLocal ? 'error' : 'default'}
                                 disabled={busy}
                                 title={t(`reconcile.actionHelp.${act}`)}

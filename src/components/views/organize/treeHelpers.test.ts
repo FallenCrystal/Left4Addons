@@ -6,10 +6,9 @@ import {
   collectDescendantFolderIds,
   findRuleEnforcingFolderId,
   getFolderPathString,
-  parseDragPayload,
   resolveBundleFolderId,
-  serializeDragPayload,
 } from './treeHelpers';
+import { evaluateOrganizeDrop } from './useOrganizeDragDrop';
 
 function makeAddon(id: string, overrides: Partial<AddonSummary> = {}): AddonSummary {
   return {
@@ -124,7 +123,7 @@ describe('organize treeHelpers', () => {
     expect(findRuleEnforcingFolderId('unorganized', folders)).toBeNull();
   });
 
-  it('resolves bundle folder by majority placement and round-trips drag payloads', () => {
+  it('resolves bundle folder by majority placement and validates pointer drop targets', () => {
     const addons = [makeAddon('1'), makeAddon('2'), makeAddon('3')];
     const addonsById = new Map(addons.map((a) => [a.id, a]));
     const bundle: BundleRecord = {
@@ -142,8 +141,64 @@ describe('organize treeHelpers', () => {
     ]);
     expect(resolveBundleFolderId(bundle, addonsById, mapping)).toBe('f-b');
 
-    const serialized = serializeDragPayload({ kind: 'addons', addonIds: ['1', '2'] });
-    expect(parseDragPayload(serialized)).toEqual({ kind: 'addons', addonIds: ['1', '2'] });
-    expect(parseDragPayload('not-json')).toBeNull();
+    const folders: AddonFolder[] = [
+      makeFolder('f-root', { addonIds: ['1'] }),
+      makeFolder('f-child', { parentId: 'f-root', addonIds: ['2'] }),
+      makeFolder('f-other', { addonIds: [] }),
+    ];
+
+    // Addon already in f-root is a no-op on f-root, valid on f-other and unorganized, inapplicable on root
+    const addonSrc = {
+      kind: 'addons' as const,
+      addonIds: ['1'],
+      label: 'Addon 1',
+      count: 1,
+      currentFolderIds: new Set(['f-root']),
+      hasAnyOrganized: true,
+    };
+    expect(evaluateOrganizeDrop(addonSrc, 'folder', 'f-root', folders)).toEqual({
+      applicable: false,
+      valid: false,
+    });
+    expect(evaluateOrganizeDrop(addonSrc, 'folder', 'f-other', folders)).toEqual({
+      applicable: true,
+      valid: true,
+    });
+    expect(evaluateOrganizeDrop(addonSrc, 'unorganized', null, folders)).toEqual({
+      applicable: true,
+      valid: true,
+    });
+    expect(evaluateOrganizeDrop(addonSrc, 'root', null, folders)).toEqual({
+      applicable: false,
+      valid: false,
+    });
+
+    // Root folder cannot drop into its own child (applicable: true, valid: false) or onto root (no-op)
+    const rootFolderSrc = {
+      kind: 'folder' as const,
+      folderId: 'f-root',
+      label: 'Campaigns',
+      parentId: null,
+    };
+    expect(evaluateOrganizeDrop(rootFolderSrc, 'folder', 'f-child', folders)).toEqual({
+      applicable: true,
+      valid: false,
+    });
+    expect(evaluateOrganizeDrop(rootFolderSrc, 'root', null, folders)).toEqual({
+      applicable: false,
+      valid: false,
+    });
+
+    // Nested child folder CAN be un-nested back to root
+    const childFolderSrc = {
+      kind: 'folder' as const,
+      folderId: 'f-child',
+      label: 'Featured',
+      parentId: 'f-root',
+    };
+    expect(evaluateOrganizeDrop(childFolderSrc, 'root', null, folders)).toEqual({
+      applicable: true,
+      valid: true,
+    });
   });
 });

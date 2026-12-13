@@ -257,7 +257,9 @@ export function useOrganizeActions({
       try {
         const folder = await client.moveFolder(folderId, parentId ?? null, sortOrder ?? null);
         const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
+        if (refreshed) {
+          notify(tRef.current('toast.folderMoved', { name: folder.name }));
+        }
         return folder;
       } catch (err) {
         notify(formatErr(err), { tone: 'error' });
@@ -294,7 +296,13 @@ export function useOrganizeActions({
       try {
         await client.moveAddonsToFolder(addonIds, folderId ?? null);
         const refreshed = await refresh();
-        if (refreshed) notify(tRef.current('common.done'));
+        if (refreshed) {
+          notify(
+            folderId
+              ? tRef.current('toast.movedToFolder', { count: addonIds.length })
+              : tRef.current('toast.movedToUnorganized', { count: addonIds.length }),
+          );
+        }
         return true;
       } catch (err) {
         notify(formatErr(err), { tone: 'error' });

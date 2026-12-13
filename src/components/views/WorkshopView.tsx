@@ -829,7 +829,9 @@ export function WorkshopView({
         {loading && response && <LoadingIndicator size="sm" label={t('common.search')} />}
         {response && (
           <span className="md-pill" data-tone="surface">
-            {response.source}
+            {t(`settings.provider.${response.source.replace(/_/g, '-')}`, {
+              defaultValue: response.source,
+            })}
           </span>
         )}
       </div>

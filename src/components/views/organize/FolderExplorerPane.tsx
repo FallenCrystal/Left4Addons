@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type DragEvent } from 'react';
+import { useEffect, useMemo, useState, type CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -9,6 +9,7 @@ import {
   FolderInput,
   FolderOpen,
   FolderPlus,
+  GripVertical,
   Inbox,
   Layers,
   LayoutGrid,
@@ -60,18 +61,17 @@ import {
   type LibrarySort,
 } from '../library/helpers';
 import { FolderModeIcon } from './OrganizeTreeSidebar';
-import {
-  L4A_DRAG_MIME,
-  parseDragPayload,
-  serializeDragPayload,
-  type FolderTreeIndex,
-  type FolderTreeNode,
-  type OrganizeSelection,
+import type {
+  FolderTreeIndex,
+  FolderTreeNode,
+  OrganizeSelection,
 } from './treeHelpers';
+import type { OrganizeDragSource, useOrganizeDragDrop } from './useOrganizeDragDrop';
 
 export interface FolderExplorerPaneProps {
   selection: Extract<OrganizeSelection, { kind: 'all' | 'unorganized' | 'folder' }>;
   tree: FolderTreeIndex;
+  dnd: ReturnType<typeof useOrganizeDragDrop>;
   addons: AddonSummary[];
   addonsById: Map<string, AddonSummary>;
   bundles: BundleRecord[];
@@ -91,7 +91,6 @@ export interface FolderExplorerPaneProps {
   onRollFolder: (folderId: string) => void;
   onMoveAddonsToFolder: (addonIds: string[], folderId: string | null) => void;
   onOpenMoveDialog: (addonIds: string[]) => void;
-  onMoveFolderToParent: (folderId: string, newParentId: string | null) => void;
   onCreateBundle: (addonIds: string[]) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
   onBulkToggle: (addonIds: string[], enabled: boolean) => void;
@@ -104,6 +103,7 @@ export interface FolderExplorerPaneProps {
 export function FolderExplorerPane({
   selection,
   tree,
+  dnd,
   addons,
   addonsById,
   bundles,
@@ -122,7 +122,6 @@ export function FolderExplorerPane({
   onRollFolder,
   onMoveAddonsToFolder,
   onOpenMoveDialog,
-  onMoveFolderToParent,
   onCreateBundle,
   onToggleSingle,
   onBulkToggle,
@@ -140,7 +139,6 @@ export function FolderExplorerPane({
   const [layout, setLayout] = useState<'grid' | 'list'>('list');
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  const [dropTarget, setDropTarget] = useState<string | null>(null);
 
   const selectionKey = selection.kind === 'folder' ? `folder:${selection.id}` : selection.kind;
   const [trackedKey, setTrackedKey] = useState(selectionKey);
@@ -167,14 +165,13 @@ export function FolderExplorerPane({
   const trimmedQuery = query.trim();
   const queryLower = trimmedQuery.toLowerCase();
 
-  // Subfolders to show in the folder cards section (hidden when flatten is on or in unorganized view).
+  // Direct folders / subfolders remain visible even when flatten is active so users can still navigate & drop into them.
   const visibleSubfolders = useMemo<FolderTreeNode[]>(() => {
     if (selection.kind === 'unorganized') return [];
     const base =
       selection.kind === 'folder'
         ? (currentNode?.children ?? [])
         : tree.roots;
-    if (flatten && selection.kind === 'folder') return [];
     if (!queryLower) return base;
     return base.filter((child) => {
       if (
@@ -183,19 +180,20 @@ export function FolderExplorerPane({
       ) {
         return true;
       }
-      // Show folder if any descendant addon matches search
       return child.subtreeAddonIds.some((id) => {
         const a = addonsById.get(id);
         if (!a || hiddenAddonIds.has(id)) return false;
         const title = formatFilteredAddonTitle(a, namePreference, filterCtx, t);
-        return title.toLowerCase().includes(queryLower) || (a.workshopId?.includes(queryLower) ?? false);
+        return (
+          title.toLowerCase().includes(queryLower) ||
+          (a.workshopId?.includes(queryLower) ?? false)
+        );
       });
     });
   }, [
     selection.kind,
     currentNode,
     tree.roots,
-    flatten,
     queryLower,
     addonsById,
     hiddenAddonIds,
@@ -204,7 +202,8 @@ export function FolderExplorerPane({
     t,
   ]);
 
-  // Which addons belong in the items list for the current view.
+  const includeSubtreeItems = flatten || Boolean(trimmedQuery);
+
   const scopedAddonIds = useMemo<string[]>(() => {
     if (selection.kind === 'all') {
       return addons.map((a) => a.id);
@@ -213,22 +212,26 @@ export function FolderExplorerPane({
       return tree.unorganizedAddonIds;
     }
     if (!currentNode) return [];
-    // When searching inside a folder, automatically search across the subtree so users find nested mods easily.
-    const includeSubtree = flatten || Boolean(trimmedQuery);
-    return includeSubtree ? currentNode.subtreeAddonIds : currentNode.directAddonIds;
-  }, [selection.kind, addons, tree.unorganizedAddonIds, currentNode, flatten, trimmedQuery]);
+    return includeSubtreeItems ? currentNode.subtreeAddonIds : currentNode.directAddonIds;
+  }, [selection.kind, addons, tree.unorganizedAddonIds, currentNode, includeSubtreeItems]);
 
   const scopedAddons = useMemo(() => {
     const idSet = new Set(scopedAddonIds);
     return addons.filter((a) => idSet.has(a.id));
   }, [addons, scopedAddonIds]);
 
+  // Keep Group Parts toggle available whenever any collapsible bundle exists in the current folder's subtree.
   const hasCollapsibleBundles = useMemo(() => {
-    const scopedMap = new Map(scopedAddons.map((a) => [a.id, a]));
+    const candidateIds = currentNode ? currentNode.subtreeAddonIds : scopedAddonIds;
+    const candidateSet = new Set(candidateIds);
+    const candidateMap = new Map<string, AddonSummary>();
+    for (const a of addons) {
+      if (candidateSet.has(a.id)) candidateMap.set(a.id, a);
+    }
     return bundles.some((b) =>
-      canCollapseCampaignBundle(getInstalledBundleMembers(b, scopedMap)),
+      canCollapseCampaignBundle(getInstalledBundleMembers(b, candidateMap)),
     );
-  }, [bundles, scopedAddons]);
+  }, [addons, bundles, currentNode, scopedAddonIds]);
 
   const { displayItems, visibleAddons } = useMemo(
     () =>
@@ -260,7 +263,6 @@ export function FolderExplorerPane({
     ],
   );
 
-  // Prioritize content-filter evaluation for visible items in the explorer pane.
   const prioritySig = useMemo(() => {
     const keys: string[] = [];
     const seen = new Set<string>();
@@ -322,7 +324,11 @@ export function FolderExplorerPane({
     });
   };
 
-  const handleToggleItemInContext = (addonIds: string[], enabled: boolean, singleAddon?: AddonSummary) => {
+  const handleToggleItemInContext = (
+    addonIds: string[],
+    enabled: boolean,
+    singleAddon?: AddonSummary,
+  ) => {
     if (singleAddon && singleAddon.primaryDir === 'workshop') {
       onToggleSingle(singleAddon, enabled);
       return;
@@ -340,38 +346,56 @@ export function FolderExplorerPane({
     }
   };
 
-  const readPayload = (e: DragEvent) => {
-    const raw =
-      e.dataTransfer.getData(L4A_DRAG_MIME) || e.dataTransfer.getData('text/plain');
-    return parseDragPayload(raw);
-  };
-
-  const handleDropIntoFolder = (e: DragEvent, targetFolderId: string | null) => {
-    e.preventDefault();
-    setDropTarget(null);
-    const payload = readPayload(e);
-    if (!payload) return;
-    if (payload.kind === 'addons' && payload.addonIds && payload.addonIds.length > 0) {
-      onMoveAddonsToFolder(payload.addonIds, targetFolderId);
-    } else if (payload.kind === 'folder' && payload.folderId && payload.folderId !== targetFolderId) {
-      onMoveFolderToParent(payload.folderId, targetFolderId);
+  const buildAddonDragSource = (
+    addonIds: string[],
+    primaryLabel: string,
+    isBundle?: boolean,
+  ): OrganizeDragSource => {
+    const multiBatch =
+      selectedArray.length > 1 && addonIds.some((id) => validSelectedIds.has(id));
+    const draggedIds = multiBatch ? selectedArray : addonIds;
+    const folderIds = new Set<string>();
+    for (const id of draggedIds) {
+      const fid = tree.addonToFolderId.get(id);
+      if (fid) folderIds.add(fid);
     }
+    return {
+      kind: 'addons',
+      addonIds: draggedIds,
+      label: primaryLabel,
+      count: multiBatch ? draggedIds.length : 1,
+      isBundle: isBundle && !multiBatch,
+      currentFolderIds: folderIds,
+      hasAnyOrganized: folderIds.size > 0,
+    };
   };
 
-  const startDragAddons = (e: DragEvent, addonIds: string[]) => {
-    // If the dragged item is part of the current batch selection, drag all selected items together!
-    const draggedIds =
-      selectedArray.length > 1 && addonIds.some((id) => validSelectedIds.has(id))
-        ? selectedArray
-        : addonIds;
-    const serialized = serializeDragPayload({ kind: 'addons', addonIds: draggedIds });
-    e.dataTransfer.setData(L4A_DRAG_MIME, serialized);
-    e.dataTransfer.setData('text/plain', serialized);
-    e.dataTransfer.effectAllowed = 'move';
+  const formatRelativeFolderPill = (folderNode: FolderTreeNode | null): string | null => {
+    if (!folderNode) return null;
+    if (selection.kind === 'all') {
+      return folderNode.path.map((p) => p.name).join(' / ');
+    }
+    if (
+      selection.kind === 'folder' &&
+      currentNode &&
+      folderNode.folder.id !== currentNode.folder.id
+    ) {
+      const baseDepth = currentNode.path.length;
+      const rel = folderNode.path.slice(baseDepth).map((p) => p.name);
+      return rel.length > 0 ? rel.join(' / ') : folderNode.folder.name;
+    }
+    return null;
   };
 
   const renderFolderStatusPill = (node: FolderTreeNode) => {
     if (node.subtreeLoading.length === 0) {
+      if (node.subtreeInstalledCount > 0 || node.subtreeAddonIds.length > 0) {
+        return (
+          <span className="md-pill" data-tone="secondary">
+            {t('organize.statusWorkshop')}
+          </span>
+        );
+      }
       return (
         <span className="md-pill" data-tone="surface">
           {t('organize.statusEmpty')}
@@ -424,6 +448,44 @@ export function FolderExplorerPane({
     );
   };
 
+  const renderFolderTileSubtitle = (node: FolderTreeNode) => {
+    const { folder } = node;
+    const hasConflict =
+      (folder.mode === 'single' || folder.mode === 'single_random') &&
+      node.activeLogicalUnits > 1;
+    const baseParts: string[] = [t('common.items', { count: node.recursiveItemCount })];
+    if (folder.mode !== 'normal' && !hasConflict) {
+      baseParts.push(t(`organize.folderModes.${folder.mode}`));
+    }
+    if (!hasConflict) {
+      if (node.subtreeAddonIds.length === 0) {
+        baseParts.push(t('organize.statusEmpty'));
+      } else if (node.subtreeLoading.length === 0) {
+        baseParts.push(t('organize.statusWorkshop'));
+      } else if (
+        node.subtreeEnabledLoading.length > 0 &&
+        node.subtreeEnabledLoading.length < node.subtreeLoading.length &&
+        folder.mode !== 'single' &&
+        folder.mode !== 'single_random'
+      ) {
+        baseParts.push(`${node.subtreeEnabledLoading.length}/${node.subtreeLoading.length}`);
+      }
+    }
+    return (
+      <div className="l4a-folder-tile-meta">
+        <span className="l4a-truncate">{baseParts.join(' · ')}</span>
+        {hasConflict && (
+          <>
+            <span>·</span>
+            <span style={{ color: 'var(--md-sys-color-error)', fontWeight: 600, flexShrink: 0 }}>
+              {t('organize.singleConflictPill', { count: node.activeLogicalUnits })}
+            </span>
+          </>
+        )}
+      </div>
+    );
+  };
+
   const renderDisplayItem = (item: LibraryDisplayItem) => {
     if (item.kind === 'bundle') {
       const { bundle, allMembers, visibleMembers } = item;
@@ -433,7 +495,9 @@ export function FolderExplorerPane({
       const visibleSummary = summarizeBundle(visibleMembers);
       const loadingIds = summary.loading.map((m) => m.id);
       const selected = visibleIds.length > 0 && visibleIds.every((id) => validSelectedIds.has(id));
-      const muted = visibleSummary.installed.length > 0 && visibleSummary.enabledInstalled.length === 0;
+      const muted =
+        visibleSummary.installed.length > 0 && visibleSummary.enabledInstalled.length === 0;
+      const isBeingDragged = allMemberIds.some((id) => dnd.draggingAddonIdSet.has(id));
       const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
         allMembers,
         bundleCoverImage: bundle.coverImage,
@@ -448,7 +512,8 @@ export function FolderExplorerPane({
             )
           : bundle.name;
       const resolvedFid = tree.bundleToFolderId.get(bundle.id);
-      const folderNode = resolvedFid ? tree.byId.get(resolvedFid) : null;
+      const folderNode = resolvedFid ? (tree.byId.get(resolvedFid) ?? null) : null;
+      const folderPillText = formatRelativeFolderPill(folderNode);
 
       if (layout === 'list') {
         return (
@@ -457,9 +522,14 @@ export function FolderExplorerPane({
             className="l4a-list-row l4a-list-row-dense l4a-draggable-item"
             data-selected={selected ? 'true' : 'false'}
             data-muted={muted ? 'true' : 'false'}
+            data-dragging={isBeingDragged ? 'true' : 'false'}
             data-blur-card={coverPres.blurWholeCard ? 'true' : 'false'}
-            draggable={!busy}
-            onDragStart={(e) => startDragAddons(e, allMemberIds)}
+            onPointerDown={(e) =>
+              dnd.startPointerDrag(
+                e,
+                buildAddonDragSource(allMemberIds, bundleDisplayName, true),
+              )
+            }
           >
             <FilterCardOverlay
               state={coverPres}
@@ -472,6 +542,9 @@ export function FolderExplorerPane({
               inert={coverPres.blurWholeCard || undefined}
               aria-hidden={coverPres.blurWholeCard || undefined}
             >
+              <span className="l4a-drag-grip" aria-hidden="true">
+                <GripVertical size={14} />
+              </span>
               {showBatchBar && (
                 <Checkbox
                   checked={selected}
@@ -504,9 +577,9 @@ export function FolderExplorerPane({
                   </span>
                   <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
                   <FilterFailureBadge state={coverPres} />
-                  {selection.kind === 'all' && folderNode && (
+                  {folderPillText && (
                     <span className="md-pill" data-tone="surface">
-                      {folderNode.path.map((p) => p.name).join(' / ')}
+                      {folderPillText}
                     </span>
                   )}
                 </div>
@@ -564,9 +637,14 @@ export function FolderExplorerPane({
           data-clickable="true"
           data-selected={selected ? 'true' : 'false'}
           data-muted={muted ? 'true' : 'false'}
+          data-dragging={isBeingDragged ? 'true' : 'false'}
           data-blur-card={coverPres.blurWholeCard ? 'true' : 'false'}
-          draggable={!busy}
-          onDragStart={(e) => startDragAddons(e, allMemberIds)}
+          onPointerDown={(e) =>
+            dnd.startPointerDrag(
+              e,
+              buildAddonDragSource(allMemberIds, bundleDisplayName, true),
+            )
+          }
         >
           <FilterCardOverlay
             state={coverPres}
@@ -633,6 +711,12 @@ export function FolderExplorerPane({
                       </span>
                     </>
                   )}
+                  {folderPillText && (
+                    <>
+                      <span>·</span>
+                      <span className="l4a-truncate">{folderPillText}</span>
+                    </>
+                  )}
                 </div>
               </button>
               <div className="l4a-addon-card-footer">
@@ -688,8 +772,10 @@ export function FolderExplorerPane({
     const displayName = formatFilteredAddonTitle(addon, namePreference, filterCtx, t);
     const installed = addon.installState === 'installed';
     const selected = validSelectedIds.has(addon.id);
+    const isBeingDragged = dnd.draggingAddonIdSet.has(addon.id);
     const folderId = tree.addonToFolderId.get(addon.id);
-    const folderNode = folderId ? tree.byId.get(folderId) : null;
+    const folderNode = folderId ? (tree.byId.get(folderId) ?? null) : null;
+    const folderPillText = formatRelativeFolderPill(folderNode);
 
     if (layout === 'list') {
       return (
@@ -698,9 +784,11 @@ export function FolderExplorerPane({
           className="l4a-list-row l4a-list-row-dense l4a-draggable-item"
           data-selected={selected ? 'true' : 'false'}
           data-muted={installed && !addon.enabled ? 'true' : 'false'}
+          data-dragging={isBeingDragged ? 'true' : 'false'}
           data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
-          draggable={!busy}
-          onDragStart={(e) => startDragAddons(e, [addon.id])}
+          onPointerDown={(e) =>
+            dnd.startPointerDrag(e, buildAddonDragSource([addon.id], displayName))
+          }
         >
           <FilterCardOverlay state={cardFilter} onReveal={() => revealCard(cardKey)} />
           <div
@@ -708,6 +796,9 @@ export function FolderExplorerPane({
             inert={cardFilter.blurWholeCard || undefined}
             aria-hidden={cardFilter.blurWholeCard || undefined}
           >
+            <span className="l4a-drag-grip" aria-hidden="true">
+              <GripVertical size={14} />
+            </span>
             {showBatchBar && (
               <Checkbox
                 checked={selected}
@@ -734,9 +825,9 @@ export function FolderExplorerPane({
               <div className="l4a-row-wrap" style={{ gap: 6 }}>
                 <span className="md-title-small l4a-truncate">{displayName}</span>
                 <FilterFailureBadge state={cardFilter} />
-                {selection.kind === 'all' && folderNode && (
+                {folderPillText && (
                   <span className="md-pill" data-tone="surface">
-                    {folderNode.path.map((p) => p.name).join(' / ')}
+                    {folderPillText}
                   </span>
                 )}
               </div>
@@ -801,9 +892,11 @@ export function FolderExplorerPane({
         data-clickable="true"
         data-selected={selected ? 'true' : 'false'}
         data-muted={installed && !addon.enabled ? 'true' : 'false'}
+        data-dragging={isBeingDragged ? 'true' : 'false'}
         data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
-        draggable={!busy}
-        onDragStart={(e) => startDragAddons(e, [addon.id])}
+        onPointerDown={(e) =>
+          dnd.startPointerDrag(e, buildAddonDragSource([addon.id], displayName))
+        }
       >
         <FilterCardOverlay state={cardFilter} onReveal={() => revealCard(cardKey)} />
         <div
@@ -854,6 +947,12 @@ export function FolderExplorerPane({
                 </span>
                 <span>·</span>
                 <span>{formatBytes(addon.fileSize)}</span>
+                {folderPillText && (
+                  <>
+                    <span>·</span>
+                    <span className="l4a-truncate">{folderPillText}</span>
+                  </>
+                )}
               </div>
             </button>
             <div className="l4a-addon-card-footer">
@@ -923,22 +1022,17 @@ export function FolderExplorerPane({
           <button
             type="button"
             className="l4a-crumb-btn"
-            data-drop-target={dropTarget === 'crumb:root' ? 'true' : 'false'}
+            {...dnd.getDropZoneAttrs({
+              zoneKey: 'crumb:root',
+              kind: 'root',
+              label: t('organize.rootLevel'),
+            })}
             onClick={() => onSelect({ kind: 'all' })}
-            onDragOver={(e) => {
-              e.preventDefault();
-              setDropTarget('crumb:root');
-            }}
-            onDragLeave={() => {
-              if (dropTarget === 'crumb:root') setDropTarget(null);
-            }}
-            onDrop={(e) => handleDropIntoFolder(e, null)}
           >
             {t('organize.folders')}
           </button>
           {currentNode.path.map((crumb, idx) => {
             const isLast = idx === currentNode.path.length - 1;
-            const dropKey = `crumb:${crumb.id}`;
             return (
               <span key={crumb.id} className="l4a-crumb-segment">
                 <ChevronRight size={13} className="l4a-crumb-sep" />
@@ -946,16 +1040,13 @@ export function FolderExplorerPane({
                   type="button"
                   className="l4a-crumb-btn"
                   data-current={isLast ? 'true' : 'false'}
-                  data-drop-target={dropTarget === dropKey ? 'true' : 'false'}
+                  {...dnd.getDropZoneAttrs({
+                    zoneKey: `crumb:${crumb.id}`,
+                    kind: 'folder',
+                    folderId: crumb.id,
+                    label: crumb.name,
+                  })}
                   onClick={() => onSelect({ kind: 'folder', id: crumb.id })}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDropTarget(dropKey);
-                  }}
-                  onDragLeave={() => {
-                    if (dropTarget === dropKey) setDropTarget(null);
-                  }}
-                  onDrop={(e) => handleDropIntoFolder(e, crumb.id)}
                 >
                   {crumb.name}
                 </button>
@@ -965,58 +1056,59 @@ export function FolderExplorerPane({
         </nav>
       )}
 
-      {/* Banner: Folder vs Smart View */}
+      {/* Authentic M3 Hero Header for Folder vs Compact Context Bar for Smart Views */}
       {currentNode ? (
         <div
-          className="l4a-folder-banner"
+          className="l4a-pane-hero"
           style={
-            currentNode.folder.color
-              ? { borderLeft: `4px solid ${currentNode.folder.color}` }
-              : undefined
+            {
+              '--folder-accent': currentNode.folder.color || undefined,
+            } as CSSProperties
           }
         >
-          <div className="l4a-folder-banner-main">
-            <div className="l4a-row-wrap" style={{ gap: 8 }}>
-              <FolderModeIcon
-                mode={currentNode.folder.mode}
-                open
-                size={20}
-                color={currentNode.folder.color || 'var(--md-sys-color-primary)'}
-              />
-              <h2 className="md-title-large l4a-truncate">{currentNode.folder.name}</h2>
-              <span className="md-pill" data-tone="secondary">
-                {t(`organize.folderModes.${currentNode.folder.mode}`)}
-              </span>
-              {renderFolderStatusPill(currentNode)}
+          <div className="l4a-pane-hero-lead">
+            <div className="l4a-hero-avatar" aria-hidden="true">
+              <FolderModeIcon mode={currentNode.folder.mode} open size={22} />
             </div>
-            <div className="l4a-addon-meta" style={{ marginTop: 6 }}>
-              <span>{t('common.items', { count: currentNode.recursiveItemCount })}</span>
-              {currentNode.children.length > 0 && (
-                <>
-                  <span>·</span>
-                  <span>
-                    {t('organize.subfolderCount', { count: currentNode.children.length })}
+            <div className="l4a-pane-hero-main">
+              <div className="l4a-row-wrap" style={{ gap: 8 }}>
+                <h2 className="md-title-large l4a-truncate">{currentNode.folder.name}</h2>
+                {currentNode.folder.mode !== 'normal' && (
+                  <span className="md-pill" data-tone="secondary">
+                    {t(`organize.folderModes.${currentNode.folder.mode}`)}
                   </span>
-                </>
-              )}
-              {currentNode.totalSize > 0 && (
-                <>
-                  <span>·</span>
-                  <span>{formatBytes(currentNode.totalSize)}</span>
-                </>
+                )}
+                {renderFolderStatusPill(currentNode)}
+              </div>
+              <div className="l4a-addon-meta" style={{ marginTop: 2 }}>
+                <span>{t('common.items', { count: currentNode.recursiveItemCount })}</span>
+                {currentNode.children.length > 0 && (
+                  <>
+                    <span>·</span>
+                    <span>
+                      {t('organize.subfolderCount', { count: currentNode.children.length })}
+                    </span>
+                  </>
+                )}
+                {currentNode.totalSize > 0 && (
+                  <>
+                    <span>·</span>
+                    <span>{formatBytes(currentNode.totalSize)}</span>
+                  </>
+                )}
+              </div>
+              {currentNode.folder.note && (
+                <p
+                  className="md-body-small"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '4px 0 0' }}
+                >
+                  {currentNode.folder.note}
+                </p>
               )}
             </div>
-            {currentNode.folder.note && (
-              <p
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '6px 0 0' }}
-              >
-                {currentNode.folder.note}
-              </p>
-            )}
           </div>
 
-          <div className="l4a-row-wrap" style={{ gap: 6, flexShrink: 0 }}>
+          <div className="l4a-pane-hero-actions">
             {currentNode.subtreeLoading.length > 0 && (
               <Switch
                 compact
@@ -1047,7 +1139,7 @@ export function FolderExplorerPane({
               {t('organize.addMembers')}
             </Button>
             <Button
-              variant="outlined"
+              variant={currentNode.folder.mode === 'single_random' ? 'outlined' : 'filled'}
               size="sm"
               disabled={busy}
               icon={<FolderPlus size={14} />}
@@ -1086,43 +1178,41 @@ export function FolderExplorerPane({
           </div>
         </div>
       ) : (
-        <div className="l4a-folder-banner">
-          <div className="l4a-folder-banner-main">
-            <div className="l4a-row-wrap" style={{ gap: 8 }}>
-              {selection.kind === 'unorganized' ? (
-                <Inbox size={20} style={{ color: 'var(--md-sys-color-primary)' }} />
-              ) : (
-                <Package size={20} style={{ color: 'var(--md-sys-color-primary)' }} />
-              )}
-              <h2 className="md-title-large">
-                {selection.kind === 'unorganized'
-                  ? t('organize.viewUnorganized')
-                  : t('organize.viewAll')}
-              </h2>
-              <span className="md-pill" data-tone="secondary">
-                {t('common.items', { count: displayItems.length })}
-              </span>
+        <div className="l4a-context-bar">
+          <div className="l4a-context-bar-lead">
+            <div className="l4a-context-bar-icon" aria-hidden="true">
+              {selection.kind === 'unorganized' ? <Inbox size={18} /> : <Package size={18} />}
             </div>
-            <p
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '4px 0 0' }}
-            >
-              {selection.kind === 'unorganized'
-                ? t('organize.unorganizedHint')
-                : t('organize.allViewHint')}
-            </p>
+            <div style={{ minWidth: 0, flex: 1 }}>
+              <div className="l4a-row-wrap" style={{ gap: 8 }}>
+                <h2 className="md-title-medium">
+                  {selection.kind === 'unorganized'
+                    ? t('organize.viewUnorganized')
+                    : t('organize.viewAll')}
+                </h2>
+                <span className="md-pill" data-tone="secondary">
+                  {t('common.items', { count: visibleAddons.length })}
+                </span>
+              </div>
+              <p
+                className="md-body-small l4a-truncate"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
+              >
+                {selection.kind === 'unorganized'
+                  ? t('organize.unorganizedHint')
+                  : t('organize.allViewHint')}
+              </p>
+            </div>
           </div>
-          <div className="l4a-row-wrap" style={{ gap: 8 }}>
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={busy}
-              icon={<FolderPlus size={14} />}
-              onClick={() => onCreateFolder(null)}
-            >
-              {t('organize.newFolder')}
-            </Button>
-          </div>
+          <Button
+            variant="filled"
+            size="sm"
+            disabled={busy}
+            icon={<FolderPlus size={15} />}
+            onClick={() => onCreateFolder(null)}
+          >
+            {t('organize.newFolder')}
+          </Button>
         </div>
       )}
 
@@ -1274,108 +1364,94 @@ export function FolderExplorerPane({
         </div>
       )}
 
-      {/* Direct Subfolders Grid */}
+      {/* M3 Horizontal Folder Tiles */}
       {visibleSubfolders.length > 0 && (
         <section className="l4a-organize-section">
-          <span
-            className="md-label-medium"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
-            {selection.kind === 'folder' ? t('organize.subfolders') : t('organize.folders')}
-          </span>
-          <div className="l4a-subfolder-grid">
+          <div className="l4a-section-heading">
+            <span className="md-label-medium">
+              {selection.kind === 'folder' ? t('organize.subfolders') : t('organize.folders')}
+            </span>
+          </div>
+          <div className="l4a-folder-grid">
             {visibleSubfolders.map((childNode) => {
               const { folder } = childNode;
-              const dropKey = `subcard:${folder.id}`;
+              const isBeingDragged = dnd.draggingFolderId === folder.id;
               const childChecked =
                 folder.mode === 'single' || folder.mode === 'single_random'
                   ? childNode.activeLogicalUnits > 0
                   : childNode.subtreeLoading.length > 0 &&
                     childNode.subtreeEnabledLoading.length === childNode.subtreeLoading.length;
+              const tileStyle = {
+                '--folder-accent': folder.color || undefined,
+              } as CSSProperties;
+
               return (
                 <article
                   key={folder.id}
-                  className="md-card l4a-subfolder-card"
-                  data-clickable="true"
-                  data-drop-target={dropTarget === dropKey ? 'true' : 'false'}
-                  draggable={!busy}
-                  onDragStart={(e) => {
-                    const serialized = serializeDragPayload({ kind: 'folder', folderId: folder.id });
-                    e.dataTransfer.setData(L4A_DRAG_MIME, serialized);
-                    e.dataTransfer.setData('text/plain', serialized);
-                    e.dataTransfer.effectAllowed = 'move';
-                  }}
-                  onDragOver={(e) => {
-                    e.preventDefault();
-                    setDropTarget(dropKey);
-                  }}
-                  onDragLeave={() => {
-                    if (dropTarget === dropKey) setDropTarget(null);
-                  }}
-                  onDrop={(e) => handleDropIntoFolder(e, folder.id)}
+                  className="l4a-folder-tile l4a-draggable-item"
+                  style={tileStyle}
+                  data-dragging={isBeingDragged ? 'true' : 'false'}
+                  {...dnd.getDropZoneAttrs({
+                    zoneKey: `tile:${folder.id}`,
+                    kind: 'folder',
+                    folderId: folder.id,
+                    label: folder.name,
+                  })}
+                  onPointerDown={(e) =>
+                    dnd.startPointerDrag(e, {
+                      kind: 'folder',
+                      folderId: folder.id,
+                      label: folder.name,
+                      color: folder.color || undefined,
+                      parentId: folder.parentId ?? null,
+                    })
+                  }
                 >
-                  <div
-                    className="l4a-group-accent"
-                    style={{ backgroundColor: folder.color || 'var(--md-sys-color-primary)' }}
-                  />
-                  <div className="l4a-subfolder-card-body">
-                    <button
-                      type="button"
-                      className="l4a-card-trigger"
-                      onClick={() => onSelect({ kind: 'folder', id: folder.id })}
-                    >
-                      <div className="l4a-row-wrap" style={{ justifyContent: 'space-between', gap: 6 }}>
-                        <div className="l4a-row-wrap" style={{ gap: 6, minWidth: 0, flex: 1 }}>
-                          <FolderModeIcon
-                            mode={folder.mode}
-                            size={16}
-                            color={folder.color || 'var(--md-sys-color-primary)'}
-                          />
-                          <span className="md-title-small l4a-truncate">{folder.name}</span>
-                        </div>
-                        {renderFolderStatusPill(childNode)}
-                      </div>
-                      <div className="l4a-addon-meta" style={{ marginTop: 6 }}>
-                        <span>{t('common.items', { count: childNode.recursiveItemCount })}</span>
-                        {folder.mode !== 'normal' && (
-                          <>
-                            <span>·</span>
-                            <span>{t(`organize.folderModes.${folder.mode}`)}</span>
-                          </>
-                        )}
-                      </div>
-                    </button>
-                    <div className="l4a-subfolder-card-footer">
-                      <div className="l4a-row-wrap" style={{ gap: 4 }}>
-                        {folder.mode === 'single_random' && (
-                          <IconButton
-                            size="sm"
-                            label={t('organize.rollRandom')}
-                            disabled={busy || childNode.subtreeLoading.length === 0}
-                            onClick={() => onRollFolder(folder.id)}
-                          >
-                            <Dices size={14} />
-                          </IconButton>
-                        )}
-                        <IconButton
-                          size="sm"
-                          label={t('common.edit')}
-                          disabled={busy}
-                          onClick={() => onEditFolder(folder)}
-                        >
-                          <Pencil size={13} />
-                        </IconButton>
-                      </div>
-                      {childNode.subtreeLoading.length > 0 && (
-                        <Switch
-                          compact
-                          checked={childChecked}
-                          disabled={busy}
-                          label={folder.name}
-                          onChange={(next) => onToggleFolder(folder.id, next)}
-                        />
-                      )}
+                  <button
+                    type="button"
+                    className="l4a-folder-tile-trigger"
+                    onClick={() => onSelect({ kind: 'folder', id: folder.id })}
+                  >
+                    <span className="l4a-folder-tile-icon" aria-hidden="true">
+                      <FolderModeIcon mode={folder.mode} size={18} />
+                    </span>
+                    <div className="l4a-folder-tile-body">
+                      <span className="md-title-small l4a-truncate">{folder.name}</span>
+                      {renderFolderTileSubtitle(childNode)}
                     </div>
+                  </button>
+
+                  <div className="l4a-folder-tile-trailing">
+                    <span className="l4a-folder-tile-edit">
+                      <IconButton
+                        size="sm"
+                        label={t('common.edit')}
+                        disabled={busy}
+                        onClick={() => onEditFolder(folder)}
+                      >
+                        <Pencil size={13} />
+                      </IconButton>
+                    </span>
+                    {folder.mode === 'single_random' && childNode.subtreeLoading.length > 0 && (
+                      <IconButton
+                        size="sm"
+                        variant="tonal"
+                        label={t('organize.rollRandom')}
+                        disabled={busy}
+                        onClick={() => onRollFolder(folder.id)}
+                      >
+                        <Dices size={14} />
+                      </IconButton>
+                    )}
+                    {childNode.subtreeLoading.length > 0 && (
+                      <Switch
+                        compact
+                        checked={childChecked}
+                        disabled={busy}
+                        label={folder.name}
+                        onChange={(next) => onToggleFolder(folder.id, next)}
+                      />
+                    )}
                   </div>
                 </article>
               );
@@ -1387,12 +1463,9 @@ export function FolderExplorerPane({
       {/* Items List or Grid */}
       <section className="l4a-organize-section">
         {visibleSubfolders.length > 0 && displayItems.length > 0 && (
-          <span
-            className="md-label-medium"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
-            {t('organize.members')}
-          </span>
+          <div className="l4a-section-heading">
+            <span className="md-label-medium">{t('organize.members')}</span>
+          </div>
         )}
         {displayItems.length === 0 ? (
           visibleSubfolders.length === 0 ? (

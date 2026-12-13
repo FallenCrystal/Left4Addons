@@ -5,11 +5,9 @@ import type { AddonNamePreference, AddonSummary, LoadoutProfile } from '../../..
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import {
   addonFilterKey,
-  formatRedactedAddonLabel,
   resolveLibraryAddonCardFilter,
 } from '../../../utils/contentFilter';
-import { formatAddonDisplayName } from '../../../utils/format';
-import { Button, EmptyState } from '../../m3/primitives';
+import { Button, EmptyState, IconButton } from '../../m3/primitives';
 import { computeProfileDiff } from './helpers';
 import { OrganizeMemberRow } from './OrganizeShared';
 
@@ -60,7 +58,11 @@ export function PresetDetailPane({
         keys.push(k);
       }
     };
-    for (const a of [...profileDiff.toEnable, ...profileDiff.toDisable, ...profileDiff.unchangedEnabled]) {
+    for (const a of [
+      ...profileDiff.toEnable,
+      ...profileDiff.toDisable,
+      ...profileDiff.unchangedEnabled,
+    ]) {
       push(a.id);
     }
     for (const id of profileDiff.missingIds) {
@@ -97,66 +99,66 @@ export function PresetDetailPane({
       return Boolean(found && resolveLibraryAddonCardFilter(found, filterCtx).hiddenCard);
     }).length;
 
-  const previewMembers = profile.enabledAddonIds
-    .map((id) => addonsById.get(id))
-    .filter((a): a is AddonSummary => Boolean(a));
-
   return (
     <div className="l4a-organize-detail-pane">
-      <div className="l4a-folder-banner">
-        <div className="l4a-folder-banner-main">
-          <div className="l4a-row-wrap" style={{ gap: 10 }}>
-            <SlidersHorizontal size={20} style={{ color: 'var(--md-sys-color-primary)' }} />
-            <h2 className="md-title-large l4a-truncate">{profile.name}</h2>
-            <span className="md-pill" data-tone="primary">
-              {t('common.items', { count: profile.enabledAddonIds.length })}
-            </span>
+      <div className="l4a-pane-hero">
+        <div className="l4a-pane-hero-lead">
+          <div className="l4a-hero-avatar" aria-hidden="true">
+            <SlidersHorizontal size={22} />
           </div>
-          {profile.description && (
-            <p
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '4px 0 0' }}
-            >
-              {profile.description}
-            </p>
-          )}
-          <div className="md-chip-row" style={{ marginTop: 10 }}>
-            {noChange ? (
+          <div className="l4a-pane-hero-main">
+            <div className="l4a-row-wrap" style={{ gap: 8 }}>
+              <h2 className="md-title-large l4a-truncate">{profile.name}</h2>
+              <span className="md-pill" data-tone="secondary">
+                {t('common.items', { count: profile.enabledAddonIds.length })}
+              </span>
+            </div>
+            {profile.description && (
+              <p
+                className="md-body-small"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
+              >
+                {profile.description}
+              </p>
+            )}
+            <div className="md-chip-row" style={{ marginTop: 6 }}>
+              {noChange ? (
+                <span className="md-pill" data-tone="primary">
+                  {t('organize.profileDiffNoChange')}
+                </span>
+              ) : (
+                <>
+                  {profileDiff.toEnable.length > 0 && (
+                    <span className="md-pill" data-tone="primary">
+                      {t('organize.profileDiffEnable', { count: profileDiff.toEnable.length })}
+                    </span>
+                  )}
+                  {profileDiff.toDisable.length > 0 && (
+                    <span className="md-pill" data-tone="tertiary">
+                      {t('organize.profileDiffDisable', { count: profileDiff.toDisable.length })}
+                    </span>
+                  )}
+                </>
+              )}
               <span className="md-pill" data-tone="surface">
-                {t('organize.profileDiffNoChange')}
+                {t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length })}
               </span>
-            ) : (
-              <>
-                {profileDiff.toEnable.length > 0 && (
-                  <span className="md-pill" data-tone="primary">
-                    {t('organize.profileDiffEnable', { count: profileDiff.toEnable.length })}
-                  </span>
-                )}
-                {profileDiff.toDisable.length > 0 && (
-                  <span className="md-pill" data-tone="tertiary">
-                    {t('organize.profileDiffDisable', { count: profileDiff.toDisable.length })}
-                  </span>
-                )}
-              </>
-            )}
-            <span className="md-pill" data-tone="surface">
-              {t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length })}
-            </span>
-            {profileDiff.missingIds.length > 0 && (
-              <span className="md-pill" data-tone="error">
-                {t('organize.profileMissing', { count: profileDiff.missingIds.length })}
-              </span>
-            )}
-            {hiddenCount > 0 && (
-              <span className="md-pill" data-tone="surface">
-                <EyeOff size={12} />
-                {t('filter.filteredCount', { count: hiddenCount })}
-              </span>
-            )}
+              {profileDiff.missingIds.length > 0 && (
+                <span className="md-pill" data-tone="error">
+                  {t('organize.profileMissing', { count: profileDiff.missingIds.length })}
+                </span>
+              )}
+              {hiddenCount > 0 && (
+                <span className="md-pill" data-tone="surface">
+                  <EyeOff size={12} />
+                  {t('filter.filteredCount', { count: hiddenCount })}
+                </span>
+              )}
+            </div>
           </div>
         </div>
 
-        <div className="l4a-row-wrap" style={{ gap: 8, flexShrink: 0 }}>
+        <div className="l4a-pane-hero-actions">
           <Button
             variant={noChange ? 'tonal' : 'filled'}
             size="sm"
@@ -167,47 +169,23 @@ export function PresetDetailPane({
             {t('common.apply')}
           </Button>
           <Button
-            variant="outlined"
+            variant="tonal"
             size="sm"
             icon={<Pencil size={14} />}
             onClick={() => onEditProfile(profile)}
           >
             {t('common.edit')}
           </Button>
-          <Button
-            variant="text"
-            tone="error"
+          <IconButton
             size="sm"
+            label={t('common.delete')}
             disabled={busy}
-            icon={<Trash2 size={14} />}
             onClick={() => onDeleteProfile(profile.id)}
           >
-            {t('common.delete')}
-          </Button>
+            <Trash2 size={15} />
+          </IconButton>
         </div>
       </div>
-
-      {previewMembers.length > 0 && (
-        <div className="l4a-member-preview" style={{ marginTop: 0 }}>
-          {previewMembers.slice(0, 6).map((m) => {
-            const cardFilter = resolveLibraryAddonCardFilter(m, filterCtx);
-            const shouldRedact =
-              cardFilter.hiddenCard || cardFilter.redactTitle || cardFilter.blurWholeCard;
-            return (
-              <span key={m.id} className="l4a-member-chip l4a-truncate">
-                {shouldRedact
-                  ? formatRedactedAddonLabel(m.workshopId, t)
-                  : formatAddonDisplayName(m, namePreference)}
-              </span>
-            );
-          })}
-          {previewMembers.length > 6 && (
-            <span className="l4a-member-chip">
-              {t('organize.moreMembers', { count: previewMembers.length - 6 })}
-            </span>
-          )}
-        </div>
-      )}
 
       {profileDiff.toEnable.length > 0 && (
         <section className="l4a-organize-section">

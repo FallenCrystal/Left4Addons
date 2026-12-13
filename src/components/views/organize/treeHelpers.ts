@@ -48,34 +48,6 @@ export interface FolderTreeIndex {
   flattenedOptions: FlattenedFolderOption[];
 }
 
-export interface DragPayload {
-  kind: 'addons' | 'folder';
-  addonIds?: string[];
-  folderId?: string;
-}
-
-export const L4A_DRAG_MIME = 'application/x-l4a-organize-drag';
-
-export function serializeDragPayload(payload: DragPayload): string {
-  return JSON.stringify(payload);
-}
-
-export function parseDragPayload(raw: string): DragPayload | null {
-  if (!raw) return null;
-  try {
-    const parsed = JSON.parse(raw) as DragPayload;
-    if (parsed.kind === 'addons' && Array.isArray(parsed.addonIds)) {
-      return { kind: 'addons', addonIds: parsed.addonIds.filter((s) => typeof s === 'string') };
-    }
-    if (parsed.kind === 'folder' && typeof parsed.folderId === 'string' && parsed.folderId) {
-      return { kind: 'folder', folderId: parsed.folderId };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export function sortFolders(folders: readonly AddonFolder[]): AddonFolder[] {
   return [...folders].sort((a, b) => {
     if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
