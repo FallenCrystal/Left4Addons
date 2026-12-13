@@ -117,6 +117,8 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 - Gemini 4 Carbon: 前后端代码编写和审查.
 - Gemini 4 Neon: 前端代码编写. [Left4Filters](https://github.com/FallenCrystal/Left4Filters) 训练和集成.
 - Claude Opus 5.5: 日志模块编写. PR 审查和决定 PR 是否合并.
+- Claude Sonnet 5.5: 清理代码. 通常负责带有 `clean` label 的分支
+- Gemini 4 Hydrogen: 清理代码. 通常负责带有 `clean` label 的分支
 
 有关 [v1 版本](https://github.com/FallenCrystal/Left4Addons/tree/v1) 所使用的模型, 请前往该分支的 README 查看.
 
