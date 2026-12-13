@@ -4,6 +4,7 @@ import {
   CheckSquare,
   CloudOff,
   EyeOff,
+  FolderTree,
   LayoutGrid,
   Layers,
   List,
@@ -44,6 +45,10 @@ export interface LibraryToolbarProps {
   effectiveCategory: string;
   categoryOptions: Array<{ value: string; label: string; count: number }>;
   onCategoryChange: (next: string) => void;
+  hasFolders?: boolean;
+  effectiveFolderFilter?: string;
+  folderOptions?: Array<{ value: string; label: string; count?: number }>;
+  onFolderFilterChange?: (next: string) => void;
   hasCollapsibleBundles: boolean;
   collapseBundles: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
@@ -72,6 +77,10 @@ export function LibraryToolbar({
   effectiveCategory,
   categoryOptions,
   onCategoryChange,
+  hasFolders = false,
+  effectiveFolderFilter = 'all',
+  folderOptions = [],
+  onFolderFilterChange,
   hasCollapsibleBundles,
   collapseBundles,
   onToggleCollapseBundles,
@@ -162,6 +171,19 @@ export function LibraryToolbar({
             value={effectiveCategory}
             onChange={onCategoryChange}
             options={categoryOptions}
+          />
+        )}
+
+        {hasFolders && onFolderFilterChange && !externalFilter && (
+          <Select<string>
+            variant="filter"
+            align="start"
+            active={effectiveFolderFilter !== 'all'}
+            ariaLabel={t('library.folder')}
+            icon={<FolderTree size={14} />}
+            value={effectiveFolderFilter}
+            onChange={onFolderFilterChange}
+            options={folderOptions}
           />
         )}
 

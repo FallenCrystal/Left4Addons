@@ -3,6 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { Package } from 'lucide-react';
 import type {
   AddonDirType,
+  AddonFolder,
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
@@ -15,6 +16,7 @@ import {
   resolveLibraryAddonCardFilter,
 } from '../../utils/contentFilter';
 import { Button, EmptyState } from '../m3/primitives';
+import { buildFolderTree } from './organize/treeHelpers';
 import { BundleDetailSheet } from './library/BundleDetailSheet';
 import {
   buildLibraryDisplayItems,
@@ -36,6 +38,7 @@ export type { ExternalAddonFilter, LibraryScope, LibrarySort };
 export interface LibraryViewProps {
   addons: AddonSummary[];
   bundles: BundleRecord[];
+  folders?: AddonFolder[];
   namePreference?: AddonNamePreference;
   collapseBundles?: boolean;
   onToggleCollapseBundles?: (next: boolean) => void;
@@ -51,7 +54,7 @@ export interface LibraryViewProps {
   onBatchToggle: (addonIds: string[], enabled: boolean) => void;
   onBatchMove: (addonIds: string[], targetDir: AddonDirType) => void;
   onBatchRename: (addonIds: string[]) => void;
-  onBatchAddToGroup: (addonIds: string[]) => void;
+  onBatchMoveToFolder: (addonIds: string[]) => void;
   onBatchCreateBundle: (addonIds: string[]) => void;
   onBatchDelete: (addons: AddonSummary[]) => void;
   onDownloadItem: (workshopId: string, title?: string) => void;
@@ -63,6 +66,7 @@ export interface LibraryViewProps {
 export function LibraryView({
   addons,
   bundles,
+  folders = [],
   namePreference = 'workshop_title',
   collapseBundles = true,
   onToggleCollapseBundles,
@@ -78,7 +82,7 @@ export function LibraryView({
   onBatchToggle,
   onBatchMove,
   onBatchRename,
-  onBatchAddToGroup,
+  onBatchMoveToFolder,
   onBatchCreateBundle,
   onBatchDelete,
   onDownloadItem,
@@ -90,6 +94,7 @@ export function LibraryView({
   const [query, setQuery] = useState('');
   const [scope, setScope] = useState<LibraryScope>('all');
   const [category, setCategory] = useState<string>('All');
+  const [folderFilter, setFolderFilter] = useState<string>('all');
   const [sortBy, setSortBy] = useState<LibrarySort>('title');
   const [layout, setLayout] = useState<'grid' | 'list'>('grid');
   const [batchMode, setBatchMode] = useState(false);
@@ -137,18 +142,6 @@ export function LibraryView({
   const { filterConfig, prioritizeFilterTargets } = filterCtx;
   const [showingFilteredCards, setShowingFilteredCards] = useState(false);
 
-  const extFilterKey = externalFilter
-    ? `${externalFilter.label}|${externalFilter.addonIds?.join(',') ?? ''}|${externalFilter.workshopIds?.join(',') ?? ''}`
-    : '';
-  const filterResetKey = `${scope}|${effectiveCategory}|${extFilterKey}`;
-  const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
-  if (trackedFilterResetKey !== filterResetKey) {
-    setTrackedFilterResetKey(filterResetKey);
-    if (showingFilteredCards) {
-      setShowingFilteredCards(false);
-    }
-  }
-
   const hiddenAddonIds = useMemo(() => {
     const hidden = new Set<string>();
     if (!filterConfig.enabled || !filterConfig.applyToLibrary) {
@@ -162,6 +155,54 @@ export function LibraryView({
     return hidden;
   }, [addons, filterConfig.applyToLibrary, filterConfig.enabled, filterCtx]);
 
+  const folderTree = useMemo(
+    () => buildFolderTree(folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds),
+    [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds],
+  );
+
+  const effectiveFolderFilter = useMemo(() => {
+    if (folderFilter === 'all' || folderFilter === 'unorganized') return folderFilter;
+    return folderTree.byId.has(folderFilter) ? folderFilter : 'all';
+  }, [folderFilter, folderTree.byId]);
+
+  const folderOptions = useMemo(
+    () => [
+      { value: 'all', label: t('library.allFolders'), count: addons.length },
+      {
+        value: 'unorganized',
+        label: t('library.unorganized'),
+        count: folderTree.unorganizedAddonIds.length,
+      },
+      ...folderTree.flattenedOptions.map((opt) => ({
+        value: opt.id,
+        label: opt.label,
+        count: folderTree.byId.get(opt.id)?.recursiveItemCount ?? opt.folder.addonIds.length,
+      })),
+    ],
+    [addons.length, folderTree, t],
+  );
+
+  const folderFilterAddonIds = useMemo<ReadonlySet<string> | null>(() => {
+    if (effectiveFolderFilter === 'all' || externalFilter) return null;
+    if (effectiveFolderFilter === 'unorganized') {
+      return new Set(folderTree.unorganizedAddonIds);
+    }
+    const node = folderTree.byId.get(effectiveFolderFilter);
+    return node ? new Set(node.subtreeAddonIds) : null;
+  }, [effectiveFolderFilter, externalFilter, folderTree]);
+
+  const extFilterKey = externalFilter
+    ? `${externalFilter.label}|${externalFilter.addonIds?.join(',') ?? ''}|${externalFilter.workshopIds?.join(',') ?? ''}`
+    : '';
+  const filterResetKey = `${scope}|${effectiveCategory}|${effectiveFolderFilter}|${extFilterKey}`;
+  const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
+  if (trackedFilterResetKey !== filterResetKey) {
+    setTrackedFilterResetKey(filterResetKey);
+    if (showingFilteredCards) {
+      setShowingFilteredCards(false);
+    }
+  }
+
   const { displayItems, visibleAddons, filteredOutCount } = useMemo(
     () =>
       buildLibraryDisplayItems({
@@ -172,6 +213,7 @@ export function LibraryView({
         externalFilter,
         scope,
         effectiveCategory,
+        folderFilterAddonIds,
         trimmedQuery,
         sortBy,
         namePreference,
@@ -187,6 +229,7 @@ export function LibraryView({
       externalFilter,
       scope,
       effectiveCategory,
+      folderFilterAddonIds,
       trimmedQuery,
       sortBy,
       namePreference,
@@ -356,6 +399,10 @@ export function LibraryView({
         effectiveCategory={effectiveCategory}
         categoryOptions={categoryOptions}
         onCategoryChange={setCategory}
+        hasFolders={folders.length > 0}
+        effectiveFolderFilter={effectiveFolderFilter}
+        folderOptions={folderOptions}
+        onFolderFilterChange={setFolderFilter}
         hasCollapsibleBundles={hasCollapsibleBundles}
         collapseBundles={collapseBundles}
         onToggleCollapseBundles={onToggleCollapseBundles}
@@ -379,7 +426,7 @@ export function LibraryView({
           onBatchToggle={onBatchToggle}
           onBatchMove={onBatchMove}
           onBatchRename={onBatchRename}
-          onBatchAddToGroup={onBatchAddToGroup}
+          onBatchMoveToFolder={onBatchMoveToFolder}
           onBatchCreateBundle={onBatchCreateBundle}
           onBatchDelete={onBatchDelete}
           onDownloadItem={onDownloadItem}

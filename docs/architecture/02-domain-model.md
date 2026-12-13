@@ -20,8 +20,9 @@ erDiagram
     bundles ||--o{ bundle_members : "contains"
     addons ||--o{ bundle_members : "belongs_to"
     tracked_collections ||--o{ collection_items : "tracks"
-    user_groups ||--o{ user_group_addons : "tags"
-    addons ||--o{ user_group_addons : "tagged_by"
+    org_folders ||--o{ org_folders : "parent_of"
+    org_folders ||--o{ org_folder_addons : "organizes"
+    addons ||--o| org_folder_addons : "placed_in"
     loadout_profiles ||--o{ profile_addons : "enables"
     addons ||--o{ profile_addons : "included_in"
 ```

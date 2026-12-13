@@ -5,8 +5,8 @@
 
 use l4a_protocol::{
     AddonBatchReport, AddonOperationOutcome, DesktopError, FilterEvaluationBatchResponse,
-    FilterTargetOutcome, GameInstanceStatus, HotplugSyncReport, LocalFilterStatus,
-    ProfileApplyReport, ReconcileBatchReport, SearchResponse, SyncReport,
+    FilterTargetOutcome, FolderToggleReport, GameInstanceStatus, HotplugSyncReport,
+    LocalFilterStatus, ProfileApplyReport, ReconcileBatchReport, SearchResponse, SyncReport,
 };
 use std::future::Future;
 use std::time::Instant;
@@ -86,6 +86,18 @@ pub(crate) fn profile_summary(report: &ProfileApplyReport) -> String {
         report.disabled_count,
         report.skipped_workshop_only.len(),
         report.missing_addons.len(),
+        batch_summary(&report.batch)
+    )
+}
+
+pub(crate) fn folder_toggle_summary(report: &FolderToggleReport) -> String {
+    format!(
+        "folder_id={:?} enabled={} disabled={} selected={} skipped_workshop_only={} {}",
+        report.folder_id,
+        report.enabled_count,
+        report.disabled_count,
+        report.selected_addon_ids.len(),
+        report.skipped_workshop_only.len(),
         batch_summary(&report.batch)
     )
 }

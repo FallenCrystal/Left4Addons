@@ -12,8 +12,8 @@ use crate::workshop::{
 };
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, AppConfig, BundleRecord, CoreEvent,
-    GameInstanceState, GroupId, LoadoutProfile, ProfileId, TaskId, TaskKind, TaskRecord,
-    TaskStatus, UserGroup, WorkshopId,
+    FolderId, FolderMode, GameInstanceState, LoadoutProfile, ProfileId, SaveFolderRequest, TaskId,
+    TaskKind, TaskRecord, TaskStatus, WorkshopId,
 };
 use l4a_vpk::{inspect_dummy_vpk, DummyInspection};
 use std::fs;
@@ -119,14 +119,19 @@ async fn workshop_update_preserves_customization_and_links_and_rolls_back_on_err
     let bundle = engine
         .create_manual_bundle("Manual bundle".into(), vec![aid.clone()])
         .unwrap();
-    let group = engine
-        .save_user_group(UserGroup {
-            id: GroupId("update-group".into()),
-            name: "Custom group".into(),
-            tags: vec![],
+    let folder = engine
+        .save_folder(SaveFolderRequest {
+            id: Some(FolderId("update-folder".into())),
+            parent_id: None,
+            name: "Custom folder".into(),
+            mode: FolderMode::Normal,
             color: None,
-            addon_ids: vec![aid.clone()],
+            note: String::new(),
+            sort_order: None,
         })
+        .unwrap();
+    let folder = engine
+        .set_folder_addons(&folder.id, std::slice::from_ref(&aid))
         .unwrap();
     let profile = engine
         .save_profile(LoadoutProfile {
@@ -236,7 +241,7 @@ async fn workshop_update_preserves_customization_and_links_and_rolls_back_on_err
     };
     assert_eq!(snapshot.addons, vec![updated]);
     assert_eq!(snapshot.bundles, vec![expected_bundle]);
-    assert_eq!(snapshot.user_groups, vec![group]);
+    assert_eq!(snapshot.folders, vec![folder]);
     assert_eq!(snapshot.profiles, vec![profile]);
     assert_eq!(
         engine.db().get_workshop_snapshot(wid).unwrap().unwrap(),

@@ -4,8 +4,8 @@ use crate::ops::toggle_addons_checked;
 use crate::workshop::WorkshopResolver;
 use chrono::Utc;
 use l4a_protocol::{
-    AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, GroupId, InstallState,
-    LoadoutProfile, ProfileApplyReport, ProfileId, TrackedCollectionRecord, UserGroup, WorkshopId,
+    AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, InstallState, LoadoutProfile,
+    ProfileApplyReport, ProfileId, TrackedCollectionRecord, WorkshopId,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -52,15 +52,6 @@ pub fn untrack_workshop_collection(
 ) -> Result<(), CoreError> {
     let _workspace = db.lock_workspace()?;
     db.delete_tracked_collection(collection_id)
-}
-
-pub fn save_user_group(db: &LocalDb, group: UserGroup) -> Result<UserGroup, CoreError> {
-    db.save_user_group(&group)?;
-    Ok(group)
-}
-
-pub fn delete_user_group(db: &LocalDb, id: &GroupId) -> Result<(), CoreError> {
-    db.delete_user_group(id)
 }
 
 pub fn save_profile(db: &LocalDb, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError> {

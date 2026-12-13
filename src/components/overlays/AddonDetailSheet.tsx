@@ -9,6 +9,7 @@ import {
   Download,
   ExternalLink,
   Folder,
+  FolderInput,
   FolderOpen,
   Layers,
   Map as MapIcon,
@@ -21,12 +22,12 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AddonFolder,
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
   DependencyCheckResult,
   ExclusionDisplayLevel,
-  UserGroup,
   WorkshopDependency,
   WorkshopItemRecord,
 } from '../../api/ipc';
@@ -64,6 +65,7 @@ import {
   Switch,
   Tabs,
 } from '../m3/primitives';
+import { getFolderPathString } from '../views/organize/treeHelpers';
 
 export interface AddonDetailSheetProps {
   addon: AddonSummary | null;
@@ -71,7 +73,7 @@ export interface AddonDetailSheetProps {
   liveDownloads?: Record<string, LiveDownloadState>;
   namePreference?: AddonNamePreference;
   bundles: BundleRecord[];
-  userGroups: UserGroup[];
+  folders: AddonFolder[];
   busy: boolean;
   onClose: () => void;
   onToggle: (addon: AddonSummary, enabled: boolean) => void;
@@ -85,8 +87,8 @@ export interface AddonDetailSheetProps {
     options?: { silent?: boolean },
   ) => Promise<DependencyCheckResult | null>;
   onSelectAddon?: (addon: AddonSummary) => void;
-  onAddToGroup: (addon: AddonSummary) => void;
-  onRemoveFromGroup: (group: UserGroup, addonId: string) => void;
+  onMoveToFolder: (addon: AddonSummary) => void;
+  onRemoveFromFolder: (addonId: string) => void;
   onOpenExternal: (url: string) => void;
   onOpenInFileManager: (path: string) => void;
   onCopy: (text: string) => void;
@@ -114,7 +116,7 @@ export function AddonDetailSheet({
   liveDownloads = {},
   namePreference = 'workshop_title',
   bundles,
-  userGroups,
+  folders,
   busy,
   onClose,
   onToggle,
@@ -125,8 +127,8 @@ export function AddonDetailSheet({
   onUpdate,
   onCheckDependencies,
   onSelectAddon,
-  onAddToGroup,
-  onRemoveFromGroup,
+  onMoveToFolder,
+  onRemoveFromFolder,
   onOpenExternal,
   onOpenInFileManager,
   onCopy,
@@ -346,7 +348,8 @@ export function AddonDetailSheet({
   const hasMaps = addon.maps.length > 0;
   const activeTab: 'info' | 'maps' = hasMaps ? tab : 'info';
   const memberBundles = bundles.filter((b) => b.memberAddonIds.includes(addon.id));
-  const memberGroups = userGroups.filter((g) => g.addonIds.includes(addon.id));
+  const currentFolder = folders.find((f) => f.addonIds.includes(addon.id)) ?? null;
+  const currentFolderPath = currentFolder ? getFolderPathString(currentFolder.id, folders) : null;
   const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
   const visibleInfoEntries = showZeroFlags
     ? [...primaryInfoEntries, ...zeroFlagEntries]
@@ -846,47 +849,45 @@ export function AddonDetailSheet({
                   className="md-label-medium"
                   style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                 >
-                  {t('detail.groups')}
+                  {t('detail.folder')}
                 </span>
                 <IconButton
                   size="sm"
-                  label={t('library.addToGroup')}
+                  label={t('library.moveToFolder')}
                   disabled={busy}
-                  onClick={() => onAddToGroup(addon)}
+                  onClick={() => onMoveToFolder(addon)}
                 >
-                  <Plus size={16} />
+                  <FolderInput size={16} />
                 </IconButton>
               </div>
               <div className="md-chip-row">
-                {memberGroups.length === 0 ? (
+                {!currentFolder ? (
                   <span
                     className="md-body-small"
                     style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
                   >
-                    {t('detail.noGroups')}
+                    {t('detail.noFolder')}
                   </span>
                 ) : (
-                  memberGroups.map((g) => (
-                    <FilterChip
-                      key={g.id}
-                      label={g.name}
-                      tone="surface"
-                      disabled={busy}
-                      icon={
-                        g.color ? (
-                          <span
-                            style={{
-                              width: 8,
-                              height: 8,
-                              borderRadius: 999,
-                              backgroundColor: g.color,
-                            }}
-                          />
-                        ) : undefined
-                      }
-                      onRemove={() => onRemoveFromGroup(g, addon.id)}
-                    />
-                  ))
+                  <FilterChip
+                    label={currentFolderPath ?? currentFolder.name}
+                    tone="surface"
+                    disabled={busy}
+                    icon={
+                      currentFolder.color ? (
+                        <span
+                          style={{
+                            width: 8,
+                            height: 8,
+                            borderRadius: 999,
+                            backgroundColor: currentFolder.color,
+                          }}
+                        />
+                      ) : undefined
+                    }
+                    onClick={() => onMoveToFolder(addon)}
+                    onRemove={() => onRemoveFromFolder(addon.id)}
+                  />
                 )}
               </div>
             </div>

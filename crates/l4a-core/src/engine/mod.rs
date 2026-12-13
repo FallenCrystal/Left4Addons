@@ -660,7 +660,7 @@ impl L4aEngine {
             addons,
             bundles: self.db.list_bundles()?,
             collections: self.db.list_tracked_collections()?,
-            user_groups: self.db.list_user_groups()?,
+            folders: self.db.list_folders()?,
             profiles: self.db.list_profiles()?,
             open_issues: self.db.list_open_reconcile_issues()?,
             tasks: self.db.list_tasks()?,

@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import {
   ExternalLink,
+  FolderInput,
   FolderOpen,
   Layers,
   Lock,
@@ -29,11 +30,13 @@ export interface BundlesTabProps {
   bundles: BundleRecord[];
   filteredBundles: BundleRecord[];
   addonsById: Map<string, AddonSummary>;
+  bundleFolderLabels?: Map<string, string>;
   namePreference: AddonNamePreference;
   busy: boolean;
   onInspectBundle: (bundleId: string) => void;
   onToggleBundleLock: (bundleId: string, locked: boolean) => void;
   onBulkToggle: (addonIds: string[], enabled: boolean) => void;
+  onMoveBundleToFolder?: (memberAddonIds: string[]) => void;
   onOpenInFileManager: (path: string) => void;
   onDeleteBundle: (bundleId: string) => void;
   onOpenFilterInLibrary: (filter: ExternalAddonFilter) => void;
@@ -43,11 +46,13 @@ export function BundlesTab({
   bundles,
   filteredBundles,
   addonsById,
+  bundleFolderLabels,
   namePreference,
   busy,
   onInspectBundle,
   onToggleBundleLock,
   onBulkToggle,
+  onMoveBundleToFolder,
   onOpenInFileManager,
   onDeleteBundle,
   onOpenFilterInLibrary,
@@ -182,6 +187,12 @@ export function BundlesTab({
                         </span>
                       </>
                     )}
+                    {bundleFolderLabels?.get(bundle.id) && (
+                      <>
+                        <span>·</span>
+                        <span className="l4a-truncate">{bundleFolderLabels.get(bundle.id)}</span>
+                      </>
+                    )}
                   </div>
                   {summary.members.length > 0 && (
                     <div className="l4a-member-preview">
@@ -216,6 +227,16 @@ export function BundlesTab({
                         label={t('organize.toggleAll')}
                         onChange={(next) => onBulkToggle(toggleableIds, next)}
                       />
+                    )}
+                    {onMoveBundleToFolder && (
+                      <IconButton
+                        size="sm"
+                        label={t('organize.moveToFolder')}
+                        disabled={busy}
+                        onClick={() => onMoveBundleToFolder(bundle.memberAddonIds)}
+                      >
+                        <FolderInput size={15} />
+                      </IconButton>
                     )}
                     {summary.firstPath && (
                       <IconButton

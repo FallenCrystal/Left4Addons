@@ -14,11 +14,11 @@ use l4a_core::workshop::{
 use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine, NullEventSink};
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AppConfig, BatchItemsRequest, BatchItemsResponse,
-    CoreEvent, DesktopError, DesktopErrorCode, GameUpdateDummyPolicy, GroupId, InstallState,
-    IssueId, LoadoutProfile, MetadataSource, ProfileId, ReconcileAction, ReconcileBatchItem,
-    ReconcileIssueKind, RenameRuleConfig, SearchQuery, SearchResponse, UserGroup,
-    WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopId, WorkshopItemRecord,
-    WorkshopItemStatus,
+    CoreEvent, DesktopError, DesktopErrorCode, FolderDeletePolicy, FolderId, FolderMode,
+    GameUpdateDummyPolicy, InstallState, IssueId, LoadoutProfile, MetadataSource, ProfileId,
+    ReconcileAction, ReconcileBatchItem, ReconcileIssueKind, RenameRuleConfig, SaveFolderRequest,
+    SearchQuery, SearchResponse, WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopId,
+    WorkshopItemRecord, WorkshopItemStatus,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -82,14 +82,19 @@ fn metadata_cache_migration_reparses_an_unchanged_vpk_once() {
     };
     let engine = open();
     let id = engine.scan().unwrap().addons[0].id.clone();
-    let group = engine
-        .save_user_group(UserGroup {
-            id: GroupId::new("migration-test").unwrap(),
-            name: "My group".into(),
-            tags: vec![],
+    let folder = engine
+        .save_folder(SaveFolderRequest {
+            id: Some(FolderId::new("migration-test").unwrap()),
+            parent_id: None,
+            name: "My folder".into(),
+            mode: FolderMode::Normal,
             color: None,
-            addon_ids: vec![id.clone()],
+            note: String::new(),
+            sort_order: None,
         })
+        .unwrap();
+    let folder = engine
+        .set_folder_addons(&folder.id, std::slice::from_ref(&id))
         .unwrap();
     drop(engine);
 
@@ -106,11 +111,11 @@ fn metadata_cache_migration_reparses_an_unchanged_vpk_once() {
     assert!(engine.db().list_physical_files().unwrap().is_empty());
     let before_scan = engine.snapshot().unwrap();
     assert_eq!(before_scan.addons[0].title, "Cached title");
-    assert_eq!(before_scan.user_groups, vec![group.clone()]);
+    assert_eq!(before_scan.folders, vec![folder.clone()]);
     let after_scan = engine.scan().unwrap();
     assert_eq!(after_scan.addons[0].id, id);
     assert_eq!(after_scan.addons[0].title, "Correct title");
-    assert_eq!(after_scan.user_groups, vec![group]);
+    assert_eq!(after_scan.folders, vec![folder]);
     drop(engine);
 
     assert_eq!(open().db().list_physical_files().unwrap().len(), 1);
@@ -289,14 +294,19 @@ async fn dummy_bypass_v2_reconciles_game_update_overwrite_and_auto_downloads() {
     engine
         .toggle_addons(std::slice::from_ref(&aid), false, false)
         .unwrap();
-    engine
-        .save_user_group(UserGroup {
-            id: GroupId("grp_coop".into()),
+    let coop_folder = engine
+        .save_folder(SaveFolderRequest {
+            id: Some(FolderId("fld_coop".into())),
+            parent_id: None,
             name: "Coop Nights".into(),
-            tags: vec!["fav".into()],
+            mode: FolderMode::Normal,
             color: None,
-            addon_ids: vec![aid.clone()],
+            note: "fav".into(),
+            sort_order: None,
         })
+        .unwrap();
+    engine
+        .set_folder_addons(&coop_folder.id, std::slice::from_ref(&aid))
         .unwrap();
 
     let snap = engine.scan().unwrap();
@@ -336,7 +346,7 @@ async fn dummy_bypass_v2_reconciles_game_update_overwrite_and_auto_downloads() {
     );
     assert!(!updated_addon.enabled);
     assert!(updated_addon.has_dummy_bypass);
-    assert_eq!(resolved_snap.user_groups[0].addon_ids, vec![aid.clone()]);
+    assert_eq!(resolved_snap.folders[0].addon_ids, vec![aid.clone()]);
     assert!(loading_dir
         .join("My Favorite Campaign.vpk.disabled")
         .exists());
@@ -638,26 +648,51 @@ async fn grouping_bundles_locked_collections_and_profiles_work_cleanly() {
     assert_eq!(rebuilt_again.len(), 1);
     assert!(rebuilt_again[0].locked);
 
-    // Many-to-many user groups allow the same addon in multiple groups simultaneously
-    engine
-        .save_user_group(UserGroup {
-            id: GroupId("g_maps".into()),
+    // Nested folder tree: parent Campaigns folder + child Single-select folder containing a multi-part bundle + standalone addon
+    let campaigns_root = engine
+        .save_folder(SaveFolderRequest {
+            id: Some(FolderId("f_campaigns".into())),
+            parent_id: None,
             name: "Campaigns".into(),
-            tags: vec![],
-            color: None,
-            addon_ids: vec![p1_id.clone(), p2_id.clone()],
+            mode: FolderMode::Normal,
+            color: Some("#246A4D".into()),
+            note: "All campaigns".into(),
+            sort_order: None,
         })
+        .unwrap();
+    let skins_single = engine
+        .save_folder(SaveFolderRequest {
+            id: Some(FolderId("f_skins_single".into())),
+            parent_id: Some(campaigns_root.id.clone()),
+            name: "Active Skins".into(),
+            mode: FolderMode::Single,
+            color: None,
+            note: String::new(),
+            sort_order: None,
+        })
+        .unwrap();
+    // Cycle prevention: moving root under its own child must fail
+    assert!(engine
+        .move_folder(&campaigns_root.id, Some(&skins_single.id), None)
+        .is_err());
+
+    engine
+        .move_addons_to_folder(&[p1_id.clone(), p2_id.clone()], Some(&campaigns_root.id))
         .unwrap();
     engine
-        .save_user_group(UserGroup {
-            id: GroupId("g_friday".into()),
-            name: "Friday Lobby".into(),
-            tags: vec![],
-            color: None,
-            addon_ids: vec![p1_id.clone(), w1_id.clone()],
-        })
+        .move_addons_to_folder(std::slice::from_ref(&w1_id), Some(&skins_single.id))
         .unwrap();
-    assert_eq!(engine.snapshot().unwrap().user_groups.len(), 2);
+    assert_eq!(engine.snapshot().unwrap().folders.len(), 2);
+
+    // Delete child with PromoteChildren moves w1_id up to campaigns_root without deleting VPKs
+    engine
+        .delete_folder(&skins_single.id, FolderDeletePolicy::PromoteChildren)
+        .unwrap();
+    let after_del = engine.snapshot().unwrap();
+    assert_eq!(after_del.folders.len(), 1);
+    assert!(after_del.folders[0].addon_ids.contains(&w1_id));
+    assert!(after_del.folders[0].addon_ids.contains(&p1_id));
+    assert!(after_del.folders[0].addon_ids.contains(&p2_id));
 
     // Tracked collection detects upstream removal diff on sync
     engine.track_collection(col_id, true).await.unwrap();

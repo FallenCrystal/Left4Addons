@@ -1,6 +1,12 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { useCallback } from 'react';
-import type { GameInstanceStatus, LoadoutProfile, UserGroup } from '../../api/ipc';
+import type {
+  FolderDeletePolicy,
+  FolderToggleReport,
+  GameInstanceStatus,
+  LoadoutProfile,
+  SaveFolderRequest,
+} from '../../api/ipc';
 import { summarizeBatchReport, translateBackendMessage } from '../../utils/format';
 import type { BatchDialogPayload, DesktopClient, NotifyFn, TranslateFn } from './types';
 
@@ -33,6 +39,98 @@ export function useOrganizeActions({
     (err: unknown): string =>
       translateBackendMessage(err instanceof Error ? err.message : String(err), tRef.current),
     [tRef],
+  );
+
+  const notifyToggleSummary = useCallback(
+    (
+      report: {
+        enabledCount: number;
+        disabledCount: number;
+        skippedWorkshopOnly: string[];
+        missingAddons?: string[];
+        batch: FolderToggleReport['batch'];
+      },
+      seqBefore: number,
+      refreshed: boolean,
+    ) => {
+      const counts = summarizeBatchReport(report.batch);
+      if (counts.hasIssue) {
+        setBatchReport({
+          batch: report.batch,
+          profileSummary: {
+            enabledCount: report.enabledCount,
+            disabledCount: report.disabledCount,
+            skippedWorkshopOnly: report.skippedWorkshopOnly,
+            missingAddons: report.missingAddons ?? [],
+          },
+        });
+        return;
+      }
+      if (!refreshed) return;
+
+      const hotplugNotified = getHotplugNotifySeq() !== seqBefore;
+      const extraNotes: string[] = [];
+      if (report.skippedWorkshopOnly.length > 0) {
+        extraNotes.push(
+          tRef.current('organize.profileSkipped', {
+            count: report.skippedWorkshopOnly.length,
+          }),
+        );
+      }
+      if ((report.missingAddons?.length ?? 0) > 0) {
+        extraNotes.push(
+          tRef.current('organize.profileMissing', { count: report.missingAddons!.length }),
+        );
+      }
+
+      if (hotplugNotified) {
+        if (extraNotes.length > 0) {
+          const latestSnack = getLatestSnack?.();
+          const hotplugSnackId = getLastHotplugSnackId?.();
+          const hotplugMsg =
+            latestSnack && hotplugSnackId != null && latestSnack.id === hotplugSnackId
+              ? latestSnack.message
+              : undefined;
+          notify([hotplugMsg, ...extraNotes].filter(Boolean).join(' · '));
+        }
+        return;
+      }
+
+      const gs = gameStatusRef.current;
+      if (gs.state !== 'stopped' && gs.state !== 'hook_ready' && report.enabledCount > 0) {
+        const unhookedMsg = tRef.current(
+          gs.canAttachHook
+            ? 'game.toastEnabledWhileUnhookedCanHook'
+            : 'game.toastEnabledWhileUnhooked',
+          { count: report.enabledCount },
+        );
+        notify([unhookedMsg, ...extraNotes].join(' · '));
+        return;
+      }
+
+      if (report.enabledCount === 0 && report.disabledCount === 0) {
+        notify([tRef.current('toast.unchangedAll'), ...extraNotes].join(' · '));
+        return;
+      }
+
+      const parts = [
+        tRef.current('organize.profileApplied', {
+          enabled: report.enabledCount,
+          disabled: report.disabledCount,
+        }),
+        ...extraNotes,
+      ];
+      notify(parts.join(' · '));
+    },
+    [
+      gameStatusRef,
+      getHotplugNotifySeq,
+      getLastHotplugSnackId,
+      getLatestSnack,
+      notify,
+      setBatchReport,
+      tRef,
+    ],
   );
 
   const rebuildBundles = useCallback(async () => {
@@ -135,11 +233,47 @@ export function useOrganizeActions({
     [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
-  const saveUserGroup = useCallback(
-    async (group: UserGroup) => {
+  const saveFolder = useCallback(
+    async (request: SaveFolderRequest) => {
       setBusy(true);
       try {
-        await client.saveUserGroup(group);
+        const folder = await client.saveFolder(request);
+        const refreshed = await refresh();
+        if (refreshed) notify(tRef.current('common.done'));
+        return folder;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, notify, refresh, setBusy, tRef],
+  );
+
+  const moveFolder = useCallback(
+    async (folderId: string, parentId?: string | null, sortOrder?: number | null) => {
+      setBusy(true);
+      try {
+        const folder = await client.moveFolder(folderId, parentId ?? null, sortOrder ?? null);
+        const refreshed = await refresh();
+        if (refreshed) notify(tRef.current('common.done'));
+        return folder;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, notify, refresh, setBusy, tRef],
+  );
+
+  const deleteFolder = useCallback(
+    async (folderId: string, policy: FolderDeletePolicy = 'promote_children') => {
+      setBusy(true);
+      try {
+        await client.deleteFolder(folderId, policy);
         const refreshed = await refresh();
         if (refreshed) notify(tRef.current('common.done'));
         return true;
@@ -153,15 +287,113 @@ export function useOrganizeActions({
     [client, formatErr, notify, refresh, setBusy, tRef],
   );
 
-  const deleteUserGroup = useCallback(
-    async (groupId: string) => {
+  const moveAddonsToFolder = useCallback(
+    async (addonIds: string[], folderId?: string | null) => {
+      if (addonIds.length === 0) return true;
       setBusy(true);
       try {
-        await client.deleteUserGroup(groupId);
+        await client.moveAddonsToFolder(addonIds, folderId ?? null);
         const refreshed = await refresh();
         if (refreshed) notify(tRef.current('common.done'));
+        return true;
       } catch (err) {
         notify(formatErr(err), { tone: 'error' });
+        return false;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, notify, refresh, setBusy, tRef],
+  );
+
+  const setFolderAddons = useCallback(
+    async (folderId: string, addonIds: string[]) => {
+      setBusy(true);
+      try {
+        const folder = await client.setFolderAddons(folderId, addonIds);
+        const refreshed = await refresh();
+        if (refreshed) notify(tRef.current('common.done'));
+        return folder;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, notify, refresh, setBusy, tRef],
+  );
+
+  const toggleFolder = useCallback(
+    async (folderId: string, enabled: boolean) => {
+      setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
+      try {
+        const report = await client.toggleFolder(folderId, enabled);
+        const refreshed = await refresh();
+        notifyToggleSummary(report, seqBefore, refreshed);
+        return report;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+  );
+
+  const toggleAddonsInFolder = useCallback(
+    async (folderId: string, addonIds: string[], enabled: boolean) => {
+      setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
+      try {
+        const report = await client.toggleAddonsInFolder(folderId, addonIds, enabled);
+        const refreshed = await refresh();
+        notifyToggleSummary(report, seqBefore, refreshed);
+        return report;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+  );
+
+  const rollRandomFolder = useCallback(
+    async (folderId: string) => {
+      setBusy(true);
+      const seqBefore = getHotplugNotifySeq();
+      try {
+        const report = await client.rollRandomFolder(folderId);
+        const refreshed = await refresh();
+        notifyToggleSummary(report, seqBefore, refreshed);
+        return report;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
+      } finally {
+        setBusy(false);
+      }
+    },
+    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
+  );
+
+  const importCollectionToFolder = useCallback(
+    async (collectionId: string, parentId?: string | null) => {
+      setBusy(true);
+      try {
+        const folder = await client.importCollectionToFolder(collectionId, parentId ?? null);
+        const refreshed = await refresh();
+        if (refreshed) {
+          notify(tRef.current('toast.collectionImportedToFolder', { name: folder.name }));
+        }
+        return folder;
+      } catch (err) {
+        notify(formatErr(err), { tone: 'error' });
+        return null;
       } finally {
         setBusy(false);
       }
@@ -210,67 +442,7 @@ export function useOrganizeActions({
       try {
         const report = await client.applyProfile(profileId);
         const refreshed = await refresh();
-        const counts = summarizeBatchReport(report.batch);
-        if (counts.hasIssue) {
-          setBatchReport({
-            batch: report.batch,
-            profileSummary: {
-              enabledCount: report.enabledCount,
-              disabledCount: report.disabledCount,
-              skippedWorkshopOnly: report.skippedWorkshopOnly,
-              missingAddons: report.missingAddons,
-            },
-          });
-        } else if (refreshed) {
-          const hotplugNotified = getHotplugNotifySeq() !== seqBefore;
-          const extraNotes: string[] = [];
-          if (report.skippedWorkshopOnly.length > 0) {
-            extraNotes.push(
-              tRef.current('organize.profileSkipped', {
-                count: report.skippedWorkshopOnly.length,
-              }),
-            );
-          }
-          if (report.missingAddons.length > 0) {
-            extraNotes.push(
-              tRef.current('organize.profileMissing', { count: report.missingAddons.length }),
-            );
-          }
-
-          if (hotplugNotified) {
-            if (extraNotes.length > 0) {
-              const latestSnack = getLatestSnack?.();
-              const hotplugSnackId = getLastHotplugSnackId?.();
-              const hotplugMsg =
-                latestSnack && hotplugSnackId != null && latestSnack.id === hotplugSnackId
-                  ? latestSnack.message
-                  : undefined;
-              notify([hotplugMsg, ...extraNotes].filter(Boolean).join(' · '));
-            }
-            return report;
-          }
-
-          const gs = gameStatusRef.current;
-          if (gs.state !== 'stopped' && gs.state !== 'hook_ready' && report.enabledCount > 0) {
-            const unhookedMsg = tRef.current(
-              gs.canAttachHook
-                ? 'game.toastEnabledWhileUnhookedCanHook'
-                : 'game.toastEnabledWhileUnhooked',
-              { count: report.enabledCount },
-            );
-            notify([unhookedMsg, ...extraNotes].join(' · '));
-            return report;
-          }
-
-          const parts = [
-            tRef.current('organize.profileApplied', {
-              enabled: report.enabledCount,
-              disabled: report.disabledCount,
-            }),
-            ...extraNotes,
-          ];
-          notify(parts.join(' · '));
-        }
+        notifyToggleSummary(report, seqBefore, refreshed);
         return report;
       } catch (err) {
         notify(formatErr(err), { tone: 'error' });
@@ -279,19 +451,7 @@ export function useOrganizeActions({
         setBusy(false);
       }
     },
-    [
-      client,
-      formatErr,
-      gameStatusRef,
-      getHotplugNotifySeq,
-      getLastHotplugSnackId,
-      getLatestSnack,
-      notify,
-      refresh,
-      setBatchReport,
-      setBusy,
-      tRef,
-    ],
+    [client, formatErr, getHotplugNotifySeq, notify, notifyToggleSummary, refresh, setBusy],
   );
 
   return {
@@ -301,8 +461,15 @@ export function useOrganizeActions({
     setBundleLocked,
     trackCollection,
     untrackCollection,
-    saveUserGroup,
-    deleteUserGroup,
+    saveFolder,
+    moveFolder,
+    deleteFolder,
+    moveAddonsToFolder,
+    setFolderAddons,
+    toggleFolder,
+    toggleAddonsInFolder,
+    rollRandomFolder,
+    importCollectionToFolder,
     saveProfile,
     deleteProfile,
     applyProfile,

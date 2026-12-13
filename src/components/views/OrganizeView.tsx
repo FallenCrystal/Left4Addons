@@ -1,13 +1,13 @@
-import { useId, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Plus, RefreshCw, Search, X } from 'lucide-react';
+import { Dices, FolderPlus, Plus, RefreshCw, Search, X } from 'lucide-react';
 import type {
+  AddonFolder,
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
   LoadoutProfile,
   TrackedCollectionRecord,
-  UserGroup,
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../state/useAppController';
@@ -16,37 +16,45 @@ import {
   resolveLibraryAddonCardFilter,
 } from '../../utils/contentFilter';
 import { matchesAddonSearch } from '../../utils/format';
-import { Button, IconButton, Tabs } from '../m3/primitives';
+import { Button, IconButton } from '../m3/primitives';
 import type { ExternalAddonFilter } from './LibraryView';
+import { BundleInspectorSheet } from './organize/BundleInspectorSheet';
 import { BundlesTab } from './organize/BundlesTab';
-import { CollectionsTab } from './organize/CollectionsTab';
-import { GroupsTab } from './organize/GroupsTab';
-import type { InspectedTarget, OrganizeTab } from './organize/helpers';
-import { OrganizeInspectorSheet } from './organize/OrganizeInspectorSheet';
-import { ProfilesTab } from './organize/ProfilesTab';
-
-export type { OrganizeTab };
+import { CollectionDetailPane } from './organize/CollectionDetailPane';
+import { FolderExplorerPane } from './organize/FolderExplorerPane';
+import { OrganizeTreeSidebar } from './organize/OrganizeTreeSidebar';
+import { PresetDetailPane } from './organize/PresetDetailPane';
+import { buildFolderTree, type OrganizeSelection } from './organize/treeHelpers';
 
 export interface OrganizeViewProps {
   addons: AddonSummary[];
   namePreference?: AddonNamePreference;
+  collapseBundles?: boolean;
+  onToggleCollapseBundles?: (next: boolean) => void;
   bundles: BundleRecord[];
   collections: TrackedCollectionRecord[];
-  userGroups: UserGroup[];
+  folders: AddonFolder[];
   profiles: LoadoutProfile[];
   liveDownloads?: Record<string, LiveDownloadState>;
   busy: boolean;
   onRebuildBundles: () => void;
-  onCreateBundle: () => void;
+  onCreateBundle: (preselectedIds?: string[]) => void;
   onDeleteBundle: (bundleId: string) => void;
   onToggleBundleLock: (bundleId: string, locked: boolean) => void;
   onTrackCollection: () => void;
   onUntrackCollection: (collectionId: string) => void;
+  onImportCollectionToFolder: (collectionId: string) => Promise<AddonFolder | null>;
   onDownloadWorkshopItem: (workshopId: string, title?: string) => void;
-  onCreateGroup: () => void;
-  onEditGroup: (group: UserGroup) => void;
-  onSaveUserGroup: (group: UserGroup) => Promise<boolean>;
-  onDeleteGroup: (groupId: string) => void;
+  onCreateFolder: (parentId: string | null) => void;
+  onEditFolder: (folder: AddonFolder) => void;
+  onDeleteFolder: (folder: AddonFolder) => void;
+  onManageFolderMembers: (folder: AddonFolder) => void;
+  onMoveFolder: (folderId: string, newParentId: string | null) => void;
+  onMoveAddonsToFolder: (addonIds: string[], targetFolderId: string | null) => void;
+  onOpenMoveToFolderDialog: (addonIds: string[]) => void;
+  onToggleFolder: (folderId: string, enabled: boolean) => void;
+  onToggleAddonsInFolder: (folderId: string, addonIds: string[], enabled: boolean) => void;
+  onRollRandomFolder: (folderId: string) => void;
   onCreateProfile: () => void;
   onEditProfile: (profile: LoadoutProfile) => void;
   onDeleteProfile: (profileId: string) => void;
@@ -62,9 +70,11 @@ export interface OrganizeViewProps {
 export function OrganizeView({
   addons,
   namePreference = 'workshop_title',
+  collapseBundles = true,
+  onToggleCollapseBundles,
   bundles,
   collections,
-  userGroups,
+  folders,
   profiles,
   liveDownloads,
   busy,
@@ -74,11 +84,18 @@ export function OrganizeView({
   onToggleBundleLock,
   onTrackCollection,
   onUntrackCollection,
+  onImportCollectionToFolder,
   onDownloadWorkshopItem,
-  onCreateGroup,
-  onEditGroup,
-  onSaveUserGroup,
-  onDeleteGroup,
+  onCreateFolder,
+  onEditFolder,
+  onDeleteFolder,
+  onManageFolderMembers,
+  onMoveFolder,
+  onMoveAddonsToFolder,
+  onOpenMoveToFolderDialog,
+  onToggleFolder,
+  onToggleAddonsInFolder,
+  onRollRandomFolder,
   onCreateProfile,
   onEditProfile,
   onDeleteProfile,
@@ -91,10 +108,11 @@ export function OrganizeView({
   onCopy,
 }: OrganizeViewProps) {
   const { t } = useTranslation();
-  const [tab, setTab] = useState<OrganizeTab>('bundles');
+  const filterCtx = useContentFilterContext();
+  const [selection, setSelection] = useState<OrganizeSelection>({ kind: 'all' });
   const [query, setQuery] = useState('');
-  const [inspected, setInspected] = useState<InspectedTarget>(null);
-  const tabsId = useId();
+  const [inspectedBundleId, setInspectedBundleId] = useState<string | null>(null);
+  const [collapsedIds, setCollapsedIds] = useState<Set<string>>(() => new Set());
 
   const addonsById = useMemo(() => {
     const map = new Map<string, AddonSummary>();
@@ -115,8 +133,58 @@ export function OrganizeView({
     [addons],
   );
 
-  const filterCtx = useContentFilterContext();
-  const needle = query.trim().toLowerCase();
+  const hiddenAddonIds = useMemo(() => {
+    const hidden = new Set<string>();
+    if (!filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) {
+      return hidden;
+    }
+    for (const a of addons) {
+      if (resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) {
+        hidden.add(a.id);
+      }
+    }
+    return hidden;
+  }, [addons, filterCtx]);
+
+  const tree = useMemo(
+    () => buildFolderTree(folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds),
+    [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds],
+  );
+
+  // Folders default to expanded so the user immediately sees their tree hierarchy.
+  const expandedIds = useMemo(() => {
+    const next = new Set<string>();
+    for (const f of folders) {
+      if (!collapsedIds.has(f.id)) next.add(f.id);
+    }
+    return next;
+  }, [folders, collapsedIds]);
+
+  const toggleExpand = (folderId: string) => {
+    setCollapsedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  };
+
+  // Resolve selection gracefully if the selected folder/preset/collection was deleted.
+  const effectiveSelection = useMemo<OrganizeSelection>(() => {
+    if (selection.kind === 'folder' && !tree.byId.has(selection.id)) {
+      return { kind: 'all' };
+    }
+    if (selection.kind === 'preset' && !profiles.some((p) => p.id === selection.id)) {
+      return { kind: 'all' };
+    }
+    if (
+      selection.kind === 'collection' &&
+      !collections.some((c) => c.collectionId === selection.id)
+    ) {
+      return { kind: 'all' };
+    }
+    return selection;
+  }, [selection, tree.byId, profiles, collections]);
 
   const accessibleBundles = useMemo(
     () =>
@@ -130,6 +198,7 @@ export function OrganizeView({
     [bundles, addonsById, filterCtx],
   );
 
+  const needle = query.trim().toLowerCase();
   const filteredBundles = useMemo(() => {
     if (!needle) return accessibleBundles;
     return accessibleBundles.filter((b) => {
@@ -149,58 +218,47 @@ export function OrganizeView({
     });
   }, [accessibleBundles, needle, addonsById, filterCtx]);
 
-  const filteredCollections = useMemo(() => {
-    if (!needle) return collections;
-    return collections.filter((c) => {
-      if (c.title.toLowerCase().includes(needle) || c.collectionId.includes(needle)) return true;
-      return c.memberWorkshopIds.some((wid) => {
-        const addon = addonsByWorkshopId.get(wid);
-        if (!addon) return wid.toLowerCase().includes(needle);
-        if (resolveLibraryAddonCardFilter(addon, filterCtx).hiddenCard) return false;
-        return matchesAddonSearch(addon, needle, getAddonSearchRedaction(addon, filterCtx));
-      });
-    });
-  }, [collections, needle, addonsByWorkshopId, filterCtx]);
-
-  const filteredGroups = useMemo(() => {
-    if (!needle) return userGroups;
-    return userGroups.filter((g) => {
-      if (g.name.toLowerCase().includes(needle)) return true;
-      if (g.tags.some((tag) => tag.toLowerCase().includes(needle))) return true;
-      return g.addonIds.some((id) => {
-        const addon = addonsById.get(id);
-        if (!addon || resolveLibraryAddonCardFilter(addon, filterCtx).hiddenCard) return false;
-        return matchesAddonSearch(addon, needle, getAddonSearchRedaction(addon, filterCtx));
-      });
-    });
-  }, [userGroups, needle, addonsById, filterCtx]);
-
-  const filteredProfiles = useMemo(() => {
-    if (!needle) return profiles;
-    return profiles.filter((p) => {
-      if (p.name.toLowerCase().includes(needle) || p.description.toLowerCase().includes(needle)) {
-        return true;
+  const bundleFolderLabels = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const b of bundles) {
+      const fid = tree.bundleToFolderId.get(b.id);
+      const node = fid ? tree.byId.get(fid) : null;
+      if (node) {
+        map.set(b.id, node.path.map((p) => p.name).join(' / '));
       }
-      return p.enabledAddonIds.some((id) => {
-        const addon = addonsById.get(id);
-        if (!addon || resolveLibraryAddonCardFilter(addon, filterCtx).hiddenCard) return false;
-        return matchesAddonSearch(addon, needle, getAddonSearchRedaction(addon, filterCtx));
-      });
-    });
-  }, [profiles, needle, addonsById, filterCtx]);
+    }
+    return map;
+  }, [bundles, tree]);
 
-  const inspectedBundle =
-    inspected?.kind === 'bundle'
-      ? (accessibleBundles.find((b) => b.id === inspected.id) ?? null)
+  const randomFolders = useMemo(
+    () =>
+      folders.filter((f) => {
+        if (f.mode !== 'single_random') return false;
+        const node = tree.byId.get(f.id);
+        return Boolean(node && node.subtreeLoading.length > 0);
+      }),
+    [folders, tree.byId],
+  );
+
+  const inspectedBundle = inspectedBundleId
+    ? (accessibleBundles.find((b) => b.id === inspectedBundleId) ?? null)
+    : null;
+  const selectedProfile =
+    effectiveSelection.kind === 'preset'
+      ? (profiles.find((p) => p.id === effectiveSelection.id) ?? null)
       : null;
-  const inspectedCollection =
-    inspected?.kind === 'collection'
-      ? (collections.find((c) => c.collectionId === inspected.id) ?? null)
+  const selectedCollection =
+    effectiveSelection.kind === 'collection'
+      ? (collections.find((c) => c.collectionId === effectiveSelection.id) ?? null)
       : null;
-  const inspectedGroup =
-    inspected?.kind === 'group' ? (userGroups.find((g) => g.id === inspected.id) ?? null) : null;
-  const inspectedProfile =
-    inspected?.kind === 'profile' ? (profiles.find((p) => p.id === inspected.id) ?? null) : null;
+
+  const visibleAddonsCount = addons.length - hiddenAddonIds.size;
+
+  const handleRollAllRandom = async () => {
+    for (const f of randomFolders) {
+      await onRollRandomFolder(f.id);
+    }
+  };
 
   return (
     <div className="l4a-view">
@@ -226,7 +284,8 @@ export function OrganizeView({
           )}
         </div>
         <div className="l4a-spacer" />
-        {tab === 'bundles' && (
+
+        {effectiveSelection.kind === 'bundles' ? (
           <>
             <Button
               variant="outlined"
@@ -236,132 +295,167 @@ export function OrganizeView({
             >
               {t('organize.rebuild')}
             </Button>
-            <Button variant="filled" icon={<Plus size={16} />} onClick={onCreateBundle}>
+            <Button variant="filled" icon={<Plus size={16} />} onClick={() => onCreateBundle([])}>
               {t('organize.newBundle')}
             </Button>
           </>
-        )}
-        {tab === 'collections' && (
-          <Button variant="filled" icon={<Plus size={16} />} onClick={onTrackCollection}>
-            {t('organize.newCollection')}
-          </Button>
-        )}
-        {tab === 'groups' && (
-          <Button variant="filled" icon={<Plus size={16} />} onClick={onCreateGroup}>
-            {t('organize.newGroup')}
-          </Button>
-        )}
-        {tab === 'profiles' && (
-          <Button variant="filled" icon={<Plus size={16} />} onClick={onCreateProfile}>
-            {t('organize.newProfile')}
-          </Button>
+        ) : (
+          <>
+            {randomFolders.length > 0 && (
+              <Button
+                variant="tonal"
+                disabled={busy}
+                icon={<Dices size={15} />}
+                onClick={() => void handleRollAllRandom()}
+              >
+                {t('organize.rollAllRandom')}
+              </Button>
+            )}
+            <Button
+              variant="filled"
+              disabled={busy}
+              icon={<FolderPlus size={16} />}
+              onClick={() =>
+                onCreateFolder(
+                  effectiveSelection.kind === 'folder' ? effectiveSelection.id : null,
+                )
+              }
+            >
+              {effectiveSelection.kind === 'folder'
+                ? t('organize.newSubfolder')
+                : t('organize.newFolder')}
+            </Button>
+          </>
         )}
       </header>
 
-      <Tabs
-        idPrefix={tabsId}
-        value={tab}
-        onChange={setTab}
-        tabs={[
-          { value: 'bundles', label: t('organize.bundles'), count: accessibleBundles.length },
-          { value: 'collections', label: t('organize.collections'), count: collections.length },
-          { value: 'groups', label: t('organize.groups'), count: userGroups.length },
-          { value: 'profiles', label: t('organize.profiles'), count: profiles.length },
-        ]}
-      />
+      <div className="l4a-organize-layout">
+        <OrganizeTreeSidebar
+          selection={effectiveSelection}
+          onSelect={setSelection}
+          tree={tree}
+          totalAddonsCount={visibleAddonsCount}
+          bundlesCount={accessibleBundles.length}
+          profiles={profiles}
+          collections={collections}
+          addonsByWorkshopId={addonsByWorkshopId}
+          expandedIds={expandedIds}
+          onToggleExpand={toggleExpand}
+          busy={busy}
+          onCreateFolder={onCreateFolder}
+          onEditFolder={onEditFolder}
+          onRollFolder={onRollRandomFolder}
+          onDropAddonsToFolder={onMoveAddonsToFolder}
+          onDropFolderToParent={onMoveFolder}
+          onCreateProfile={onCreateProfile}
+          onApplyProfile={onApplyProfile}
+          onTrackCollection={onTrackCollection}
+        />
 
-      <div
-        className="l4a-view-scroll"
-        style={{ paddingTop: 16 }}
-        role="tabpanel"
-        id={`${tabsId}-panel-${tab}`}
-        aria-labelledby={`${tabsId}-tab-${tab}`}
-      >
-        {tab === 'bundles' && (
-          <BundlesTab
-            bundles={bundles}
-            filteredBundles={filteredBundles}
-            addonsById={addonsById}
-            namePreference={namePreference}
-            busy={busy}
-            onInspectBundle={(id) => setInspected({ kind: 'bundle', id })}
-            onToggleBundleLock={onToggleBundleLock}
-            onBulkToggle={onBulkToggle}
-            onOpenInFileManager={onOpenInFileManager}
-            onDeleteBundle={onDeleteBundle}
-            onOpenFilterInLibrary={onOpenFilterInLibrary}
-          />
-        )}
+        <div className="l4a-organize-content">
+          {(effectiveSelection.kind === 'all' ||
+            effectiveSelection.kind === 'unorganized' ||
+            effectiveSelection.kind === 'folder') && (
+            <FolderExplorerPane
+              selection={effectiveSelection}
+              tree={tree}
+              addons={addons}
+              addonsById={addonsById}
+              bundles={bundles}
+              namePreference={namePreference}
+              collapseBundles={collapseBundles}
+              onToggleCollapseBundles={onToggleCollapseBundles}
+              query={query}
+              liveDownloads={liveDownloads}
+              busy={busy}
+              onSelect={setSelection}
+              onCreateFolder={onCreateFolder}
+              onEditFolder={onEditFolder}
+              onDeleteFolder={onDeleteFolder}
+              onManageMembers={onManageFolderMembers}
+              onToggleFolder={onToggleFolder}
+              onToggleInFolder={onToggleAddonsInFolder}
+              onRollFolder={onRollRandomFolder}
+              onMoveAddonsToFolder={onMoveAddonsToFolder}
+              onOpenMoveDialog={onOpenMoveToFolderDialog}
+              onMoveFolderToParent={onMoveFolder}
+              onCreateBundle={(ids) => onCreateBundle(ids)}
+              onToggleSingle={onToggleSingle}
+              onBulkToggle={onBulkToggle}
+              onSelectAddon={onSelectAddon}
+              onInspectBundle={(id) => setInspectedBundleId(id)}
+              onOpenInFileManager={onOpenInFileManager}
+              onOpenFilterInLibrary={onOpenFilterInLibrary}
+            />
+          )}
 
-        {tab === 'collections' && (
-          <CollectionsTab
-            collections={collections}
-            filteredCollections={filteredCollections}
-            addonsByWorkshopId={addonsByWorkshopId}
-            namePreference={namePreference}
-            liveDownloads={liveDownloads}
-            busy={busy}
-            onInspectCollection={(id) => setInspected({ kind: 'collection', id })}
-            onDownloadWorkshopItem={onDownloadWorkshopItem}
-            onOpenFilterInLibrary={onOpenFilterInLibrary}
-            onUntrackCollection={onUntrackCollection}
-          />
-        )}
+          {effectiveSelection.kind === 'bundles' && (
+            <BundlesTab
+              bundles={bundles}
+              filteredBundles={filteredBundles}
+              addonsById={addonsById}
+              bundleFolderLabels={bundleFolderLabels}
+              namePreference={namePreference}
+              busy={busy}
+              onInspectBundle={(id) => setInspectedBundleId(id)}
+              onToggleBundleLock={onToggleBundleLock}
+              onBulkToggle={onBulkToggle}
+              onMoveBundleToFolder={(memberIds) => onOpenMoveToFolderDialog(memberIds)}
+              onOpenInFileManager={onOpenInFileManager}
+              onDeleteBundle={onDeleteBundle}
+              onOpenFilterInLibrary={onOpenFilterInLibrary}
+            />
+          )}
 
-        {tab === 'groups' && (
-          <GroupsTab
-            userGroups={userGroups}
-            filteredGroups={filteredGroups}
-            addonsById={addonsById}
-            namePreference={namePreference}
-            busy={busy}
-            onInspectGroup={(id) => setInspected({ kind: 'group', id })}
-            onBulkToggle={onBulkToggle}
-            onOpenInFileManager={onOpenInFileManager}
-            onOpenFilterInLibrary={onOpenFilterInLibrary}
-            onEditGroup={onEditGroup}
-            onDeleteGroup={onDeleteGroup}
-          />
-        )}
+          {effectiveSelection.kind === 'preset' && (
+            <PresetDetailPane
+              profile={selectedProfile}
+              addonsById={addonsById}
+              loadingAddons={loadingAddons}
+              namePreference={namePreference}
+              busy={busy}
+              onEditProfile={onEditProfile}
+              onDeleteProfile={onDeleteProfile}
+              onApplyProfile={onApplyProfile}
+              onSelectAddon={onSelectAddon}
+              onOpenInFileManager={onOpenInFileManager}
+              onToggleSingle={onToggleSingle}
+            />
+          )}
 
-        {tab === 'profiles' && (
-          <ProfilesTab
-            profiles={profiles}
-            filteredProfiles={filteredProfiles}
-            addonsById={addonsById}
-            loadingAddons={loadingAddons}
-            namePreference={namePreference}
-            busy={busy}
-            onInspectProfile={(id) => setInspected({ kind: 'profile', id })}
-            onEditProfile={onEditProfile}
-            onDeleteProfile={onDeleteProfile}
-            onApplyProfile={onApplyProfile}
-          />
-        )}
+          {effectiveSelection.kind === 'collection' && (
+            <CollectionDetailPane
+              collection={selectedCollection}
+              addonsByWorkshopId={addonsByWorkshopId}
+              namePreference={namePreference}
+              liveDownloads={liveDownloads}
+              busy={busy}
+              onDownloadWorkshopItem={onDownloadWorkshopItem}
+              onImportToFolder={(cid) => {
+                void onImportCollectionToFolder(cid).then((created) => {
+                  if (created) {
+                    setSelection({ kind: 'folder', id: created.id });
+                  }
+                });
+              }}
+              onOpenFilterInLibrary={onOpenFilterInLibrary}
+              onUntrackCollection={onUntrackCollection}
+              onSelectAddon={onSelectAddon}
+              onOpenInFileManager={onOpenInFileManager}
+              onToggleSingle={onToggleSingle}
+            />
+          )}
+        </div>
       </div>
 
-      <OrganizeInspectorSheet
+      <BundleInspectorSheet
         inspectedBundle={inspectedBundle}
-        inspectedCollection={inspectedCollection}
-        inspectedGroup={inspectedGroup}
-        inspectedProfile={inspectedProfile}
         addonsById={addonsById}
-        addonsByWorkshopId={addonsByWorkshopId}
-        loadingAddons={loadingAddons}
         namePreference={namePreference}
-        liveDownloads={liveDownloads}
         busy={busy}
-        onClose={() => setInspected(null)}
+        onClose={() => setInspectedBundleId(null)}
         onToggleBundleLock={onToggleBundleLock}
         onDeleteBundle={onDeleteBundle}
-        onUntrackCollection={onUntrackCollection}
-        onDownloadWorkshopItem={onDownloadWorkshopItem}
-        onEditGroup={onEditGroup}
-        onSaveUserGroup={onSaveUserGroup}
-        onDeleteGroup={onDeleteGroup}
-        onEditProfile={onEditProfile}
-        onDeleteProfile={onDeleteProfile}
-        onApplyProfile={onApplyProfile}
         onBulkToggle={onBulkToggle}
         onToggleSingle={onToggleSingle}
         onSelectAddon={onSelectAddon}

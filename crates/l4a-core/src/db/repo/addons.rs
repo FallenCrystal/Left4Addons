@@ -475,16 +475,16 @@ impl LocalDb {
         &self,
     ) -> Result<HashMap<AddonId, (String, Vec<String>)>, CoreError> {
         let addons = self.list_addons()?;
-        let groups = self.list_user_groups()?;
-        let mut group_names: HashMap<AddonId, Vec<String>> = HashMap::new();
-        for g in groups {
-            for aid in g.addon_ids {
-                group_names.entry(aid).or_default().push(g.name.clone());
+        let folders = self.list_folders()?;
+        let mut folder_names: HashMap<AddonId, Vec<String>> = HashMap::new();
+        for f in folders {
+            for aid in f.addon_ids {
+                folder_names.entry(aid).or_default().push(f.name.clone());
             }
         }
         let mut out = HashMap::new();
         for a in addons {
-            let names = group_names.remove(&a.id).unwrap_or_default();
+            let names = folder_names.remove(&a.id).unwrap_or_default();
             out.insert(a.id, (a.title, names));
         }
         Ok(out)

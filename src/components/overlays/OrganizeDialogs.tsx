@@ -1,18 +1,30 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Check, ExternalLink, Search, Sparkles, X } from 'lucide-react';
+import {
+  Check,
+  ExternalLink,
+  FolderPlus,
+  Inbox,
+  Search,
+  Sparkles,
+  Trash2,
+  X,
+} from 'lucide-react';
 import type {
+  AddonFolder,
   AddonNamePreference,
   AddonSummary,
+  FolderDeletePolicy,
+  FolderMode,
   LoadoutProfile,
-  UserGroup,
+  SaveFolderRequest,
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import {
-  getFilteredAddonFallbackCover,
   formatFilteredAddonTitle,
   formatRedactedAddonLabel,
   getAddonSearchRedaction,
+  getFilteredAddonFallbackCover,
   resolveLibraryAddonCardFilter,
 } from '../../utils/contentFilter';
 import {
@@ -22,16 +34,67 @@ import {
 } from '../../utils/format';
 import { AddonCover } from '../m3/AddonCover';
 import { FilterFailureBadge } from '../m3/ContentFilterIndicators';
-import { Button, Checkbox, Dialog, FilterChip, IconButton, Switch, TextField } from '../m3/primitives';
+import {
+  Button,
+  Checkbox,
+  Dialog,
+  FilterChip,
+  IconButton,
+  Select,
+  Switch,
+  TextField,
+} from '../m3/primitives';
+import { FolderModeIcon } from '../views/organize/OrganizeTreeSidebar';
+import {
+  collectDescendantFolderIds,
+  sortFolders,
+  type FlattenedFolderOption,
+} from '../views/organize/treeHelpers';
 
-const GROUP_COLORS = ['#246A4D', '#006399', '#964422', '#6750A4', '#8B5E00', '#AD2E56', '#3D6373'];
+const FOLDER_COLORS = ['#246A4D', '#006399', '#964422', '#6750A4', '#8B5E00', '#AD2E56', '#3D6373'];
+const FOLDER_MODES: FolderMode[] = ['normal', 'single', 'single_random', 'lockstep'];
 
 type PickerFilterMode = 'all' | 'selected' | 'manual';
+
+function buildFlatFolderOptions(
+  folders: readonly AddonFolder[],
+  excludedIds?: ReadonlySet<string>,
+): FlattenedFolderOption[] {
+  const byId = new Map(folders.map((f) => [f.id, f]));
+  const childrenMap = new Map<string | null, AddonFolder[]>();
+  for (const f of sortFolders(folders)) {
+    if (excludedIds?.has(f.id)) continue;
+    const rawParent = f.parentId ?? null;
+    const validParent =
+      rawParent && byId.has(rawParent) && !excludedIds?.has(rawParent) ? rawParent : null;
+    const list = childrenMap.get(validParent) ?? [];
+    list.push(f);
+    childrenMap.set(validParent, list);
+  }
+  const out: FlattenedFolderOption[] = [];
+  const walk = (parentId: string | null, depth: number, ancestors: string[]) => {
+    for (const f of childrenMap.get(parentId) ?? []) {
+      const path = [...ancestors, f.name];
+      const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
+      out.push({
+        id: f.id,
+        folder: f,
+        depth,
+        label: `${prefix}${f.name}`,
+        pathLabel: path.join(' / '),
+      });
+      walk(f.id, depth + 1, path);
+    }
+  };
+  walk(null, 0, []);
+  return out;
+}
 
 function AddonPicker({
   addons,
   namePreference = 'workshop_title',
   missingIds,
+  folderPathByAddonId,
   selected,
   onToggle,
   onSelectMany,
@@ -40,6 +103,7 @@ function AddonPicker({
   addons: AddonSummary[];
   namePreference?: AddonNamePreference;
   missingIds?: string[];
+  folderPathByAddonId?: ReadonlyMap<string, string>;
   selected: Set<string>;
   onToggle: (id: string) => void;
   onSelectMany?: (ids: string[]) => void;
@@ -97,7 +161,10 @@ function AddonPicker({
       </div>
 
       <div className="md-search-bar" style={{ height: 40, minWidth: 0 }}>
-        <Search size={16} style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }} />
+        <Search
+          size={16}
+          style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
+        />
         <input
           className="md-search-input"
           style={{ fontSize: 13 }}
@@ -150,7 +217,13 @@ function AddonPicker({
           );
         })}
         {visible.length === 0 ? (
-          <div style={{ padding: 24, textAlign: 'center', color: 'var(--md-sys-color-on-surface-variant)' }}>
+          <div
+            style={{
+              padding: 24,
+              textAlign: 'center',
+              color: 'var(--md-sys-color-on-surface-variant)',
+            }}
+          >
             {t('common.noResults')}
           </div>
         ) : (
@@ -165,6 +238,7 @@ function AddonPicker({
                 : addon.author || t('common.unknown');
             const { pendingEvaluation, failureDisplay, coverMode } = cardFilter;
             const evaluation = { pendingEvaluation, failureDisplay, coverMode };
+            const currentFolderPath = folderPathByAddonId?.get(addon.id);
             return (
               <div
                 key={addon.id}
@@ -194,6 +268,12 @@ function AddonPicker({
                     <span className="l4a-truncate">{authorText}</span>
                     <span>·</span>
                     <span>{formatBytes(addon.fileSize)}</span>
+                    {currentFolderPath && (
+                      <>
+                        <span>·</span>
+                        <span className="l4a-truncate">{currentFolderPath}</span>
+                      </>
+                    )}
                     <FilterFailureBadge state={evaluation} />
                   </div>
                 </div>
@@ -213,10 +293,12 @@ function AddonPicker({
   );
 }
 
-export function UserGroupDialog({
+export function FolderDialog({
   open,
   initial,
-  preselectedIds,
+  defaultParentId,
+  folders,
+  preselectedAddonIds,
   addons,
   namePreference = 'workshop_title',
   busy,
@@ -224,21 +306,41 @@ export function UserGroupDialog({
   onSave,
 }: {
   open: boolean;
-  initial: UserGroup | null;
-  preselectedIds?: string[];
+  initial: AddonFolder | null;
+  defaultParentId?: string | null;
+  folders: AddonFolder[];
+  preselectedAddonIds?: string[];
   addons: AddonSummary[];
   namePreference?: AddonNamePreference;
   busy: boolean;
   onClose: () => void;
-  onSave: (group: UserGroup) => Promise<void>;
+  onSave: (request: SaveFolderRequest, initialAddonIds?: string[]) => Promise<void>;
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState(() => initial?.name ?? '');
-  const [tagsRaw, setTagsRaw] = useState(() => initial?.tags.join(', ') ?? '');
-  const [color, setColor] = useState(() => initial?.color ?? GROUP_COLORS[0]);
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set(initial ? initial.addonIds : (preselectedIds ?? [])),
+  const [parentId, setParentId] = useState<string>(
+    () => (initial ? (initial.parentId ?? '') : (defaultParentId ?? '')),
   );
+  const [mode, setMode] = useState<FolderMode>(() => initial?.mode ?? 'normal');
+  const [color, setColor] = useState(() => initial?.color ?? FOLDER_COLORS[0]);
+  const [note, setNote] = useState(() => initial?.note ?? '');
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(
+    () => new Set(preselectedAddonIds ?? []),
+  );
+
+  const excludedParents = useMemo(
+    () => (initial ? collectDescendantFolderIds(initial.id, folders) : undefined),
+    [initial, folders],
+  );
+  const parentOptions = useMemo(() => {
+    const flat = buildFlatFolderOptions(folders, excludedParents);
+    return [
+      { value: '', label: t('organize.rootLevel') },
+      ...flat.map((opt) => ({ value: opt.id, label: opt.label })),
+    ];
+  }, [folders, excludedParents, t]);
+
+  const showMemberPicker = !initial && preselectedAddonIds !== undefined;
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => {
@@ -249,28 +351,11 @@ export function UserGroupDialog({
     });
   };
 
-  const handleAutoTags = () => {
-    const counts = new Map<string, number>();
-    for (const addon of addons) {
-      if (!selectedIds.has(addon.id)) continue;
-      for (const cat of addon.categories) {
-        counts.set(cat, (counts.get(cat) ?? 0) + 1);
-      }
-    }
-    const derived = Array.from(counts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 5)
-      .map(([cat]) => t(`categories.${cat}`, { defaultValue: cat }));
-    if (derived.length > 0) {
-      setTagsRaw(derived.join(', '));
-    }
-  };
-
   return (
     <Dialog
       open={open}
-      wide
-      title={initial ? t('common.edit') : t('organize.newGroup')}
+      wide={showMemberPicker}
+      title={initial ? t('organize.editFolder') : t('organize.newFolder')}
       onClose={onClose}
       actions={
         <>
@@ -280,19 +365,20 @@ export function UserGroupDialog({
           <Button
             variant="filled"
             disabled={busy || !name.trim()}
-            onClick={() => {
-              const tags = tagsRaw
-                .split(',')
-                .map((s) => s.trim())
-                .filter(Boolean);
-              void onSave({
-                id: initial?.id ?? `grp-${crypto.randomUUID?.() ?? Date.now()}`,
-                name: name.trim(),
-                tags,
-                color,
-                addonIds: Array.from(selectedIds),
-              });
-            }}
+            onClick={() =>
+              void onSave(
+                {
+                  id: initial?.id ?? null,
+                  parentId: parentId || null,
+                  name: name.trim(),
+                  mode,
+                  color,
+                  note: note.trim(),
+                  sortOrder: initial?.sortOrder ?? null,
+                },
+                showMemberPicker ? Array.from(selectedIds) : undefined,
+              )
+            }
           >
             {t('common.save')}
           </Button>
@@ -301,54 +387,335 @@ export function UserGroupDialog({
     >
       <div className="l4a-dialog-two-col">
         <TextField
-          label={t('organize.groupName')}
+          label={t('organize.folderName')}
           value={name}
           onChange={(e) => setName(e.target.value)}
           autoFocus
         />
-        <TextField
-          label={t('organize.groupTags')}
-          value={tagsRaw}
-          onChange={(e) => setTagsRaw(e.target.value)}
-          trailing={
-            <Button
-              variant="text"
-              size="sm"
-              disabled={selectedIds.size === 0}
-              icon={<Sparkles size={13} />}
-              onClick={handleAutoTags}
-            >
-              {t('organize.autoTags')}
-            </Button>
-          }
-        />
-      </div>
-      <div className="md-field">
-        <span className="md-field-label">{t('organize.groupColor')}</span>
-        <div className="l4a-color-swatches">
-          {GROUP_COLORS.map((hex) => (
-            <button
-              key={hex}
-              type="button"
-              className="l4a-swatch"
-              style={{ backgroundColor: hex }}
-              data-selected={color === hex ? 'true' : 'false'}
-              aria-label={hex}
-              onClick={() => setColor(hex)}
-            >
-              {color === hex && <Check size={15} strokeWidth={2.8} />}
-            </button>
-          ))}
+        <div className="md-field">
+          <span className="md-field-label">{t('organize.parentFolder')}</span>
+          <Select<string>
+            ariaLabel={t('organize.parentFolder')}
+            value={parentId}
+            onChange={setParentId}
+            options={parentOptions}
+          />
         </div>
       </div>
+
+      <div className="md-field">
+        <span className="md-field-label">{t('organize.folderModeLabel')}</span>
+        <div className="l4a-mode-grid">
+          {FOLDER_MODES.map((m) => {
+            const active = mode === m;
+            return (
+              <button
+                key={m}
+                type="button"
+                className="l4a-mode-option"
+                data-selected={active ? 'true' : 'false'}
+                onClick={() => setMode(m)}
+              >
+                <div className="l4a-row-wrap" style={{ gap: 6 }}>
+                  <FolderModeIcon mode={m} size={15} />
+                  <span className="md-label-large">{t(`organize.folderModes.${m}`)}</span>
+                </div>
+                <span className="md-body-small l4a-mode-desc">
+                  {t(`organize.folderModeDesc.${m}`)}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      <div className="l4a-dialog-two-col">
+        <div className="md-field">
+          <span className="md-field-label">{t('organize.groupColor')}</span>
+          <div className="l4a-color-swatches">
+            {FOLDER_COLORS.map((hex) => (
+              <button
+                key={hex}
+                type="button"
+                className="l4a-swatch"
+                style={{ backgroundColor: hex }}
+                data-selected={color === hex ? 'true' : 'false'}
+                aria-label={hex}
+                onClick={() => setColor(hex)}
+              >
+                {color === hex && <Check size={15} strokeWidth={2.8} />}
+              </button>
+            ))}
+          </div>
+        </div>
+        <TextField
+          label={t('organize.profileNote')}
+          value={note}
+          onChange={(e) => setNote(e.target.value)}
+        />
+      </div>
+
+      {showMemberPicker && (
+        <AddonPicker
+          addons={addons}
+          namePreference={namePreference}
+          selected={selectedIds}
+          onToggle={toggleId}
+          onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
+          onClearAll={() => setSelectedIds(new Set())}
+        />
+      )}
+    </Dialog>
+  );
+}
+
+export function ManageFolderMembersDialog({
+  folder,
+  folders,
+  addons,
+  namePreference = 'workshop_title',
+  busy,
+  onClose,
+  onSave,
+}: {
+  folder: AddonFolder | null;
+  folders: AddonFolder[];
+  addons: AddonSummary[];
+  namePreference?: AddonNamePreference;
+  busy: boolean;
+  onClose: () => void;
+  onSave: (folderId: string, addonIds: string[]) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(
+    () => new Set(folder?.addonIds ?? []),
+  );
+
+  const folderPathByAddonId = useMemo(() => {
+    const flat = buildFlatFolderOptions(folders);
+    const pathByFolderId = new Map(flat.map((o) => [o.id, o.pathLabel]));
+    const map = new Map<string, string>();
+    for (const f of folders) {
+      const path = pathByFolderId.get(f.id) ?? f.name;
+      for (const aid of f.addonIds) {
+        if (!map.has(aid)) map.set(aid, path);
+      }
+    }
+    return map;
+  }, [folders]);
+
+  if (!folder) return null;
+
+  const toggleId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  return (
+    <Dialog
+      open={Boolean(folder)}
+      wide
+      title={`${folder.name} · ${t('organize.addMembers')}`}
+      onClose={onClose}
+      actions={
+        <>
+          <Button variant="text" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="filled"
+            disabled={busy}
+            onClick={() => void onSave(folder.id, Array.from(selectedIds))}
+          >
+            {t('common.save')}
+          </Button>
+        </>
+      }
+    >
       <AddonPicker
         addons={addons}
         namePreference={namePreference}
+        folderPathByAddonId={folderPathByAddonId}
         selected={selectedIds}
         onToggle={toggleId}
         onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
         onClearAll={() => setSelectedIds(new Set())}
       />
+    </Dialog>
+  );
+}
+
+export function MoveToFolderDialog({
+  addonIds,
+  folders,
+  busy,
+  onClose,
+  onMove,
+  onCreateNewFolder,
+}: {
+  addonIds: string[];
+  folders: AddonFolder[];
+  busy: boolean;
+  onClose: () => void;
+  onMove: (addonIds: string[], targetFolderId: string | null) => Promise<void>;
+  onCreateNewFolder: (addonIds: string[]) => void;
+}) {
+  const { t } = useTranslation();
+  const options = useMemo(() => buildFlatFolderOptions(folders), [folders]);
+
+  if (addonIds.length === 0) return null;
+
+  return (
+    <Dialog
+      open={addonIds.length > 0}
+      title={t('organize.moveToFolder')}
+      onClose={onClose}
+      actions={
+        <>
+          <Button
+            variant="text"
+            icon={<FolderPlus size={14} />}
+            onClick={() => onCreateNewFolder(addonIds)}
+          >
+            {t('organize.newFolder')}
+          </Button>
+          <Button variant="text" onClick={onClose}>
+            {t('common.close')}
+          </Button>
+        </>
+      }
+    >
+      <div className="l4a-picker-list">
+        <button
+          type="button"
+          disabled={busy}
+          className="l4a-picker-row"
+          onClick={() => void onMove(addonIds, null)}
+        >
+          <Inbox size={15} style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }} />
+          <span className="md-body-medium l4a-truncate" style={{ flex: 1 }}>
+            {t('organize.moveToUnorganized')}
+          </span>
+        </button>
+
+        {options.length === 0 ? (
+          <div
+            style={{
+              padding: 20,
+              textAlign: 'center',
+              color: 'var(--md-sys-color-on-surface-variant)',
+            }}
+          >
+            {t('organize.noFoldersHint')}
+          </div>
+        ) : (
+          options.map((opt) => {
+            const allIn = addonIds.every((id) => opt.folder.addonIds.includes(id));
+            return (
+              <button
+                key={opt.id}
+                type="button"
+                disabled={busy}
+                className="l4a-picker-row"
+                style={{ paddingLeft: 12 + opt.depth * 18 }}
+                onClick={() => void onMove(addonIds, opt.id)}
+              >
+                <FolderModeIcon
+                  mode={opt.folder.mode}
+                  size={15}
+                  color={opt.folder.color || 'var(--md-sys-color-primary)'}
+                />
+                <span className="md-body-medium l4a-truncate" style={{ flex: 1 }}>
+                  {opt.folder.name}
+                </span>
+                <span className="md-pill" data-tone={allIn ? 'primary' : 'surface'}>
+                  {opt.folder.addonIds.length}
+                </span>
+              </button>
+            );
+          })
+        )}
+      </div>
+    </Dialog>
+  );
+}
+
+export function DeleteFolderDialog({
+  folder,
+  hasSubfolders,
+  hasAddons,
+  busy,
+  onClose,
+  onConfirm,
+}: {
+  folder: AddonFolder | null;
+  hasSubfolders: boolean;
+  hasAddons: boolean;
+  busy: boolean;
+  onClose: () => void;
+  onConfirm: (folderId: string, policy: FolderDeletePolicy) => Promise<void>;
+}) {
+  const { t } = useTranslation();
+  const [policy, setPolicy] = useState<FolderDeletePolicy>('promote_children');
+
+  if (!folder) return null;
+
+  return (
+    <Dialog
+      open={Boolean(folder)}
+      title={t('organize.deleteFolderTitle', { name: folder.name })}
+      icon={<Trash2 size={20} style={{ color: 'var(--md-sys-color-error)' }} />}
+      onClose={onClose}
+      actions={
+        <>
+          <Button variant="text" onClick={onClose}>
+            {t('common.cancel')}
+          </Button>
+          <Button
+            variant="filled"
+            tone="error"
+            disabled={busy}
+            onClick={() => void onConfirm(folder.id, policy)}
+          >
+            {t('common.delete')}
+          </Button>
+        </>
+      }
+    >
+      <p className="md-body-medium" style={{ margin: 0, color: 'var(--md-sys-color-on-surface-variant)' }}>
+        {t('organize.deleteFolderSafeHint')}
+      </p>
+
+      {(hasSubfolders || hasAddons) && (
+        <div className="l4a-mode-grid" style={{ gridTemplateColumns: '1fr' }}>
+          <button
+            type="button"
+            className="l4a-mode-option"
+            data-selected={policy === 'promote_children' ? 'true' : 'false'}
+            onClick={() => setPolicy('promote_children')}
+          >
+            <span className="md-label-large">{t('organize.deletePolicyPromote')}</span>
+            <span className="md-body-small l4a-mode-desc">
+              {t('organize.deletePolicyPromoteDesc')}
+            </span>
+          </button>
+          <button
+            type="button"
+            className="l4a-mode-option"
+            data-selected={policy === 'ungroup_subtree' ? 'true' : 'false'}
+            onClick={() => setPolicy('ungroup_subtree')}
+          >
+            <span className="md-label-large">{t('organize.deletePolicyUngroup')}</span>
+            <span className="md-body-small l4a-mode-desc">
+              {t('organize.deletePolicyUngroupDesc')}
+            </span>
+          </button>
+        </div>
+      )}
     </Dialog>
   );
 }
@@ -479,6 +846,7 @@ export function ProfileDialog({
   open,
   initial,
   addons,
+  folders = [],
   namePreference = 'workshop_title',
   busy,
   onClose,
@@ -487,6 +855,7 @@ export function ProfileDialog({
   open: boolean;
   initial: LoadoutProfile | null;
   addons: AddonSummary[];
+  folders?: AddonFolder[];
   namePreference?: AddonNamePreference;
   busy: boolean;
   onClose: () => void;
@@ -511,6 +880,27 @@ export function ProfileDialog({
     () => (initial?.enabledAddonIds ?? []).filter((id) => !loadingIds.has(id)),
     [initial, loadingIds],
   );
+
+  const folderLoadingChips = useMemo(() => {
+    const flat = buildFlatFolderOptions(folders);
+    return flat
+      .map((opt) => {
+        const descendants = collectDescendantFolderIds(opt.id, folders);
+        const ids: string[] = [];
+        const seen = new Set<string>();
+        for (const f of folders) {
+          if (!descendants.has(f.id)) continue;
+          for (const aid of f.addonIds) {
+            if (loadingIds.has(aid) && !seen.has(aid)) {
+              seen.add(aid);
+              ids.push(aid);
+            }
+          }
+        }
+        return { id: opt.id, label: opt.pathLabel, ids };
+      })
+      .filter((entry) => entry.ids.length > 0);
+  }, [folders, loadingIds]);
 
   const toggleId = (id: string) => {
     setSelectedIds((prev) => {
@@ -562,7 +952,7 @@ export function ProfileDialog({
           onChange={(e) => setNote(e.target.value)}
         />
       </div>
-      <div className="l4a-row-wrap">
+      <div className="l4a-row-wrap" style={{ gap: 6 }}>
         <Button
           variant="tonal"
           size="sm"
@@ -573,6 +963,27 @@ export function ProfileDialog({
         >
           {t('organize.captureEnabled')}
         </Button>
+        {folderLoadingChips.map((chip) => {
+          const allSelected = chip.ids.every((id) => selectedIds.has(id));
+          return (
+            <FilterChip
+              key={chip.id}
+              label={chip.label}
+              count={chip.ids.length}
+              selected={allSelected}
+              onClick={() => {
+                setSelectedIds((prev) => {
+                  const next = new Set(prev);
+                  for (const id of chip.ids) {
+                    if (allSelected) next.delete(id);
+                    else next.add(id);
+                  }
+                  return next;
+                });
+              }}
+            />
+          );
+        })}
       </div>
       <AddonPicker
         addons={loadingAddons}
@@ -583,81 +994,6 @@ export function ProfileDialog({
         onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
         onClearAll={() => setSelectedIds(new Set())}
       />
-    </Dialog>
-  );
-}
-
-export function AddToGroupDialog({
-  addonIds,
-  groups,
-  busy,
-  onClose,
-  onAssign,
-  onCreateNew,
-}: {
-  addonIds: string[];
-  groups: UserGroup[];
-  busy: boolean;
-  onClose: () => void;
-  onAssign: (group: UserGroup, addonIds: string[]) => Promise<void>;
-  onCreateNew: (addonIds: string[]) => void;
-}) {
-  const { t } = useTranslation();
-
-  if (addonIds.length === 0) return null;
-
-  return (
-    <Dialog
-      open={addonIds.length > 0}
-      title={t('library.addToGroup')}
-      onClose={onClose}
-      actions={
-        <>
-          <Button variant="text" onClick={() => onCreateNew(addonIds)}>
-            {t('organize.newGroup')}
-          </Button>
-          <Button variant="text" onClick={onClose}>
-            {t('common.close')}
-          </Button>
-        </>
-      }
-    >
-      <div className="l4a-picker-list">
-        {groups.length === 0 ? (
-          <div style={{ padding: 20, textAlign: 'center', color: 'var(--md-sys-color-on-surface-variant)' }}>
-            {t('common.empty')}
-          </div>
-        ) : (
-          groups.map((group) => {
-            const allIn = addonIds.every((id) => group.addonIds.includes(id));
-            return (
-              <button
-                key={group.id}
-                type="button"
-                disabled={busy}
-                className="l4a-picker-row"
-                onClick={() => void onAssign(group, addonIds)}
-              >
-                <span
-                  style={{
-                    width: 10,
-                    height: 10,
-                    borderRadius: 999,
-                    backgroundColor: group.color || 'var(--md-sys-color-primary)',
-                    flexShrink: 0,
-                  }}
-                />
-                <span className="md-body-medium l4a-truncate" style={{ flex: 1 }}>
-                  {group.name}
-                </span>
-                <span className="md-pill" data-tone={allIn ? 'primary' : 'surface'}>
-                  {group.addonIds.length}
-                </span>
-              </button>
-            );
-          })
-        )}
-      </div>
     </Dialog>
   );
 }
