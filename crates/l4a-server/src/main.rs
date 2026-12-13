@@ -24,13 +24,13 @@ struct Cli {
     #[arg(long)]
     db_path: Option<PathBuf>,
 
-    /// 日志目录（默认为配置文件所在目录下的 `logs/`）。当前会话写入 `latest.log`，
-    /// 启动时上一会话日志会被压缩为 `l4a-server-YYYY-MM-DD_HH-MM-SS.tar.gz`
+    /// 日志目录（默认为配置文件所在目录下的 `logs/`）。按天滚动写入
+    /// `l4a-server.YYYY-MM-DD.log`
     #[arg(long, env = "L4A_SERVER_LOG_DIR")]
     log_dir: Option<PathBuf>,
 
-    /// 保留的历史日志归档数量（0 表示不限制）
-    #[arg(long, env = "L4A_SERVER_LOG_KEEP", default_value_t = l4a_logging::DEFAULT_KEEP_ARCHIVES)]
+    /// 保留的日志文件数量（按天滚动）（0 表示不限制）
+    #[arg(long, env = "L4A_SERVER_LOG_KEEP", default_value_t = l4a_logging::DEFAULT_KEEP_FILES)]
     log_keep: usize,
 }
 
@@ -60,7 +60,7 @@ async fn serve() -> anyhow::Result<()> {
         "l4a-server",
     );
     log_options.app_label = format!("l4a-server {}", env!("CARGO_PKG_VERSION"));
-    log_options.keep_archives = cli.log_keep;
+    log_options.keep_files = cli.log_keep;
     log_options.console = l4a_logging::ConsoleTarget::Stdout;
     let _log_session = l4a_logging::init(log_options);
 

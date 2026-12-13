@@ -1,19 +1,18 @@
 # 日志系统指南 (`l4a-logging`)
 
-桌面端（`src-tauri` + `l4a-core`）与目录服务（`l4a-server`）共用 `crates/l4a-logging`，统一输出带日期时间的日志、在启动时滚动并压缩旧日志，并对联网请求、外部命令、内容过滤与用户操作进行审计记录。
+桌面端（`src-tauri` + `l4a-core`）与目录服务（`l4a-server`）共用 `crates/l4a-logging`，统一输出带日期时间的日志、按天滚动日志文件，并对联网请求、外部命令、内容过滤与用户操作进行审计记录。
 
 ## 文件布局与滚动
 
-| 进程 | 默认目录 | 当前会话 | 历史归档 |
-| --- | --- | --- | --- |
-| 桌面端 | `<运行目录>/l4a/logs/`（不可写时回退到系统 AppData） | `latest.log` | `l4a-YYYY-MM-DD_HH-MM-SS.tar.gz` |
-| `l4a-server` | 配置文件所在目录下的 `logs/`（`--log-dir` / `L4A_SERVER_LOG_DIR` 可覆盖） | `latest.log` | `l4a-server-YYYY-MM-DD_HH-MM-SS.tar.gz` |
+滚动由 [`tracing-appender`](https://docs.rs/tracing-appender) 的 `RollingFileAppender` 负责（按天滚动，不压缩）。
 
-- 每个会话的首行是 `# l4a-log session_start=<RFC3339> app=... pid=... os=...` 会话头。
-- 启动时，上一会话的 `latest.log` 先被**同步**重命名为 `<前缀>-<会话开始时间>.log`（若无会话头则使用文件修改时间），随后由后台线程 `l4a-log-archiver` 压缩为同名 `.tar.gz` 并删除原文件。同一秒内多次启动会追加 `-2`、`-3` 后缀。
-- 压缩先写入 `.tar.gz.partial` 再原子重命名，中断不会留下损坏的归档；残留的待压缩 `.log` 会在下次启动时重试。
-- 默认保留最近 **30** 个归档（服务端可用 `--log-keep` / `L4A_SERVER_LOG_KEEP` 调整，`0` 表示不限制）。
-- 若 `latest.log` 被另一个仍在运行的实例占用而无法重命名，新实例改写入 `<前缀>-<时间>-<pid>.log`，不会覆盖对方日志。
+| 进程 | 默认目录 | 日志文件 |
+| --- | --- | --- |
+| 桌面端 | `<运行目录>/l4a/logs/`（不可写时回退到系统 AppData） | `l4a.YYYY-MM-DD.log` |
+| `l4a-server` | 配置文件所在目录下的 `logs/`（`--log-dir` / `L4A_SERVER_LOG_DIR` 可覆盖） | `l4a-server.YYYY-MM-DD.log` |
+
+- 文件名日期与切分边界为 **UTC**（`tracing-appender` 按 UTC 0 点按天新建文件，行内日志时间戳仍为本地时间），同一天内多次启动追加到同一文件。
+- 默认保留最近 **30** 个日志文件，超出的最旧文件会被自动删除（服务端可用 `--log-keep` / `L4A_SERVER_LOG_KEEP` 调整，`0` 表示不限制）。
 
 ## 日志格式与级别
 

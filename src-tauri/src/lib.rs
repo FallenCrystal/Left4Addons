@@ -49,8 +49,7 @@ fn resolve_writable_runtime_dir(app: &tauri::App, preferred: PathBuf) -> PathBuf
     preferred
 }
 
-/// Starts file + console logging under `<runtime_dir>/logs`, rolling the previous session log
-/// into a timestamped `.tar.gz`.
+/// Starts file + console logging under `<runtime_dir>/logs`, with daily-rolling log files.
 fn init_logging(runtime_dir: &Path) {
     let mut options = l4a_logging::LogOptions::new(runtime_dir.join("logs"), "l4a");
     options.app_label = format!("Left4Addons {}", env!("CARGO_PKG_VERSION"));

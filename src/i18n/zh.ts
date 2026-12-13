@@ -687,7 +687,7 @@ export const zh = {
     notice: {
       title: '使用前须知',
       p1: '该功能是实验性的, 会修改游戏内存也很可能会导致游戏崩溃.',
-      p2: 'Hotplug 拔出或加载组件时, 游戏窗口会被冻结数秒或数十秒不等. 如果游戏主动闪退, 则请前往 Github 上打开一个新Issue并附上尽可能多的信息: 例如游戏目录下的最新 .mdmp 文件. 您正在玩的地图和更改的组件, Left4Addons 的 latest.log 等.',
+      p2: 'Hotplug 拔出或加载组件时, 游戏窗口会被冻结数秒或数十秒不等. 如果游戏主动闪退, 则请前往 Github 上打开一个新Issue并附上尽可能多的信息: 例如游戏目录下的最新 .mdmp 文件. 您正在玩的地图和更改的组件, Left4Addons 的最新日志文件 (logs 目录) 等.',
       p3: '该功能仅支持最新的未修改的求生之路2客户端和DXVK. 我们会尝试兼容第三方Hook (例如 L4N, Skeeto 等), 但我们不接受装有这些Hook的情况下的崩溃报告. 否则我们可能会直接关闭您的Issue并不对其做出额外说明.',
       backBtn: '返回',
       enableCountdownBtn: '启用 ({{seconds}}s)',
@@ -770,7 +770,7 @@ export const zh = {
       exeNotFound: '未能定位求生之路 2 可执行文件或 Steam 客户端，请检查目录设置。',
       processNotReady: '目标游戏进程尚未就绪或已退出。',
       hookDllMissing: '未找到 l4a/hooks/l4a-game-hook.dll，请重新构建或检查安装完整性。',
-      hookAttachFailed: '连接 Hotplug 失败，详情请查看 latest.log。',
+      hookAttachFailed: '连接 Hotplug 失败，详情请查看最新的日志文件。',
       hookVtableConflict: '检测到不兼容的引擎虚表修改，已中止连接 Hotplug 以避免崩溃。',
       hookSelfCheckFailed: 'Hotplug 引擎接口自检未通过，当前游戏版本可能不受支持。',
       hookTimeout: '等待游戏主线程响应 Hotplug 超时（若正在加载地图请稍候重试）。',
