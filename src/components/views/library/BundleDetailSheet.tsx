@@ -7,6 +7,7 @@ import {
   Copy,
   Download,
   EyeOff,
+  FolderInput,
   FolderOpen,
   Layers,
   Map as MapIcon,
@@ -33,12 +34,13 @@ import {
 import { formatBundleMemberLabel, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
-import { Button, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
+import { Button, FilterChip, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
 import {
   isRemoteUnavailable,
   resolveLibraryMetadataTitle,
   summarizeBundle,
 } from './helpers';
+import type { LibraryFolderBadgeInfo } from './LibraryGrid';
 
 export interface BundleDetailSheetProps {
   bundle: BundleRecord | null;
@@ -48,6 +50,9 @@ export interface BundleDetailSheetProps {
   busy: boolean;
   bundleTab: 'members' | 'maps';
   forceShowHiddenCards?: boolean;
+  folderBadge?: LibraryFolderBadgeInfo | null;
+  onMoveToFolder?: (addonIds: string[]) => void;
+  onRemoveFromFolder?: (addonIds: string[]) => void;
   onBundleTabChange: (tab: 'members' | 'maps') => void;
   onClose: () => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -69,6 +74,9 @@ export function BundleDetailSheet({
   busy,
   bundleTab,
   forceShowHiddenCards,
+  folderBadge,
+  onMoveToFolder,
+  onRemoveFromFolder,
   onBundleTabChange,
   onClose,
   onSelectAddon,
@@ -301,6 +309,61 @@ export function BundleDetailSheet({
                     </span>
                   )}
                 </div>
+
+                {onMoveToFolder && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+                      <span
+                        className="md-label-medium"
+                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                      >
+                        {t('detail.folder')}
+                      </span>
+                      <IconButton
+                        size="sm"
+                        label={t('library.moveToFolder')}
+                        disabled={busy}
+                        onClick={() => onMoveToFolder(bundle.memberAddonIds)}
+                      >
+                        <FolderInput size={16} />
+                      </IconButton>
+                    </div>
+                    <div className="md-chip-row">
+                      {!folderBadge ? (
+                        <span
+                          className="md-body-small"
+                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                        >
+                          {t('detail.noFolder')}
+                        </span>
+                      ) : (
+                        <FilterChip
+                          label={folderBadge.pathLabel}
+                          tone="surface"
+                          disabled={busy}
+                          icon={
+                            folderBadge.color ? (
+                              <span
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 999,
+                                  backgroundColor: folderBadge.color,
+                                }}
+                              />
+                            ) : undefined
+                          }
+                          onClick={() => onMoveToFolder(bundle.memberAddonIds)}
+                          onRemove={
+                            onRemoveFromFolder
+                              ? () => onRemoveFromFolder(bundle.memberAddonIds)
+                              : undefined
+                          }
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="l4a-list">
                   {visibleMemberEntries.map(({ member, key, verdict, state: cardFilter }, idx) => {

@@ -653,6 +653,78 @@ export function AddonDetailSheet({
 
             <div className="l4a-divider" />
 
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+                <span
+                  className="md-label-medium"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {t('detail.folder')}
+                </span>
+                <IconButton
+                  size="sm"
+                  label={t('library.moveToFolder')}
+                  disabled={busy}
+                  onClick={() => onMoveToFolder(addon)}
+                >
+                  <FolderInput size={16} />
+                </IconButton>
+              </div>
+              <div className="md-chip-row">
+                {!currentFolder ? (
+                  <span
+                    className="md-body-small"
+                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                  >
+                    {t('detail.noFolder')}
+                  </span>
+                ) : (
+                  <FilterChip
+                    label={currentFolderPath ?? currentFolder.name}
+                    tone="surface"
+                    disabled={busy}
+                    icon={
+                      currentFolder.color ? (
+                        <span
+                          style={{
+                            width: 8,
+                            height: 8,
+                            borderRadius: 999,
+                            backgroundColor: currentFolder.color,
+                          }}
+                        />
+                      ) : undefined
+                    }
+                    onClick={() => onMoveToFolder(addon)}
+                    onRemove={() => onRemoveFromFolder(addon.id)}
+                  />
+                )}
+              </div>
+            </div>
+
+            {memberBundles.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <span
+                  className="md-label-medium"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {t('detail.bundles')}
+                </span>
+                <div className="md-chip-row">
+                  {memberBundles.map((b) => (
+                    <span key={b.id} className="md-pill" data-tone="primary">
+                      <Layers size={12} />
+                      {titleRedactedForTasks
+                        ? formatRedactedAddonLabel(undefined, t, detailFilter.failureDisplay)
+                        : b.name}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="l4a-divider" />
+
             {/* Content Filter Verdict & Library Exclusion Controls */}
             <div className="l4a-filter-box">
               <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
@@ -840,78 +912,6 @@ export function AddonDetailSheet({
                 )}
               </div>
             </div>
-
-            <div className="l4a-divider" />
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('detail.folder')}
-                </span>
-                <IconButton
-                  size="sm"
-                  label={t('library.moveToFolder')}
-                  disabled={busy}
-                  onClick={() => onMoveToFolder(addon)}
-                >
-                  <FolderInput size={16} />
-                </IconButton>
-              </div>
-              <div className="md-chip-row">
-                {!currentFolder ? (
-                  <span
-                    className="md-body-small"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {t('detail.noFolder')}
-                  </span>
-                ) : (
-                  <FilterChip
-                    label={currentFolderPath ?? currentFolder.name}
-                    tone="surface"
-                    disabled={busy}
-                    icon={
-                      currentFolder.color ? (
-                        <span
-                          style={{
-                            width: 8,
-                            height: 8,
-                            borderRadius: 999,
-                            backgroundColor: currentFolder.color,
-                          }}
-                        />
-                      ) : undefined
-                    }
-                    onClick={() => onMoveToFolder(addon)}
-                    onRemove={() => onRemoveFromFolder(addon.id)}
-                  />
-                )}
-              </div>
-            </div>
-
-            {memberBundles.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('detail.bundles')}
-                </span>
-                <div className="md-chip-row">
-                  {memberBundles.map((b) => (
-                    <span key={b.id} className="md-pill" data-tone="primary">
-                      <Layers size={12} />
-                      {titleRedactedForTasks
-                        ? formatRedactedAddonLabel(undefined, t, detailFilter.failureDisplay)
-                        : b.name}
-                    </span>
-                  ))}
-                </div>
-              </div>
-            )}
 
             {(addon.workshopId || effectiveDependencies.length > 0) && (() => {
               const isCheckingDeps = Boolean(

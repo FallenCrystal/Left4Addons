@@ -12,6 +12,11 @@ export type OrganizeSelection =
   | { kind: 'preset'; id: string }
   | { kind: 'collection'; id: string };
 
+export type ActiveSingleUnit =
+  | { kind: 'addon'; addon: AddonSummary }
+  | { kind: 'bundle'; bundle: BundleRecord; members: AddonSummary[] }
+  | { kind: 'subfolder'; node: FolderTreeNode };
+
 export interface FolderTreeNode {
   folder: AddonFolder;
   depth: number;
@@ -28,6 +33,16 @@ export interface FolderTreeNode {
   totalSize: number;
   /** For `single` / `single_random` folders: number of distinct logical units currently enabled. */
   activeLogicalUnits: number;
+  /** For `single` / `single_random` folders with exactly 1 active unit: the active addon, bundle, or child subfolder. */
+  activeSingleUnit: ActiveSingleUnit | null;
+  /** True when at least one managed loading addon in the subtree is enabled. */
+  hasAnyEnabled: boolean;
+  /** True when toggling the folder ON would enable at least one additional item without violating single-select rules. */
+  canEnableMore: boolean;
+  /** True when this folder or any descendant single-select folder has >1 active units. */
+  hasSubtreeConflict: boolean;
+  /** True when the folder is at its full valid enabled state (accounting for single-select subfolders). */
+  isEffectivelyActive: boolean;
 }
 
 export interface FlattenedFolderOption {
@@ -200,33 +215,42 @@ export function buildFolderTree(
     return count;
   };
 
-  const countActiveLogicalUnits = (
+  const inspectActiveLogicalUnits = (
     directLoadingIds: string[],
     childNodes: FolderTreeNode[],
-  ): number => {
+  ): { count: number; singleUnit: ActiveSingleUnit | null } => {
     const idSet = new Set(directLoadingIds);
     const claimed = new Set<string>();
-    let active = 0;
+    const activeUnits: ActiveSingleUnit[] = [];
     for (const b of bundles) {
-      const members = b.memberAddonIds.filter((id) => idSet.has(id) && !claimed.has(id));
-      if (members.length >= 2) {
-        for (const m of members) claimed.add(m);
-        if (members.some((id) => addonsById.get(id)?.enabled)) {
-          active += 1;
+      const memberIds = b.memberAddonIds.filter((id) => idSet.has(id) && !claimed.has(id));
+      if (memberIds.length >= 2) {
+        for (const m of memberIds) claimed.add(m);
+        const members = memberIds
+          .map((id) => addonsById.get(id))
+          .filter((a): a is AddonSummary => Boolean(a));
+        if (members.some((a) => a.enabled)) {
+          activeUnits.push({ kind: 'bundle', bundle: b, members });
         }
       }
     }
     for (const id of directLoadingIds) {
-      if (!claimed.has(id) && addonsById.get(id)?.enabled) {
-        active += 1;
+      if (!claimed.has(id)) {
+        const addon = addonsById.get(id);
+        if (addon?.enabled) {
+          activeUnits.push({ kind: 'addon', addon });
+        }
       }
     }
     for (const child of childNodes) {
       if (child.subtreeEnabledLoading.length > 0) {
-        active += 1;
+        activeUnits.push({ kind: 'subfolder', node: child });
       }
     }
-    return active;
+    return {
+      count: activeUnits.length,
+      singleUnit: activeUnits.length === 1 ? activeUnits[0] : null,
+    };
   };
 
   const buildNode = (
@@ -266,10 +290,34 @@ export function buildFolderTree(
     const recursiveItemCount =
       directItemCount + children.reduce((sum, c) => sum + c.recursiveItemCount, 0);
 
-    const activeLogicalUnits = countActiveLogicalUnits(
+    const { count: activeLogicalUnits, singleUnit: rawSingleUnit } = inspectActiveLogicalUnits(
       directLoading.map((a) => a.id),
       children,
     );
+
+    const isSingleMode = folder.mode === 'single' || folder.mode === 'single_random';
+    const activeSingleUnit = isSingleMode ? rawSingleUnit : null;
+    const hasAnyEnabled = subtreeEnabledLoading.length > 0;
+    const hasOwnConflict = isSingleMode && activeLogicalUnits > 1;
+    const hasSubtreeConflict = hasOwnConflict || children.some((c) => c.hasSubtreeConflict);
+
+    let canEnableMore = false;
+    if (isSingleMode) {
+      if (activeLogicalUnits === 0) {
+        canEnableMore = subtreeLoading.length > 0;
+      } else if (activeSingleUnit?.kind === 'bundle') {
+        canEnableMore = activeSingleUnit.members.some((m) => !m.enabled);
+      } else if (activeSingleUnit?.kind === 'subfolder') {
+        canEnableMore = activeSingleUnit.node.canEnableMore;
+      }
+    } else {
+      canEnableMore =
+        directLoading.some((a) => !a.enabled) || children.some((c) => c.canEnableMore);
+    }
+
+    const isEffectivelyActive = isSingleMode
+      ? activeLogicalUnits === 1 && !canEnableMore && !hasSubtreeConflict
+      : subtreeLoading.length > 0 && hasAnyEnabled && !canEnableMore && !hasSubtreeConflict;
 
     const node: FolderTreeNode = {
       folder,
@@ -286,6 +334,11 @@ export function buildFolderTree(
       recursiveItemCount,
       totalSize,
       activeLogicalUnits,
+      activeSingleUnit,
+      hasAnyEnabled,
+      canEnableMore,
+      hasSubtreeConflict,
+      isEffectivelyActive,
     };
     byId.set(folder.id, node);
     return node;

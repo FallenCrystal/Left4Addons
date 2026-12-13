@@ -385,6 +385,72 @@ body:not([data-l4a-dragging='true']) .md-card[data-clickable='true']:hover {
   min-width: 0;
 }
 
+.l4a-card-folder-row {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+}
+
+.l4a-folder-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  height: 22px;
+  padding: 0 8px 0 7px;
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  background-color: color-mix(
+    in srgb,
+    var(--folder-accent, var(--md-sys-color-primary)) 13%,
+    var(--md-sys-color-surface-container-high)
+  );
+  color: color-mix(
+    in srgb,
+    var(--folder-accent, var(--md-sys-color-primary)) 84%,
+    var(--md-sys-color-on-surface)
+  );
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.2px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    box-shadow var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-folder-badge:hover {
+  background-color: color-mix(
+    in srgb,
+    var(--folder-accent, var(--md-sys-color-primary)) 22%,
+    var(--md-sys-color-surface-container-high)
+  );
+}
+
+.l4a-folder-badge:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 1px;
+}
+
+.l4a-folder-badge[data-active='true'] {
+  box-shadow: inset 0 0 0 1px var(--folder-accent, var(--md-sys-color-primary));
+}
+
+.l4a-list-trailing .l4a-folder-badge {
+  max-width: 180px;
+}
+
+.md-card[data-radio-active='true'] {
+  background-color: color-mix(
+    in srgb,
+    var(--md-sys-color-primary-container) 34%,
+    var(--md-sys-color-surface-container-low)
+  );
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 55%, transparent);
+}
+
 .l4a-addon-card-footer {
   display: flex;
   align-items: center;
@@ -449,6 +515,14 @@ body:not([data-l4a-dragging='true']) .l4a-list-row:hover {
   background-color: color-mix(
     in srgb,
     var(--md-sys-color-secondary-container) 42%,
+    var(--md-sys-color-surface-container-low)
+  );
+}
+
+.l4a-list-row[data-radio-active='true'] {
+  background-color: color-mix(
+    in srgb,
+    var(--md-sys-color-primary-container) 30%,
     var(--md-sys-color-surface-container-low)
   );
 }

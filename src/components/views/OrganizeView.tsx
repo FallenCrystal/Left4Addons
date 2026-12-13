@@ -479,6 +479,20 @@ export function OrganizeView({
         addonsById={addonsById}
         namePreference={namePreference}
         busy={busy}
+        folderBadge={(() => {
+          if (!inspectedBundle) return null;
+          const fid = tree.bundleToFolderId.get(inspectedBundle.id);
+          const node = fid ? tree.byId.get(fid) : null;
+          if (!node) return null;
+          return {
+            id: node.folder.id,
+            pathLabel: node.path.map((p) => p.name).join(' / '),
+            mode: node.folder.mode,
+            color: node.folder.color,
+          };
+        })()}
+        onMoveToFolder={onOpenMoveToFolderDialog}
+        onRemoveFromFolder={(ids) => onMoveAddonsToFolder(ids, null)}
         onClose={() => setInspectedBundleId(null)}
         onToggleBundleLock={onToggleBundleLock}
         onDeleteBundle={onDeleteBundle}

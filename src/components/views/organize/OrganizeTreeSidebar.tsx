@@ -98,13 +98,9 @@ export function OrganizeTreeSidebar({
     const isExpanded = expandedIds.has(folder.id);
     const isActive = selection.kind === 'folder' && selection.id === folder.id;
     const isBeingDragged = dnd.draggingFolderId === folder.id;
-    const hasConflict =
-      (folder.mode === 'single' || folder.mode === 'single_random') &&
-      node.activeLogicalUnits > 1;
-    const hasEnabled = node.subtreeEnabledLoading.length > 0;
-    const allEnabled =
-      node.subtreeLoading.length > 0 &&
-      node.subtreeEnabledLoading.length === node.subtreeLoading.length;
+    const hasConflict = node.hasSubtreeConflict;
+    const hasEnabled = node.hasAnyEnabled;
+    const allEnabled = node.isEffectivelyActive;
 
     const rowStyle = {
       paddingLeft: 8 + depth * 14,

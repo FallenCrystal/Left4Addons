@@ -1,6 +1,6 @@
 import { useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Copy, ExternalLink, EyeOff, Lock, Trash2, Unlock } from 'lucide-react';
+import { Copy, ExternalLink, EyeOff, FolderInput, Lock, Trash2, Unlock } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import {
@@ -11,8 +11,9 @@ import {
 } from '../../../utils/contentFilter';
 import { formatBundleMemberLabel, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { Button, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
+import { Button, FilterChip, IconButton, SideSheet, Switch, Tabs } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
+import type { LibraryFolderBadgeInfo } from '../library/LibraryGrid';
 import { summarizeGroupMembers } from './helpers';
 import { GroupStatusPill, OrganizeMemberRow } from './OrganizeShared';
 
@@ -21,6 +22,9 @@ export interface BundleInspectorSheetProps {
   addonsById: Map<string, AddonSummary>;
   namePreference: AddonNamePreference;
   busy: boolean;
+  folderBadge?: LibraryFolderBadgeInfo | null;
+  onMoveToFolder?: (addonIds: string[]) => void;
+  onRemoveFromFolder?: (addonIds: string[]) => void;
   onClose: () => void;
   onToggleBundleLock: (bundleId: string, locked: boolean) => void;
   onDeleteBundle: (bundleId: string) => void;
@@ -37,6 +41,9 @@ export function BundleInspectorSheet({
   addonsById,
   namePreference,
   busy,
+  folderBadge,
+  onMoveToFolder,
+  onRemoveFromFolder,
   onClose,
   onToggleBundleLock,
   onDeleteBundle,
@@ -211,6 +218,61 @@ export function BundleInspectorSheet({
                     />
                   )}
                 </div>
+
+                {onMoveToFolder && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+                      <span
+                        className="md-label-medium"
+                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                      >
+                        {t('detail.folder')}
+                      </span>
+                      <IconButton
+                        size="sm"
+                        label={t('library.moveToFolder')}
+                        disabled={busy}
+                        onClick={() => onMoveToFolder(inspectedBundle.memberAddonIds)}
+                      >
+                        <FolderInput size={16} />
+                      </IconButton>
+                    </div>
+                    <div className="md-chip-row">
+                      {!folderBadge ? (
+                        <span
+                          className="md-body-small"
+                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                        >
+                          {t('detail.noFolder')}
+                        </span>
+                      ) : (
+                        <FilterChip
+                          label={folderBadge.pathLabel}
+                          tone="surface"
+                          disabled={busy}
+                          icon={
+                            folderBadge.color ? (
+                              <span
+                                style={{
+                                  width: 8,
+                                  height: 8,
+                                  borderRadius: 999,
+                                  backgroundColor: folderBadge.color,
+                                }}
+                              />
+                            ) : undefined
+                          }
+                          onClick={() => onMoveToFolder(inspectedBundle.memberAddonIds)}
+                          onRemove={
+                            onRemoveFromFolder
+                              ? () => onRemoveFromFolder(inspectedBundle.memberAddonIds)
+                              : undefined
+                          }
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
 
                 <div className="l4a-list">
                   {bundleSummary.members.length === 0 ? (
