@@ -1,4 +1,4 @@
-import type { AddonFolder, AddonSummary, BundleRecord } from '../../../api/ipc';
+import type { AddonFolder, AddonSummary, BundleRecord, FolderMode } from '../../../api/ipc';
 import {
   canCollapseCampaignBundle,
   getInstalledBundleMembers,
@@ -17,18 +17,25 @@ export type ActiveSingleUnit =
   | { kind: 'bundle'; bundle: BundleRecord; members: AddonSummary[] }
   | { kind: 'subfolder'; node: FolderTreeNode };
 
+export interface FolderBadgeInfo {
+  id: string;
+  name: string;
+  color?: string;
+  mode: FolderMode;
+  pathLabel: string;
+}
+
 export interface FolderTreeNode {
   folder: AddonFolder;
   depth: number;
   children: FolderTreeNode[];
   path: AddonFolder[];
+  pathLabel: string;
   directAddonIds: string[];
   subtreeAddonIds: string[];
-  directLoading: AddonSummary[];
   subtreeLoading: AddonSummary[];
   subtreeEnabledLoading: AddonSummary[];
   subtreeInstalledCount: number;
-  directItemCount: number;
   recursiveItemCount: number;
   totalSize: number;
   /** For `single` / `single_random` folders: number of distinct logical units currently enabled. */
@@ -58,6 +65,7 @@ export interface FolderTreeIndex {
   byId: Map<string, FolderTreeNode>;
   folderById: Map<string, AddonFolder>;
   addonToFolderId: Map<string, string>;
+  cohesiveAddonFolder: Map<string, string>;
   bundleToFolderId: Map<string, string | null>;
   unorganizedAddonIds: string[];
   flattenedOptions: FlattenedFolderOption[];
@@ -70,10 +78,96 @@ export function sortFolders(folders: readonly AddonFolder[]): AddonFolder[] {
   });
 }
 
+function groupFoldersByValidParent(
+  folders: readonly AddonFolder[],
+  excludedIds?: ReadonlySet<string>,
+): Map<string | null, AddonFolder[]> {
+  const folderById = new Map<string, AddonFolder>();
+  for (const f of folders) {
+    if (!excludedIds?.has(f.id)) folderById.set(f.id, f);
+  }
+  const isCycleParent = (folderId: string, candidateParent: string): boolean => {
+    let curr: string | null | undefined = candidateParent;
+    const seen = new Set<string>([folderId]);
+    while (curr) {
+      if (seen.has(curr)) return true;
+      seen.add(curr);
+      curr = folderById.get(curr)?.parentId;
+    }
+    return false;
+  };
+  const childrenMap = new Map<string | null, AddonFolder[]>();
+  for (const f of sortFolders(folders)) {
+    if (excludedIds?.has(f.id)) continue;
+    const rawParent = f.parentId ?? null;
+    const validParent =
+      rawParent && folderById.has(rawParent) && !isCycleParent(f.id, rawParent) ? rawParent : null;
+    const list = childrenMap.get(validParent) ?? [];
+    list.push(f);
+    childrenMap.set(validParent, list);
+  }
+  return childrenMap;
+}
+
+export function buildFlatFolderOptions(
+  folders: readonly AddonFolder[],
+  excludedIds?: ReadonlySet<string>,
+): FlattenedFolderOption[] {
+  const childrenMap = groupFoldersByValidParent(folders, excludedIds);
+  const out: FlattenedFolderOption[] = [];
+  const walk = (parentId: string | null, depth: number, ancestors: string[]) => {
+    for (const f of childrenMap.get(parentId) ?? []) {
+      const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
+      const nextAncestors = [...ancestors, f.name];
+      out.push({
+        id: f.id,
+        folder: f,
+        depth,
+        label: `${prefix}${f.name}`,
+        pathLabel: nextAncestors.join(' / '),
+      });
+      walk(f.id, depth + 1, nextAncestors);
+    }
+  };
+  walk(null, 0, []);
+  return out;
+}
+
+export function expandBundleAddonIds(
+  addonIds: readonly string[],
+  bundles: readonly BundleRecord[],
+): string[] {
+  if (addonIds.length === 0 || bundles.length === 0) return [...addonIds];
+  const bundleByMember = new Map<string, readonly string[]>();
+  for (const b of bundles) {
+    if (b.memberAddonIds.length >= 2) {
+      for (const m of b.memberAddonIds) {
+        if (!bundleByMember.has(m)) bundleByMember.set(m, b.memberAddonIds);
+      }
+    }
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const id of addonIds) {
+    const members = bundleByMember.get(id);
+    if (members) {
+      for (const m of members) {
+        if (!seen.has(m)) {
+          seen.add(m);
+          out.push(m);
+        }
+      }
+    } else if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+
 /**
  * Resolves a cohesive folder placement for a collapsible multi-part bundle so that
- * bundles always stay together in the tree (e.g., if Part 1 is in `Campaigns` and a
- * newly downloaded Part 2 is still unorganized, the collapsed bundle resolves to `Campaigns`).
+ * bundles always stay together in the tree.
  */
 export function resolveBundleFolderId(
   bundle: BundleRecord,
@@ -111,6 +205,22 @@ export function resolveBundleFolderId(
   return bestId;
 }
 
+export function getFolderBadgeFromTree(
+  tree: FolderTreeIndex,
+  folderId: string | null | undefined,
+): FolderBadgeInfo | null {
+  if (!folderId) return null;
+  const node = tree.byId.get(folderId);
+  if (!node) return null;
+  return {
+    id: node.folder.id,
+    name: node.folder.name,
+    color: node.folder.color,
+    mode: node.folder.mode,
+    pathLabel: node.pathLabel,
+  };
+}
+
 export function buildFolderTree(
   folders: readonly AddonFolder[],
   addons: readonly AddonSummary[],
@@ -131,7 +241,6 @@ export function buildFolderTree(
     }
   }
 
-  // Cohesive bundle folder assignment when bundles are collapsible.
   const bundleToFolderId = new Map<string, string | null>();
   const cohesiveAddonFolder = new Map<string, string>(addonToFolderId);
   const collapsibleBundles: BundleRecord[] = [];
@@ -151,29 +260,8 @@ export function buildFolderTree(
     }
   }
 
-  // Group folders by valid parentId (orphans or cycles safely fall back to root).
-  const childrenMap = new Map<string | null, AddonFolder[]>();
-  const isCycleParent = (folderId: string, candidateParent: string): boolean => {
-    let curr: string | null | undefined = candidateParent;
-    const seen = new Set<string>([folderId]);
-    while (curr) {
-      if (seen.has(curr)) return true;
-      seen.add(curr);
-      curr = folderById.get(curr)?.parentId;
-    }
-    return false;
-  };
+  const childrenMap = groupFoldersByValidParent(folders);
 
-  for (const f of sortFolders(folders)) {
-    const rawParent = f.parentId ?? null;
-    const validParent =
-      rawParent && folderById.has(rawParent) && !isCycleParent(f.id, rawParent) ? rawParent : null;
-    const list = childrenMap.get(validParent) ?? [];
-    list.push(f);
-    childrenMap.set(validParent, list);
-  }
-
-  // Direct addons per folder (including newly-bundled parts cohesively aligned to their bundle's folder).
   const directAddonsByFolder = new Map<string, string[]>();
   for (const f of folders) {
     const validIds = f.addonIds.filter(
@@ -259,6 +347,7 @@ export function buildFolderTree(
     ancestors: AddonFolder[],
   ): FolderTreeNode => {
     const path = [...ancestors, folder];
+    const pathLabel = path.map((p) => p.name).join(' / ');
     const childFolders = childrenMap.get(folder.id) ?? [];
     const children = childFolders.map((child) => buildNode(child, depth + 1, path));
 
@@ -271,12 +360,12 @@ export function buildFolderTree(
     }
     const subtreeAddonIds = Array.from(subtreeSet);
 
-    const directAddons = directAddonIds
+    const directLoading = directAddonIds
       .map((id) => addonsById.get(id))
-      .filter((a): a is AddonSummary => Boolean(a));
-    const directLoading = directAddons.filter(
-      (a) => a.installState === 'installed' && a.primaryDir === 'loading',
-    );
+      .filter(
+        (a): a is AddonSummary =>
+          a !== undefined && a.installState === 'installed' && a.primaryDir === 'loading',
+      );
 
     const subtreeAddons = subtreeAddonIds
       .map((id) => addonsById.get(id))
@@ -286,9 +375,9 @@ export function buildFolderTree(
     const subtreeEnabledLoading = subtreeLoading.filter((a) => a.enabled);
     const totalSize = subtreeInstalled.reduce((sum, a) => sum + a.fileSize, 0);
 
-    const directItemCount = countVisibleLogicalItems(directAddonIds);
     const recursiveItemCount =
-      directItemCount + children.reduce((sum, c) => sum + c.recursiveItemCount, 0);
+      countVisibleLogicalItems(directAddonIds) +
+      children.reduce((sum, c) => sum + c.recursiveItemCount, 0);
 
     const { count: activeLogicalUnits, singleUnit: rawSingleUnit } = inspectActiveLogicalUnits(
       directLoading.map((a) => a.id),
@@ -324,13 +413,12 @@ export function buildFolderTree(
       depth,
       children,
       path,
+      pathLabel,
       directAddonIds,
       subtreeAddonIds,
-      directLoading,
       subtreeLoading,
       subtreeEnabledLoading,
       subtreeInstalledCount: subtreeInstalled.length,
-      directItemCount,
       recursiveItemCount,
       totalSize,
       activeLogicalUnits,
@@ -355,7 +443,7 @@ export function buildFolderTree(
         folder: node.folder,
         depth: node.depth,
         label: `${prefix}${node.folder.name}`,
-        pathLabel: node.path.map((p) => p.name).join(' / '),
+        pathLabel: node.pathLabel,
       });
       walkOptions(node.children);
     }
@@ -371,6 +459,7 @@ export function buildFolderTree(
     byId,
     folderById,
     addonToFolderId,
+    cohesiveAddonFolder,
     bundleToFolderId,
     unorganizedAddonIds,
     flattenedOptions,
@@ -378,45 +467,50 @@ export function buildFolderTree(
 }
 
 /**
- * Checks whether toggling an addon (or bundle) needs to be routed through
- * `toggleAddonsInFolder` so that `single`, `single_random`, or `lockstep`
- * rules (either on the addon's direct folder or any ancestor folder) are enforced
- * consistently from Library, Detail Sheet, and Organize views.
+ * Resolves the rule-enforcing folder ID for an addon:
+ * - If the addon's direct folder is `single` or `single_random`, returns `directFolder.id`
+ *   (backend/previewStore also propagates any outer `lockstep` ancestor).
+ * - Otherwise if `directFolder` or any ancestor is `lockstep`, returns the outermost `lockstep` folder ID.
+ * - Otherwise if any ancestor is `single` or `single_random`, returns `directFolder.id`.
  */
 export function findRuleEnforcingFolderId(
   addonId: string,
   folders: readonly AddonFolder[],
+  addonToFolderOverride?: ReadonlyMap<string, string>,
 ): string | null {
   const folderById = new Map<string, AddonFolder>();
   let directFolder: AddonFolder | null = null;
+  const overrideFid = addonToFolderOverride?.get(addonId);
   for (const f of folders) {
     folderById.set(f.id, f);
-    if (!directFolder && f.addonIds.includes(addonId)) {
+    if (!directFolder && (overrideFid ? f.id === overrideFid : f.addonIds.includes(addonId))) {
       directFolder = f;
     }
   }
   if (!directFolder) return null;
-  if (directFolder.mode !== 'normal') {
+  if (directFolder.mode === 'single' || directFolder.mode === 'single_random') {
     return directFolder.id;
   }
-  // Check if any ancestor folder enforces `lockstep`, `single`, or `single_random`.
+
+  let outermostLockstepId: string | null =
+    directFolder.mode === 'lockstep' ? directFolder.id : null;
+  let hasSingleAncestor = false;
   let curr: string | null | undefined = directFolder.parentId;
   const seen = new Set<string>([directFolder.id]);
-  let singleAncestorRule: string | null = null;
-  while (curr) {
-    if (seen.has(curr)) break;
+  while (curr && !seen.has(curr)) {
     seen.add(curr);
     const parent = folderById.get(curr);
     if (!parent) break;
     if (parent.mode === 'lockstep') {
-      return parent.id;
-    }
-    if ((parent.mode === 'single' || parent.mode === 'single_random') && !singleAncestorRule) {
-      singleAncestorRule = directFolder.id;
+      outermostLockstepId = parent.id;
+    } else if (parent.mode === 'single' || parent.mode === 'single_random') {
+      hasSingleAncestor = true;
     }
     curr = parent.parentId;
   }
-  return singleAncestorRule;
+
+  if (outermostLockstepId) return outermostLockstepId;
+  return hasSingleAncestor ? directFolder.id : null;
 }
 
 export function getFolderPathString(
@@ -428,8 +522,7 @@ export function getFolderPathString(
   const names: string[] = [];
   let curr: string | null | undefined = folderId;
   const seen = new Set<string>();
-  while (curr) {
-    if (seen.has(curr)) break;
+  while (curr && !seen.has(curr)) {
     seen.add(curr);
     const f = byId.get(curr);
     if (!f) break;

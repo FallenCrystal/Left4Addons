@@ -6,6 +6,7 @@ mod reconcile_tasks;
 mod workshop;
 
 pub use filter::CachedFilterVerdictRow;
+pub(crate) use grouping::{expand_bundle_siblings, pick_majority_folder, AddonToggleState};
 pub(crate) use metadata::strip_vpk_file_stem;
 pub use metadata::{
     clean_addon_title, clean_author_name, clean_workshop_title, collect_installed_addon_maps,

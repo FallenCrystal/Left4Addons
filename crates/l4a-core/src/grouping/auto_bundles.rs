@@ -492,6 +492,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
         }
     }
 
+    db.align_bundle_folders()?;
     db.list_bundles()
 }
 

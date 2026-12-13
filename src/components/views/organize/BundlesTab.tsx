@@ -1,3 +1,4 @@
+import { useMemo, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ExternalLink,
@@ -7,32 +8,38 @@ import {
   Lock,
   Map as MapIcon,
   Plus,
-  Search,
   Trash2,
   Unlock,
-  X,
 } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import {
   addonFilterKey,
   formatFilteredBundleMemberLabel,
-  formatRedactedAddonLabel,
   resolveBundleCoverPresentation,
-  resolveLibraryAddonCardFilter,
 } from '../../../utils/contentFilter';
 import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 import { Button, EmptyState, IconButton, Switch } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
-import { summarizeGroupMembers } from './helpers';
-import { GroupStatusPill } from './OrganizeShared';
+import { summarizeBundle } from '../library/helpers';
+import {
+  countVisibleBundleMaps,
+  resolveFilteredBundleTitle,
+  usePrioritizeFilterKeys,
+} from './helpers';
+import { GroupStatusPill, OrganizeSearchField } from './OrganizeShared';
+
+export interface BundleViewEntry {
+  bundle: BundleRecord;
+  allMembers: AddonSummary[];
+  visibleMembers: AddonSummary[];
+}
 
 export interface BundlesTabProps {
   bundles: BundleRecord[];
-  filteredBundles: BundleRecord[];
-  addonsById: Map<string, AddonSummary>;
+  visibleEntries: BundleViewEntry[];
   bundleFolderLabels?: Map<string, string>;
   namePreference: AddonNamePreference;
   query: string;
@@ -46,12 +53,12 @@ export interface BundlesTabProps {
   onOpenInFileManager: (path: string) => void;
   onDeleteBundle: (bundleId: string) => void;
   onOpenFilterInLibrary: (filter: ExternalAddonFilter) => void;
+  onBundleContextMenu?: (e: ReactMouseEvent, entry: BundleViewEntry, displayName: string) => void;
 }
 
 export function BundlesTab({
   bundles,
-  filteredBundles,
-  addonsById,
+  visibleEntries,
   bundleFolderLabels,
   namePreference,
   query,
@@ -65,24 +72,17 @@ export function BundlesTab({
   onOpenInFileManager,
   onDeleteBundle,
   onOpenFilterInLibrary,
+  onBundleContextMenu,
 }: BundlesTabProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
   const { revealCard } = filterCtx;
 
-  const visibleEntries = filteredBundles
-    .map((bundle) => {
-      const allMembers = bundle.memberAddonIds
-        .map((id) => addonsById.get(id))
-        .filter((a): a is AddonSummary => Boolean(a));
-      const visibleMembers = allMembers.filter(
-        (m) => !resolveLibraryAddonCardFilter(m, filterCtx).hiddenCard,
-      );
-      return { bundle, allMembers, visibleMembers };
-    })
-    .filter(
-      ({ allMembers, visibleMembers }) => allMembers.length === 0 || visibleMembers.length > 0,
-    );
+  const visibleAddons = useMemo(
+    () => visibleEntries.flatMap((e) => e.visibleMembers),
+    [visibleEntries],
+  );
+  usePrioritizeFilterKeys(visibleAddons, 'organize-bundles-tab');
 
   return (
     <div className="l4a-organize-detail-pane">
@@ -118,24 +118,11 @@ export function BundlesTab({
       </div>
 
       <div className="l4a-organize-subtoolbar">
-        <div className="md-search-bar l4a-pane-search">
-          <Search
-            size={15}
-            style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
-          />
-          <input
-            className="md-search-input"
-            value={query}
-            onChange={(e) => onQueryChange(e.target.value)}
-            placeholder={t('organize.searchBundles')}
-            aria-label={t('common.search')}
-          />
-          {query && (
-            <IconButton size="sm" label={t('common.clear')} onClick={() => onQueryChange('')}>
-              <X size={14} />
-            </IconButton>
-          )}
-        </div>
+        <OrganizeSearchField
+          value={query}
+          placeholder={t('organize.searchBundles')}
+          onChange={onQueryChange}
+        />
       </div>
 
       {visibleEntries.length === 0 ? (
@@ -145,32 +132,38 @@ export function BundlesTab({
         />
       ) : (
         <div className="l4a-card-grid-wide">
-          {visibleEntries.map(({ bundle, allMembers, visibleMembers }) => {
+          {visibleEntries.map((entry) => {
+            const { bundle, allMembers, visibleMembers } = entry;
             const visibleMemberIds = visibleMembers.map((m) => m.id);
-            const summary = summarizeGroupMembers(visibleMemberIds, addonsById);
+            const summary = summarizeBundle(visibleMembers);
             const toggleableIds = summary.loading.map((a) => a.id);
             const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
               allMembers,
               bundleCoverImage: bundle.coverImage,
               bundleName: bundle.name,
             });
-            const bundleDisplayName =
-              coverPres.redactTitle || coverPres.blurWholeCard
-                ? formatRedactedAddonLabel(
-                    visibleMembers.find((m) => m.workshopId)?.workshopId,
-                    t,
-                    coverPres.failureDisplay,
-                  )
-                : bundle.name;
+            const bundleDisplayName = resolveFilteredBundleTitle(
+              bundle,
+              coverPres,
+              visibleMembers,
+              allMembers,
+              t,
+            );
+            const mapCount = countVisibleBundleMaps(bundle, visibleMembers, allMembers);
 
             return (
               <article
                 key={bundle.id}
                 className="md-card l4a-bundle-card"
                 data-clickable="true"
-                data-muted={summary.loading.length > 0 && summary.noneEnabled ? 'true' : 'false'}
+                data-muted={summary.noneLoadingEnabled ? 'true' : 'false'}
                 data-blur-card={coverPres.blurWholeCard ? 'true' : 'false'}
                 data-pending-eval={coverPres.pendingEvaluation ? 'true' : undefined}
+                onContextMenu={
+                  onBundleContextMenu && !coverPres.blurWholeCard
+                    ? (e) => onBundleContextMenu(e, entry, bundleDisplayName)
+                    : undefined
+                }
               >
                 <FilterCardOverlay
                   state={coverPres}
@@ -227,12 +220,12 @@ export function BundlesTab({
                             <span>{formatBytes(summary.totalSize)}</span>
                           </>
                         )}
-                        {bundle.maps.length > 0 && (
+                        {mapCount > 0 && (
                           <>
                             <span>·</span>
                             <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                               <MapIcon size={11} />
-                              {bundle.maps.length}
+                              {mapCount}
                             </span>
                           </>
                         )}
@@ -245,13 +238,13 @@ export function BundlesTab({
                           </>
                         )}
                       </div>
-                      {summary.members.length > 0 && (
+                      {visibleMembers.length > 0 && (
                         <div className="l4a-member-preview">
-                          {summary.members.slice(0, 3).map((m) => (
+                          {visibleMembers.slice(0, 3).map((m) => (
                             <span key={m.id} className="l4a-member-chip l4a-truncate">
                               {formatFilteredBundleMemberLabel(
                                 m,
-                                summary.members,
+                                visibleMembers,
                                 namePreference,
                                 bundleDisplayName,
                                 filterCtx,
@@ -259,9 +252,9 @@ export function BundlesTab({
                               )}
                             </span>
                           ))}
-                          {summary.members.length > 3 && (
+                          {visibleMembers.length > 3 && (
                             <span className="l4a-member-chip">
-                              {t('organize.moreMembers', { count: summary.members.length - 3 })}
+                              {t('organize.moreMembers', { count: visibleMembers.length - 3 })}
                             </span>
                           )}
                         </div>
@@ -273,7 +266,7 @@ export function BundlesTab({
                         {toggleableIds.length > 0 && (
                           <Switch
                             compact
-                            checked={summary.allEnabled}
+                            checked={summary.allLoadingEnabled}
                             disabled={busy}
                             label={t('organize.toggleAll')}
                             onChange={(next) => onBulkToggle(toggleableIds, next)}

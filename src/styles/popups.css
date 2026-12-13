@@ -205,7 +205,7 @@
   text-overflow: ellipsis;
 }
 
-  .md-select-option-count {
+.md-select-option-count {
   font-size: 11px;
   font-family: var(--md-sys-typescale-font-mono);
   opacity: 0.72;
@@ -366,51 +366,7 @@
   background-color: color-mix(in srgb, var(--md-sys-color-outline-variant) 55%, transparent);
 }
 
-@media (max-height: 640px) {
-  .l4a-rail {
-    padding: 8px 6px;
-    gap: 6px;
-  }
-  .l4a-rail-nav {
-    gap: 4px;
-    margin-top: 2px;
-  }
-  .md-fab {
-    width: 46px;
-    height: 46px;
-    border-radius: 14px;
-  }
-  .l4a-rail-footer {
-    gap: 2px;
-  }
-  .l4a-rail-footer .md-icon-btn {
-    width: 34px;
-    height: 34px;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  *,
-  *::before,
-  *::after {
-    animation-duration: 0.01ms !important;
-    animation-iteration-count: 1 !important;
-    transition-duration: 0.01ms !important;
-  }
-}
-
 @media (max-width: 900px), (max-height: 600px) {
-  .md-search-bar {
-    height: 38px;
-    min-width: 150px;
-    padding: 0 10px 0 12px;
-    gap: 8px;
-  }
-
-  .md-search-input {
-    font-size: 13.5px;
-  }
-
   .md-select-trigger {
     height: 36px;
     min-width: 100px;
@@ -425,37 +381,12 @@
   }
 }
 
-@media (max-width: 600px) {
-  .l4a-settings-layout {
-    grid-template-columns: 1fr;
-    gap: 12px;
-    padding: 12px 16px 20px;
-  }
-  .l4a-settings-nav {
-    flex-direction: row;
-    overflow-x: auto;
-    padding-bottom: 4px;
-  }
-  .l4a-view-header,
-  .l4a-view-toolbar {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
-  .l4a-view-scroll {
-    padding-left: 14px;
-    padding-right: 14px;
-  }
-  .l4a-batch-bar {
-    margin-left: 14px;
-    margin-right: 14px;
-  }
-  .l4a-dialog-two-col {
-    grid-template-columns: 1fr;
-  }
-  .l4a-reconcile-explain {
-    margin-left: 14px;
-  }
-  .md-tabs {
-    padding: 0 12px;
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
   }
 }

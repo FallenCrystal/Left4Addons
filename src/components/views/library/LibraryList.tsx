@@ -1,4 +1,3 @@
-import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -25,7 +24,7 @@ import { formatAddonDisplayName, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox, IconButton, Switch } from '../../m3/primitives';
-import { FolderModeIcon } from '../organize/OrganizeTreeSidebar';
+import { FolderBadgeChip } from '../organize/OrganizeShared';
 import {
   isRemoteUnavailable,
   resolveLibraryMetadataTitle,
@@ -220,25 +219,12 @@ function BundleListRow({
         </button>
         <div className="l4a-list-trailing">
           {folderBadge && (
-            <button
-              type="button"
-              className="l4a-folder-badge"
-              data-active={folderBadgeActive ? 'true' : 'false'}
-              data-tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-              aria-label={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-              style={
-                {
-                  '--folder-accent': folderBadge.color || undefined,
-                } as CSSProperties
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                onSelectFolderFilter?.(folderBadge.id);
-              }}
-            >
-              <FolderModeIcon mode={folderBadge.mode} size={11} />
-              <span className="l4a-truncate">{folderBadge.pathLabel}</span>
-            </button>
+            <FolderBadgeChip
+              badge={folderBadge}
+              active={folderBadgeActive}
+              tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+              onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+            />
           )}
           {visibleSummary.primaryDir && (
             <span className="md-pill" data-tone="surface">
@@ -454,25 +440,12 @@ function AddonListRow({
             </Button>
           )}
           {folderBadge && (
-            <button
-              type="button"
-              className="l4a-folder-badge"
-              data-active={folderBadgeActive ? 'true' : 'false'}
-              data-tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-              aria-label={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-              style={
-                {
-                  '--folder-accent': folderBadge.color || undefined,
-                } as CSSProperties
-              }
-              onClick={(e) => {
-                e.stopPropagation();
-                onSelectFolderFilter?.(folderBadge.id);
-              }}
-            >
-              <FolderModeIcon mode={folderBadge.mode} size={11} />
-              <span className="l4a-truncate">{folderBadge.pathLabel}</span>
-            </button>
+            <FolderBadgeChip
+              badge={folderBadge}
+              active={folderBadgeActive}
+              tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
+              onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+            />
           )}
           {addon.primaryDir && (
             <span className="md-pill" data-tone="surface">

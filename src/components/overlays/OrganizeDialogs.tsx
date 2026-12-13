@@ -52,12 +52,11 @@ import {
   getInstalledBundleMembers,
   summarizeBundle,
 } from '../views/library/helpers';
-import { FolderModeIcon } from '../views/organize/OrganizeTreeSidebar';
+import { FolderModeIcon } from '../views/organize/OrganizeShared';
 import {
+  buildFlatFolderOptions,
   collectDescendantFolderIds,
   resolveBundleFolderId,
-  sortFolders,
-  type FlattenedFolderOption,
 } from '../views/organize/treeHelpers';
 
 const FOLDER_COLORS = ['#246A4D', '#006399', '#964422', '#6750A4', '#8B5E00', '#AD2E56', '#3D6373'];
@@ -75,6 +74,52 @@ function pickRandomFolderColor(existingFolders: readonly AddonFolder[]): string 
   const candidates = FOLDER_COLORS.filter((hex) => (usage.get(hex) ?? 0) === minCount);
   const pool = candidates.length > 0 ? candidates : FOLDER_COLORS;
   return pool[Math.floor(Math.random() * pool.length)];
+}
+
+function useSelectionSet(init: () => Iterable<string>) {
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set(init()));
+  const toggleId = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+  const toggleManyIds = (ids: string[]) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      const allSelected = ids.every((id) => next.has(id));
+      for (const id of ids) {
+        if (allSelected) next.delete(id);
+        else next.add(id);
+      }
+      return next;
+    });
+  };
+  const selectMany = (ids: string[]) => setSelectedIds((prev) => new Set([...prev, ...ids]));
+  const clearAll = () => setSelectedIds(new Set());
+  return { selectedIds, setSelectedIds, toggleId, toggleManyIds, selectMany, clearAll };
+}
+
+function useFolderLookupMaps(folders: readonly AddonFolder[], active: boolean) {
+  return useMemo(() => {
+    if (!active) {
+      return {
+        folderIdByAddonId: new Map<string, string>(),
+        folderPathByFolderId: new Map<string, string>(),
+      };
+    }
+    const flat = buildFlatFolderOptions(folders);
+    const folderPathByFolderId = new Map(flat.map((o) => [o.id, o.pathLabel]));
+    const folderIdByAddonId = new Map<string, string>();
+    for (const f of folders) {
+      for (const aid of f.addonIds) {
+        if (!folderIdByAddonId.has(aid)) folderIdByAddonId.set(aid, f.id);
+      }
+    }
+    return { folderIdByAddonId, folderPathByFolderId };
+  }, [folders, active]);
 }
 
 type PickerFilterMode = 'all' | 'unorganized' | 'selected' | 'manual';
@@ -97,40 +142,6 @@ type PickerEntry =
       folderId: string | null;
       folderPath?: string;
     };
-
-function buildFlatFolderOptions(
-  folders: readonly AddonFolder[],
-  excludedIds?: ReadonlySet<string>,
-): FlattenedFolderOption[] {
-  const byId = new Map(folders.map((f) => [f.id, f]));
-  const childrenMap = new Map<string | null, AddonFolder[]>();
-  for (const f of sortFolders(folders)) {
-    if (excludedIds?.has(f.id)) continue;
-    const rawParent = f.parentId ?? null;
-    const validParent =
-      rawParent && byId.has(rawParent) && !excludedIds?.has(rawParent) ? rawParent : null;
-    const list = childrenMap.get(validParent) ?? [];
-    list.push(f);
-    childrenMap.set(validParent, list);
-  }
-  const out: FlattenedFolderOption[] = [];
-  const walk = (parentId: string | null, depth: number, ancestors: string[]) => {
-    for (const f of childrenMap.get(parentId) ?? []) {
-      const path = [...ancestors, f.name];
-      const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
-      out.push({
-        id: f.id,
-        folder: f,
-        depth,
-        label: `${prefix}${f.name}`,
-        pathLabel: path.join(' / '),
-      });
-      walk(f.id, depth + 1, path);
-    }
-  };
-  walk(null, 0, []);
-  return out;
-}
 
 function AddonPicker({
   addons,
@@ -209,7 +220,6 @@ function AddonPicker({
       });
     }
 
-    // In folder-management mode: show current folder members first, then unorganized, then items from other folders.
     if (currentFolderId) {
       const priority = (entry: PickerEntry): number => {
         if (entry.folderId === currentFolderId) return 0;
@@ -227,12 +237,14 @@ function AddonPicker({
     [entries],
   );
 
+  const selectedFilterSet = mode === 'selected' ? selected : null;
   const visible = useMemo(() => {
     const q = filter.trim();
     const qLower = q.toLowerCase();
     return entries.filter((entry) => {
-      const isSelected = entry.addonIds.some((id) => selected.has(id));
-      if (mode === 'selected' && !isSelected) return false;
+      if (selectedFilterSet && !entry.addonIds.every((id) => selectedFilterSet.has(id))) {
+        return false;
+      }
       if (mode === 'unorganized' && entry.folderId !== null) return false;
       if (mode === 'manual') {
         const hasLoading =
@@ -261,7 +273,7 @@ function AddonPicker({
       }
       return matchesAddonSearch(entry.addon, q, getAddonSearchRedaction(entry.addon, filterCtx));
     });
-  }, [entries, filter, mode, selected, filterCtx]);
+  }, [entries, filter, mode, selectedFilterSet, filterCtx]);
 
   const hasMixedDirs = useMemo(
     () =>
@@ -568,15 +580,20 @@ export function FolderDialog({
   const [randomRootColor] = useState(() => pickRandomFolderColor(folders));
   const [colorTouched, setColorTouched] = useState(() => Boolean(initial));
   const [color, setColor] = useState(() => {
-    if (initial?.color) return initial.color;
+    if (initial) return initial.color ?? '';
     const inherited = defaultParentId
       ? folders.find((f) => f.id === defaultParentId)?.color
       : undefined;
     return inherited || randomRootColor;
   });
   const [note, setNote] = useState(() => initial?.note ?? '');
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set(preselectedAddonIds ?? []),
+  const showMemberPicker = !initial && preselectedAddonIds !== undefined;
+  const { selectedIds, toggleId, toggleManyIds, selectMany, clearAll } = useSelectionSet(
+    () => preselectedAddonIds ?? [],
+  );
+  const { folderIdByAddonId, folderPathByFolderId } = useFolderLookupMaps(
+    folders,
+    open && showMemberPicker,
   );
 
   const handleParentChange = (nextParentId: string) => {
@@ -590,39 +607,17 @@ export function FolderDialog({
   };
 
   const excludedParents = useMemo(
-    () => (initial ? collectDescendantFolderIds(initial.id, folders) : undefined),
-    [initial, folders],
+    () => (open && initial ? collectDescendantFolderIds(initial.id, folders) : undefined),
+    [open, initial, folders],
   );
   const parentOptions = useMemo(() => {
+    if (!open) return [];
     const flat = buildFlatFolderOptions(folders, excludedParents);
     return [
       { value: '', label: t('organize.rootLevel') },
       ...flat.map((opt) => ({ value: opt.id, label: opt.label })),
     ];
-  }, [folders, excludedParents, t]);
-
-  const showMemberPicker = !initial && preselectedAddonIds !== undefined;
-
-  const toggleId = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleManyIds = (ids: string[]) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      const allSelected = ids.every((id) => next.has(id));
-      for (const id of ids) {
-        if (allSelected) next.delete(id);
-        else next.add(id);
-      }
-      return next;
-    });
-  };
+  }, [open, folders, excludedParents, t]);
 
   return (
     <Dialog
@@ -742,11 +737,13 @@ export function FolderDialog({
           addons={addons}
           bundles={bundles}
           namePreference={namePreference}
+          folderIdByAddonId={folderIdByAddonId}
+          folderPathByFolderId={folderPathByFolderId}
           selected={selectedIds}
           onToggle={toggleId}
           onToggleMany={toggleManyIds}
-          onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
-          onClearAll={() => setSelectedIds(new Set())}
+          onSelectMany={selectMany}
+          onClearAll={clearAll}
         />
       )}
     </Dialog>
@@ -773,61 +770,42 @@ export function ManageFolderMembersDialog({
   onSave: (folderId: string, addonIds: string[]) => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => {
-    const initial = new Set(folder?.addonIds ?? []);
-    if (folder && bundles && bundles.length > 0) {
-      const addonsById = new Map(addons.map((a) => [a.id, a]));
-      const addonMap = new Map<string, string>();
-      for (const f of folders) {
-        for (const aid of f.addonIds) {
-          if (!addonMap.has(aid)) addonMap.set(aid, f.id);
-        }
-      }
+  const filterCtx = useContentFilterContext();
+  const { folderIdByAddonId, folderPathByFolderId } = useFolderLookupMaps(
+    folders,
+    Boolean(folder),
+  );
+  const { hiddenMemberIds, initialVisibleIds } = useMemo(() => {
+    if (!folder) return { hiddenMemberIds: [] as string[], initialVisibleIds: [] as string[] };
+    const allInitial = new Set(folder.addonIds);
+    const addonsById = new Map(addons.map((a) => [a.id, a]));
+    if (bundles && bundles.length > 0) {
       for (const b of bundles) {
         const installed = getInstalledBundleMembers(b, addonsById);
         if (!canCollapseCampaignBundle(installed)) continue;
-        if (resolveBundleFolderId(b, addonsById, addonMap) === folder.id) {
-          for (const m of installed) initial.add(m.id);
+        if (resolveBundleFolderId(b, addonsById, folderIdByAddonId) === folder.id) {
+          for (const m of installed) allInitial.add(m.id);
         }
       }
     }
-    return initial;
-  });
-
-  const { folderIdByAddonId, folderPathByFolderId } = useMemo(() => {
-    const flat = buildFlatFolderOptions(folders);
-    const pathMap = new Map(flat.map((o) => [o.id, o.pathLabel]));
-    const addonMap = new Map<string, string>();
-    for (const f of folders) {
-      for (const aid of f.addonIds) {
-        if (!addonMap.has(aid)) addonMap.set(aid, f.id);
+    const hidden: string[] = [];
+    const visible: string[] = [];
+    for (const id of allInitial) {
+      const addon = addonsById.get(id);
+      if (addon && resolveLibraryAddonCardFilter(addon, filterCtx).hiddenCard) {
+        hidden.push(id);
+      } else {
+        visible.push(id);
       }
     }
-    return { folderIdByAddonId: addonMap, folderPathByFolderId: pathMap };
-  }, [folders]);
+    return { hiddenMemberIds: hidden, initialVisibleIds: visible };
+  }, [folder, addons, bundles, folderIdByAddonId, filterCtx]);
+
+  const { selectedIds, toggleId, toggleManyIds, selectMany, clearAll } = useSelectionSet(
+    () => initialVisibleIds,
+  );
 
   if (!folder) return null;
-
-  const toggleId = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleManyIds = (ids: string[]) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      const allSelected = ids.every((id) => next.has(id));
-      for (const id of ids) {
-        if (allSelected) next.delete(id);
-        else next.add(id);
-      }
-      return next;
-    });
-  };
 
   return (
     <Dialog
@@ -843,7 +821,9 @@ export function ManageFolderMembersDialog({
           <Button
             variant="filled"
             disabled={busy}
-            onClick={() => void onSave(folder.id, Array.from(selectedIds))}
+            onClick={() =>
+              void onSave(folder.id, Array.from(new Set([...hiddenMemberIds, ...selectedIds])))
+            }
           >
             {t('common.save')}
           </Button>
@@ -860,8 +840,8 @@ export function ManageFolderMembersDialog({
         selected={selectedIds}
         onToggle={toggleId}
         onToggleMany={toggleManyIds}
-        onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
-        onClearAll={() => setSelectedIds(new Set())}
+        onSelectMany={selectMany}
+        onClearAll={clearAll}
       />
     </Dialog>
   );
@@ -883,7 +863,10 @@ export function MoveToFolderDialog({
   onCreateNewFolder: (addonIds: string[]) => void;
 }) {
   const { t } = useTranslation();
-  const options = useMemo(() => buildFlatFolderOptions(folders), [folders]);
+  const options = useMemo(
+    () => (addonIds.length > 0 ? buildFlatFolderOptions(folders) : []),
+    [addonIds.length, folders],
+  );
 
   if (addonIds.length === 0) return null;
 
@@ -1059,18 +1042,9 @@ export function ManualBundleDialog({
 }) {
   const { t } = useTranslation();
   const [name, setName] = useState('');
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(
-    () => new Set(preselectedIds ?? []),
+  const { selectedIds, toggleId, selectMany, clearAll } = useSelectionSet(
+    () => preselectedIds ?? [],
   );
-
-  const toggleId = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
 
   return (
     <Dialog
@@ -1104,8 +1078,8 @@ export function ManualBundleDialog({
         namePreference={namePreference}
         selected={selectedIds}
         onToggle={toggleId}
-        onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
-        onClearAll={() => setSelectedIds(new Set())}
+        onSelectMany={selectMany}
+        onClearAll={clearAll}
       />
     </Dialog>
   );
@@ -1182,26 +1156,51 @@ export function ProfileDialog({
   onSave: (profile: LoadoutProfile) => Promise<void>;
 }) {
   const { t } = useTranslation();
-  const loadingAddons = useMemo(
-    () => addons.filter((a) => a.installState === 'installed' && a.primaryDir === 'loading'),
-    [addons],
-  );
-  const loadingIds = useMemo(() => new Set(loadingAddons.map((a) => a.id)), [loadingAddons]);
+  const filterCtx = useContentFilterContext();
+  const {
+    allLoadingAddons,
+    allLoadingIds,
+    visibleLoadingAddons,
+    visibleLoadingIds,
+    hiddenLoadingIds,
+  } = useMemo(() => {
+    const all = addons.filter((a) => a.installState === 'installed' && a.primaryDir === 'loading');
+    const visible: AddonSummary[] = [];
+    const hidden = new Set<string>();
+    for (const a of all) {
+      if (resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) hidden.add(a.id);
+      else visible.push(a);
+    }
+    return {
+      allLoadingAddons: all,
+      allLoadingIds: new Set(all.map((a) => a.id)),
+      visibleLoadingAddons: visible,
+      visibleLoadingIds: new Set(visible.map((a) => a.id)),
+      hiddenLoadingIds: hidden,
+    };
+  }, [addons, filterCtx]);
 
   const [name, setName] = useState(() => initial?.name ?? '');
   const [note, setNote] = useState(() => initial?.description ?? '');
-  const [selectedIds, setSelectedIds] = useState<Set<string>>(() =>
+  const [preservedHiddenIds, setPreservedHiddenIds] = useState<string[]>(() =>
     initial
-      ? new Set(initial.enabledAddonIds)
-      : new Set(loadingAddons.filter((a) => a.enabled).map((a) => a.id)),
+      ? initial.enabledAddonIds.filter((id) => hiddenLoadingIds.has(id))
+      : allLoadingAddons.filter((a) => a.enabled && hiddenLoadingIds.has(a.id)).map((a) => a.id),
   );
+  const { selectedIds, setSelectedIds, toggleId, toggleManyIds, selectMany, clearAll } =
+    useSelectionSet(() =>
+      initial
+        ? initial.enabledAddonIds.filter((id) => !hiddenLoadingIds.has(id))
+        : visibleLoadingAddons.filter((a) => a.enabled).map((a) => a.id),
+    );
 
   const missingIds = useMemo(
-    () => (initial?.enabledAddonIds ?? []).filter((id) => !loadingIds.has(id)),
-    [initial, loadingIds],
+    () => (initial?.enabledAddonIds ?? []).filter((id) => !allLoadingIds.has(id)),
+    [initial, allLoadingIds],
   );
 
   const folderLoadingChips = useMemo(() => {
+    if (!open) return [];
     const flat = buildFlatFolderOptions(folders);
     return flat
       .map((opt) => {
@@ -1211,7 +1210,7 @@ export function ProfileDialog({
         for (const f of folders) {
           if (!descendants.has(f.id)) continue;
           for (const aid of f.addonIds) {
-            if (loadingIds.has(aid) && !seen.has(aid)) {
+            if (visibleLoadingIds.has(aid) && !seen.has(aid)) {
               seen.add(aid);
               ids.push(aid);
             }
@@ -1220,16 +1219,7 @@ export function ProfileDialog({
         return { id: opt.id, label: opt.pathLabel, ids };
       })
       .filter((entry) => entry.ids.length > 0);
-  }, [folders, loadingIds]);
-
-  const toggleId = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
+  }, [open, folders, visibleLoadingIds]);
 
   return (
     <Dialog
@@ -1250,7 +1240,7 @@ export function ProfileDialog({
                 id: initial?.id ?? `prof-${crypto.randomUUID?.() ?? Date.now()}`,
                 name: name.trim(),
                 description: note.trim(),
-                enabledAddonIds: Array.from(selectedIds),
+                enabledAddonIds: Array.from(new Set([...preservedHiddenIds, ...selectedIds])),
               })
             }
           >
@@ -1277,9 +1267,14 @@ export function ProfileDialog({
           variant="tonal"
           size="sm"
           icon={<Sparkles size={14} />}
-          onClick={() =>
-            setSelectedIds(new Set(loadingAddons.filter((a) => a.enabled).map((a) => a.id)))
-          }
+          onClick={() => {
+            setSelectedIds(new Set(visibleLoadingAddons.filter((a) => a.enabled).map((a) => a.id)));
+            setPreservedHiddenIds(
+              allLoadingAddons
+                .filter((a) => a.enabled && hiddenLoadingIds.has(a.id))
+                .map((a) => a.id),
+            );
+          }}
         >
           {t('organize.captureEnabled')}
         </Button>
@@ -1291,28 +1286,19 @@ export function ProfileDialog({
               label={chip.label}
               count={chip.ids.length}
               selected={allSelected}
-              onClick={() => {
-                setSelectedIds((prev) => {
-                  const next = new Set(prev);
-                  for (const id of chip.ids) {
-                    if (allSelected) next.delete(id);
-                    else next.add(id);
-                  }
-                  return next;
-                });
-              }}
+              onClick={() => toggleManyIds(chip.ids)}
             />
           );
         })}
       </div>
       <AddonPicker
-        addons={loadingAddons}
+        addons={visibleLoadingAddons}
         namePreference={namePreference}
         missingIds={missingIds}
         selected={selectedIds}
         onToggle={toggleId}
-        onSelectMany={(ids) => setSelectedIds((prev) => new Set([...prev, ...ids]))}
-        onClearAll={() => setSelectedIds(new Set())}
+        onSelectMany={selectMany}
+        onClearAll={clearAll}
       />
     </Dialog>
   );

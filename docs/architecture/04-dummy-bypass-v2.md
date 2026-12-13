@@ -52,7 +52,7 @@ stateDiagram-v2
 执行 `AdoptWorkshopUpdate` 时，引擎按以下步骤原子操作：
 1. 先校验并读取 `workshop/<id>.vpk` 的新内容指纹和远程 `time_updated`（损坏 VPK 会被拒绝，不会破坏现有 `loading/` 文件）；
 2. 将 `workshop/<id>.vpk` 通过带回滚备份的原子替换移动到用户在 `loading/` 下原有的 `current_path`（**完整保留用户的自定义文件名与 `.disabled` 禁用状态**）；
-3. 逻辑 `AddonId` 与所有 `UserGroup` / `Bundle` / `LoadoutProfile` 关联纹丝不动；
+3. 逻辑 `AddonId` 与所有 `AddonFolder` / `Bundle` / `LoadoutProfile` 关联纹丝不动；
 4. 在 `workshop/<id>.vpk` 通过临时文件原子写入携带新 `l4aOriginalHash` 的 Dummy v2。
 
 当用户对某条对账告警执行 `Ignore` 或 `LeaveInWorkshop` 时，`reconcile_issues` 会记住该问题当前关联物理文件的状态指纹 (`state_fingerprint`)：

@@ -1,6 +1,7 @@
 import type { KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { useEffect, useId, useRef, useState } from 'react';
 import { Check, ChevronDown } from 'lucide-react';
+import { overlayStack } from './modalBehavior';
 
 export interface SelectOption<T extends string> {
   value: T;
@@ -44,15 +45,19 @@ export function Select<T extends string>({
 
   useEffect(() => {
     if (!open) return;
+    const token = Symbol('select');
+    overlayStack.push(token);
     const onPointerDown = (e: MouseEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) {
         setOpen(false);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (overlayStack[overlayStack.length - 1] !== token) return;
       if (e.key === 'Escape') {
         e.preventDefault();
         e.stopPropagation();
+        e.stopImmediatePropagation();
         setOpen(false);
         triggerRef.current?.focus();
       }
@@ -62,6 +67,8 @@ export function Select<T extends string>({
     return () => {
       window.removeEventListener('mousedown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
+      const idx = overlayStack.lastIndexOf(token);
+      if (idx >= 0) overlayStack.splice(idx, 1);
     };
   }, [open]);
 

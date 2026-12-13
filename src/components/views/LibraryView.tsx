@@ -16,7 +16,7 @@ import {
   resolveLibraryAddonCardFilter,
 } from '../../utils/contentFilter';
 import { Button, EmptyState } from '../m3/primitives';
-import { buildFolderTree } from './organize/treeHelpers';
+import { buildFolderTree, getFolderBadgeFromTree } from './organize/treeHelpers';
 import { BundleDetailSheet } from './library/BundleDetailSheet';
 import {
   buildLibraryDisplayItems,
@@ -158,31 +158,41 @@ export function LibraryView({
   }, [addons, filterConfig.applyToLibrary, filterConfig.enabled, filterCtx]);
 
   const folderTree = useMemo(
-    () => buildFolderTree(folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds),
-    [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds],
+    () => buildFolderTree(folders, addons, addonsById, bundles, collapseBundles),
+    [folders, addons, addonsById, bundles, collapseBundles],
+  );
+
+  const visibleFolderTree = useMemo(
+    () =>
+      hiddenAddonIds.size > 0
+        ? buildFolderTree(folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds)
+        : folderTree,
+    [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds, folderTree],
   );
 
   const effectiveFolderFilter = useMemo(() => {
-    if (folderFilter === 'all' || folderFilter === 'unorganized') return folderFilter;
+    if (folders.length === 0 || folderFilter === 'all') return 'all';
+    if (folderFilter === 'unorganized') return 'unorganized';
     return folderTree.byId.has(folderFilter) ? folderFilter : 'all';
-  }, [folderFilter, folderTree.byId]);
+  }, [folderFilter, folderTree.byId, folders.length]);
 
-  const folderOptions = useMemo(
-    () => [
-      { value: 'all', label: t('library.allFolders'), count: addons.length },
+  const folderOptions = useMemo(() => {
+    const visibleAllCount = addons.length - hiddenAddonIds.size;
+    return [
+      { value: 'all', label: t('library.allFolders'), count: visibleAllCount },
       {
         value: 'unorganized',
         label: t('library.unorganized'),
-        count: folderTree.unorganizedAddonIds.length,
+        count: visibleFolderTree.unorganizedAddonIds.length,
       },
-      ...folderTree.flattenedOptions.map((opt) => ({
+      ...visibleFolderTree.flattenedOptions.map((opt) => ({
         value: opt.id,
         label: opt.label,
-        count: folderTree.byId.get(opt.id)?.recursiveItemCount ?? opt.folder.addonIds.length,
+        count:
+          visibleFolderTree.byId.get(opt.id)?.recursiveItemCount ?? opt.folder.addonIds.length,
       })),
-    ],
-    [addons.length, folderTree, t],
-  );
+    ];
+  }, [addons.length, hiddenAddonIds.size, visibleFolderTree, t]);
 
   const folderFilterAddonIds = useMemo<ReadonlySet<string> | null>(() => {
     if (effectiveFolderFilter === 'all' || externalFilter) return null;
@@ -384,31 +394,17 @@ export function LibraryView({
     const fid =
       entry.kind === 'bundle'
         ? folderTree.bundleToFolderId.get(entry.bundle.id)
-        : folderTree.addonToFolderId.get(entry.addon.id);
-    if (!fid) return null;
-    const node = folderTree.byId.get(fid);
-    if (!node) return null;
-    return {
-      id: node.folder.id,
-      pathLabel: node.path.map((p) => p.name).join(' / '),
-      mode: node.folder.mode,
-      color: node.folder.color,
-    };
+        : folderTree.cohesiveAddonFolder.get(entry.addon.id);
+    return getFolderBadgeFromTree(folderTree, fid);
   };
 
-  const inspectedBundleFolderBadge = useMemo<LibraryFolderBadgeInfo | null>(() => {
-    if (!inspectedBundle) return null;
-    const fid = folderTree.bundleToFolderId.get(inspectedBundle.id);
-    if (!fid) return null;
-    const node = folderTree.byId.get(fid);
-    if (!node) return null;
-    return {
-      id: node.folder.id,
-      pathLabel: node.path.map((p) => p.name).join(' / '),
-      mode: node.folder.mode,
-      color: node.folder.color,
-    };
-  }, [inspectedBundle, folderTree]);
+  const inspectedBundleFolderBadge = useMemo<LibraryFolderBadgeInfo | null>(
+    () =>
+      inspectedBundle
+        ? getFolderBadgeFromTree(folderTree, folderTree.bundleToFolderId.get(inspectedBundle.id))
+        : null,
+    [inspectedBundle, folderTree],
+  );
 
   const handleSelectFolderBadge = (folderId: string) => {
     if (externalFilter) onClearExternalFilter();

@@ -34,12 +34,12 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 > [不会推出公共/加速下载服务](docs/Q&A.md#为什么没有公共服务器), 或与组件无关的功能 (如安装DLL插件).   
 
 > [!IMPORTANT]
-> 截至目前, L4A 不支持模组优先级选项, 且分组模型还非常简陋. 如果您恰好需要这些功能, 请打开一个问题, 之后再回来看看!
+> 截至目前, L4A 暂不支持模组加载优先级排序选项. 如果您恰好需要该功能, 请打开一个问题, 之后再回来看看!
 
 <details>
 <summary>查看由 Gemini 4 Neon 剪裁渲染的实机图片</summary>
 <img src="preview/promo-hero.png" alt="Left4Addons — 为《求生之路 2》而生的现代模组管理器：多卷聚合、建图代码、深浅双色主题" width="100%" />
-<img src="preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与四层正交组织模型" width="100%" />
+<img src="preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与树状目录组织模型" width="100%" />
 <img src="preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
 <img src="preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
 <img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 OAuth 2.0 MCP AI 搜图" width="100%" />
@@ -103,7 +103,7 @@ npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 <summary>文档与架构索引</summary>
 
 - **总览**：[docs/README.md](docs/README.md) · [01. 总体架构与 Crate 分层](docs/architecture/01-overview.md) · [02. 领域模型与 SQLite](docs/architecture/02-domain-model.md)
-- **核心机制**：[03. 多源工坊管道](docs/architecture/03-workshop-sources.md) · [04. Dummy Bypass 对账](docs/architecture/04-dummy-bypass-v2.md) · [05. 生命周期同步](docs/architecture/05-lifecycle-sync.md) · [06. 四层分组模型](docs/architecture/06-grouping-model.md) · [09. `-insecure` 热插拔 Hook](docs/architecture/09-insecure-game-hook-hotplug.md)
+- **核心机制**：[03. 多源工坊管道](docs/architecture/03-workshop-sources.md) · [04. Dummy Bypass 对账](docs/architecture/04-dummy-bypass-v2.md) · [05. 生命周期同步](docs/architecture/05-lifecycle-sync.md) · [06. 树状目录组织模型](docs/architecture/06-grouping-model.md) · [09. `-insecure` 热插拔 Hook](docs/architecture/09-insecure-game-hook-hotplug.md)
 - **后端与指南**：[07. Catalog 后端设计](docs/architecture/07-catalog-backend.md) · [Catalog 部署与 MCP 指南](docs/guides/catalog-server-guide.md) · [REST API 规范](docs/api/catalog-server-api.md) · [镜像代理 (`mirrors.json`)](docs/guides/mirrors-configuration.md) · [Steamworks SDK 细节](docs/guides/steamworks-sdk-details.md) · [本地内容过滤器配置](docs/guides/local-filter-setup.md) · [日志与审计](docs/guides/logging.md) · [08. 测试策略](docs/architecture/08-testing-strategy.md)
 
 </details>

@@ -4,25 +4,20 @@ import {
   Bookmark,
   ChevronDown,
   ChevronRight,
-  CircleDot,
   CornerLeftUp,
-  Dices,
-  Folder,
-  FolderOpen,
   Inbox,
   Layers,
-  Link2,
   Package,
   Plus,
   SlidersHorizontal,
 } from 'lucide-react';
 import type {
   AddonSummary,
-  FolderMode,
   LoadoutProfile,
   TrackedCollectionRecord,
 } from '../../../api/ipc';
 import { IconButton } from '../../m3/primitives';
+import { FolderModeIcon } from './OrganizeShared';
 import type {
   FolderTreeIndex,
   FolderTreeNode,
@@ -30,23 +25,7 @@ import type {
 } from './treeHelpers';
 import type { useOrganizeDragDrop } from './useOrganizeDragDrop';
 
-export function FolderModeIcon({
-  mode,
-  open = false,
-  size = 15,
-  color,
-}: {
-  mode: FolderMode;
-  open?: boolean;
-  size?: number;
-  color?: string;
-}) {
-  const style = color ? { color, flexShrink: 0 } : { flexShrink: 0 };
-  if (mode === 'single') return <CircleDot size={size} style={style} />;
-  if (mode === 'single_random') return <Dices size={size} style={style} />;
-  if (mode === 'lockstep') return <Link2 size={size} style={style} />;
-  return open ? <FolderOpen size={size} style={style} /> : <Folder size={size} style={style} />;
-}
+export { FolderModeIcon };
 
 export interface OrganizeTreeSidebarProps {
   selection: OrganizeSelection;
@@ -58,6 +37,7 @@ export interface OrganizeTreeSidebarProps {
   profiles: LoadoutProfile[];
   collections: TrackedCollectionRecord[];
   addonsByWorkshopId: ReadonlyMap<string, AddonSummary>;
+  hiddenAddonIds: ReadonlySet<string>;
   expandedIds: Set<string>;
   onToggleExpand: (folderId: string) => void;
   busy: boolean;
@@ -80,6 +60,7 @@ export function OrganizeTreeSidebar({
   profiles,
   collections,
   addonsByWorkshopId,
+  hiddenAddonIds,
   expandedIds,
   onToggleExpand,
   busy,
@@ -130,7 +111,6 @@ export function OrganizeTreeSidebar({
               kind: 'folder',
               folderId: folder.id,
               label: folder.name,
-              color: folder.color || undefined,
               parentId: folder.parentId ?? null,
             })
           }
@@ -186,9 +166,7 @@ export function OrganizeTreeSidebar({
         </div>
 
         {hasChildren && isExpanded && (
-          <div className="l4a-tree-children" role="group">
-            {children.map(renderFolderNode)}
-          </div>
+          <div className="l4a-tree-children">{children.map(renderFolderNode)}</div>
         )}
       </div>
     );
@@ -296,9 +274,7 @@ export function OrganizeTreeSidebar({
         {tree.roots.length === 0 ? (
           <div className="l4a-tree-empty md-body-small">{t('organize.noFoldersHint')}</div>
         ) : (
-          <div role="tree" aria-label={t('organize.folders')}>
-            {tree.roots.map(renderFolderNode)}
-          </div>
+          <div>{tree.roots.map(renderFolderNode)}</div>
         )}
       </div>
 
@@ -392,7 +368,11 @@ export function OrganizeTreeSidebar({
             collections.map((col) => {
               const isActive =
                 selection.kind === 'collection' && selection.id === col.collectionId;
-              const installed = col.memberWorkshopIds.filter(
+              const visibleWids = col.memberWorkshopIds.filter((wid) => {
+                const local = addonsByWorkshopId.get(wid);
+                return !local || !hiddenAddonIds.has(local.id);
+              });
+              const installed = visibleWids.filter(
                 (wid) => addonsByWorkshopId.get(wid)?.installState === 'installed',
               ).length;
               return (
@@ -418,7 +398,7 @@ export function OrganizeTreeSidebar({
                       />
                     )}
                     <span className="l4a-tree-count">
-                      {installed}/{col.memberWorkshopIds.length}
+                      {installed}/{visibleWids.length}
                     </span>
                   </button>
                 </div>

@@ -1,14 +1,11 @@
-import { useEffect, useMemo } from 'react';
+import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { EyeOff, Pencil, Play, SlidersHorizontal, Trash2 } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, LoadoutProfile } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
-import {
-  addonFilterKey,
-  resolveLibraryAddonCardFilter,
-} from '../../../utils/contentFilter';
+import { resolveLibraryAddonCardFilter } from '../../../utils/contentFilter';
 import { Button, EmptyState, IconButton } from '../../m3/primitives';
-import { computeProfileDiff } from './helpers';
+import { computeProfileDiff, usePrioritizeFilterKeys, type MemberRowBadge } from './helpers';
 import { OrganizeMemberRow } from './OrganizeShared';
 
 export interface PresetDetailPaneProps {
@@ -40,64 +37,67 @@ export function PresetDetailPane({
 }: PresetDetailPaneProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const { prioritizeFilterTargets } = filterCtx;
 
   const profileDiff = useMemo(
     () => (profile ? computeProfileDiff(profile, addonsById, loadingAddons) : null),
     [profile, addonsById, loadingAddons],
   );
 
-  const memberKeysSig = useMemo(() => {
-    if (!profileDiff) return '';
-    const keys: string[] = [];
-    const seen = new Set<string>();
-    const push = (id: string) => {
-      const k = addonFilterKey(id);
-      if (!seen.has(k)) {
-        seen.add(k);
-        keys.push(k);
-      }
-    };
-    for (const a of [
+  const priorityAddons = useMemo(() => {
+    if (!profileDiff) return [];
+    const list = [
       ...profileDiff.toEnable,
       ...profileDiff.toDisable,
       ...profileDiff.unchangedEnabled,
-    ]) {
-      push(a.id);
-    }
+    ];
     for (const id of profileDiff.missingIds) {
-      if (addonsById.has(id)) push(id);
+      const found = addonsById.get(id);
+      if (found) list.push(found);
     }
-    return keys.join('\0');
+    return list;
   }, [profileDiff, addonsById]);
 
-  useEffect(() => {
-    prioritizeFilterTargets(memberKeysSig ? memberKeysSig.split('\0') : [], {
-      urgent: true,
-      owner: 'organize-preset-pane',
-    });
-    return () => {
-      prioritizeFilterTargets([], { urgent: true, owner: 'organize-preset-pane' });
-    };
-  }, [memberKeysSig, prioritizeFilterTargets]);
+  usePrioritizeFilterKeys(priorityAddons, 'organize-preset-pane', { urgent: true });
+
+  const hiddenCount = useMemo(
+    () =>
+      priorityAddons.filter((a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard).length,
+    [priorityAddons, filterCtx],
+  );
 
   if (!profile || !profileDiff) {
     return <EmptyState icon={<SlidersHorizontal size={26} />} title={t('common.empty')} />;
   }
 
   const noChange = profileDiff.toEnable.length === 0 && profileDiff.toDisable.length === 0;
-  const hiddenCount =
-    profileDiff.toEnable.filter((a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard)
-      .length +
-    profileDiff.toDisable.filter((a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard)
-      .length +
-    profileDiff.unchangedEnabled.filter(
-      (a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard,
-    ).length +
-    profileDiff.missingIds.filter((id) => {
-      const found = addonsById.get(id);
-      return Boolean(found && resolveLibraryAddonCardFilter(found, filterCtx).hiddenCard);
-    }).length;
+  const sections: Array<{
+    key: string;
+    color: string;
+    label: string;
+    badge?: MemberRowBadge;
+    items: AddonSummary[];
+  }> = [
+    {
+      key: 'enable',
+      color: 'var(--md-sys-color-primary)',
+      label: t('organize.profileDiffEnable', { count: profileDiff.toEnable.length }),
+      badge: { text: `+ ${t('common.enable')}`, tone: 'primary' },
+      items: profileDiff.toEnable,
+    },
+    {
+      key: 'disable',
+      color: 'var(--md-sys-color-tertiary)',
+      label: t('organize.profileDiffDisable', { count: profileDiff.toDisable.length }),
+      badge: { text: `- ${t('common.disable')}`, tone: 'tertiary' },
+      items: profileDiff.toDisable,
+    },
+    {
+      key: 'keep',
+      color: 'var(--md-sys-color-on-surface-variant)',
+      label: t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length }),
+      items: profileDiff.unchangedEnabled,
+    },
+  ];
 
   return (
     <div className="l4a-organize-detail-pane">
@@ -171,6 +171,7 @@ export function PresetDetailPane({
           <Button
             variant="tonal"
             size="sm"
+            disabled={busy}
             icon={<Pencil size={14} />}
             onClick={() => onEditProfile(profile)}
           >
@@ -187,75 +188,30 @@ export function PresetDetailPane({
         </div>
       </div>
 
-      {profileDiff.toEnable.length > 0 && (
-        <section className="l4a-organize-section">
-          <span className="md-label-medium" style={{ color: 'var(--md-sys-color-primary)' }}>
-            {t('organize.profileDiffEnable', { count: profileDiff.toEnable.length })}
-          </span>
-          <div className="l4a-list">
-            {profileDiff.toEnable.map((addon) => (
-              <OrganizeMemberRow
-                key={addon.id}
-                addon={addon}
-                namePreference={namePreference}
-                busy={busy}
-                includeHiddenAsRedacted
-                badge={{ text: `+ ${t('common.enable')}`, tone: 'primary' }}
-                onSelectAddon={onSelectAddon}
-                onOpenInFileManager={onOpenInFileManager}
-                onToggleSingle={onToggleSingle}
-              />
-            ))}
-          </div>
-        </section>
-      )}
-
-      {profileDiff.toDisable.length > 0 && (
-        <section className="l4a-organize-section">
-          <span className="md-label-medium" style={{ color: 'var(--md-sys-color-tertiary)' }}>
-            {t('organize.profileDiffDisable', { count: profileDiff.toDisable.length })}
-          </span>
-          <div className="l4a-list">
-            {profileDiff.toDisable.map((addon) => (
-              <OrganizeMemberRow
-                key={addon.id}
-                addon={addon}
-                namePreference={namePreference}
-                busy={busy}
-                includeHiddenAsRedacted
-                badge={{ text: `- ${t('common.disable')}`, tone: 'tertiary' }}
-                onSelectAddon={onSelectAddon}
-                onOpenInFileManager={onOpenInFileManager}
-                onToggleSingle={onToggleSingle}
-              />
-            ))}
-          </div>
-        </section>
-      )}
-
-      {profileDiff.unchangedEnabled.length > 0 && (
-        <section className="l4a-organize-section">
-          <span
-            className="md-label-medium"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
-            {t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length })}
-          </span>
-          <div className="l4a-list">
-            {profileDiff.unchangedEnabled.map((addon) => (
-              <OrganizeMemberRow
-                key={addon.id}
-                addon={addon}
-                namePreference={namePreference}
-                busy={busy}
-                includeHiddenAsRedacted
-                onSelectAddon={onSelectAddon}
-                onOpenInFileManager={onOpenInFileManager}
-                onToggleSingle={onToggleSingle}
-              />
-            ))}
-          </div>
-        </section>
+      {sections.map(
+        (sec) =>
+          sec.items.length > 0 && (
+            <section key={sec.key} className="l4a-organize-section">
+              <span className="md-label-medium" style={{ color: sec.color }}>
+                {sec.label}
+              </span>
+              <div className="l4a-list">
+                {sec.items.map((addon) => (
+                  <OrganizeMemberRow
+                    key={addon.id}
+                    addon={addon}
+                    namePreference={namePreference}
+                    busy={busy}
+                    includeHiddenAsRedacted
+                    badge={sec.badge}
+                    onSelectAddon={onSelectAddon}
+                    onOpenInFileManager={onOpenInFileManager}
+                    onToggleSingle={onToggleSingle}
+                  />
+                ))}
+              </div>
+            </section>
+          ),
       )}
     </div>
   );

@@ -18,10 +18,7 @@ mod tests;
 pub use auto_bundles::{
     create_manual_bundle, delete_bundle, rebuild_auto_bundles, set_bundle_locked,
 };
-pub use folders::{
-    delete_folder, import_collection_to_folder, move_addons_to_folder, move_folder, save_folder,
-    set_folder_addons,
-};
+pub use folders::import_collection_to_folder;
 pub(crate) use folders::{
     execute_folder_toggle_plan, plan_roll_random_folder, plan_toggle_addons_in_folder,
     plan_toggle_folder, FolderTogglePlan,

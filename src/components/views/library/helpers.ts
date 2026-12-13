@@ -60,9 +60,6 @@ export interface BundleSummaryInfo {
   enabledLoading: AddonSummary[];
   enabledInstalled: AddonSummary[];
   totalSize: number;
-  firstCover: string | undefined;
-  firstLocalCover: string | undefined;
-  firstAuthor: string | undefined;
   firstPath: string | undefined;
   firstWorkshopId: string | undefined;
   hasDummyBypass: boolean;
@@ -122,13 +119,6 @@ export function summarizeBundle(allMembers: AddonSummary[]): BundleSummaryInfo {
   const enabledLoading = loading.filter((m) => m.enabled);
   const enabledInstalled = installed.filter((m) => m.enabled);
   const totalSize = installed.reduce((acc, m) => acc + m.fileSize, 0);
-  const firstCover =
-    allMembers.find((m) => m.maps.length > 0 && m.coverImage)?.coverImage ??
-    allMembers.find((m) => m.coverImage)?.coverImage;
-  const firstLocalCover =
-    allMembers.find((m) => m.maps.length > 0 && m.localCoverImage)?.localCoverImage ??
-    allMembers.find((m) => m.localCoverImage)?.localCoverImage;
-  const firstAuthor = allMembers.find((m) => m.author)?.author;
   const firstPath = installed.find((m) => m.currentPath)?.currentPath;
   const firstWorkshopId = allMembers.find((m) => m.workshopId)?.workshopId;
   const hasDummyBypass = allMembers.some((m) => m.hasDummyBypass);
@@ -150,9 +140,6 @@ export function summarizeBundle(allMembers: AddonSummary[]): BundleSummaryInfo {
     enabledLoading,
     enabledInstalled,
     totalSize,
-    firstCover,
-    firstLocalCover,
-    firstAuthor,
     firstPath,
     firstWorkshopId,
     hasDummyBypass,
