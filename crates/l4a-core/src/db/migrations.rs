@@ -163,6 +163,12 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
             FOREIGN KEY (profile_id) REFERENCES loadout_profiles(id) ON DELETE CASCADE
         );
 
+        CREATE TABLE IF NOT EXISTS addon_load_order (
+            addon_id TEXT PRIMARY KEY,
+            position INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_addon_load_order_pos ON addon_load_order(position ASC, addon_id ASC);
+
         CREATE TABLE IF NOT EXISTS reconcile_issues (
             id TEXT PRIMARY KEY,
             kind TEXT NOT NULL,
@@ -308,6 +314,16 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         )?;
     }
 
+    let v4_applied = tx
+        .prepare("SELECT 1 FROM schema_migrations WHERE version = 4")?
+        .exists([])?;
+    if !v4_applied {
+        tx.execute(
+            "INSERT INTO schema_migrations (version, applied_at) VALUES (4, datetime('now'))",
+            [],
+        )?;
+    }
+
     tx.commit()?;
 
     Ok(())
@@ -406,5 +422,39 @@ mod tests {
                 AddonId::from_workshop_id(WorkshopId::new(300).unwrap()),
             ]
         );
+    }
+
+    #[test]
+    fn migration_v3_to_v4_creates_addon_load_order_and_is_idempotent() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("v3.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
+                INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
+                INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'));
+                "#,
+            )
+            .unwrap();
+        }
+
+        let id1 = AddonId::from_workshop_id(WorkshopId::new(1001).unwrap());
+        let id2 = AddonId::from_workshop_id(WorkshopId::new(1002).unwrap());
+        {
+            let db = LocalDb::open(&db_path).unwrap();
+            assert!(db.list_load_order().unwrap().is_empty());
+            db.replace_load_order(&[id2.clone(), id1.clone()]).unwrap();
+            assert_eq!(
+                db.list_load_order().unwrap(),
+                vec![id2.clone(), id1.clone()]
+            );
+        }
+
+        // Re-opening must be idempotent and preserve existing addon_load_order rows.
+        let reopened = LocalDb::open(&db_path).unwrap();
+        assert_eq!(reopened.list_load_order().unwrap(), vec![id2, id1]);
     }
 }

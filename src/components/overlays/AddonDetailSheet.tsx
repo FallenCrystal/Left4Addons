@@ -2,8 +2,12 @@ import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
+  ArrowDown,
   ArrowRightLeft,
+  ArrowUp,
   ArrowUpCircle,
+  ArrowUpDown,
+  ArrowUpToLine,
   CloudOff,
   Copy,
   Download,
@@ -27,6 +31,7 @@ import type {
   BundleRecord,
   DependencyCheckResult,
   ExclusionDisplayLevel,
+  LoadPriorityState,
   WorkshopItemRecord,
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
@@ -40,6 +45,7 @@ import {
   matchesEvaluatedAddonTitle,
   resolveAddonVerdict,
   resolveBundleCoverPresentation,
+  resolveLibraryAddonCardFilter,
   resolveLibraryAddonDetailFilter,
   workshopFilterKey,
 } from '../../utils/contentFilter';
@@ -65,6 +71,13 @@ import {
 } from '../m3/primitives';
 import { BundleMapsList, SheetFolderSection } from '../views/organize/OrganizeShared';
 import {
+  boostAddonIdsToTop,
+  buildPriorityDisplayRows,
+  buildPriorityRankMaps,
+  reorderPriorityRow,
+  resolveEffectiveLoadOrder,
+} from '../views/organize/priorityHelpers';
+import {
   buildCohesiveFolderLookup,
   getFolderPathString,
   type FolderBadgeInfo,
@@ -78,6 +91,7 @@ export interface AddonDetailSheetProps {
   bundles: BundleRecord[];
   folders: AddonFolder[];
   folderBadge?: FolderBadgeInfo | null;
+  loadPriority?: LoadPriorityState;
   busy: boolean;
   onClose: () => void;
   onToggle: (addon: AddonSummary, enabled: boolean) => void;
@@ -93,6 +107,8 @@ export interface AddonDetailSheetProps {
   onSelectAddon?: (addon: AddonSummary) => void;
   onMoveToFolder: (addon: AddonSummary) => void;
   onRemoveFromFolder: (addonId: string) => void;
+  onSaveLoadOrder?: (addonIds: string[]) => Promise<boolean>;
+  onOpenLoadPriority?: () => void;
   onOpenExternal: (url: string) => void;
   onOpenInFileManager: (path: string) => void;
   onCopy: (text: string) => void;
@@ -122,6 +138,7 @@ export function AddonDetailSheet({
   bundles,
   folders,
   folderBadge,
+  loadPriority,
   busy,
   onClose,
   onToggle,
@@ -134,6 +151,8 @@ export function AddonDetailSheet({
   onSelectAddon,
   onMoveToFolder,
   onRemoveFromFolder,
+  onSaveLoadOrder,
+  onOpenLoadPriority,
   onOpenExternal,
   onOpenInFileManager,
   onCopy,
@@ -281,6 +300,37 @@ export function AddonDetailSheet({
     }
     return { primaryInfoEntries: primary, zeroFlagEntries: zeros };
   }, [addon]);
+
+  const hiddenAddonIds = useMemo(() => {
+    const hidden = new Set<string>();
+    if (!addon || !filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) {
+      return hidden;
+    }
+    for (const a of addons) {
+      if (a.id !== addon.id && resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) {
+        hidden.add(a.id);
+      }
+    }
+    return hidden;
+  }, [addons, addon, filterCtx]);
+
+  const effectiveLoadOrder = useMemo(
+    () => (addon ? resolveEffectiveLoadOrder(addons, loadPriority) : []),
+    [addon, addons, loadPriority],
+  );
+
+  const priorityRankMaps = useMemo(
+    () =>
+      addon
+        ? buildPriorityRankMaps(effectiveLoadOrder, addonsById, hiddenAddonIds)
+        : {
+            enabledRankById: new Map<string, number>(),
+            allRankById: new Map<string, number>(),
+            enabledCount: 0,
+            totalCount: 0,
+          },
+    [addon, effectiveLoadOrder, addonsById, hiddenAddonIds],
+  );
 
   if (!addon) return null;
 
@@ -650,6 +700,113 @@ export function AddonDetailSheet({
               onMove={() => onMoveToFolder(addon)}
               onRemove={resolvedFolderBadge ? () => onRemoveFromFolder(addon.id) : undefined}
             />
+
+            {installed && (
+              <div className="l4a-detail-priority-section">
+                <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+                  <div className="l4a-row-wrap" style={{ gap: 6 }}>
+                    <span
+                      className="md-label-medium"
+                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                    >
+                      {t('priority.detailTitle')}
+                    </span>
+                    {(() => {
+                      const activeRank = addon.enabled
+                        ? priorityRankMaps.enabledRankById.get(addon.id)
+                        : priorityRankMaps.allRankById.get(addon.id);
+                      const scopeTotal = addon.enabled
+                        ? priorityRankMaps.enabledCount
+                        : priorityRankMaps.totalCount;
+                      if (!activeRank) return null;
+                      return (
+                        <span
+                          className="md-pill md-mono"
+                          data-tone={addon.enabled && activeRank === 1 ? 'primary' : 'secondary'}
+                        >
+                          #{activeRank} / {scopeTotal}
+                        </span>
+                      );
+                    })()}
+                    {loadPriority?.customOrderActive && (
+                      <span className="md-pill" data-tone="surface">
+                        {t('priority.statusCustom')}
+                      </span>
+                    )}
+                  </div>
+                  {onOpenLoadPriority && (
+                    <Button
+                      variant="text"
+                      size="sm"
+                      icon={<ArrowUpDown size={13} />}
+                      onClick={() => {
+                        onClose();
+                        onOpenLoadPriority();
+                      }}
+                    >
+                      {t('priority.manageInOrganize')}
+                    </Button>
+                  )}
+                </div>
+
+                {onSaveLoadOrder && (() => {
+                  const scope = addon.enabled ? 'enabled' : 'all';
+                  const scopeRows = buildPriorityDisplayRows({
+                    orderedAddonIds: effectiveLoadOrder,
+                    addonsById,
+                    bundles: [],
+                    collapseBundles: false,
+                    scope,
+                    hiddenAddonIds,
+                  });
+                  const rowIdx = scopeRows.findIndex((r) => r.memberIds.includes(addon.id));
+                  if (rowIdx < 0 || scopeRows.length < 2) return null;
+                  const isFirst = rowIdx === 0;
+                  const isLast = rowIdx === scopeRows.length - 1;
+                  return (
+                    <div className="l4a-row-wrap" style={{ gap: 6 }}>
+                      <Button
+                        variant="tonal"
+                        size="sm"
+                        disabled={busy || isFirst}
+                        icon={<ArrowUpToLine size={13} />}
+                        onClick={() => {
+                          void onSaveLoadOrder(boostAddonIdsToTop(effectiveLoadOrder, [addon.id]));
+                        }}
+                      >
+                        {t('priority.moveTop')}
+                      </Button>
+                      <Button
+                        variant="outlined"
+                        size="sm"
+                        disabled={busy || isFirst}
+                        icon={<ArrowUp size={13} />}
+                        onClick={() => {
+                          void onSaveLoadOrder(
+                            reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx - 1),
+                          );
+                        }}
+                      >
+                        {t('priority.moveUp')}
+                      </Button>
+                      <Button
+                        variant="outlined"
+                        size="sm"
+                        disabled={busy || isLast}
+                        icon={<ArrowDown size={13} />}
+                        onClick={() => {
+                          void onSaveLoadOrder(
+                            reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx + 1),
+                          );
+                        }}
+                      >
+                        {t('priority.moveDown')}
+                      </Button>
+                    </div>
+                  );
+                })()}
+              </div>
+            )}
 
             {memberBundles.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>

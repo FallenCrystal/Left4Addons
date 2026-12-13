@@ -22,6 +22,7 @@
 - [ADR-004](./adr/ADR-004-dummy-bypass-reconciliation-engine.md): Dummy Bypass v2 显式对账与自愈引擎
 - [ADR-005](./adr/ADR-005-grouping-and-loadout-model.md): 四层正交分组与预设模型（已由 ADR-006 演进更新）
 - [ADR-006](./adr/ADR-006-tree-folder-organization.md): 虚拟树状目录组织与多包整合共生模型
+- [ADR-007](./adr/ADR-007-addon-load-priority.md): 组件加载优先级管理 (`addon_load_order` + `addonlist.txt` + Hotplug 实时重排)
 
 ### 3. 接口与实用指南 (`docs/api/` & `docs/guides/`)
 - [贡献与开发流程指南](./guides/contributing.md) — 构建/校验命令、测试约定、提交规范 (Model trailer) 与 GraphQL 签名提交

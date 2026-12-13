@@ -8,6 +8,8 @@ import {
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpToLine,
   CheckSquare,
   ChevronRight,
   Dices,
@@ -90,6 +92,7 @@ export interface FolderExplorerPaneProps {
   addons: AddonSummary[];
   addonsById: Map<string, AddonSummary>;
   bundles: BundleRecord[];
+  priorityRankById?: ReadonlyMap<string, number>;
   hiddenAddonIds: ReadonlySet<string>;
   namePreference: AddonNamePreference;
   collapseBundles: boolean;
@@ -103,6 +106,8 @@ export interface FolderExplorerPaneProps {
   onMoveAddonsToFolder: (addonIds: string[], folderId: string | null) => void;
   onOpenMoveDialog: (addonIds: string[]) => void;
   onCreateBundle: (addonIds: string[]) => void;
+  onBoostPriority?: (addonIds: string[]) => void;
+  onDemotePriority?: (addonIds: string[]) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
   onBulkToggle: (addonIds: string[], enabled: boolean) => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -122,6 +127,7 @@ export function FolderExplorerPane({
   addons,
   addonsById,
   bundles,
+  priorityRankById,
   hiddenAddonIds,
   namePreference,
   collapseBundles,
@@ -135,6 +141,8 @@ export function FolderExplorerPane({
   onMoveAddonsToFolder,
   onOpenMoveDialog,
   onCreateBundle,
+  onBoostPriority,
+  onDemotePriority,
   onToggleSingle,
   onBulkToggle,
   onSelectAddon,
@@ -230,6 +238,7 @@ export function FolderExplorerPane({
         effectiveCategory: 'All',
         trimmedQuery,
         sortBy,
+        priorityRankById,
         namePreference,
         hiddenAddonIds,
         enforceHide: true,
@@ -242,6 +251,7 @@ export function FolderExplorerPane({
       collapseBundles,
       trimmedQuery,
       sortBy,
+      priorityRankById,
       namePreference,
       hiddenAddonIds,
       filterCtx,
@@ -422,6 +432,31 @@ export function FolderExplorerPane({
         disabled: busy,
         onSelect: () => onCreateBundle(targetIds),
       });
+    }
+
+    const installedTargetIds = targetIds.filter(
+      (id) => addonsById.get(id)?.installState === 'installed',
+    );
+    if (installedTargetIds.length > 0 && (onBoostPriority || onDemotePriority)) {
+      entries.push({ type: 'divider', id: 'div-priority' });
+      if (onBoostPriority) {
+        entries.push({
+          id: 'priority-boost',
+          label: t('priority.boostToTop'),
+          icon: <ArrowUpToLine size={15} />,
+          disabled: busy,
+          onSelect: () => onBoostPriority(installedTargetIds),
+        });
+      }
+      if (onDemotePriority) {
+        entries.push({
+          id: 'priority-demote',
+          label: t('priority.demoteToBottom'),
+          icon: <ArrowDownToLine size={15} />,
+          disabled: busy,
+          onSelect: () => onDemotePriority(installedTargetIds),
+        });
+      }
     }
 
     if (!multiBatch && !params.blurred && params.filePath) {
@@ -1182,6 +1217,7 @@ export function FolderExplorerPane({
             onChange={setSortBy}
             options={[
               { value: 'title', label: t('sort.title') },
+              { value: 'priority', label: t('sort.priority') },
               { value: 'size', label: t('sort.size') },
               { value: 'enabled', label: t('sort.enabled') },
               { value: 'disabled', label: t('sort.disabled') },

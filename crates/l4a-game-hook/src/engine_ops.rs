@@ -1329,7 +1329,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     reloaded_models_in_scope = true;
                 }
             } else {
+                let prev_desired = self.desired_enabled_addon_vpks.clone();
                 self.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
+                if self.desired_enabled_addon_vpks != prev_desired
+                    && !self.desired_enabled_addon_vpks.is_empty()
+                {
+                    self.session_reordered = true;
+                }
             }
 
             self.dirty_in_game = true;

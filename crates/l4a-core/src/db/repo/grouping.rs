@@ -886,4 +886,76 @@ impl LocalDb {
         )?;
         Ok(())
     }
+
+    pub fn list_load_order(&self) -> Result<Vec<AddonId>, CoreError> {
+        let conn = self.lock_conn()?;
+        let mut stmt = conn
+            .prepare("SELECT addon_id FROM addon_load_order ORDER BY position ASC, addon_id ASC")?;
+        let rows = stmt
+            .query_map([], |r| Ok(AddonId(r.get(0)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn replace_load_order(&self, addon_ids: &[AddonId]) -> Result<(), CoreError> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM addon_load_order", [])?;
+            let mut seen = HashSet::new();
+            let mut pos: i64 = 0;
+            for aid in addon_ids {
+                let trimmed = aid.as_str().trim();
+                if trimmed.is_empty() || !seen.insert(trimmed.to_owned()) {
+                    continue;
+                }
+                tx.execute(
+                    "INSERT INTO addon_load_order (addon_id, position) VALUES (?1, ?2)",
+                    params![trimmed, pos],
+                )?;
+                pos += 1;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn clear_load_order(&self) -> Result<(), CoreError> {
+        self.lock_conn()?
+            .execute("DELETE FROM addon_load_order", [])?;
+        Ok(())
+    }
+
+    fn migrate_addon_id_table_tx(
+        tx: &Connection,
+        table: &str,
+        old_id: &AddonId,
+        new_id: &AddonId,
+    ) -> Result<(), CoreError> {
+        if old_id == new_id {
+            return Ok(());
+        }
+        tx.execute(
+            &format!("UPDATE OR IGNORE {table} SET addon_id = ?2 WHERE addon_id = ?1"),
+            params![old_id.as_str(), new_id.as_str()],
+        )?;
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE addon_id = ?1"),
+            params![old_id.as_str()],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn migrate_load_order_addon_id_tx(
+        tx: &Connection,
+        old_id: &AddonId,
+        new_id: &AddonId,
+    ) -> Result<(), CoreError> {
+        Self::migrate_addon_id_table_tx(tx, "addon_load_order", old_id, new_id)
+    }
+
+    pub(crate) fn migrate_folder_addon_id_tx(
+        tx: &Connection,
+        old_id: &AddonId,
+        new_id: &AddonId,
+    ) -> Result<(), CoreError> {
+        Self::migrate_addon_id_table_tx(tx, "org_folder_addons", old_id, new_id)
+    }
 }

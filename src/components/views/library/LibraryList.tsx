@@ -26,10 +26,12 @@ function BundleListRow({
   entry,
   ctx,
   folderBadge,
+  priorityRank = null,
 }: {
   entry: Extract<LibraryDisplayItem, { kind: 'bundle' }>;
   ctx: LibraryListProps;
   folderBadge: LibraryFolderBadgeInfo | null;
+  priorityRank?: number | null;
 }) {
   const { bundle, allMembers, allKnownMembers, visibleMembers } = entry;
   const {
@@ -112,6 +114,14 @@ function BundleListRow({
           }}
         >
           <div className="l4a-row-wrap" style={{ gap: 6 }}>
+            {priorityRank !== null && (
+              <span
+                className="md-pill md-mono"
+                data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
+              >
+                #{priorityRank}
+              </span>
+            )}
             <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
             <BundleStatusPills
               coverPres={coverPres}
@@ -170,10 +180,12 @@ function AddonListRow({
   addon,
   ctx,
   folderBadge,
+  priorityRank = null,
 }: {
   addon: AddonSummary;
   ctx: LibraryListProps;
   folderBadge: LibraryFolderBadgeInfo | null;
+  priorityRank?: number | null;
 }) {
   const {
     namePreference,
@@ -249,6 +261,14 @@ function AddonListRow({
           }}
         >
           <div className="l4a-row-wrap" style={{ gap: 6 }}>
+            {priorityRank !== null && (
+              <span
+                className="md-pill md-mono"
+                data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
+              >
+                #{priorityRank}
+              </span>
+            )}
             <span className="md-title-small l4a-truncate">{displayName}</span>
             <AddonStatusPills
               addon={addon}
@@ -313,17 +333,19 @@ function AddonListRow({
 }
 
 export function LibraryList(props: LibraryListProps) {
-  const { displayItems, getFolderBadge } = props;
+  const { displayItems, getFolderBadge, getPriorityRank } = props;
   return (
     <div className="l4a-list">
       {displayItems.map((entry) => {
         const folderBadge = getFolderBadge?.(entry) ?? null;
+        const priorityRank = getPriorityRank?.(entry) ?? null;
         return entry.kind === 'bundle' ? (
           <BundleListRow
             key={`bundle:${entry.bundle.id}`}
             entry={entry}
             ctx={props}
             folderBadge={folderBadge}
+            priorityRank={priorityRank}
           />
         ) : (
           <AddonListRow
@@ -331,6 +353,7 @@ export function LibraryList(props: LibraryListProps) {
             addon={entry.addon}
             ctx={props}
             folderBadge={folderBadge}
+            priorityRank={priorityRank}
           />
         );
       })}

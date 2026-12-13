@@ -1,6 +1,7 @@
 import { useEffect, useMemo } from 'react';
 import type { useTranslation } from 'react-i18next';
 import type {
+  AddonNamePreference,
   AddonSummary,
   BundleRecord,
   LoadoutProfile,
@@ -12,11 +13,19 @@ import {
 } from '../../../state/ContentFilterContext';
 import {
   addonFilterKey,
+  formatFilteredAddonTitle,
   formatRedactedAddonLabel,
+  getAddonSearchRedaction,
+  getFilteredAddonFallbackCover,
   resolveAddonVerdict,
   resolveBundleCoverPresentation,
+  resolveLibraryAddonCardFilter,
   type BundleCoverPresentation,
+  type CoverFilterMode,
 } from '../../../utils/contentFilter';
+import { matchesAddonSearch } from '../../../utils/format';
+import type { AddonCover } from '../../m3/AddonCover';
+import type { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 
 export interface ProfileDiff {
   toEnable: AddonSummary[];
@@ -29,6 +38,23 @@ export interface ProfileDiff {
 export interface MemberRowBadge {
   text: string;
   tone: 'primary' | 'secondary' | 'tertiary' | 'error' | 'surface';
+}
+
+export interface FilteredItemPresentation {
+  displayName: string;
+  safeLabel: string;
+  cover: {
+    src?: string;
+    fallbackSrc?: string;
+    category?: string;
+    filterMode: CoverFilterMode;
+    evaluation: Parameters<typeof AddonCover>[0]['evaluation'];
+  };
+  overlayState: Parameters<typeof FilterCardOverlay>[0]['state'];
+  failureState: Parameters<typeof FilterFailureBadge>[0]['state'];
+  blurWholeCard: boolean;
+  pendingEvaluation: boolean;
+  onReveal: () => void;
 }
 
 export function computeProfileDiff(
@@ -74,6 +100,92 @@ export function resolveFilteredBundleTitle(
     return formatRedactedAddonLabel(wid, t, coverPres.failureDisplay);
   }
   return bundle.name;
+}
+
+export function resolveAddonPresentation(
+  addon: AddonSummary,
+  namePreference: AddonNamePreference,
+  filterCtx: ContentFilterContextValue,
+  t: ReturnType<typeof useTranslation>['t'],
+): FilteredItemPresentation & {
+  cardFilter: ReturnType<typeof resolveLibraryAddonCardFilter>;
+} {
+  const cardKey = addonFilterKey(addon.id);
+  const cardFilter = resolveLibraryAddonCardFilter(addon, filterCtx);
+  const displayName = formatFilteredAddonTitle(addon, namePreference, filterCtx, t);
+  const safeLabel = cardFilter.blurWholeCard
+    ? formatRedactedAddonLabel(addon.workshopId, t, cardFilter.failureDisplay)
+    : displayName;
+  return {
+    cardFilter,
+    displayName,
+    safeLabel,
+    cover: {
+      src: addon.coverImage ?? undefined,
+      fallbackSrc: getFilteredAddonFallbackCover(addon, filterCtx) ?? undefined,
+      category: addon.categories[0],
+      filterMode: cardFilter.coverMode,
+      evaluation: cardFilter,
+    },
+    overlayState: cardFilter,
+    failureState: cardFilter,
+    blurWholeCard: cardFilter.blurWholeCard,
+    pendingEvaluation: cardFilter.pendingEvaluation,
+    onReveal: () => filterCtx.revealCard(cardKey),
+  };
+}
+
+export function resolveBundlePresentation(
+  bundle: BundleRecord,
+  visibleMembers: readonly AddonSummary[],
+  allMembers: readonly AddonSummary[],
+  filterCtx: ContentFilterContextValue,
+  t: ReturnType<typeof useTranslation>['t'],
+): FilteredItemPresentation & {
+  coverPres: ReturnType<typeof resolveBundleCoverPresentation>;
+} {
+  const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
+    allMembers,
+    bundleCoverImage: bundle.coverImage,
+    bundleName: bundle.name,
+  });
+  const displayName = resolveFilteredBundleTitle(bundle, coverPres, visibleMembers, allMembers, t);
+  return {
+    coverPres,
+    displayName,
+    safeLabel: displayName,
+    cover: {
+      src: coverPres.src ?? undefined,
+      fallbackSrc: coverPres.fallbackSrc ?? undefined,
+      category: 'Campaign',
+      filterMode: coverPres.coverMode,
+      evaluation: coverPres.coverEvaluation,
+    },
+    overlayState: coverPres,
+    failureState: coverPres,
+    blurWholeCard: coverPres.blurWholeCard,
+    pendingEvaluation: coverPres.pendingEvaluation,
+    onReveal: () => {
+      for (const m of visibleMembers) filterCtx.revealCard(addonFilterKey(m.id));
+    },
+  };
+}
+
+export function matchesBundleSearch(
+  bundle: BundleRecord,
+  visibleMembers: readonly AddonSummary[],
+  query: string,
+  filterCtx: ContentFilterContextValue,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const allRedacted =
+    visibleMembers.length > 0 &&
+    visibleMembers.every((m) => getAddonSearchRedaction(m, filterCtx).redactTitle);
+  if (!allRedacted && bundle.name.toLowerCase().includes(needle)) return true;
+  return visibleMembers.some((m) =>
+    matchesAddonSearch(m, query, getAddonSearchRedaction(m, filterCtx)),
+  );
 }
 
 export function countVisibleBundleMaps(

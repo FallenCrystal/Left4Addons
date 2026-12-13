@@ -6,7 +6,8 @@
 use l4a_protocol::{
     AddonBatchReport, AddonOperationOutcome, DesktopError, FilterEvaluationBatchResponse,
     FilterTargetOutcome, FolderToggleReport, GameInstanceStatus, HotplugSyncReport,
-    LocalFilterStatus, ProfileApplyReport, ReconcileBatchReport, SearchResponse, SyncReport,
+    LoadPriorityApplyReport, LoadPriorityState, LocalFilterStatus, ProfileApplyReport,
+    ReconcileBatchReport, SearchResponse, SyncReport,
 };
 use std::future::Future;
 use std::time::Instant;
@@ -187,5 +188,26 @@ pub(crate) fn hotplug_summary(report: &HotplugSyncReport) -> String {
         report.unmounted_vpks.len(),
         report.deferred_to_main_menu,
         report.warnings.len()
+    )
+}
+
+pub(crate) fn load_priority_apply_summary(report: &LoadPriorityApplyReport) -> String {
+    format!(
+        "ordered={} addonlist_synced={} applied_live={} requires_restart={} warnings={}",
+        report.ordered_count,
+        report.addonlist_synced,
+        report.applied_live,
+        report.requires_restart,
+        report.warnings.len()
+    )
+}
+
+pub(crate) fn load_priority_state_summary(state: &LoadPriorityState) -> String {
+    format!(
+        "custom={} ordered={} addonlist_found={} out_of_sync={}",
+        state.custom_order_active,
+        state.ordered_addon_ids.len(),
+        state.addonlist_found,
+        state.addonlist_out_of_sync
     )
 }

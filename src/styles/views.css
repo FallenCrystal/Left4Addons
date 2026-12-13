@@ -1625,6 +1625,246 @@ body:not([data-l4a-dragging='true']) .l4a-folder-tile:hover .l4a-folder-tile-che
   border-top: 1px solid var(--md-sys-color-outline-variant);
 }
 
+/* ==========================================================================
+   Addon Load Priority Pane & Detail Quick Controls
+   ========================================================================== */
+.l4a-priority-pane {
+  padding-bottom: 12px;
+}
+
+.l4a-priority-callout-body {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  flex: 1;
+  min-width: 0;
+}
+
+.l4a-priority-toolbar {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.l4a-priority-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.l4a-priority-row {
+  position: relative;
+  min-height: 54px;
+  padding: 6px 10px 6px 6px;
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
+  border-radius: var(--md-sys-shape-corner-medium);
+  background-color: var(--md-sys-color-surface-container-low);
+  touch-action: pan-y;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-priority-row:last-child {
+  border-bottom: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 48%, transparent);
+}
+
+.l4a-priority-row .l4a-blur-card-overlay {
+  border-radius: inherit;
+}
+
+.l4a-priority-row[data-dragging='true'] {
+  opacity: 0.42;
+}
+
+.l4a-priority-row[data-changed='true'] {
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 52%, transparent);
+  background-color: color-mix(
+    in srgb,
+    var(--md-sys-color-primary-container) 18%,
+    var(--md-sys-color-surface-container-low)
+  );
+}
+
+.l4a-priority-row[data-priority-drop='before']::before,
+.l4a-priority-row[data-priority-drop='after']::after {
+  content: '';
+  position: absolute;
+  left: 8px;
+  right: 8px;
+  height: 3px;
+  border-radius: 999px;
+  background-color: var(--md-sys-color-primary);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--md-sys-color-primary) 24%, transparent);
+  pointer-events: none;
+  z-index: 4;
+}
+
+.l4a-priority-row[data-priority-drop='before']::before {
+  top: -5px;
+}
+
+.l4a-priority-row[data-priority-drop='after']::after {
+  bottom: -5px;
+}
+
+.l4a-priority-row-inner {
+  gap: 8px;
+}
+
+.l4a-priority-drag-handle {
+  display: inline-grid;
+  place-items: center;
+  width: 24px;
+  height: 32px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--md-sys-shape-corner-small);
+  background: transparent;
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: grab;
+  flex-shrink: 0;
+  opacity: 0.72;
+  transition:
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-priority-drag-handle:hover:not(:disabled) {
+  opacity: 1;
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
+}
+
+.l4a-priority-drag-handle:disabled {
+  opacity: 0.28;
+  cursor: default;
+}
+
+.l4a-priority-rank-btn {
+  display: inline-grid;
+  place-items: center;
+  min-width: 40px;
+  height: 28px;
+  padding: 0 7px;
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 75%, transparent);
+  border-radius: var(--md-sys-shape-corner-small);
+  background-color: var(--md-sys-color-surface-container);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-priority-rank-btn[data-top='true'] {
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+  border-color: color-mix(in srgb, var(--md-sys-color-primary) 55%, transparent);
+}
+
+.l4a-priority-rank-btn:hover:not(:disabled) {
+  border-color: var(--md-sys-color-primary);
+}
+
+.l4a-priority-rank-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.l4a-priority-rank-btn:disabled {
+  cursor: default;
+  opacity: 0.72;
+}
+
+.l4a-priority-rank-input {
+  width: 44px;
+  height: 28px;
+  padding: 0 6px;
+  border: 1.5px solid var(--md-sys-color-primary);
+  border-radius: var(--md-sys-shape-corner-small);
+  background-color: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+  outline: none;
+}
+
+.l4a-priority-trailing {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.l4a-priority-quick-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  flex-shrink: 0;
+}
+
+.l4a-priority-save-bar {
+  position: sticky;
+  left: auto;
+  bottom: 0;
+  transform: none;
+  align-self: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  width: min(680px, 100%);
+  margin-top: auto;
+  border-radius: var(--md-sys-shape-corner-large);
+  animation: none;
+}
+
+.l4a-priority-save-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.l4a-detail-priority-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+@media (max-width: 960px), (max-height: 600px) {
+  .l4a-priority-folder-slot {
+    display: none;
+  }
+
+  .l4a-priority-row {
+    min-height: 48px;
+    padding: 5px 8px 5px 4px;
+  }
+
+  .l4a-priority-row-inner {
+    gap: 6px;
+  }
+
+  .l4a-priority-rank-btn {
+    min-width: 34px;
+    height: 26px;
+    padding: 0 5px;
+    font-size: 11.5px;
+  }
+
+  .l4a-priority-rank-input {
+    width: 38px;
+    height: 26px;
+  }
+}
+
 /* Stack only on genuinely narrow viewports below desktop minimum */
 @media (max-width: 600px) {
   .l4a-organize-layout {
