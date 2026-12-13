@@ -967,10 +967,6 @@ export async function resetAddonLoadOrder(): Promise<LoadPriorityState> {
   return invokeCommand<LoadPriorityState>('reset_addon_load_order');
 }
 
-export async function importLoadOrderFromAddonlist(): Promise<LoadPriorityState> {
-  return invokeCommand<LoadPriorityState>('import_load_order_from_addonlist');
-}
-
 export async function searchByMapCode(query: string): Promise<AddonSummary[]> {
   return invokeCommand<AddonSummary[]>('search_by_map_code', { query });
 }

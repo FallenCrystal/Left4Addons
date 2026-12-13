@@ -2,12 +2,12 @@
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { AddonFolder, AddonSummary, BundleRecord, LoadPriorityState } from '../../../api/ipc';
 import { previewEngine } from '../../../api/previewStore';
-import { translateBackendMessage } from '../../../utils/format';
 import { buildLibraryDisplayItems } from '../library/helpers';
 import {
   boostAddonIdsToTop,
   buildPriorityDisplayRows,
   buildPriorityRankMaps,
+  computePriorityDropTarget,
   computeRowRankDeltas,
   demoteAddonIdsToBottom,
   reconcileDraftOrder,
@@ -253,11 +253,57 @@ describe('priorityHelpers', () => {
     ]);
   });
 
-  it('translates backend priority.* error keys cleanly', () => {
-    const translated = translateBackendMessage('priority.errors.addonlistNotFound', (key) =>
-      key === 'priority.errors.addonlistNotFound' ? 'addonlist missing' : key,
-    );
-    expect(translated).toBe('addonlist missing');
+  it('computes drop targets accurately for both unfiltered and search-filtered lists', () => {
+    const order = ['ws:a', 'ws:b', 'ws:c', 'ws:d', 'ws:e', 'ws:f'];
+    const addonsById = new Map(order.map((id) => [id, makeAddon(id, id)]));
+    const allRows = buildPriorityDisplayRows({
+      orderedAddonIds: order,
+      addonsById,
+      bundles: [],
+      collapseBundles: false,
+      scope: 'all',
+    });
+
+    // Filtered visible rows: B (scope 1), D (scope 3), F (scope 5)
+    // Suppress visual no-ops: dragging B before D or F after D
+    expect(computePriorityDropTarget(0, 1, 1, 3, 'before')).toBeNull();
+    expect(computePriorityDropTarget(2, 1, 5, 3, 'after')).toBeNull();
+
+    // Drag B (display 0, scope 1) after D (display 1, scope 3) -> immediately below D
+    const bAfterD = computePriorityDropTarget(0, 1, 1, 3, 'after');
+    expect(bAfterD).toEqual({ hoverIndex: 3, placement: 'after', toIndex: 3 });
+    expect(reorderPriorityRow(order, allRows, 1, bAfterD!.toIndex)).toEqual([
+      'ws:a',
+      'ws:c',
+      'ws:d',
+      'ws:b',
+      'ws:e',
+      'ws:f',
+    ]);
+
+    // Drag F (display 2, scope 5) before D (display 1, scope 3) -> immediately above D
+    const fBeforeD = computePriorityDropTarget(2, 1, 5, 3, 'before');
+    expect(fBeforeD).toEqual({ hoverIndex: 3, placement: 'before', toIndex: 3 });
+    expect(reorderPriorityRow(order, allRows, 5, fBeforeD!.toIndex)).toEqual([
+      'ws:a',
+      'ws:b',
+      'ws:c',
+      'ws:f',
+      'ws:d',
+      'ws:e',
+    ]);
+
+    // Drag B (display 0, scope 1) after F (display 2, scope 5) -> immediately below F (end)
+    const bAfterF = computePriorityDropTarget(0, 2, 1, 5, 'after');
+    expect(bAfterF).toEqual({ hoverIndex: 5, placement: 'after', toIndex: 5 });
+    expect(reorderPriorityRow(order, allRows, 1, bAfterF!.toIndex)).toEqual([
+      'ws:a',
+      'ws:c',
+      'ws:d',
+      'ws:e',
+      'ws:f',
+      'ws:b',
+    ]);
   });
 });
 
@@ -266,7 +312,7 @@ describe('previewEngine load priority methods', () => {
     previewEngine.reset();
   });
 
-  it('supports setAddonLoadOrder, importLoadOrderFromAddonlist, resetAddonLoadOrder, and purge cleanup', async () => {
+  it('supports setAddonLoadOrder, resetAddonLoadOrder, and purge cleanup', async () => {
     const initial = await previewEngine.getDashboardSnapshot();
     expect(initial.loadPriority?.customOrderActive).toBe(false);
     expect(initial.loadPriority?.orderedAddonIds.length).toBeGreaterThan(2);
@@ -288,8 +334,5 @@ describe('previewEngine load priority methods', () => {
 
     const resetState = await previewEngine.resetAddonLoadOrder();
     expect(resetState.customOrderActive).toBe(false);
-
-    const imported = await previewEngine.importLoadOrderFromAddonlist();
-    expect(imported.customOrderActive).toBe(true);
   });
 });

@@ -25,20 +25,20 @@
   1. 保留游戏内 Add-ons 菜单写入的 `"0"` / `"1"` 勾选状态（不强行覆盖未勾选项）；
   2. 保留非 `.vpk` 的解包目录条目与原始大小写、非 ASCII / CP_ACP 编码；
   3. 当自定义优先级激活时，将 Dummy Bypass v1/v2 占位 VPK 统一沉底至真实组件之后，避免占位包干扰真实资源优先级。
-- 快照计算 `compute_load_priority_state` 检测外部程序或游戏对 `addonlist.txt` 的顺序修改（`addonlist_out_of_sync`）与游戏内取消勾选状态（`addonlist_disabled_addon_ids`），前端提供「重新应用已保存顺序」与「从 `addonlist.txt` 导入」一键恢复。
+- 快照计算 `compute_load_priority_state` 检测外部程序或游戏对 `addonlist.txt` 的顺序修改（`addonlist_out_of_sync`）与游戏内取消勾选状态（`addonlist_disabled_addon_ids`），前端提供「重新应用已保存顺序」一键恢复。
 
 ### 2.3 `-insecure` Hotplug 实时重排（零协议升级）
 - 复用既有 `HOOK_PROTOCOL_VERSION` 的 `ApplyHotplug` RPC（无需破坏 DLL 协议兼容性）：
   - 通过 $O(N)$ 且支持 NTFS Junction 路径别名展开的 `compute_reordered_vpks` 精确识别相对顺序发生**逆序（inversion）**的 VPK 子集；
   - 仅对发生逆序的 VPK 提取 `HotplugReloadHints` 并作为 `mount_vpks` 传入，连同新的 `desired_enabled_addon_vpks` 更新引擎头部挂载顺序，未发生相对变动的组件不会触发多余的材质/模型/音效重载；
   - 对局中（`in_game`）同样遵守选择性战役挂载与服务器 `RestrictAddons` / `sv_pure` 策略，受限变更自动延迟至返回主菜单同步；
-  - 游戏运行中但未挂载 Hotplug 时，`set_addon_load_order` 仍会安全写入 `addonlist.txt` 并通过 `requires_restart = true` 提示玩家重启游戏或连接 Hotplug 生效。
+  - 游戏运行中但未挂载 Hotplug 时，`set_addon_load_order` 仍会安全写入 `addonlist.txt` 并以 Toast 提示玩家重启游戏或连接 Hotplug 生效；若玩家随后连接 Hotplug，前端再弹出 Toast 询问是否立即重新加载组件。
 
 ### 2.4 交互体验与显式范围边界
-- 在「组织」左侧快捷视图提供专属「加载优先级」面板（支持草稿批编辑 + 悬浮保存条、Pointer Events 拖拽重排、点击 `#排名` 精准跳转、快捷置顶/上下移/置底、按目录树顺序一键排列、多包整合原子折叠与拆分、内容过滤脱敏保护）；同时集成至组件库「按加载优先级排序」、目录/条目右键快捷置顶与组件详情面板快捷调节。
+- 在「分组」左侧快捷视图提供专属「加载优先级」面板（支持草稿批编辑 + 悬浮保存条、搜索过滤状态下亦可 Pointer Events 拖拽重排与右键「移到上方的组件上 / 移到下方的组件下」、勾选框切换显示已禁用组件、点击 `#排名` 精准跳转、快捷置顶/上下移/置底、按目录树顺序一键排列、多包整合原子折叠与拆分、内容过滤脱敏保护）；同时集成至组件库「按加载优先级排序」、目录/条目右键快捷置顶与组件详情面板快捷调节。
 - **有意不做自动 VPK 冲突扫描**：依据 `docs/Q&A.md` 的设计共识，单纯基于文件名重合的自动冲突扫描误报率极高（例如 `addoninfo.txt` 或通用覆盖资源），因此本阶段专注提供清晰可控的优先级编排，不引入噪音式冲突告警。
 
 ## 3. 后果与影响
 
 - **正面**：玩家在非 Hotplug 与 `-insecure` Hotplug 两种模式下均获得一致、可预测且不丢失的加载顺序控制；对未启用自定义顺序的用户零侵入。
-- **权衡**：外部手工直接修改 `addonlist.txt` 不会自动覆写 SQLite 中的自定义顺序，而是通过 `addonlist_out_of_sync` 提示用户显式选择「重新应用」或「导入」，避免静默丢失用户编排。
+- **权衡**：外部手工直接修改 `addonlist.txt` 不会自动覆写 SQLite 中的自定义顺序，而是通过 `addonlist_out_of_sync` 提示用户显式选择「重新应用已保存顺序」，避免静默丢失用户编排。

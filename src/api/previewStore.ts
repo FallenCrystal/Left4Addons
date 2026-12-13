@@ -1435,14 +1435,6 @@ class PreviewEngine {
     return structuredClone(this.state.loadPriority);
   }
 
-  async importLoadOrderFromAddonlist(): Promise<LoadPriorityState> {
-    const state = this.buildLoadPriorityState();
-    this.customLoadOrder = [...state.orderedAddonIds];
-    this.state.loadPriority = this.buildLoadPriorityState();
-    this.emit({ type: 'snapshot_updated', externalChange: false });
-    return structuredClone(this.state.loadPriority);
-  }
-
   async searchByMapCode(query: string): Promise<AddonSummary[]> {
     const needle = query.trim().toLowerCase();
     if (!needle) return [];

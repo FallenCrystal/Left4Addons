@@ -929,19 +929,6 @@ pub async fn reset_addon_load_order(
 }
 
 #[tauri::command]
-pub async fn import_load_order_from_addonlist(
-    state: State<'_, TauriState>,
-) -> Result<LoadPriorityState, DesktopError> {
-    audited(
-        "import_load_order_from_addonlist",
-        String::new(),
-        load_priority_state_summary,
-        run_engine_blocking(&state, |engine| engine.import_load_order_from_addonlist()),
-    )
-    .await
-}
-
-#[tauri::command]
 pub async fn search_by_map_code(
     query: String,
     state: State<'_, TauriState>,

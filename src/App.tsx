@@ -324,11 +324,6 @@ export function App() {
     [ctrl],
   );
 
-  const handleImportLoadOrder = useCallback(
-    async () => Boolean(await ctrl.importLoadOrderFromAddonlist()),
-    [ctrl],
-  );
-
   const filterContextValue = useMemo(
     () => ({
       filterConfig: ctrl.filterConfig,
@@ -567,7 +562,6 @@ export function App() {
             onApplyProfile={(id) => void ctrl.applyProfile(id)}
             onSaveLoadOrder={handleSaveLoadOrder}
             onResetLoadOrder={handleResetLoadOrder}
-            onImportLoadOrder={handleImportLoadOrder}
             onBulkToggle={handleBatchToggle}
             onToggleSingle={handleToggleSingle}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
@@ -958,6 +952,27 @@ export function App() {
       />
 
         <div className="md-toast-stack">
+          <PersistentToast
+            open={ctrl.hotplugReloadToastOpen}
+            icon={<RefreshCw size={16} />}
+            message={t('priority.toastHotplugConnectedReloadPrompt')}
+            actions={[
+              {
+                label: t('priority.reloadAddons'),
+                variant: 'primary',
+                onClick: () => {
+                  ctrl.dismissHotplugReloadToast();
+                  void ctrl.syncGameHotplug(true);
+                },
+              },
+              {
+                label: t('priority.reloadLater'),
+                variant: 'subtle',
+                onClick: ctrl.dismissHotplugReloadToast,
+              },
+            ]}
+            onClose={ctrl.dismissHotplugReloadToast}
+          />
           <PersistentToast
             open={ctrl.missingDepsToastOpen}
             icon={<AlertTriangle size={16} />}

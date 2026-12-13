@@ -890,26 +890,15 @@ export const en = {
     statusCustom: 'Custom Order',
     statusOutOfSync: 'Out of Sync',
     hotplugLiveBadge: 'Live Hotplug',
-    outOfSyncTitle: 'addonlist.txt order differs from saved priority',
     outOfSyncDesc:
-      'The game or an external tool changed addonlist.txt. Reapply your saved custom order or import the current addonlist.txt order.',
+      'The game or an external tool changed addonlist.txt. Reapply your saved custom order to sync it back.',
     reapplySaved: 'Reapply Saved Order',
-    importAddonlist: 'Import from addonlist.txt',
-    addonlistMissingHint:
-      'left4dead2/addonlist.txt was not found yet; it will be created when you save a custom order or launch the game.',
-    gameRunningRestartHint:
-      'Game is running without Hotplug: saving updates addonlist.txt and takes effect after restarting the game.',
-    gameRunningCanHookHint:
-      'Game is running without Hotplug: saving updates addonlist.txt. Attach Hotplug from the title bar to apply live, or restart the game.',
-    scopeEnabled: 'Enabled',
-    scopeAll: 'All Installed',
-    searchPlaceholder: 'Search addons to locate or jump rank…',
+    showDisabled: 'Show disabled',
+    searchPlaceholder: 'Search addons to locate or reorder…',
     sortByFolders: 'Sort by Folders',
     resetDefault: 'Reset to Default',
-    searchDragPausedHint:
-      'Drag reordering is paused while filtering; use Move to Top/Bottom or click #rank to jump.',
     emptyEnabled: 'No enabled addons',
-    emptyEnabledDesc: 'Enable addons or switch to All Installed to pre-arrange load priority.',
+    emptyEnabledDesc: 'Enable addons or check "Show disabled" to pre-arrange load priority.',
     dragToReorder: 'Drag to reorder load priority',
     clickRankToJump: 'Click to jump to a rank',
     jumpToRank: 'Jump to priority rank',
@@ -920,6 +909,8 @@ export const en = {
     moveTop: 'Move to top',
     moveUp: 'Move up',
     moveDown: 'Move down',
+    moveAbovePrevious: 'Move above previous addon',
+    moveBelowNext: 'Move below next addon',
     moveBottom: 'Move to bottom',
     boostToTop: 'Move to Top Priority',
     demoteToBottom: 'Move to Bottom Priority',
@@ -931,14 +922,12 @@ export const en = {
     toastAppliedLive: 'Load priority saved and applied live via Hotplug',
     toastSavedSynced: 'Load priority saved and synced to addonlist.txt',
     toastSavedOnly: 'Load priority saved',
-    toastSavedRestart: 'Load priority saved to addonlist.txt (restart game to take effect)',
-    toastSavedRestartCanHook:
-      'Load priority saved to addonlist.txt (attach Hotplug to apply live, or restart game)',
+    toastSavedRestartOrHook:
+      'Please restart the game or connect Hotplug for the new order to take effect',
+    toastHotplugConnectedReloadPrompt:
+      'Hotplug connected. Reload addons now to apply the new load order?',
+    reloadAddons: 'Reload Addons',
+    reloadLater: 'Not now',
     toastReset: 'Reset to default load order',
-    toastImported: 'Imported current load order from addonlist.txt',
-    errors: {
-      addonlistNotFound:
-        'left4dead2/addonlist.txt was not found. Launch the game once or check your directory settings.',
-    },
   },
 };

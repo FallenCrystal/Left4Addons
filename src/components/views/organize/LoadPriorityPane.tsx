@@ -17,13 +17,11 @@ import {
   ArrowUpDown,
   ArrowUpToLine,
   Check,
-  Download,
   Eye,
   Folder,
   FolderOpen,
   FolderTree,
   GripVertical,
-  Info,
   Layers,
   Package,
   RotateCcw,
@@ -45,10 +43,10 @@ import { AddonCover } from '../../m3/AddonCover';
 import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
 import {
   Button,
+  Checkbox,
   EmptyState,
   FilterChip,
   IconButton,
-  SegmentedButton,
   type ContextMenuEntry,
   type ContextMenuState,
 } from '../../m3/primitives';
@@ -67,6 +65,7 @@ import { FolderBadgeChip, OrganizeSearchField } from './OrganizeShared';
 import {
   areOrdersEqual,
   buildPriorityDisplayRows,
+  computePriorityDropTarget,
   computeRowRankDeltas,
   DEFAULT_LOAD_PRIORITY_STATE,
   reconcileDraftOrder,
@@ -74,6 +73,7 @@ import {
   resolveEffectiveLoadOrder,
   sortOrderByFolderTree,
   type PriorityDisplayRow,
+  type PriorityDropTarget,
   type PriorityScope,
 } from './priorityHelpers';
 import {
@@ -102,7 +102,6 @@ export interface LoadPriorityPaneProps {
   busy: boolean;
   onSaveOrder: (addonIds: string[]) => Promise<boolean>;
   onResetOrder: () => Promise<boolean>;
-  onImportFromAddonlist: () => Promise<boolean>;
   onSelect: (next: OrganizeSelection) => void;
   onSelectAddon: (addon: AddonSummary) => void;
   onInspectBundle: (bundleId: string) => void;
@@ -117,30 +116,11 @@ interface PriorityDragSource {
   isBundle: boolean;
 }
 
-interface PriorityDropTarget {
-  hoverIndex: number;
-  placement: 'before' | 'after';
-  toIndex: number;
-}
-
 const INTERACTIVE_NO_DRAG_SELECTOR = [
   'input, textarea, select, a[href]',
   'button:not(.l4a-priority-drag-handle):not(.l4a-card-trigger)',
   '[role="menu"], [role="menuitem"], .md-context-menu, .l4a-blur-card-overlay, [data-no-drag="true"]',
 ].join(', ');
-
-function computeDropTarget(
-  fromIndex: number,
-  hoverIndex: number,
-  placement: 'before' | 'after',
-): PriorityDropTarget | null {
-  const slot = placement === 'before' ? hoverIndex : hoverIndex + 1;
-  if (slot === fromIndex || slot === fromIndex + 1) {
-    return null;
-  }
-  const toIndex = slot > fromIndex ? slot - 1 : slot;
-  return { hoverIndex, placement, toIndex };
-}
 
 export function LoadPriorityPane({
   addons,
@@ -160,7 +140,6 @@ export function LoadPriorityPane({
   busy,
   onSaveOrder,
   onResetOrder,
-  onImportFromAddonlist,
   onSelect,
   onSelectAddon,
   onInspectBundle,
@@ -229,6 +208,7 @@ export function LoadPriorityPane({
 
   const enabledRowsCount = enabledRows.length;
   const allRowsCount = allRows.length;
+  const disabledRowsCount = Math.max(0, allRowsCount - enabledRowsCount);
   const allScopeRows = scope === 'enabled' ? enabledRows : allRows;
 
   const committedScopeRows = useMemo(
@@ -324,22 +304,14 @@ export function LoadPriorityPane({
     }
   }, [onResetOrder, onDraftChange]);
 
-  const handleImport = useCallback(async () => {
-    const ok = await onImportFromAddonlist();
-    if (ok) {
-      onDraftChange(null);
-      setEditingRankKey(null);
-    }
-  }, [onImportFromAddonlist, onDraftChange]);
-
   const latestRef = useRef({
     busy,
-    isSearching,
     allScopeRows,
+    displayedEntries,
     moveRowToIndex,
   });
   useEffect(() => {
-    latestRef.current = { busy, isSearching, allScopeRows, moveRowToIndex };
+    latestRef.current = { busy, allScopeRows, displayedEntries, moveRowToIndex };
   });
 
   const {
@@ -349,13 +321,15 @@ export function LoadPriorityPane({
     startPointerDrag: startRowPointerDrag,
   } = usePointerDragSession<PriorityDragSource, PriorityDropTarget>({
     noDragSelector: INTERACTIVE_NO_DRAG_SELECTOR,
-    canStart: () => !latestRef.current.busy && !latestRef.current.isSearching,
+    canStart: () => !latestRef.current.busy && latestRef.current.displayedEntries.length >= 2,
     resolveTarget: (clientX, clientY, _fallbackTarget, source) => {
       if (typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
         return null;
       }
-      const fromIndex = latestRef.current.allScopeRows.findIndex((r) => r.key === source.rowKey);
-      if (fromIndex < 0) return null;
+      const entries = latestRef.current.displayedEntries;
+      const fromDisplayIndex = entries.findIndex((entry) => entry.row.key === source.rowKey);
+      if (fromDisplayIndex < 0) return null;
+      const fromScopeIndex = entries[fromDisplayIndex].scopeIndex;
 
       let rowEl: HTMLElement | null =
         document
@@ -399,19 +373,27 @@ export function LoadPriorityPane({
       if (!rowEl) return null;
       const rawIdx = rowEl.getAttribute('data-priority-row-index');
       if (rawIdx === null) return null;
-      const hoverIndex = Number.parseInt(rawIdx, 10);
-      if (!Number.isFinite(hoverIndex) || hoverIndex < 0) return null;
+      const hoverScopeIndex = Number.parseInt(rawIdx, 10);
+      if (!Number.isFinite(hoverScopeIndex) || hoverScopeIndex < 0) return null;
+      const hoverDisplayIndex = entries.findIndex((entry) => entry.scopeIndex === hoverScopeIndex);
+      if (hoverDisplayIndex < 0) return null;
       const rect = rowEl.getBoundingClientRect();
       const placement: 'before' | 'after' =
         clientY < rect.top + rect.height * 0.5 ? 'before' : 'after';
-      return computeDropTarget(fromIndex, hoverIndex, placement);
+      return computePriorityDropTarget(
+        fromDisplayIndex,
+        hoverDisplayIndex,
+        fromScopeIndex,
+        hoverScopeIndex,
+        placement,
+      );
     },
     areTargetsEqual: (a, b) =>
       a?.hoverIndex === b?.hoverIndex &&
       a?.placement === b?.placement &&
       a?.toIndex === b?.toIndex,
     onDrop: (source, target) => {
-      if (!target || latestRef.current.busy || latestRef.current.isSearching) return;
+      if (!target || latestRef.current.busy) return;
       const fromIndex = latestRef.current.allScopeRows.findIndex((r) => r.key === source.rowKey);
       if (fromIndex < 0) return;
       latestRef.current.moveRowToIndex(fromIndex, target.toIndex);
@@ -449,6 +431,8 @@ export function LoadPriorityPane({
     e: ReactMouseEvent,
     params: {
       scopeIndex: number;
+      prevVisibleScopeIndex: number | null;
+      nextVisibleScopeIndex: number | null;
       displayName: string;
       blurred: boolean;
       folderBadge: FolderBadgeInfo | null;
@@ -484,17 +468,25 @@ export function LoadPriorityPane({
       },
       {
         id: 'move-up',
-        label: t('priority.moveUp'),
+        label: t('priority.moveAbovePrevious'),
         icon: <ArrowUp size={15} />,
-        disabled: busy || isSearching || isFirst,
-        onSelect: () => moveRowToIndex(params.scopeIndex, params.scopeIndex - 1),
+        disabled: busy || params.prevVisibleScopeIndex === null,
+        onSelect: () => {
+          if (params.prevVisibleScopeIndex !== null) {
+            moveRowToIndex(params.scopeIndex, params.prevVisibleScopeIndex);
+          }
+        },
       },
       {
         id: 'move-down',
-        label: t('priority.moveDown'),
+        label: t('priority.moveBelowNext'),
         icon: <ArrowDown size={15} />,
-        disabled: busy || isSearching || isLast,
-        onSelect: () => moveRowToIndex(params.scopeIndex, params.scopeIndex + 1),
+        disabled: busy || params.nextVisibleScopeIndex === null,
+        onSelect: () => {
+          if (params.nextVisibleScopeIndex !== null) {
+            moveRowToIndex(params.scopeIndex, params.nextVisibleScopeIndex);
+          }
+        },
       },
       {
         id: 'move-bottom',
@@ -534,10 +526,6 @@ export function LoadPriorityPane({
     });
   };
 
-  const gameRunningUnhooked =
-    gameStatus !== undefined &&
-    gameStatus.state !== 'stopped' &&
-    gameStatus.state !== 'hook_ready';
   const gameHookReady = gameStatus?.state === 'hook_ready';
   const changedRowsCount = rankDeltas.size;
 
@@ -583,6 +571,9 @@ export function LoadPriorityPane({
                       ? 'primary'
                       : 'surface'
                 }
+                data-tooltip={
+                  loadPriority.addonlistOutOfSync ? t('priority.outOfSyncDesc') : undefined
+                }
               >
                 {loadPriority.addonlistOutOfSync
                   ? t('priority.statusOutOfSync')
@@ -607,66 +598,19 @@ export function LoadPriorityPane({
         </div>
       </div>
 
-      {/* Contextual Status Banners */}
-      {loadPriority.addonlistOutOfSync && !isDirty && (
-        <div className="l4a-callout" data-tone="error">
-          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-          <div className="l4a-priority-callout-body">
-            <span className="md-label-large">{t('priority.outOfSyncTitle')}</span>
-            <span className="md-body-small">{t('priority.outOfSyncDesc')}</span>
-            <div className="l4a-row-wrap" style={{ gap: 8, marginTop: 4 }}>
-              <Button
-                variant="filled"
-                size="sm"
-                disabled={busy}
-                icon={<Check size={14} />}
-                onClick={() => void handleReapplySaved()}
-              >
-                {t('priority.reapplySaved')}
-              </Button>
-              <Button
-                variant="outlined"
-                size="sm"
-                disabled={busy || !loadPriority.addonlistFound}
-                icon={<Download size={14} />}
-                onClick={() => void handleImport()}
-              >
-                {t('priority.importAddonlist')}
-              </Button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {!loadPriority.addonlistFound && (
-        <div className="l4a-callout">
-          <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span className="md-body-small">{t('priority.addonlistMissingHint')}</span>
-        </div>
-      )}
-
-      {gameRunningUnhooked && (
-        <div className="l4a-callout">
-          <Info size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span className="md-body-small">
-            {gameStatus.canAttachHook
-              ? t('priority.gameRunningCanHookHint')
-              : t('priority.gameRunningRestartHint')}
-          </span>
-        </div>
-      )}
-
       {/* Toolbar */}
       <div className="l4a-organize-subtoolbar l4a-priority-toolbar">
-        <SegmentedButton<PriorityScope>
-          ariaLabel={t('common.scope')}
-          value={scope}
-          onChange={setScope}
-          options={[
-            { value: 'enabled', label: t('priority.scopeEnabled'), count: enabledRowsCount },
-            { value: 'all', label: t('priority.scopeAll'), count: allRowsCount },
-          ]}
-        />
+        <label className="l4a-priority-scope-check">
+          <Checkbox
+            checked={scope === 'all'}
+            label={t('priority.showDisabled')}
+            onChange={(checked) => setScope(checked ? 'all' : 'enabled')}
+          />
+          <span className="md-label-medium">{t('priority.showDisabled')}</span>
+          {disabledRowsCount > 0 && (
+            <span className="md-segmented-count">{disabledRowsCount}</span>
+          )}
+        </label>
 
         <OrganizeSearchField
           value={query}
@@ -685,6 +629,18 @@ export function LoadPriorityPane({
 
         <div className="l4a-spacer" />
 
+        {loadPriority.addonlistOutOfSync && !isDirty && (
+          <Button
+            variant="filled"
+            size="sm"
+            disabled={busy}
+            icon={<Check size={14} />}
+            onClick={() => void handleReapplySaved()}
+          >
+            {t('priority.reapplySaved')}
+          </Button>
+        )}
+
         {tree.roots.length > 0 && (
           <Button
             variant="tonal"
@@ -696,16 +652,6 @@ export function LoadPriorityPane({
             {t('priority.sortByFolders')}
           </Button>
         )}
-
-        <Button
-          variant="outlined"
-          size="sm"
-          disabled={busy || !loadPriority.addonlistFound}
-          icon={<Download size={14} />}
-          onClick={() => void handleImport()}
-        >
-          {t('priority.importAddonlist')}
-        </Button>
 
         {loadPriority.customOrderActive && (
           <Button
@@ -719,15 +665,6 @@ export function LoadPriorityPane({
           </Button>
         )}
       </div>
-
-      {isSearching && displayedEntries.length > 0 && (
-        <div
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
-          {t('priority.searchDragPausedHint')}
-        </div>
-      )}
 
       {/* Priority Rows */}
       {displayedEntries.length === 0 ? (
@@ -748,7 +685,7 @@ export function LoadPriorityPane({
           action={
             !isSearching && scope === 'enabled' && allRowsCount > 0 ? (
               <Button variant="tonal" onClick={() => setScope('all')}>
-                {t('priority.scopeAll')}
+                {t('priority.showDisabled')}
               </Button>
             ) : undefined
           }
@@ -760,11 +697,17 @@ export function LoadPriorityPane({
           role="list"
           aria-label={t('priority.title')}
         >
-          {displayedEntries.map(({ row, scopeIndex }) => {
+          {displayedEntries.map(({ row, scopeIndex }, displayIndex) => {
             const rank = scopeIndex + 1;
             const lastIdx = allScopeRows.length - 1;
             const isFirst = scopeIndex <= 0;
             const isLast = scopeIndex >= lastIdx;
+            const prevVisibleScopeIndex =
+              displayIndex > 0 ? displayedEntries[displayIndex - 1].scopeIndex : null;
+            const nextVisibleScopeIndex =
+              displayIndex < displayedEntries.length - 1
+                ? displayedEntries[displayIndex + 1].scopeIndex
+                : null;
             const delta = rankDeltas.get(row.key) ?? 0;
             const isBeingDragged = activeDrag?.source.rowKey === row.key;
             const dropState =
@@ -843,6 +786,8 @@ export function LoadPriorityPane({
                 onContextMenu={(e) =>
                   openRowContextMenu(e, {
                     scopeIndex,
+                    prevVisibleScopeIndex,
+                    nextVisibleScopeIndex,
                     displayName: pres.safeLabel,
                     blurred: pres.blurWholeCard,
                     folderBadge,
@@ -862,11 +807,9 @@ export function LoadPriorityPane({
                   <button
                     type="button"
                     className="l4a-priority-drag-handle"
-                    disabled={busy || isSearching || allScopeRows.length < 2}
+                    disabled={busy || displayedEntries.length < 2}
                     aria-label={t('priority.dragToReorder')}
-                    data-tooltip={
-                      isSearching ? t('priority.searchDragPausedHint') : t('priority.dragToReorder')
-                    }
+                    data-tooltip={t('priority.dragToReorder')}
                     tabIndex={-1}
                   >
                     <GripVertical size={15} />
@@ -1007,17 +950,25 @@ export function LoadPriorityPane({
                       </IconButton>
                       <IconButton
                         size="sm"
-                        label={t('priority.moveUp')}
-                        disabled={busy || isSearching || isFirst}
-                        onClick={() => moveRowToIndex(scopeIndex, scopeIndex - 1)}
+                        label={t('priority.moveAbovePrevious')}
+                        disabled={busy || prevVisibleScopeIndex === null}
+                        onClick={() => {
+                          if (prevVisibleScopeIndex !== null) {
+                            moveRowToIndex(scopeIndex, prevVisibleScopeIndex);
+                          }
+                        }}
                       >
                         <ArrowUp size={14} />
                       </IconButton>
                       <IconButton
                         size="sm"
-                        label={t('priority.moveDown')}
-                        disabled={busy || isSearching || isLast}
-                        onClick={() => moveRowToIndex(scopeIndex, scopeIndex + 1)}
+                        label={t('priority.moveBelowNext')}
+                        disabled={busy || nextVisibleScopeIndex === null}
+                        onClick={() => {
+                          if (nextVisibleScopeIndex !== null) {
+                            moveRowToIndex(scopeIndex, nextVisibleScopeIndex);
+                          }
+                        }}
                       >
                         <ArrowDown size={14} />
                       </IconButton>

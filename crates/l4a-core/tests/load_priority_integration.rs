@@ -314,17 +314,6 @@ async fn detects_external_addonlist_drift_imports_resets_and_presyncs_on_launch(
         .iter()
         .any(|c| matches!(c, MockHookCall::SpawnGame { .. })));
 
-    // External edit again, then import from addonlist.txt adopts [id1, id2].
-    fs::write(
-        &addonlist_path,
-        "\"AddonList\"\n{\n\t\"[3001] One.vpk\"\t\"1\"\n\t\"[3002] Two.vpk\"\t\"1\"\n}\n",
-    )
-    .unwrap();
-    let imported = engine.import_load_order_from_addonlist().unwrap();
-    assert!(imported.custom_order_active);
-    assert!(!imported.addonlist_out_of_sync);
-    assert_eq!(imported.ordered_addon_ids, vec![id1.clone(), id2.clone()]);
-
     // While running unhooked (RunningSecured), set_addon_load_order updates addonlist.txt & sets requires_restart.
     hook.set_process(DiscoveredGameProcess::SecuredInstance {
         pid: 9001,
@@ -543,15 +532,8 @@ async fn fail_closed_addonlist_empty_head_restricted_delete_cleanup_and_missing_
     let id_b = ws_addon_id(5002);
     let ghost_id = ws_addon_id(999999);
 
-    // 1. Import when addonlist.txt does not exist returns NotFound with i18n key.
+    // 1. Unknown addon IDs are filtered out; empty order does not claim requires_restart while unhooked.
     let _ = fs::remove_file(&addonlist_path);
-    let err = engine.import_load_order_from_addonlist().unwrap_err();
-    assert!(
-        matches!(err, l4a_core::CoreError::NotFound(ref msg) if msg == "priority.errors.addonlistNotFound"),
-        "expected NotFound(priority.errors.addonlistNotFound), got {err:?}"
-    );
-
-    // 2. Unknown addon IDs are filtered out; empty order does not claim requires_restart while unhooked.
     hook.set_process(DiscoveredGameProcess::SecuredInstance {
         pid: 5150,
         exe_path: Some(exe_path.to_string_lossy().into_owned()),

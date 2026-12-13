@@ -224,7 +224,6 @@ pub fn run() {
             commands::apply_profile,
             commands::set_addon_load_order,
             commands::reset_addon_load_order,
-            commands::import_load_order_from_addonlist,
             commands::search_by_map_code,
             commands::get_local_filter_status,
             commands::test_local_filter_command,

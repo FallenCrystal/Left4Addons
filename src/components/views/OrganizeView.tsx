@@ -127,7 +127,6 @@ export interface OrganizeViewProps {
   onApplyProfile: (profileId: string) => void;
   onSaveLoadOrder?: (addonIds: string[]) => Promise<boolean>;
   onResetLoadOrder?: () => Promise<boolean>;
-  onImportLoadOrder?: () => Promise<boolean>;
   onBulkToggle: (addonIds: string[], enabled: boolean) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -175,7 +174,6 @@ export function OrganizeView({
   onApplyProfile,
   onSaveLoadOrder,
   onResetLoadOrder,
-  onImportLoadOrder,
   onBulkToggle,
   onToggleSingle,
   onSelectAddon,
@@ -965,7 +963,6 @@ export function OrganizeView({
               busy={busy}
               onSaveOrder={onSaveLoadOrder ?? (async () => false)}
               onResetOrder={onResetLoadOrder ?? (async () => false)}
-              onImportFromAddonlist={onImportLoadOrder ?? (async () => false)}
               onSelect={handleSelect}
               onSelectAddon={onSelectAddon}
               onInspectBundle={(id) => setInspectedBundleId(id)}

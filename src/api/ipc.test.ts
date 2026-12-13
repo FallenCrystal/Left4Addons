@@ -26,7 +26,6 @@ import {
   getSteamCapabilities,
   getSubscribedWorkshopIds,
   importCollectionToFolder,
-  importLoadOrderFromAddonlist,
   IpcError,
   isTauriRuntime,
   launchGame,
@@ -305,9 +304,6 @@ describe('v2 IPC client wrapper', () => {
 
     await resetAddonLoadOrder();
     expect(invokeMock).toHaveBeenCalledWith('reset_addon_load_order');
-
-    await importLoadOrderFromAddonlist();
-    expect(invokeMock).toHaveBeenCalledWith('import_load_order_from_addonlist');
 
     await safeDeleteObsoleteDependency('2814105100', true, false);
     expect(invokeMock).toHaveBeenCalledWith('safe_delete_obsolete_dependency', {

@@ -1632,17 +1632,30 @@ body:not([data-l4a-dragging='true']) .l4a-folder-tile:hover .l4a-folder-tile-che
   padding-bottom: 12px;
 }
 
-.l4a-priority-callout-body {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  flex: 1;
-  min-width: 0;
-}
-
 .l4a-priority-toolbar {
   flex-wrap: wrap;
   gap: 8px;
+}
+
+.l4a-priority-scope-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  height: 36px;
+  padding: 0 10px 0 8px;
+  border-radius: var(--md-sys-shape-corner-small);
+  color: var(--md-sys-color-on-surface-variant);
+  cursor: pointer;
+  user-select: none;
+  flex-shrink: 0;
+  transition:
+    background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-priority-scope-check:hover {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 6%, transparent);
+  color: var(--md-sys-color-on-surface);
 }
 
 .l4a-priority-list {

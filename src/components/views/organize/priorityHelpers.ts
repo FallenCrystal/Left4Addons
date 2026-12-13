@@ -304,6 +304,33 @@ export function reorderPriorityRow(
   return next;
 }
 
+export interface PriorityDropTarget {
+  hoverIndex: number;
+  placement: 'before' | 'after';
+  toIndex: number;
+}
+
+/**
+ * Computes the visual drop target and destination index in `allScopeRows` when dragging a row
+ * across either an unfiltered or search-filtered list. Suppresses visual no-op drops adjacent
+ * to the dragged item in the visible list.
+ */
+export function computePriorityDropTarget(
+  fromDisplayIndex: number,
+  hoverDisplayIndex: number,
+  fromScopeIndex: number,
+  hoverScopeIndex: number,
+  placement: 'before' | 'after',
+): PriorityDropTarget | null {
+  const displaySlot = placement === 'before' ? hoverDisplayIndex : hoverDisplayIndex + 1;
+  if (displaySlot === fromDisplayIndex || displaySlot === fromDisplayIndex + 1) {
+    return null;
+  }
+  const scopeSlot = placement === 'before' ? hoverScopeIndex : hoverScopeIndex + 1;
+  const toIndex = scopeSlot > fromScopeIndex ? scopeSlot - 1 : scopeSlot;
+  return { hoverIndex: hoverScopeIndex, placement, toIndex };
+}
+
 /**
  * Moves `targetIds` to the top (index 0) of `fullOrder`, preserving their existing order.
  */

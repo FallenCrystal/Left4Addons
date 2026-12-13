@@ -21,6 +21,8 @@ export interface UseOrganizeActionsParams {
   refresh: () => Promise<boolean>;
   setBusy: Dispatch<SetStateAction<boolean>>;
   setBatchReport: Dispatch<SetStateAction<BatchDialogPayload | null>>;
+  onLoadOrderSavedWhileUnhooked?: (pid: number | null) => void;
+  onLoadOrderAppliedLive?: () => void;
 }
 
 export function useOrganizeActions({
@@ -34,6 +36,8 @@ export function useOrganizeActions({
   refresh,
   setBusy,
   setBatchReport,
+  onLoadOrderSavedWhileUnhooked,
+  onLoadOrderAppliedLive,
 }: UseOrganizeActionsParams) {
   const formatErr = useCallback(
     (err: unknown): string =>
@@ -491,18 +495,18 @@ export function useOrganizeActions({
           return report;
         }
 
+        const gameStatus = gameStatusRef.current;
+        const gameRunningUnhooked =
+          gameStatus.state !== 'stopped' && gameStatus.state !== 'hook_ready';
+
         if (report.appliedLive) {
+          onLoadOrderAppliedLive?.();
           if (!hotplugNotified) {
             notify(tRef.current('priority.toastAppliedLive'));
           }
-        } else if (report.requiresRestart) {
-          notify(
-            tRef.current(
-              gameStatusRef.current.canAttachHook
-                ? 'priority.toastSavedRestartCanHook'
-                : 'priority.toastSavedRestart',
-            ),
-          );
+        } else if (report.requiresRestart || gameRunningUnhooked) {
+          onLoadOrderSavedWhileUnhooked?.(gameStatus.pid ?? null);
+          notify(tRef.current('priority.toastSavedRestartOrHook'));
         } else if (report.addonlistSynced) {
           notify(tRef.current('priority.toastSavedSynced'));
         } else {
@@ -516,7 +520,18 @@ export function useOrganizeActions({
         setBusy(false);
       }
     },
-    [client, formatErr, gameStatusRef, getHotplugNotifySeq, notify, refresh, setBusy, tRef],
+    [
+      client,
+      formatErr,
+      gameStatusRef,
+      getHotplugNotifySeq,
+      notify,
+      onLoadOrderAppliedLive,
+      onLoadOrderSavedWhileUnhooked,
+      refresh,
+      setBusy,
+      tRef,
+    ],
   );
 
   const resetAddonLoadOrder = useCallback(
@@ -525,16 +540,6 @@ export function useOrganizeActions({
         () => client.resetAddonLoadOrder(),
         null,
         () => tRef.current('priority.toastReset'),
-      ),
-    [client, runBusyAction, tRef],
-  );
-
-  const importLoadOrderFromAddonlist = useCallback(
-    () =>
-      runBusyAction(
-        () => client.importLoadOrderFromAddonlist(),
-        null,
-        () => tRef.current('priority.toastImported'),
       ),
     [client, runBusyAction, tRef],
   );
@@ -562,6 +567,5 @@ export function useOrganizeActions({
     applyProfile,
     setAddonLoadOrder,
     resetAddonLoadOrder,
-    importLoadOrderFromAddonlist,
   };
 }

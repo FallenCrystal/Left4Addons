@@ -127,6 +127,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   );
   const [gameBusy, setGameBusy] = useState(false);
   const [lastHotplugReport, setLastHotplugReport] = useState<HotplugSyncReport | null>(null);
+  const [hotplugReloadToastOpen, setHotplugReloadToastOpen] = useState(false);
 
   const gameStatusRef = useRef<GameInstanceStatus>(gameStatus);
   const gameBusyRef = useRef(false);
@@ -137,9 +138,23 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const manualSyncInFlightRef = useRef(false);
   const hotplugNotifySeqRef = useRef(0);
   const lastHotplugSnackIdRef = useRef<number | null>(null);
+  const pendingOrderReloadRef = useRef<{ pid: number | null } | null>(null);
   const hotplugNotifyHistoryRef = useRef<
     Array<{ seq: number; vpkBaseNames: string[]; deferredOrWarned: boolean }>
   >([]);
+
+  const markPendingHotplugOrderReload = useCallback((pid: number | null = null) => {
+    pendingOrderReloadRef.current = { pid };
+  }, []);
+
+  const clearPendingHotplugOrderReload = useCallback(() => {
+    pendingOrderReloadRef.current = null;
+    setHotplugReloadToastOpen(false);
+  }, []);
+
+  const dismissHotplugReloadToast = useCallback(() => {
+    setHotplugReloadToastOpen(false);
+  }, []);
 
   const enterGameBusy = useCallback(() => {
     busyCountRef.current += 1;
@@ -197,6 +212,25 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     lastProbeAtRef.current = Date.now();
     gameStatusRef.current = next;
     setGameStatus(next);
+
+    if (next.state === 'stopped') {
+      pendingOrderReloadRef.current = null;
+      setHotplugReloadToastOpen(false);
+    } else {
+      if (next.state !== 'hook_ready') {
+        setHotplugReloadToastOpen(false);
+      }
+      const pending = pendingOrderReloadRef.current;
+      if (pending !== null) {
+        if (pending.pid !== null && next.pid !== null && pending.pid !== next.pid) {
+          pendingOrderReloadRef.current = null;
+          setHotplugReloadToastOpen(false);
+        } else if (next.state === 'hook_ready') {
+          pendingOrderReloadRef.current = null;
+          setHotplugReloadToastOpen(true);
+        }
+      }
+    }
   }, []);
 
   const bumpStatusSeq = useCallback(() => {
@@ -427,6 +461,8 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const syncGameHotplug = useCallback(
     async (forceFullReload = false): Promise<HotplugSyncReport | null> => {
       if (gameBusyRef.current) return null;
+      pendingOrderReloadRef.current = null;
+      setHotplugReloadToastOpen(false);
       enterGameBusy();
       manualSyncInFlightRef.current = true;
       try {
@@ -454,6 +490,10 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     gameStatusRef,
     gameBusy,
     lastHotplugReport,
+    hotplugReloadToastOpen,
+    markPendingHotplugOrderReload,
+    clearPendingHotplugOrderReload,
+    dismissHotplugReloadToast,
     getHotplugNotifySeq,
     getLastHotplugSnackId,
     hasHotplugNotifiedForAddon,

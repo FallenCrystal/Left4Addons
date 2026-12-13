@@ -2114,39 +2114,6 @@ impl L4aEngine {
         Ok(state)
     }
 
-    pub fn import_load_order_from_addonlist(&self) -> Result<LoadPriorityState, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        let Some((addonlist_path, addons_dir)) = resolve_addonlist_context(&cfg, true) else {
-            return Err(CoreError::NotFound(
-                "priority.errors.addonlistNotFound".into(),
-            ));
-        };
-        let addons = self.db.list_addons()?;
-        let physical_rows = self.db.list_physical_files()?;
-        let mapper = AddonlistRelMapper::new(&cfg, Some(&addons_dir));
-        let indexed = mapper.indexed_from_rows_and_addons(&physical_rows, &addons);
-        let ranks = read_addonlist_ranks(&addonlist_path, &addons_dir, &cfg, &indexed).map_err(
-            |err| {
-                tracing::warn!(error = %err, "Failed to read addonlist.txt for load priority import");
-                CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
-            },
-        )?;
-
-        let installed = sort_installed_addons_by_priority(
-            &addons,
-            &HashMap::new(),
-            &ranks.rank_by_key,
-            &mapper,
-        );
-        let ordered_ids: Vec<AddonId> = installed.into_iter().map(|a| a.id.clone()).collect();
-        self.db.replace_load_order(&ordered_ids)?;
-        let state = self.compute_load_priority_state(&cfg, &addons)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(state)
-    }
-
     fn clone_game_sync_ctx(&self) -> GameSyncCtx {
         GameSyncCtx {
             db: self.db.clone(),
