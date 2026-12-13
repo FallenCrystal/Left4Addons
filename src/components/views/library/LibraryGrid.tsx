@@ -50,9 +50,8 @@ export interface LibraryGridProps {
   liveDownloads: Record<string, LiveDownloadState>;
   busy: boolean;
   forceShowHiddenCards?: boolean;
-  activeFolderFilterId?: string;
   getFolderBadge?: (entry: LibraryDisplayItem) => LibraryFolderBadgeInfo | null;
-  onSelectFolderFilter?: (folderId: string) => void;
+  onOpenFolder?: (folderId: string) => void;
   onToggleSelect: (id: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -73,8 +72,7 @@ interface BundleGridCardProps {
   busy: boolean;
   forceShowHiddenCards: boolean;
   folderBadge?: LibraryFolderBadgeInfo | null;
-  folderBadgeActive?: boolean;
-  onSelectFolderFilter?: (folderId: string) => void;
+  onOpenFolder?: (folderId: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onInspectBundle: (bundleId: string) => void;
   onBatchToggle: (addonIds: string[], enabled: boolean) => void;
@@ -91,8 +89,7 @@ function BundleGridCard({
   busy,
   forceShowHiddenCards,
   folderBadge,
-  folderBadgeActive = false,
-  onSelectFolderFilter,
+  onOpenFolder,
   onToggleSelectMany,
   onInspectBundle,
   onBatchToggle,
@@ -240,9 +237,8 @@ function BundleGridCard({
             <div className="l4a-card-folder-row">
               <FolderBadgeChip
                 badge={folderBadge}
-                active={folderBadgeActive}
-                tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-                onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+                tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+                onClick={() => onOpenFolder?.(folderBadge.id)}
               />
             </div>
           )}
@@ -318,8 +314,7 @@ interface AddonGridCardProps {
   busy: boolean;
   forceShowHiddenCards: boolean;
   folderBadge?: LibraryFolderBadgeInfo | null;
-  folderBadgeActive?: boolean;
-  onSelectFolderFilter?: (folderId: string) => void;
+  onOpenFolder?: (folderId: string) => void;
   onToggleSelect: (id: string) => void;
   onSelectAddon: (addon: AddonSummary) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
@@ -337,8 +332,7 @@ function AddonGridCard({
   busy,
   forceShowHiddenCards,
   folderBadge,
-  folderBadgeActive = false,
-  onSelectFolderFilter,
+  onOpenFolder,
   onToggleSelect,
   onSelectAddon,
   onToggleSingle,
@@ -519,9 +513,8 @@ function AddonGridCard({
             <div className="l4a-card-folder-row">
               <FolderBadgeChip
                 badge={folderBadge}
-                active={folderBadgeActive}
-                tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-                onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+                tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+                onClick={() => onOpenFolder?.(folderBadge.id)}
               />
             </div>
           )}
@@ -620,9 +613,8 @@ export function LibraryGrid({
   liveDownloads,
   busy,
   forceShowHiddenCards = false,
-  activeFolderFilterId,
   getFolderBadge,
-  onSelectFolderFilter,
+  onOpenFolder,
   onToggleSelect,
   onToggleSelectMany,
   onSelectAddon,
@@ -636,7 +628,6 @@ export function LibraryGrid({
     <div className="l4a-grid">
       {displayItems.map((entry) => {
         const folderBadge = getFolderBadge?.(entry) ?? null;
-        const folderBadgeActive = Boolean(folderBadge && activeFolderFilterId === folderBadge.id);
         if (entry.kind === 'bundle') {
           return (
             <BundleGridCard
@@ -650,8 +641,7 @@ export function LibraryGrid({
               busy={busy}
               forceShowHiddenCards={forceShowHiddenCards}
               folderBadge={folderBadge}
-              folderBadgeActive={folderBadgeActive}
-              onSelectFolderFilter={onSelectFolderFilter}
+              onOpenFolder={onOpenFolder}
               onToggleSelectMany={onToggleSelectMany}
               onInspectBundle={onInspectBundle}
               onBatchToggle={onBatchToggle}
@@ -673,8 +663,7 @@ export function LibraryGrid({
             busy={busy}
             forceShowHiddenCards={forceShowHiddenCards}
             folderBadge={folderBadge}
-            folderBadgeActive={folderBadgeActive}
-            onSelectFolderFilter={onSelectFolderFilter}
+            onOpenFolder={onOpenFolder}
             onToggleSelect={onToggleSelect}
             onSelectAddon={onSelectAddon}
             onToggleSingle={onToggleSingle}

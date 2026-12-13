@@ -61,6 +61,7 @@ export function App() {
     themePref.mode === 'system' ? systemScheme : themePref.mode;
 
   const [externalFilter, setExternalFilter] = useState<ExternalAddonFilter | null>(null);
+  const [pendingOrganizeFolderId, setPendingOrganizeFolderId] = useState<string | null>(null);
   const [detailAddonId, setDetailAddonId] = useState<string | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
   const [tasksTab, setTasksTab] = useState<'queue' | 'sync'>('queue');
@@ -521,6 +522,10 @@ export function App() {
             onDownloadItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
             onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
             onOpenInFileManager={handleOpenInFileManager}
+            onOpenFolderInOrganize={(folderId) => {
+              setPendingOrganizeFolderId(folderId);
+              setDestination('organize');
+            }}
             onCopy={(text) => void handleCopy(text)}
           />
         )}
@@ -542,6 +547,8 @@ export function App() {
             collections={ctrl.snapshot.collections}
             folders={ctrl.snapshot.folders}
             profiles={ctrl.snapshot.profiles}
+            initialFolderId={pendingOrganizeFolderId}
+            onConsumeInitialFolder={() => setPendingOrganizeFolderId(null)}
             liveDownloads={ctrl.liveDownloads}
             busy={ctrl.busy}
             onRebuildBundles={() => void ctrl.rebuildBundles()}

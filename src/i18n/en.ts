@@ -98,8 +98,8 @@ export const en = {
   sort: {
     title: 'Title',
     size: 'Size',
-    workshopId: 'ID',
-    status: 'Status',
+    enabled: 'Enabled',
+    disabled: 'Disabled',
   },
   library: {
     searchPlaceholder: 'Title, author, ID, map ID, filename',
@@ -125,14 +125,10 @@ export const en = {
     filterActive: 'Filter',
     category: 'Category',
     allCategories: 'All categories',
-    folder: 'Folder',
-    allFolders: 'All folders',
-    unorganized: 'Unorganized',
     collapseBundles: 'Group Parts',
     bundleParts: '{{count}} parts',
     bundleParts_one: '{{count}} part',
     bundleParts_other: '{{count}} parts',
-    filterByFolder: 'Filter by folder: {{name}}',
   },
   detail: {
     info: 'Info',

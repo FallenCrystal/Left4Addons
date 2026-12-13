@@ -1346,8 +1346,8 @@ export function FolderExplorerPane({
             options={[
               { value: 'title', label: t('sort.title') },
               { value: 'size', label: t('sort.size') },
-              { value: 'workshopId', label: t('sort.workshopId') },
-              { value: 'status', label: t('sort.status') },
+              { value: 'enabled', label: t('sort.enabled') },
+              { value: 'disabled', label: t('sort.disabled') },
             ]}
           />
           <IconButton

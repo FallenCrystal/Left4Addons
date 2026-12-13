@@ -41,9 +41,8 @@ export interface LibraryListProps {
   liveDownloads: Record<string, LiveDownloadState>;
   busy: boolean;
   forceShowHiddenCards?: boolean;
-  activeFolderFilterId?: string;
   getFolderBadge?: (entry: LibraryDisplayItem) => LibraryFolderBadgeInfo | null;
-  onSelectFolderFilter?: (folderId: string) => void;
+  onOpenFolder?: (folderId: string) => void;
   onToggleSelect: (id: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -63,8 +62,7 @@ interface BundleListRowProps {
   busy: boolean;
   forceShowHiddenCards: boolean;
   folderBadge?: LibraryFolderBadgeInfo | null;
-  folderBadgeActive?: boolean;
-  onSelectFolderFilter?: (folderId: string) => void;
+  onOpenFolder?: (folderId: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onInspectBundle: (bundleId: string) => void;
   onBatchToggle: (addonIds: string[], enabled: boolean) => void;
@@ -80,8 +78,7 @@ function BundleListRow({
   busy,
   forceShowHiddenCards,
   folderBadge,
-  folderBadgeActive = false,
-  onSelectFolderFilter,
+  onOpenFolder,
   onToggleSelectMany,
   onInspectBundle,
   onBatchToggle,
@@ -221,9 +218,8 @@ function BundleListRow({
           {folderBadge && (
             <FolderBadgeChip
               badge={folderBadge}
-              active={folderBadgeActive}
-              tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-              onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+              tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+              onClick={() => onOpenFolder?.(folderBadge.id)}
             />
           )}
           {visibleSummary.primaryDir && (
@@ -269,8 +265,7 @@ interface AddonListRowProps {
   busy: boolean;
   forceShowHiddenCards: boolean;
   folderBadge?: LibraryFolderBadgeInfo | null;
-  folderBadgeActive?: boolean;
-  onSelectFolderFilter?: (folderId: string) => void;
+  onOpenFolder?: (folderId: string) => void;
   onToggleSelect: (id: string) => void;
   onSelectAddon: (addon: AddonSummary) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
@@ -287,8 +282,7 @@ function AddonListRow({
   busy,
   forceShowHiddenCards,
   folderBadge,
-  folderBadgeActive = false,
-  onSelectFolderFilter,
+  onOpenFolder,
   onToggleSelect,
   onSelectAddon,
   onToggleSingle,
@@ -442,9 +436,8 @@ function AddonListRow({
           {folderBadge && (
             <FolderBadgeChip
               badge={folderBadge}
-              active={folderBadgeActive}
-              tooltip={t('library.filterByFolder', { name: folderBadge.pathLabel })}
-              onClick={() => onSelectFolderFilter?.(folderBadge.id)}
+              tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+              onClick={() => onOpenFolder?.(folderBadge.id)}
             />
           )}
           {addon.primaryDir && (
@@ -510,9 +503,8 @@ export function LibraryList({
   liveDownloads,
   busy,
   forceShowHiddenCards = false,
-  activeFolderFilterId,
   getFolderBadge,
-  onSelectFolderFilter,
+  onOpenFolder,
   onToggleSelect,
   onToggleSelectMany,
   onSelectAddon,
@@ -526,7 +518,6 @@ export function LibraryList({
     <div className="l4a-list">
       {displayItems.map((entry) => {
         const folderBadge = getFolderBadge?.(entry) ?? null;
-        const folderBadgeActive = Boolean(folderBadge && activeFolderFilterId === folderBadge.id);
         if (entry.kind === 'bundle') {
           return (
             <BundleListRow
@@ -539,8 +530,7 @@ export function LibraryList({
               busy={busy}
               forceShowHiddenCards={forceShowHiddenCards}
               folderBadge={folderBadge}
-              folderBadgeActive={folderBadgeActive}
-              onSelectFolderFilter={onSelectFolderFilter}
+              onOpenFolder={onOpenFolder}
               onToggleSelectMany={onToggleSelectMany}
               onInspectBundle={onInspectBundle}
               onBatchToggle={onBatchToggle}
@@ -561,8 +551,7 @@ export function LibraryList({
             busy={busy}
             forceShowHiddenCards={forceShowHiddenCards}
             folderBadge={folderBadge}
-            folderBadgeActive={folderBadgeActive}
-            onSelectFolderFilter={onSelectFolderFilter}
+            onOpenFolder={onOpenFolder}
             onToggleSelect={onToggleSelect}
             onSelectAddon={onSelectAddon}
             onToggleSingle={onToggleSingle}
