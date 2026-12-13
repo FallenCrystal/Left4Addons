@@ -171,6 +171,7 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
 
 export function createInitialSnapshot(): DashboardSnapshot {
   return {
+    hostOs: 'linux',
     config: {
       loadingDir: '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons',
       workshopDir: '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/workshop',
@@ -192,11 +193,13 @@ export function createInitialSnapshot(): DashboardSnapshot {
       renameRules: {
         enableWorkshopIdPrefix: true,
         enableGroupPrefix: true,
-        cleanSpecialChars: false,
+        convertFullwidthToHalfwidth: true,
+        replaceDots: true,
+        cleanNonAscii: false,
         invalidCharReplace: 'underscore',
         maxFilenameLength: 0,
-        enableTrim: true,
         enableRemoveDoubleSpaces: true,
+        measureUtf8PathLimit: true,
       },
       addonNamePreference: 'workshop_title',
       collapseCampaignBundles: true,

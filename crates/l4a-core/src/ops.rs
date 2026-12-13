@@ -65,36 +65,225 @@ fn is_windows_reserved_name(stem: &str) -> bool {
     )
 }
 
+/// L4D2 底层组件绝对路径缓冲区为 `char _[128]`，扣除结尾 NUL 字节后最多容纳 127 字节。
+pub const L4D2_MAX_ADDON_PATH_BYTES: usize = l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES;
+
+/// 非 Windows 平台始终按 UTF-8 测量路径长度，不允许关闭该开关。
+pub fn normalize_rename_rules(rules: &mut RenameRuleConfig) {
+    if !cfg!(target_os = "windows") {
+        rules.measure_utf8_path_limit = true;
+    }
+}
+
+fn effective_measure_utf8(rules: &RenameRuleConfig) -> bool {
+    cfg!(not(target_os = "windows")) || rules.measure_utf8_path_limit
+}
+
+#[cfg(target_os = "windows")]
+fn win32_acp_byte_len(text: &str) -> usize {
+    use windows_sys::Win32::Globalization::{GetACP, WideCharToMultiByte, CP_ACP, CP_UTF8};
+
+    if text.is_empty() {
+        return 0;
+    }
+    if unsafe { GetACP() } == CP_UTF8 {
+        return text.len();
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let Ok(wide_len) = i32::try_from(wide.len()) else {
+        return text.len();
+    };
+    let needed = unsafe {
+        WideCharToMultiByte(
+            CP_ACP,
+            0,
+            wide.as_ptr(),
+            wide_len,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+        )
+    };
+    if needed <= 0 {
+        text.len()
+    } else {
+        needed as usize
+    }
+}
+
+/// 测量路径在目标编码下的字节长度（不包含结尾 NUL）。
+pub fn measure_path_bytes(path: &Path, measure_utf8: bool) -> usize {
+    let text = path.to_string_lossy();
+    if measure_utf8 {
+        return text.len();
+    }
+    #[cfg(target_os = "windows")]
+    {
+        win32_acp_byte_len(&text)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = text;
+        unreachable!("non-Windows always measures UTF-8 path bytes")
+    }
+}
+
+fn clamp_stem_to_path_limit(
+    stem: &str,
+    base_dir: &Path,
+    measure_utf8: bool,
+    preserve_dir_suffix: bool,
+) -> String {
+    let dir_suffix = if preserve_dir_suffix {
+        strip_suffix_ascii_case(stem, "_dir")
+            .filter(|head| !head.trim_matches(|c| c == '.' || c == ' ').is_empty())
+            .map(|head| &stem[head.len()..])
+    } else {
+        None
+    };
+
+    let (head, ext) = match dir_suffix {
+        Some(suffix) => (&stem[..stem.len() - suffix.len()], format!("{suffix}.vpk")),
+        None => (stem, ".vpk".to_string()),
+    };
+
+    let fits = |candidate_head: &str| {
+        let full = base_dir.join(format!("{candidate_head}{ext}"));
+        measure_path_bytes(&full, measure_utf8) <= L4D2_MAX_ADDON_PATH_BYTES
+    };
+
+    if fits(head) {
+        return format!("{head}{ext}");
+    }
+
+    let chars: Vec<char> = head.chars().collect();
+    if chars.is_empty() {
+        return format!("{head}{ext}");
+    }
+
+    let mut lo = 1usize;
+    let mut hi = chars.len();
+    let mut best = 1usize;
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let candidate: String = chars[..mid].iter().collect();
+        if fits(&candidate) {
+            best = mid;
+            lo = mid + 1;
+        } else {
+            if mid == 1 {
+                break;
+            }
+            hi = mid - 1;
+        }
+    }
+
+    let mut truncated: String = chars[..best].iter().collect();
+    truncated = truncated.trim_end_matches(['.', ' ']).to_string();
+    if truncated.is_empty() {
+        truncated.push(chars[0]);
+    }
+    let reserved = match dir_suffix {
+        Some(suffix) => is_windows_reserved_name(&format!("{truncated}{suffix}")),
+        None => is_windows_reserved_name(&truncated),
+    };
+    if reserved {
+        let mut with_prefix = format!("_{truncated}");
+        while with_prefix.chars().count() > 1 && !fits(&with_prefix) {
+            with_prefix.pop();
+            while with_prefix.ends_with('.') || with_prefix.ends_with(' ') {
+                with_prefix.pop();
+            }
+        }
+        truncated = with_prefix;
+    }
+
+    format!("{truncated}{ext}")
+}
+
 /// 按规则清洗文件名并保证输出以 `.vpk` 结尾。
 pub fn sanitize_vpk_filename(raw_name: &str, rules: &RenameRuleConfig) -> String {
-    let base = strip_suffix_ascii_case(raw_name, ".vpk.disabled")
-        .or_else(|| strip_suffix_ascii_case(raw_name, ".disabled"))
-        .or_else(|| strip_suffix_ascii_case(raw_name, ".vpk"))
-        .unwrap_or(raw_name);
+    sanitize_vpk_filename_with_options(raw_name, rules, None, false)
+}
 
-    let no_ctrl: String = base.chars().filter(|c| !c.is_control()).collect();
-    let mut out = if rules.clean_special_chars {
+/// 按规则清洗文件名，并在指定目录内受 L4D2 `char _[128]` 绝对路径上限约束。
+pub fn sanitize_vpk_filename_in_dir(
+    raw_name: &str,
+    rules: &RenameRuleConfig,
+    base_dir: Option<&Path>,
+) -> String {
+    sanitize_vpk_filename_with_options(raw_name, rules, base_dir, false)
+}
+
+/// 校验重命名规则合法性（禁止将正数最大文件名长度设为过小值）。
+pub fn validate_rename_rules(rules: &RenameRuleConfig) -> Result<(), CoreError> {
+    if rules.max_filename_length > 0
+        && rules.max_filename_length < l4a_protocol::MIN_MAX_FILENAME_LENGTH
+    {
+        return Err(CoreError::InvalidInput(format!(
+            "最大文件名长度不能小于 {} 个字符（0 表示不限）",
+            l4a_protocol::MIN_MAX_FILENAME_LENGTH
+        )));
+    }
+    Ok(())
+}
+
+fn convert_fullwidth_char(c: char) -> char {
+    match c {
+        '\u{3000}' => ' ',
+        '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
+        _ => c,
+    }
+}
+
+fn sanitize_vpk_filename_with_options(
+    raw_name: &str,
+    rules: &RenameRuleConfig,
+    base_dir: Option<&Path>,
+    preserve_dir_suffix: bool,
+) -> String {
+    let raw_trimmed = raw_name.trim();
+    let base = strip_suffix_ascii_case(raw_trimmed, ".vpk.disabled")
+        .or_else(|| strip_suffix_ascii_case(raw_trimmed, ".disabled"))
+        .or_else(|| strip_suffix_ascii_case(raw_trimmed, ".vpk"))
+        .unwrap_or(raw_trimmed);
+
+    let mut prepared: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| {
+            if rules.convert_fullwidth_to_halfwidth {
+                convert_fullwidth_char(c)
+            } else {
+                c
+            }
+        })
+        .collect();
+
+    if rules.replace_dots {
+        prepared = prepared.replace('.', "_");
+    }
+
+    let mut out = win_invalid_re().replace_all(&prepared, "_").into_owned();
+    if rules.clean_non_ascii {
         let rep = match rules.invalid_char_replace {
             InvalidCharReplace::Space => " ",
             InvalidCharReplace::Empty => "",
             InvalidCharReplace::Underscore => "_",
         };
-        let mut cleaned = String::with_capacity(no_ctrl.len());
-        for c in no_ctrl.chars() {
-            if c.is_ascii_alphanumeric() || matches!(c, '_' | '(' | ')' | '[' | ']' | ' ') {
+        let mut cleaned = String::with_capacity(out.len());
+        for c in out.chars() {
+            if c.is_ascii() {
                 cleaned.push(c);
             } else {
                 cleaned.push_str(rep);
             }
         }
-        cleaned
-    } else {
-        win_invalid_re().replace_all(&no_ctrl, "_").into_owned()
-    };
-
-    if rules.enable_trim {
-        out = out.trim().to_string();
+        out = cleaned;
     }
+
+    out = out.trim().to_string();
     if rules.enable_remove_double_spaces {
         while out.contains("  ") {
             out = out.replace("  ", " ");
@@ -102,13 +291,31 @@ pub fn sanitize_vpk_filename(raw_name: &str, rules: &RenameRuleConfig) -> String
     }
     if rules.max_filename_length > 0 {
         let max_base = rules.max_filename_length.saturating_sub(4).max(1);
-        if out.chars().count() > max_base {
+        let dir_suffix = if preserve_dir_suffix {
+            strip_suffix_ascii_case(&out, "_dir")
+                .filter(|head| !head.trim_matches(['.', ' ']).is_empty())
+                .map(|head| out[head.len()..].to_string())
+        } else {
+            None
+        };
+        if let Some(suffix) = dir_suffix {
+            let head = &out[..out.len() - suffix.len()];
+            let max_head = max_base.saturating_sub(suffix.chars().count()).max(1);
+            if head.chars().count() > max_head {
+                let truncated_head: String = head.chars().take(max_head).collect();
+                let cleaned_head = truncated_head.trim_end_matches(['.', ' ']);
+                let kept_head = if cleaned_head.is_empty() {
+                    truncated_head.chars().take(1).collect()
+                } else {
+                    cleaned_head.to_string()
+                };
+                out = format!("{kept_head}{suffix}");
+            }
+        } else if out.chars().count() > max_base {
             out = out.chars().take(max_base).collect();
         }
     }
-    if rules.enable_trim {
-        out = out.trim().to_string();
-    }
+    out = out.trim().to_string();
 
     let trimmed = out.trim_matches(|c| c == '.' || c == ' ');
     let final_base = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
@@ -119,6 +326,15 @@ pub fn sanitize_vpk_filename(raw_name: &str, rules: &RenameRuleConfig) -> String
         trimmed.to_string()
     };
 
+    if let Some(dir) = base_dir.filter(|d| !d.as_os_str().is_empty()) {
+        return clamp_stem_to_path_limit(
+            &final_base,
+            dir,
+            effective_measure_utf8(rules),
+            preserve_dir_suffix,
+        );
+    }
+
     format!("{final_base}.vpk")
 }
 
@@ -128,6 +344,17 @@ pub fn build_target_vpk_name(
     group_prefix: Option<&str>,
     title: &str,
     rules: &RenameRuleConfig,
+) -> String {
+    build_target_vpk_name_in_dir(workshop_id, group_prefix, title, rules, None)
+}
+
+/// 按规则组合可读文件名，并在指定目录内受 L4D2 `char _[128]` 绝对路径上限约束。
+pub fn build_target_vpk_name_in_dir(
+    workshop_id: Option<WorkshopId>,
+    group_prefix: Option<&str>,
+    title: &str,
+    rules: &RenameRuleConfig,
+    base_dir: Option<&Path>,
 ) -> String {
     let mut parts = Vec::new();
     if rules.enable_workshop_id_prefix {
@@ -141,7 +368,7 @@ pub fn build_target_vpk_name(
         }
     }
     parts.push(title.trim().to_string());
-    sanitize_vpk_filename(&parts.join(" "), rules)
+    sanitize_vpk_filename_in_dir(&parts.join(" "), rules, base_dir)
 }
 
 pub fn preview_batch_rename(
@@ -164,6 +391,8 @@ pub fn preview_batch_rename(
     let target_set: HashSet<&AddonId> = addon_ids.iter().collect();
     let mut seen_targets = HashSet::new();
     let mut items = Vec::new();
+    let loading_dir =
+        (!config.loading_dir.trim().is_empty()).then(|| Path::new(&config.loading_dir));
 
     for addon in addons {
         if !target_set.is_empty() && !target_set.contains(&addon.id) {
@@ -189,7 +418,13 @@ pub fn preview_batch_rename(
         };
         let base_title =
             preferred_meta_title.unwrap_or_else(|| strip_leading_bracket_prefixes(&addon.title));
-        let target_vpk = build_target_vpk_name(addon.workshop_id, group_prefix, base_title, rules);
+        let target_vpk = build_target_vpk_name_in_dir(
+            addon.workshop_id,
+            group_prefix,
+            base_title,
+            rules,
+            loading_dir,
+        );
         let conflict = plan_rename(config, &addon, &target_vpk, &mut seen_targets)
             .err()
             .map(|error| error.to_string());
@@ -300,9 +535,28 @@ pub(crate) fn apply_renames_checked(
     let mut plans = Vec::with_capacity(renames.len());
     let mut reserved_dests = HashSet::new();
     for (id, raw_name) in renames {
-        let vpk_name = sanitize_vpk_filename(raw_name, &config.rename_rules);
-        match find_addon(&addons, id)
-            .and_then(|addon| plan_rename(config, addon, &vpk_name, &mut reserved_dests))
+        let addon_res = find_addon(&addons, id);
+        let base_dir = addon_res
+            .as_ref()
+            .ok()
+            .and_then(|addon| addon_path(config, addon).ok())
+            .and_then(Path::parent)
+            .or_else(|| {
+                (!config.loading_dir.trim().is_empty()).then(|| Path::new(&config.loading_dir))
+            });
+        let has_companions = addon_res
+            .as_ref()
+            .ok()
+            .and_then(|addon| addon_path(config, addon).ok())
+            .and_then(|src| companion_dir_chunks(src).ok())
+            .is_some_and(|chunks| !chunks.is_empty());
+        let vpk_name = sanitize_vpk_filename_with_options(
+            raw_name,
+            &config.rename_rules,
+            base_dir,
+            has_companions,
+        );
+        match addon_res.and_then(|addon| plan_rename(config, addon, &vpk_name, &mut reserved_dests))
         {
             Ok(plan) => plans.push((id, plan)),
             Err(error) => {
@@ -919,22 +1173,54 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cleanup_keeps_brackets_parentheses_and_underscores() {
+    fn cleanup_converts_fullwidth_replaces_dots_and_cleans_non_ascii() {
         let mut rules = RenameRuleConfig {
-            clean_special_chars: true,
+            clean_non_ascii: true,
             ..Default::default()
         };
         for (replacement, expected) in [
-            (InvalidCharReplace::Space, "[Pack]_Map (v2) Part.vpk"),
-            (InvalidCharReplace::Underscore, "[Pack]_Map (v2)_Part_.vpk"),
-            (InvalidCharReplace::Empty, "[Pack]_Map (v2)Part.vpk"),
+            (InvalidCharReplace::Space, "[Pack]_Map (v2_4)_ Part!.vpk"),
+            (
+                InvalidCharReplace::Underscore,
+                "[Pack]_Map (v2_4)___Part!.vpk",
+            ),
+            (InvalidCharReplace::Empty, "[Pack]_Map (v2_4)_Part!.vpk"),
         ] {
             rules.invalid_char_replace = replacement;
             assert_eq!(
-                sanitize_vpk_filename("[Pack]_Map (v2):Part!.VPK", &rules),
+                sanitize_vpk_filename("  [Pack]_Map　（v2.4）：中文Part!.VPK  ", &rules),
                 expected
             );
         }
+
+        // Keeping dots and fullwidth disabled
+        let raw_rules = RenameRuleConfig {
+            convert_fullwidth_to_halfwidth: false,
+            replace_dots: false,
+            clean_non_ascii: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            sanitize_vpk_filename("  Map（v2.4）：Part  One  ", &raw_rules),
+            "Map（v2.4）：Part One.vpk"
+        );
+
+        // Rejects too-small non-zero max_filename_length, allows 0 and >= MIN_MAX_FILENAME_LENGTH
+        assert!(validate_rename_rules(&RenameRuleConfig {
+            max_filename_length: 0,
+            ..Default::default()
+        })
+        .is_ok());
+        assert!(validate_rename_rules(&RenameRuleConfig {
+            max_filename_length: 5,
+            ..Default::default()
+        })
+        .is_err());
+        assert!(validate_rename_rules(&RenameRuleConfig {
+            max_filename_length: l4a_protocol::MIN_MAX_FILENAME_LENGTH,
+            ..Default::default()
+        })
+        .is_ok());
     }
 
     #[test]
@@ -1026,5 +1312,144 @@ mod tests {
         assert!(!workshop.join("renamed_dir.vpk").exists());
         assert!(!workshop.join("renamed_000.vpk").exists());
         assert!(!workshop.join("renamed_001.vpk").exists());
+    }
+
+    #[test]
+    fn path_limit_clamps_utf8_bytes_without_splitting_chars_or_leaving_reserved_stems() {
+        let rules = RenameRuleConfig {
+            measure_utf8_path_limit: true,
+            ..Default::default()
+        };
+        let long_dir = Path::new(
+            "/home/player/.local/share/Steam/steamapps/common/Left 4 Dead 2/left4dead2/addons",
+        );
+        // Prefix "/home/.../addons/" is 81 bytes -> 46 bytes left for "<stem>.vpk" -> 42 bytes for stem.
+        let name = build_target_vpk_name_in_dir(
+            Some(WorkshopId::new(2814104912).unwrap()),
+            Some("Campaigns"),
+            "中文战役测试标题超级长一二三四五六七八九十",
+            &rules,
+            Some(long_dir),
+        );
+        let full = long_dir.join(&name);
+        assert!(
+            full.to_string_lossy().len() <= L4D2_MAX_ADDON_PATH_BYTES,
+            "full path {} exceeded {} bytes",
+            full.display(),
+            L4D2_MAX_ADDON_PATH_BYTES
+        );
+        assert!(name.ends_with(".vpk"));
+
+        // Truncating right onto a Windows reserved stem ("CON") must add '_' and still fit.
+        let reserved_dir_str = "a".repeat(L4D2_MAX_ADDON_PATH_BYTES - 8); // 119 bytes + '/' = 120, leaving 7 bytes for "<stem>.vpk" -> 3 bytes stem
+        let reserved_dir = Path::new(&reserved_dir_str);
+        let reserved_name =
+            sanitize_vpk_filename_in_dir("CON_long_addon_name.vpk", &rules, Some(reserved_dir));
+        assert_eq!(reserved_name, "_CO.vpk");
+        assert!(
+            reserved_dir.join(&reserved_name).to_string_lossy().len() <= L4D2_MAX_ADDON_PATH_BYTES
+        );
+
+        // Trailing dots/spaces exposed after truncation must be stripped.
+        let dot_dir_str = "b".repeat(L4D2_MAX_ADDON_PATH_BYTES - 10); // 117 + 1 = 118, leaving 5 bytes for stem
+        let dot_dir = Path::new(&dot_dir_str);
+        let no_dot_replace_rules = RenameRuleConfig {
+            replace_dots: false,
+            ..rules.clone()
+        };
+        let dot_name =
+            sanitize_vpk_filename_in_dir("ab.. cdef.vpk", &no_dot_replace_rules, Some(dot_dir));
+        assert_eq!(dot_name, "ab.vpk");
+        let space_name = sanitize_vpk_filename_in_dir("ab cdef.vpk", &rules, Some(reserved_dir));
+        assert_eq!(space_name, "ab.vpk");
+    }
+
+    #[test]
+    fn normalize_rename_rules_locks_utf8_on_non_windows() {
+        let mut rules = RenameRuleConfig {
+            measure_utf8_path_limit: false,
+            ..Default::default()
+        };
+        normalize_rename_rules(&mut rules);
+        if cfg!(target_os = "windows") {
+            assert!(!rules.measure_utf8_path_limit);
+        } else {
+            assert!(rules.measure_utf8_path_limit);
+        }
+    }
+
+    #[test]
+    fn apply_renames_preserves_dir_suffix_when_clamping_multi_volume_vpk() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("a".repeat(75)).join("addons");
+        let workshop = dir.path().join("workshop");
+        let cache = dir.path().join("cache");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&workshop).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+
+        let dir_vpk = nested.join("m_dir.vpk");
+        l4a_vpk::write_vpk(
+            &dir_vpk,
+            &[l4a_vpk::VpkFileToWrite {
+                ext: "txt".into(),
+                path: "".into(),
+                filename: "addoninfo".into(),
+                content: br#""AddonInfo" { "addontitle" "Multi" }"#.to_vec(),
+            }],
+        )
+        .unwrap();
+        fs::write(nested.join("m_000.vpk"), b"CHUNK0").unwrap();
+
+        let db = LocalDb::open(&dir.path().join("ops.db")).unwrap();
+        let cfg = AppConfig {
+            loading_dir: nested.to_string_lossy().into_owned(),
+            workshop_dir: workshop.to_string_lossy().into_owned(),
+            enable_dummy_bypass: false,
+            ..Default::default()
+        };
+        scan_workspace(&db, &cfg, &cache).unwrap();
+        let addon_id = db.list_addons().unwrap()[0].id.clone();
+
+        let long_target = format!("{}_dir.vpk", "campaign".repeat(10));
+        let report = apply_renames(&db, &cfg, &cache, &[(addon_id.clone(), long_target)]).unwrap();
+        assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+
+        let updated = &db.list_addons().unwrap()[0];
+        let fname = updated.current_file_name.as_deref().unwrap();
+        assert!(fname.ends_with("_dir.vpk"));
+        let full_path = nested.join(fname);
+        assert!(full_path.is_file());
+        assert!(full_path.to_string_lossy().len() <= L4D2_MAX_ADDON_PATH_BYTES);
+
+        // Also ensure max_filename_length preserves _dir when renaming a multi-volume VPK.
+        let mut max_len_cfg = cfg.clone();
+        max_len_cfg.rename_rules.max_filename_length = 16;
+        let clamped_report = apply_renames(
+            &db,
+            &max_len_cfg,
+            &cache,
+            &[(addon_id, "very_long_campaign_dir.vpk".into())],
+        )
+        .unwrap();
+        assert_eq!(
+            clamped_report.items[0].outcome,
+            AddonOperationOutcome::Applied
+        );
+        let updated2 = &db.list_addons().unwrap()[0];
+        let fname2 = updated2.current_file_name.as_deref().unwrap();
+        assert!(fname2.ends_with("_dir.vpk"));
+        assert!(fname2.chars().count() <= 16);
+
+        // Reserved stem with dots + _dir (when replace_dots = false) must still get '_' prefix.
+        let dir_reserved = Path::new("/tmp/addons");
+        let no_dots = RenameRuleConfig {
+            replace_dots: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            sanitize_vpk_filename_with_options("CON.1_dir.vpk", &no_dots, Some(dir_reserved), true),
+            "_CON.1_dir.vpk"
+        );
     }
 }

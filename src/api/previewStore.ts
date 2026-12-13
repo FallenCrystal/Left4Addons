@@ -34,7 +34,13 @@ import {
   type WorkshopItemRecord,
 } from './ipc';
 import { computeFilterPolicySignature } from '../utils/contentFilter';
-import { extractWorkshopIdInput, previewFilenameByRules } from '../utils/format';
+import {
+  extractWorkshopIdInput,
+  isValidMaxFilenameLength,
+  normalizeRenameRules,
+  previewFilenameByRules,
+  sanitizeVpkFilename,
+} from '../utils/format';
 import { createInitialSnapshot, PREVIEW_CATALOG } from './preview/fixtures';
 
 type EventHandler = (ev: CoreEvent) => void;
@@ -92,7 +98,12 @@ class PreviewEngine {
   }
 
   async saveConfig(config: AppConfig): Promise<AppConfig> {
-    this.state.config = structuredClone(config);
+    if (!isValidMaxFilenameLength(config.renameRules.maxFilenameLength)) {
+      throw new IpcError('invalid_input', 'maxFilenameLength is too small');
+    }
+    const next = structuredClone(config);
+    next.renameRules = normalizeRenameRules(next.renameRules, this.state.hostOs);
+    this.state.config = next;
     this.emit({ type: 'snapshot_updated', externalChange: false });
     return structuredClone(this.state.config);
   }
@@ -406,16 +417,21 @@ class PreviewEngine {
   }
 
   async previewRename(rules: RenameRuleConfig, addonIds?: string[]): Promise<RenamePreviewItem[]> {
+    const normalized = normalizeRenameRules(rules, this.state.hostOs);
     const idSet = addonIds && addonIds.length > 0 ? new Set(addonIds) : null;
     return this.state.addons
       .filter((a) => a.installState === 'installed' && a.currentFileName && (!idSet || idSet.has(a.id)))
       .map((a) => ({
         addonId: a.id,
         currentFileName: a.currentFileName!,
-        targetFileName: previewFilenameByRules(rules, {
-          workshopId: a.workshopId,
-          title: a.title,
-        }),
+        targetFileName: previewFilenameByRules(
+          normalized,
+          {
+            workshopId: a.workshopId,
+            title: a.title,
+          },
+          { baseDir: this.state.config.loadingDir },
+        ),
       }));
   }
 
@@ -429,7 +445,9 @@ class PreviewEngine {
           error: { code: 'not_found' as const, message: 'Not found' },
         };
       }
-      addon.currentFileName = newName;
+      addon.currentFileName = sanitizeVpkFilename(newName, this.state.config.renameRules, {
+        baseDir: this.state.config.loadingDir,
+      });
       return { addonId, status: 'applied' as const };
     });
     this.emit({ type: 'snapshot_updated', externalChange: false });

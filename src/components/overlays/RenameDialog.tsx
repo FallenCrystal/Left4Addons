@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowRight, Sparkles } from 'lucide-react';
 import type {
@@ -7,7 +7,12 @@ import type {
   RenamePreviewItem,
   RenameRuleConfig,
 } from '../../api/ipc';
-import { resolveAddonMetadataTitle, stripLeadingBracketPrefixes } from '../../utils/format';
+import {
+  isWindowsHost,
+  normalizeRenameRules,
+  resolveAddonMetadataTitle,
+  stripLeadingBracketPrefixes,
+} from '../../utils/format';
 import { Button, Dialog, FilterChip, LinearProgress, TextField } from '../m3/primitives';
 
 export interface SingleRenameDialogProps {
@@ -88,6 +93,7 @@ export interface BatchRenameDialogProps {
   open: boolean;
   addonIds: string[];
   initialRules: RenameRuleConfig;
+  hostOs?: string;
   busy: boolean;
   onPreview: (rules: RenameRuleConfig, addonIds: string[]) => Promise<RenamePreviewItem[]>;
   onConfirm: (rules: RenameRuleConfig, renames: [string, string][]) => Promise<void>;
@@ -98,24 +104,29 @@ export function BatchRenameDialog({
   open,
   addonIds,
   initialRules,
+  hostOs,
   busy,
   onPreview,
   onConfirm,
   onClose,
 }: BatchRenameDialogProps) {
   const { t } = useTranslation();
-  const [rules, setRules] = useState<RenameRuleConfig>(initialRules);
+  const isWindows = isWindowsHost(hostOs);
+  const [rules, setRules] = useState<RenameRuleConfig>(() =>
+    normalizeRenameRules(initialRules, hostOs),
+  );
   const [previewState, setPreviewState] = useState<{
     reqKey: string;
     items: RenamePreviewItem[];
   } | null>(null);
 
-  const reqKey = open ? `${JSON.stringify(rules)}|${addonIds.join(',')}` : '';
+  const effectiveRules = useMemo(() => normalizeRenameRules(rules, hostOs), [rules, hostOs]);
+  const reqKey = open ? `${JSON.stringify(effectiveRules)}|${addonIds.join(',')}` : '';
 
   useEffect(() => {
     if (!open) return;
     let active = true;
-    void onPreview(rules, addonIds)
+    void onPreview(effectiveRules, addonIds)
       .then((res) => {
         if (active) setPreviewState({ reqKey, items: res });
       })
@@ -125,7 +136,7 @@ export function BatchRenameDialog({
     return () => {
       active = false;
     };
-  }, [open, rules, addonIds, onPreview, reqKey]);
+  }, [open, effectiveRules, addonIds, onPreview, reqKey]);
 
   const loading = open && previewState?.reqKey !== reqKey;
   const items = previewState?.reqKey === reqKey ? previewState.items : [];
@@ -148,7 +159,7 @@ export function BatchRenameDialog({
           <Button
             variant="filled"
             disabled={busy || loading || validRenames.length === 0}
-            onClick={() => void onConfirm(rules, validRenames)}
+            onClick={() => void onConfirm(effectiveRules, validRenames)}
           >
             {t('common.apply')} ({validRenames.length})
           </Button>
@@ -158,34 +169,60 @@ export function BatchRenameDialog({
       <div className="md-chip-row">
         <FilterChip
           label={t('settings.workshopIdPrefix')}
-          selected={rules.enableWorkshopIdPrefix}
+          selected={effectiveRules.enableWorkshopIdPrefix}
           onClick={() =>
             setRules((r) => ({ ...r, enableWorkshopIdPrefix: !r.enableWorkshopIdPrefix }))
           }
         />
         <FilterChip
           label={t('settings.groupPrefix')}
-          selected={rules.enableGroupPrefix}
+          selected={effectiveRules.enableGroupPrefix}
           onClick={() => setRules((r) => ({ ...r, enableGroupPrefix: !r.enableGroupPrefix }))}
         />
         <FilterChip
-          label={t('settings.cleanSpecialChars')}
-          selected={rules.cleanSpecialChars}
-          onClick={() => setRules((r) => ({ ...r, cleanSpecialChars: !r.cleanSpecialChars }))}
+          label={t('settings.convertFullwidthToHalfwidth')}
+          selected={effectiveRules.convertFullwidthToHalfwidth}
+          onClick={() =>
+            setRules((r) => ({
+              ...r,
+              convertFullwidthToHalfwidth: !r.convertFullwidthToHalfwidth,
+            }))
+          }
         />
         <FilterChip
-          label={t('settings.enableTrim')}
-          selected={rules.enableTrim}
-          onClick={() => setRules((r) => ({ ...r, enableTrim: !r.enableTrim }))}
+          label={t('settings.replaceDots')}
+          selected={effectiveRules.replaceDots}
+          onClick={() => setRules((r) => ({ ...r, replaceDots: !r.replaceDots }))}
+        />
+        <FilterChip
+          label={t('settings.cleanNonAscii')}
+          selected={effectiveRules.cleanNonAscii}
+          onClick={() => setRules((r) => ({ ...r, cleanNonAscii: !r.cleanNonAscii }))}
         />
         <FilterChip
           label={t('settings.removeDoubleSpaces')}
-          selected={rules.enableRemoveDoubleSpaces}
+          selected={effectiveRules.enableRemoveDoubleSpaces}
           onClick={() =>
             setRules((r) => ({ ...r, enableRemoveDoubleSpaces: !r.enableRemoveDoubleSpaces }))
           }
         />
+        <FilterChip
+          label={t('settings.measureUtf8PathLimit')}
+          selected={effectiveRules.measureUtf8PathLimit}
+          disabled={!isWindows}
+          onClick={() => {
+            if (isWindows) {
+              setRules((r) => ({ ...r, measureUtf8PathLimit: !r.measureUtf8PathLimit }));
+            }
+          }}
+        />
       </div>
+      <span
+        className="md-body-small"
+        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+      >
+        {t('settings.pathLimitNote')}
+      </span>
 
       {loading && <LinearProgress indeterminate label={t('dialogs.batchRenameTitle')} />}
 

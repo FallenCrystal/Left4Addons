@@ -244,11 +244,13 @@ describe('v2 IPC client wrapper', () => {
     const rules = {
       enableWorkshopIdPrefix: true,
       enableGroupPrefix: true,
-      cleanSpecialChars: false,
+      convertFullwidthToHalfwidth: true,
+      replaceDots: true,
+      cleanNonAscii: false,
       invalidCharReplace: 'underscore' as const,
       maxFilenameLength: 0,
-      enableTrim: true,
       enableRemoveDoubleSpaces: true,
+      measureUtf8PathLimit: true,
     };
     await previewRename(rules, ['ws:1']);
     expect(invokeMock).toHaveBeenCalledWith('preview_rename', { rules, addonIds: ['ws:1'] });

@@ -9,9 +9,14 @@ import {
   formatBytes,
   formatSpeed,
   getFileBaseName,
+  isValidMaxFilenameLength,
+  isWindowsHost,
   matchesAddonSearch,
+  measureUtf8Bytes,
+  normalizeRenameRules,
   previewFilenameByRules,
   resolveAddonMetadataTitle,
+  sanitizeVpkFilename,
   stripLeadingBracketPrefixes,
   stripVpkExtension,
   summarizeBatchReport,
@@ -199,24 +204,26 @@ describe('format utilities', () => {
   });
 
   it.each([
-    ['underscore', '[2814104912] [Campaigns] Chernobyl_Chapter One (v2)_.vpk'],
-    ['space', '[2814104912] [Campaigns] Chernobyl Chapter One (v2).vpk'],
-    ['empty', '[2814104912] [Campaigns] ChernobylChapter One (v2).vpk'],
-  ] as const)('previews permitted punctuation with %s replacement', (replacement, expected) => {
+    ['underscore', '[2814104912] [Campaigns] Chernobyl_Chapter One(v2_4)_Part!.vpk'],
+    ['space', '[2814104912] [Campaigns] Chernobyl_Chapter One(v2_4) Part!.vpk'],
+    ['empty', '[2814104912] [Campaigns] Chernobyl_Chapter One(v2_4)Part!.vpk'],
+  ] as const)('converts fullwidth, replaces dots, and cleans non-ASCII with %s replacement', (replacement, expected) => {
     const out = previewFilenameByRules(
       {
         enableWorkshopIdPrefix: true,
         enableGroupPrefix: true,
-        cleanSpecialChars: true,
+        convertFullwidthToHalfwidth: true,
+        replaceDots: true,
+        cleanNonAscii: true,
         invalidCharReplace: replacement,
         maxFilenameLength: 0,
-        enableTrim: true,
         enableRemoveDoubleSpaces: true,
+        measureUtf8PathLimit: true,
       },
       {
         workshopId: '2814104912',
         groupName: 'Campaigns',
-        title: '  Chernobyl:Chapter  One (v2)! ',
+        title: '  Chernobyl：Chapter  One（v2.4）中Part! ',
       },
     );
     expect(out).toBe(expected);
@@ -305,5 +312,46 @@ describe('format utilities', () => {
       ),
     ).toBe('Cannot unload Chernobyl on c1m1_hotel');
     expect(translateBackendMessage('Internal I/O failure', mockT)).toBe('Internal I/O failure');
+  });
+
+  it('caps auto-renamed paths at 127 UTF-8 bytes and locks UTF-8 measurement on non-Windows', () => {
+    const baseDir = '/home/player/.local/share/Steam/steamapps/common/Left 4 Dead 2/left4dead2/addons';
+    const rules = {
+      enableWorkshopIdPrefix: true,
+      enableGroupPrefix: true,
+      convertFullwidthToHalfwidth: true,
+      replaceDots: true,
+      cleanNonAscii: false,
+      invalidCharReplace: 'underscore' as const,
+      maxFilenameLength: 0,
+      enableRemoveDoubleSpaces: true,
+      measureUtf8PathLimit: true,
+    };
+    const fileName = previewFilenameByRules(
+      rules,
+      {
+        workshopId: '2814104912',
+        groupName: 'Campaigns',
+        title: '中文战役超长标题测试一二三四五六七八九十',
+      },
+      { baseDir },
+    );
+    expect(fileName.endsWith('.vpk')).toBe(true);
+    expect(measureUtf8Bytes(`${baseDir}/${fileName}`)).toBeLessThanOrEqual(127);
+
+    // Truncating onto a Windows reserved stem prepends '_' while keeping total bytes <= 127
+    const tightDir = 'a'.repeat(119); // + '/' + '_CO.vpk' (7) = 127
+    expect(sanitizeVpkFilename('CON_very_long_addon.vpk', rules, { baseDir: tightDir })).toBe(
+      '_CO.vpk',
+    );
+
+    expect(isWindowsHost('windows')).toBe(true);
+    expect(isWindowsHost('linux')).toBe(false);
+    expect(normalizeRenameRules({ ...rules, measureUtf8PathLimit: false }, 'linux').measureUtf8PathLimit).toBe(true);
+    expect(normalizeRenameRules({ ...rules, measureUtf8PathLimit: false }, 'windows').measureUtf8PathLimit).toBe(false);
+    expect(isValidMaxFilenameLength(0)).toBe(true);
+    expect(isValidMaxFilenameLength(4)).toBe(false);
+    expect(isValidMaxFilenameLength(9)).toBe(false);
+    expect(isValidMaxFilenameLength(10)).toBe(true);
   });
 });

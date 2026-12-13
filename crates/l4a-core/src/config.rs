@@ -133,6 +133,7 @@ pub(crate) fn load_config_with_migration(
         }
     }
     cfg.filter.max_images = cfg.filter.max_images.clamp(1, 8);
+    crate::ops::normalize_rename_rules(&mut cfg.rename_rules);
     Ok((cfg, migration))
 }
 

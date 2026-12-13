@@ -497,6 +497,7 @@ export function App() {
         {ctrl.snapshot && destination === 'settings' && (
           <SettingsView
             config={ctrl.snapshot.config}
+            hostOs={ctrl.snapshot.hostOs}
             section={settingsSection}
             onSectionChange={setSettingsSection}
             steamCaps={ctrl.steamCaps}
@@ -613,6 +614,7 @@ export function App() {
           open={batchRenameIds !== null}
           addonIds={batchRenameIds ?? []}
           initialRules={ctrl.snapshot.config.renameRules}
+          hostOs={ctrl.snapshot.hostOs}
           busy={ctrl.busy}
           onPreview={ctrl.previewRename}
           onClose={() => setBatchRenameIds(null)}
