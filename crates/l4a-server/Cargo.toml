@@ -36,6 +36,7 @@ pinyin.workspace = true
 reqwest.workspace = true
 base64.workspace = true
 tempfile.workspace = true
+image.workspace = true
 moka.workspace = true
 rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
 
@@ -47,5 +48,4 @@ tikv-jemallocator.workspace = true
 
 [dev-dependencies]
 http-body-util = "0.1"
-image.workspace = true
 l4a-core.workspace = true

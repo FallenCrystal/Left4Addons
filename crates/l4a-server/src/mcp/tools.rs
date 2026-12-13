@@ -824,7 +824,13 @@ mod tests {
 
     #[test]
     fn preview_mime_comes_from_a_bounded_image_header() {
-        let mut gif = b"GIF89a\x01\x00\x01\x00".to_vec();
+        let mut gif = Vec::new();
+        ::image::RgbaImage::from_pixel(1, 1, ::image::Rgba([10, 20, 30, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut gif),
+                ::image::ImageFormat::Gif,
+            )
+            .unwrap();
         assert_eq!(preview_mime(&gif), Some("image/gif"));
         gif[6..8].copy_from_slice(&5000u16.to_le_bytes());
         assert_eq!(preview_mime(&gif), None);

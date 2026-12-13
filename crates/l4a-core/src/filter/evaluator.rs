@@ -4,9 +4,6 @@ use crate::db::repo::{
 };
 use crate::engine::{FilterCacheState, L4aEngine};
 use crate::error::CoreError;
-use crate::filter::image_prep::{
-    self, PreparedImage, FILTER_MAX_IMAGE_BYTES as MAX_INLINE_IMAGE_BYTES,
-};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine as _;
 use chrono::Utc;
@@ -24,6 +21,7 @@ use std::sync::MutexGuard;
 use std::time::Duration;
 
 const EVAL_CONCURRENCY: usize = 4;
+const MAX_INLINE_IMAGE_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn is_loopback_url(raw: &str) -> bool {
     url::Url::parse(raw).is_ok_and(|u| {
@@ -970,19 +968,19 @@ async fn fetch_validated_remote_image(
             engine.fetch_filter_preview(url).await?
         }
     };
-    finish_filter_image(bytes).await
+    Ok(STANDARD.encode(&bytes))
 }
 
 pub(crate) async fn load_single_image(engine: &L4aEngine, src: &str) -> Result<String, CoreError> {
     if is_valid_local_cover_key(src) {
         let bytes = engine.read_cached_image(src)?;
         let _mime = detect_image_mime(&bytes, Some(src))?;
-        return finish_filter_image(bytes).await;
+        return Ok(STANDARD.encode(&bytes));
     }
 
     if has_ascii_prefix_ignore_case(src, b"data:") {
         let (_mime, bytes) = decode_data_image_url(src)?;
-        return finish_filter_image(bytes).await;
+        return Ok(STANDARD.encode(&bytes));
     }
 
     if is_remote_image_url(src) {
@@ -991,28 +989,6 @@ pub(crate) async fn load_single_image(engine: &L4aEngine, src: &str) -> Result<S
     }
 
     Err(CoreError::InvalidInput("不受支持的图片来源格式".into()))
-}
-
-/// Downscales images beyond the filter runner's pixel limits (which it would otherwise
-/// reject as decompression bombs) and base64-encodes the result.
-async fn finish_filter_image(bytes: Vec<u8>) -> Result<String, CoreError> {
-    let bytes = match image_prep::prepare_for_filter(bytes)
-        .await
-        .map_err(|err| CoreError::InvalidInput(err.to_string()))?
-    {
-        PreparedImage::Original(bytes) => bytes,
-        PreparedImage::Shrunk(shrunk) => {
-            tracing::info!(
-                source_width = shrunk.source_size.0,
-                source_height = shrunk.source_size.1,
-                width = shrunk.output_size.0,
-                height = shrunk.output_size.1,
-                "Downscaled oversized preview image before content filtering"
-            );
-            shrunk.bytes
-        }
-    };
-    Ok(STANDARD.encode(&bytes))
 }
 
 pub(crate) fn decode_data_image_url(src: &str) -> Result<(String, Vec<u8>), CoreError> {
@@ -1055,16 +1031,17 @@ fn detect_image_mime(bytes: &[u8], filename_hint: Option<&str>) -> Result<String
     if let Ok(fmt) = image::guess_format(bytes) {
         return Ok(fmt.to_mime_type().to_string());
     }
-    if let Some(name) = filename_hint {
-        match name
-            .rsplit_once('.')
-            .map(|(_, ext)| ext.to_ascii_lowercase())
-        {
-            Some(ext) if ext == "jpg" || ext == "jpeg" => return Ok("image/jpeg".into()),
-            Some(ext) if ext == "png" => return Ok("image/png".into()),
-            Some(ext) if ext == "webp" => return Ok("image/webp".into()),
-            _ => {}
-        }
+    if let Some(fmt) = filename_hint
+        .and_then(|name| std::path::Path::new(name).extension())
+        .and_then(image::ImageFormat::from_extension)
+        .filter(|fmt| {
+            matches!(
+                fmt,
+                image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP
+            )
+        })
+    {
+        return Ok(fmt.to_mime_type().to_string());
     }
     Err(CoreError::InvalidInput("无法识别图片文件格式".into()))
 }
