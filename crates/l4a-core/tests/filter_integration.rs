@@ -540,28 +540,22 @@ fn library_exclusions_and_vpk_fingerprint_invalidation() {
 }
 
 #[tokio::test]
-async fn oversized_preview_images_are_downscaled_before_reaching_the_filter() {
-    // Wider than the runner's 4096 px cap, which Pillow would reject as a decompression bomb.
+async fn large_preview_images_are_passed_through_unchanged_to_the_filter() {
     let big: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(5000, 400, Rgb([30, 60, 90]));
     let mut png = Cursor::new(Vec::new());
     big.write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let big_data_url = format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(png.into_inner())
-    );
+    let original_png = png.into_inner();
+    let expected_b64 = STANDARD.encode(&original_png);
+    let big_data_url = format!("data:image/png;base64,{expected_b64}");
 
-    let seen_sizes = Arc::new(Mutex::new(Vec::<(u32, u32)>::new()));
-    let seen_ref = seen_sizes.clone();
+    let seen_payloads = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_ref = seen_payloads.clone();
     let app = Router::new().route(
         "/predict",
         post(move |Json(req): Json<RawFilterPredictRequest>| {
             let seen_ref = seen_ref.clone();
             async move {
-                for b64 in &req.images_base64 {
-                    let bytes = STANDARD.decode(b64).unwrap();
-                    let img = image::load_from_memory(&bytes).unwrap();
-                    seen_ref.lock().unwrap().push((img.width(), img.height()));
-                }
+                seen_ref.lock().unwrap().extend(req.images_base64);
                 Json(json!({ "prob": 0.02, "gore_prob": 0.01, "nsfw_prob": 0.02 }))
             }
         }),
@@ -607,13 +601,13 @@ async fn oversized_preview_images_are_downscaled_before_reaching_the_filter() {
     );
 
     assert_eq!(verdicts.len(), 1);
-    assert!(verdicts[0].complete, "oversized image must not be dropped");
+    assert!(verdicts[0].complete, "large image must not be dropped");
     assert_eq!(verdicts[0].evaluated_image_indices, vec![0]);
-    let seen = seen_sizes.lock().unwrap().clone();
+    let seen = seen_payloads.lock().unwrap().clone();
     assert!(!seen.is_empty());
     assert!(
-        seen.iter().all(|&size| size == (4096, 327)),
-        "filter received images outside the runner limits: {seen:?}"
+        seen.iter().all(|b64| b64 == &expected_b64),
+        "filter must receive original image bytes without resizing"
     );
 }
 

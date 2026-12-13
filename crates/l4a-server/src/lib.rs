@@ -14,7 +14,7 @@ pub mod web_assets;
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-// Bound jemalloc to 2 arenas, release virtual mappings for the RLIMIT_AS WebP worker,
+// Bound jemalloc to 2 arenas, release unused virtual mappings to the kernel,
 // and decay dirty/muzzy pages back to the kernel after bursty queries or sync ticks.
 #[cfg(target_os = "linux")]
 #[allow(non_upper_case_globals)]

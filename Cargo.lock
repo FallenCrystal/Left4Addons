@@ -2544,7 +2544,6 @@ dependencies = [
  "l4a-logging",
  "l4a-protocol",
  "l4a-vpk",
- "libc",
  "libloading 0.8.9",
  "notify",
  "regex",
