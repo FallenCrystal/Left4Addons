@@ -430,7 +430,9 @@ export const zh = {
     refreshSdk: '检测',
     workshopIdPrefix: 'Workshop ID 前缀',
     groupPrefix: '分组前缀',
-    cleanSpecialChars: '清理特殊字符',
+    convertFullwidthToHalfwidth: '全角符号转半角',
+    replaceDots: '将 "." 替换为 "_"',
+    cleanNonAscii: '清理非 ASCII 字符',
     invalidCharReplace: '替换字符',
     replace: {
       underscore: '_',
@@ -438,9 +440,20 @@ export const zh = {
       empty: '删除',
     },
     maxFilenameLength: '最大长度 (0 不限)',
-    enableTrim: '去首尾空格',
+    maxFilenameLengthTooSmall: '最大长度设为非 0 时不能小于 {{min}} 个字符。',
     removeDoubleSpaces: '合并多空格',
+    measureUtf8PathLimit: '按 Linux UTF-8 测量路径上限',
+    measureUtf8PathLimitHintWindows:
+      '开启后按 Linux UTF-8 字节数校验 127 字节路径上限（关闭时按 Windows 当前系统 ANSI 编码测量）。',
+    measureUtf8PathLimitHintFixed:
+      '非 Windows 系统固定按 UTF-8 字节数校验 127 字节路径上限，无法关闭。',
+    pathLimitNote:
+      '自动重命名默认去除首尾空格，并确保完整绝对路径不超过 127 字节（求生之路 2 底层 char _[128] 缓冲区上限），否则组件不会被加载。',
     previewLabel: '预览',
+    previewSampleTitle: '预览示例标题',
+    previewSampleWorkshopId: '示例 Workshop ID',
+    previewSampleGroup: '示例分组',
+    resetPreviewSample: '重置示例',
     themeMode: '主题',
     theme: {
       system: '跟随系统',

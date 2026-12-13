@@ -347,6 +347,11 @@ pub enum InvalidCharReplace {
     Empty,
 }
 
+/// L4D2 底层组件绝对路径缓冲区为 `char _[128]`，扣除结尾 NUL 字节后最多容纳 127 字节。
+pub const L4D2_MAX_ADDON_PATH_BYTES: usize = 127;
+/// 指定的非零最大文件名长度下限（0 表示不限；否则至少为 10 个字符以保证合理文件名与 `.vpk` 后缀）。
+pub const MIN_MAX_FILENAME_LENGTH: usize = 10;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameRuleConfig {
@@ -354,20 +359,28 @@ pub struct RenameRuleConfig {
     pub enable_workshop_id_prefix: bool,
     #[serde(default = "default_true_flag")]
     pub enable_group_prefix: bool,
-    #[serde(default)]
-    pub clean_special_chars: bool,
+    #[serde(default = "default_true_flag")]
+    pub convert_fullwidth_to_halfwidth: bool,
+    #[serde(default = "default_true_flag")]
+    pub replace_dots: bool,
+    #[serde(default, alias = "cleanSpecialChars", alias = "clean_special_chars")]
+    pub clean_non_ascii: bool,
     #[serde(default)]
     pub invalid_char_replace: InvalidCharReplace,
     #[serde(default)]
     pub max_filename_length: usize,
     #[serde(default = "default_true_flag")]
-    pub enable_trim: bool,
-    #[serde(default = "default_true_flag")]
     pub enable_remove_double_spaces: bool,
+    #[serde(default = "default_measure_utf8_path_limit")]
+    pub measure_utf8_path_limit: bool,
 }
 
 fn default_true_flag() -> bool {
     true
+}
+
+fn default_measure_utf8_path_limit() -> bool {
+    cfg!(not(target_os = "windows"))
 }
 
 impl Default for RenameRuleConfig {
@@ -375,11 +388,13 @@ impl Default for RenameRuleConfig {
         Self {
             enable_workshop_id_prefix: true,
             enable_group_prefix: true,
-            clean_special_chars: false,
+            convert_fullwidth_to_halfwidth: true,
+            replace_dots: true,
+            clean_non_ascii: false,
             invalid_char_replace: InvalidCharReplace::Underscore,
             max_filename_length: 0,
-            enable_trim: true,
             enable_remove_double_spaces: true,
+            measure_utf8_path_limit: default_measure_utf8_path_limit(),
         }
     }
 }
@@ -592,6 +607,8 @@ pub struct TaskRecord {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
+    #[serde(default = "default_host_os")]
+    pub host_os: String,
     pub config: AppConfig,
     pub addons: Vec<AddonSummary>,
     pub bundles: Vec<BundleRecord>,
@@ -608,6 +625,10 @@ pub struct DashboardSnapshot {
     pub filter_policy_signature: String,
     #[serde(default)]
     pub filter_cache_generation: u64,
+}
+
+fn default_host_os() -> String {
+    std::env::consts::OS.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

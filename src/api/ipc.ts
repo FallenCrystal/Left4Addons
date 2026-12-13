@@ -160,14 +160,19 @@ export interface TaskRecord {
 
 export type InvalidCharReplace = 'space' | 'underscore' | 'empty';
 
+export const L4D2_MAX_ADDON_PATH_BYTES = 127;
+export const MIN_MAX_FILENAME_LENGTH = 10;
+
 export interface RenameRuleConfig {
   enableWorkshopIdPrefix: boolean;
   enableGroupPrefix: boolean;
-  cleanSpecialChars: boolean;
+  convertFullwidthToHalfwidth: boolean;
+  replaceDots: boolean;
+  cleanNonAscii: boolean;
   invalidCharReplace: InvalidCharReplace;
   maxFilenameLength: number;
-  enableTrim: boolean;
   enableRemoveDoubleSpaces: boolean;
+  measureUtf8PathLimit: boolean;
 }
 
 export interface RenamePreviewItem {
@@ -466,6 +471,7 @@ export interface AppConfig {
 }
 
 export interface DashboardSnapshot {
+  hostOs?: string;
   config: AppConfig;
   addons: AddonSummary[];
   bundles: BundleRecord[];

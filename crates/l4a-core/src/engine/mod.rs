@@ -120,10 +120,10 @@ impl L4aEngine {
             }
         }
 
-        let (mut config, filter_migration) = load_config_with_migration(&paths.settings_path)?;
+        let (mut config, startup_migration) = load_config_with_migration(&paths.settings_path)?;
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter);
-        let mut config_needs_save = filter_migration.any();
+        let mut config_needs_save = startup_migration.any();
         if config.loading_dir.is_empty() {
             if let Some(detected) = crate::steam::detect_l4d2_addons_path() {
                 let loading = Path::new(&detected);
@@ -248,6 +248,7 @@ impl L4aEngine {
         }
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter);
+        crate::ops::normalize_rename_rules(&mut config.rename_rules);
         mirror.set_https_only(config.https_only);
         let local_filter = Arc::new(LocalFilterManager::new(events.clone()));
         let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
@@ -400,6 +401,8 @@ impl L4aEngine {
         }
         next.download_concurrency = next.download_concurrency.clamp(1, 8);
         sanitize_filter_config(&mut next.filter)?;
+        crate::ops::normalize_rename_rules(&mut next.rename_rules);
+        crate::ops::validate_rename_rules(&next.rename_rules)?;
         save_config(&self.paths.settings_path, &next)?;
         let filter_cache = self.filter_cache.lock().unwrap();
         let (
@@ -652,6 +655,7 @@ impl L4aEngine {
             .collect();
 
         Ok(DashboardSnapshot {
+            host_os: std::env::consts::OS.to_string(),
             config,
             addons,
             bundles: self.db.list_bundles()?,
@@ -801,6 +805,9 @@ loadingDir = {:?}
 workshopDir = {:?}
 disableSteamworksSdk = true
 
+[renameRules]
+measureUtf8PathLimit = false
+
 [filter]
 enabled = true
 mode = "catalog"
@@ -816,9 +823,15 @@ llmEnabled = true
         let engine = L4aEngine::open_default(dir.path(), Arc::new(NullEventSink)).unwrap();
         assert!(!sealed_path.exists());
         assert!(!engine.config().filter.enabled);
+        if cfg!(not(target_os = "windows")) {
+            assert!(engine.config().rename_rules.measure_utf8_path_limit);
+        }
 
         let saved = fs::read_to_string(&settings_path).unwrap();
         assert!(!saved.contains("llmEnabled"));
         assert!(!saved.contains(r#"mode = "catalog""#));
+        if cfg!(not(target_os = "windows")) {
+            assert!(saved.contains("measureUtf8PathLimit = true"));
+        }
     }
 }

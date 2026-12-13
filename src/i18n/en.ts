@@ -431,7 +431,9 @@ export const en = {
     refreshSdk: 'Check',
     workshopIdPrefix: 'Workshop ID Prefix',
     groupPrefix: 'Group Prefix',
-    cleanSpecialChars: 'Strip Special Chars',
+    convertFullwidthToHalfwidth: 'Fullwidth to Halfwidth',
+    replaceDots: 'Replace "." with "_"',
+    cleanNonAscii: 'Strip Non-ASCII Chars',
     invalidCharReplace: 'Replacement',
     replace: {
       underscore: '_',
@@ -439,9 +441,20 @@ export const en = {
       empty: 'Drop',
     },
     maxFilenameLength: 'Max Length (0 = none)',
-    enableTrim: 'Trim Whitespace',
+    maxFilenameLengthTooSmall: 'When non-zero, max length must be at least {{min}} characters.',
     removeDoubleSpaces: 'Collapse Spaces',
+    measureUtf8PathLimit: 'Measure Path Limit as Linux UTF-8',
+    measureUtf8PathLimitHintWindows:
+      'Check the 127-byte L4D2 path limit using Linux UTF-8 byte length instead of Windows ANSI.',
+    measureUtf8PathLimitHintFixed:
+      'Always enabled on non-Windows systems to match UTF-8 filesystem paths.',
+    pathLimitNote:
+      'Auto-rename always trims leading/trailing whitespace and caps the full absolute path at 127 bytes (L4D2 char _[128] buffer limit) so the addon can still load.',
     previewLabel: 'Preview',
+    previewSampleTitle: 'Sample Title',
+    previewSampleWorkshopId: 'Sample Workshop ID',
+    previewSampleGroup: 'Sample Group',
+    resetPreviewSample: 'Reset Sample',
     themeMode: 'Theme',
     theme: {
       system: 'System',

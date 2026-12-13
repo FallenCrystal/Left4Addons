@@ -2813,3 +2813,97 @@ async fn search_workshop_deduplicates_dependencies_and_hydrates_cached_titles() 
     assert_eq!(deps[0].workshop_id, dep_id);
     assert_eq!(deps[0].title.as_deref(), Some("Cached Shared Materials"));
 }
+
+#[tokio::test]
+async fn auto_rename_enforces_l4d2_128_byte_path_limit_and_host_os_snapshot() {
+    let dir = tempdir().unwrap();
+    let loading_dir = if dir.path().to_string_lossy().len() <= 70 {
+        dir.path()
+            .join("steamapps/common/Left 4 Dead 2/left4dead2/addons")
+    } else {
+        dir.path().join("addons")
+    };
+    let workshop_dir = loading_dir.join("workshop");
+    std::fs::create_dir_all(&workshop_dir).unwrap();
+
+    let long_title = "超长中文战役标题".repeat(8);
+    create_test_vpk(
+        &loading_dir.join("raw.vpk"),
+        &long_title,
+        "Author",
+        true,
+        Some("m1"),
+        b"payload",
+    );
+
+    let cfg = AppConfig {
+        loading_dir: loading_dir.to_string_lossy().into_owned(),
+        workshop_dir: workshop_dir.to_string_lossy().into_owned(),
+        enable_dummy_bypass: false,
+        ..Default::default()
+    };
+    let engine = make_engine(dir.path(), cfg, Arc::new(MockSteamBridge::new(false)));
+    let snap = engine.scan().unwrap();
+    assert_eq!(snap.host_os, std::env::consts::OS);
+    let aid = snap.addons[0].id.clone();
+
+    // Reject too-small non-zero max_filename_length on save_config
+    let mut invalid_len_cfg = engine.config();
+    invalid_len_cfg.rename_rules.max_filename_length = 4;
+    assert!(matches!(
+        engine.save_config(invalid_len_cfg),
+        Err(CoreError::InvalidInput(_))
+    ));
+
+    // Even if a client sends measure_utf8_path_limit = false on non-Windows, save_config locks it to true.
+    let mut next_cfg = engine.config();
+    next_cfg.rename_rules.measure_utf8_path_limit = false;
+    let saved = engine.save_config(next_cfg).unwrap();
+    if cfg!(not(target_os = "windows")) {
+        assert!(saved.rename_rules.measure_utf8_path_limit);
+    }
+
+    // Preview with measure_utf8_path_limit = false obeys the host's effective limit
+    // (CP_ACP on Windows, locked UTF-8 on non-Windows).
+    let mut rules = saved.rename_rules.clone();
+    rules.measure_utf8_path_limit = false;
+    let acp_or_locked_preview = engine
+        .preview_rename(&rules, std::slice::from_ref(&aid))
+        .unwrap();
+    assert_eq!(acp_or_locked_preview.len(), 1);
+    assert!(acp_or_locked_preview[0].conflict.is_none());
+    let acp_target_path = loading_dir.join(&acp_or_locked_preview[0].target_file_name);
+    assert!(
+        l4a_core::ops::measure_path_bytes(
+            &acp_target_path,
+            saved.rename_rules.measure_utf8_path_limit,
+        ) <= l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES,
+        "target path {} exceeded {} bytes under active path limit",
+        acp_target_path.display(),
+        l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES
+    );
+
+    // Enabling measure_utf8_path_limit enforces <= 127 UTF-8 bytes on all platforms including Windows.
+    let mut utf8_cfg = engine.config();
+    utf8_cfg.rename_rules.measure_utf8_path_limit = true;
+    let utf8_saved = engine.save_config(utf8_cfg).unwrap();
+    assert!(utf8_saved.rename_rules.measure_utf8_path_limit);
+    let preview = engine
+        .preview_rename(&utf8_saved.rename_rules, std::slice::from_ref(&aid))
+        .unwrap();
+    assert_eq!(preview.len(), 1);
+    assert!(preview[0].conflict.is_none());
+    let target_path = loading_dir.join(&preview[0].target_file_name);
+    assert!(
+        target_path.to_string_lossy().len() <= l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES,
+        "target path {} exceeded {} UTF-8 bytes",
+        target_path.display(),
+        l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES
+    );
+
+    let report = engine
+        .apply_renames(&[(aid, preview[0].target_file_name.clone())])
+        .unwrap();
+    assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
+    assert!(target_path.is_file());
+}

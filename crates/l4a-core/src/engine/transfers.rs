@@ -7,7 +7,7 @@ use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::file_changes::{occupied, take_matching_dummy, FileChanges};
 use crate::lifecycle::source_provides_dependencies;
-use crate::ops::{addon_path, append_os_suffix, build_target_vpk_name, take_addon_file};
+use crate::ops::{addon_path, append_os_suffix, build_target_vpk_name_in_dir, take_addon_file};
 use crate::scanner::scan_and_commit;
 use crate::tasks::{create_task, update_task};
 use crate::workshop::{
@@ -176,9 +176,15 @@ impl L4aEngine {
             let dest = if let Some(addon) = &installed {
                 addon_path(&cfg, addon)?.to_owned()
             } else {
-                let name =
-                    build_target_vpk_name(Some(workshop_id), None, &item.title, &cfg.rename_rules);
-                let path = Path::new(&cfg.loading_dir).join(name);
+                let loading_dir = Path::new(&cfg.loading_dir);
+                let name = build_target_vpk_name_in_dir(
+                    Some(workshop_id),
+                    None,
+                    &item.title,
+                    &cfg.rename_rules,
+                    Some(loading_dir),
+                );
+                let path = loading_dir.join(name);
                 check_download_target(&self.db, &cfg, workshop_id, &path)?;
                 path
             };

@@ -213,7 +213,9 @@ impl L4aEngine {
         addon_ids: &[AddonId],
     ) -> Result<Vec<RenamePreviewItem>, CoreError> {
         let _workspace = self.lock_workspace()?;
-        preview_batch_rename(&self.db, &self.config(), rules, addon_ids)
+        let mut normalized = rules.clone();
+        crate::ops::normalize_rename_rules(&mut normalized);
+        preview_batch_rename(&self.db, &self.config(), &normalized, addon_ids)
     }
 
     pub fn apply_renames(

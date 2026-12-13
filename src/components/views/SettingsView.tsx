@@ -18,6 +18,7 @@ import {
 } from 'lucide-react';
 import {
   createDefaultGameInstanceStatus,
+  MIN_MAX_FILENAME_LENGTH,
   type AddonId,
   type AddonSummary,
   type AppConfig,
@@ -27,14 +28,17 @@ import {
   type GameInstanceStatus,
   type GameUpdateDummyPolicy,
   type HotplugSyncReport,
-  type InvalidCharReplace,
   type LaunchGameRequest,
   type LocalFilterStatus,
   type SteamCapabilities,
   type UpsertFilterExclusionRequest,
 } from '../../api/ipc';
 import type { FilterEvaluationLogEntry } from '../../state/controller/useContentFilter';
-import { previewFilenameByRules } from '../../utils/format';
+import {
+  isValidMaxFilenameLength,
+  isWindowsHost,
+  normalizeRenameRules,
+} from '../../utils/format';
 import { THEME_SEEDS, type ThemeMode, type ThemePreference } from '../../utils/theme';
 import {
   Button,
@@ -45,6 +49,7 @@ import {
 } from '../m3/primitives';
 import { FilterSettingsSection } from './settings/FilterSettingsSection';
 import { GameHookSettingsSection } from './settings/GameHookSettingsSection';
+import { RenameSettingsSection } from './settings/RenameSettingsSection';
 
 export type SettingsSection =
   | 'paths'
@@ -58,6 +63,7 @@ export type SettingsSection =
 
 export interface SettingsViewProps {
   config: AppConfig;
+  hostOs?: string;
   section: SettingsSection;
   onSectionChange: (section: SettingsSection) => void;
   steamCaps: SteamCapabilities | null;
@@ -110,8 +116,17 @@ const NOOP_ASYNC_NULL = async () => null;
 const NOOP_ASYNC_FALSE = async () => false;
 const NOOP_VOID = () => {};
 
+function normalizeFilterConfigForDirtyCheck(f: AppConfig['filter']): AppConfig['filter'] {
+  const { localWorkingDir, ...rest } = f;
+  return {
+    ...rest,
+    localWorkingDir: localWorkingDir ?? null,
+  };
+}
+
 export function SettingsView({
   config,
+  hostOs,
   section,
   onSectionChange,
   steamCaps,
@@ -181,34 +196,30 @@ export function SettingsView({
     { id: 'appearance', label: t('settings.sections.appearance'), icon: Palette },
   ];
 
-  const normalizeFilterConfigForDirtyCheck = (
-    f: AppConfig['filter'],
-  ): AppConfig['filter'] => {
-    const { localWorkingDir, ...rest } = f;
-    return {
-      ...rest,
-      localWorkingDir: localWorkingDir ?? null,
-    };
-  };
+  const isWindows = isWindowsHost(hostOs);
 
-  const normalizeConfigForDirtyCheck = (cfg: AppConfig): AppConfig => {
-    const { gameExePath, catalogServerUrl, filter, ...rest } = cfg;
-    return {
-      ...rest,
-      gameExePath: gameExePath ?? null,
-      catalogServerUrl: catalogServerUrl ?? null,
-      filter: normalizeFilterConfigForDirtyCheck(filter),
-    };
-  };
+  const configsEqual = useCallback(
+    (a: AppConfig, b: AppConfig): boolean => {
+      const normalize = (cfg: AppConfig): AppConfig => {
+        const { gameExePath, catalogServerUrl, filter, renameRules, ...rest } = cfg;
+        return {
+          ...rest,
+          gameExePath: gameExePath ?? null,
+          catalogServerUrl: catalogServerUrl ?? null,
+          renameRules: normalizeRenameRules(renameRules, hostOs),
+          filter: normalizeFilterConfigForDirtyCheck(filter),
+        };
+      };
+      return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
+    },
+    [hostOs],
+  );
 
   const updateDraft = (updater: (curr: AppConfig) => AppConfig) => {
     setDraft((prev) => updater(prev ?? config));
   };
 
-  const dirty =
-    draft !== null &&
-    JSON.stringify(normalizeConfigForDirtyCheck(draft)) !==
-      JSON.stringify(normalizeConfigForDirtyCheck(config));
+  const dirty = draft !== null && !configsEqual(draft, config);
   const pathsChanged =
     effective.loadingDir !== config.loadingDir || effective.workshopDir !== config.workshopDir;
 
@@ -230,14 +241,41 @@ export function SettingsView({
     return () => window.clearTimeout(timer);
   }, [dirty, saveBarMounted]);
 
+  const maxFilenameLengthError = !isValidMaxFilenameLength(
+    effective.renameRules.maxFilenameLength,
+  );
+
   const handleSave = useCallback(async () => {
     if (!dirty || busy || filterStatusBusy) return;
+    if (maxFilenameLengthError) {
+      onNotify(
+        t('settings.maxFilenameLengthTooSmall', { min: MIN_MAX_FILENAME_LENGTH }),
+        'error',
+      );
+      return;
+    }
     const savedDraft = draft;
-    const ok = await onSaveConfig(effective, pathsChanged);
+    const payload: AppConfig = {
+      ...effective,
+      renameRules: normalizeRenameRules(effective.renameRules, hostOs),
+    };
+    const ok = await onSaveConfig(payload, pathsChanged);
     if (ok) {
       setDraft((curr) => (curr === savedDraft ? null : curr));
     }
-  }, [busy, dirty, draft, effective, filterStatusBusy, onSaveConfig, pathsChanged]);
+  }, [
+    busy,
+    dirty,
+    draft,
+    effective,
+    filterStatusBusy,
+    hostOs,
+    maxFilenameLengthError,
+    onNotify,
+    onSaveConfig,
+    pathsChanged,
+    t,
+  ]);
 
   const handleSaveRef = useRef(handleSave);
   const pendingShortcutSaveRef = useRef(false);
@@ -283,10 +321,7 @@ export function SettingsView({
       gameExePath: draft.gameExePath ?? null,
       gameLaunchArgs: draft.gameLaunchArgs,
     };
-    if (
-      JSON.stringify(normalizeConfigForDirtyCheck(nextConfig)) ===
-      JSON.stringify(normalizeConfigForDirtyCheck(config))
-    ) {
+    if (configsEqual(nextConfig, config)) {
       return config;
     }
     if (busy || filterStatusBusy || gameBusy) return null;
@@ -302,14 +337,19 @@ export function SettingsView({
           gameExePath: saved.gameExePath,
           gameLaunchArgs: saved.gameLaunchArgs,
         };
-        return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
-          JSON.stringify(normalizeConfigForDirtyCheck(saved))
-          ? null
-          : merged;
+        return configsEqual(merged, saved) ? null : merged;
       });
     }
     return saved;
-  }, [busy, config, draft, filterStatusBusy, gameBusy, onSaveConfig]);
+  }, [
+    busy,
+    config,
+    configsEqual,
+    draft,
+    filterStatusBusy,
+    gameBusy,
+    onSaveConfig,
+  ]);
 
   const flushGameDraftRef = useRef(flushGameDraft);
   useEffect(() => {
@@ -356,11 +396,7 @@ export function SettingsView({
     });
   };
 
-  const renameSample = previewFilenameByRules(effective.renameRules, {
-    workshopId: '2814104912',
-    groupName: 'Campaigns',
-    title: '  Chernobyl:  Chapter One (v2.4)  ',
-  });
+  const effectiveRenameRules = normalizeRenameRules(effective.renameRules, hostOs);
 
   return (
     <div className="l4a-view l4a-settings-view">
@@ -477,10 +513,7 @@ export function SettingsView({
                     gameExePath: saved.gameExePath,
                     gameLaunchArgs: saved.gameLaunchArgs,
                   };
-                  return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
-                    JSON.stringify(normalizeConfigForDirtyCheck(saved))
-                    ? null
-                    : merged;
+                  return configsEqual(merged, saved) ? null : merged;
                 });
                 return true;
               }}
@@ -793,10 +826,7 @@ export function SettingsView({
                       ...curr,
                       filter: curr.filter === savedFilterDraft ? saved.filter : curr.filter,
                     };
-                    return JSON.stringify(normalizeConfigForDirtyCheck(merged)) ===
-                      JSON.stringify(normalizeConfigForDirtyCheck(saved))
-                      ? null
-                      : merged;
+                    return configsEqual(merged, saved) ? null : merged;
                   });
                 }
                 return saved;
@@ -816,158 +846,15 @@ export function SettingsView({
           )}
 
           {section === 'rename' && (
-            <section className="l4a-section-card">
-              <div className="md-field">
-                <span className="md-field-label">{t('settings.previewLabel')}</span>
-                <div className="l4a-preview-box">{renameSample}</div>
-              </div>
-
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.workshopIdPrefix')}</span>
-                <Switch
-                  checked={effective.renameRules.enableWorkshopIdPrefix}
-                  label={t('settings.workshopIdPrefix')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      renameRules: { ...d.renameRules, enableWorkshopIdPrefix: v },
-                    }))
-                  }
-                />
-              </div>
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.groupPrefix')}</span>
-                <Switch
-                  checked={effective.renameRules.enableGroupPrefix}
-                  label={t('settings.groupPrefix')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      renameRules: { ...d.renameRules, enableGroupPrefix: v },
-                    }))
-                  }
-                />
-              </div>
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.cleanSpecialChars')}</span>
-                <Switch
-                  checked={effective.renameRules.cleanSpecialChars}
-                  label={t('settings.cleanSpecialChars')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      renameRules: { ...d.renameRules, cleanSpecialChars: v },
-                    }))
-                  }
-                />
-              </div>
-              {effective.renameRules.cleanSpecialChars && (
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.invalidCharReplace')}</span>
-                  <SegmentedButton<InvalidCharReplace>
-                    ariaLabel={t('settings.invalidCharReplace')}
-                    value={effective.renameRules.invalidCharReplace}
-                    onChange={(v) =>
-                      updateDraft((d) => ({
-                        ...d,
-                        renameRules: { ...d.renameRules, invalidCharReplace: v },
-                      }))
-                    }
-                    options={[
-                      { value: 'underscore', label: t('settings.replace.underscore') },
-                      { value: 'space', label: t('settings.replace.space') },
-                      { value: 'empty', label: t('settings.replace.empty') },
-                    ]}
-                  />
-                </div>
-              )}
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.enableTrim')}</span>
-                <Switch
-                  checked={effective.renameRules.enableTrim}
-                  label={t('settings.enableTrim')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      renameRules: { ...d.renameRules, enableTrim: v },
-                    }))
-                  }
-                />
-              </div>
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.removeDoubleSpaces')}</span>
-                <Switch
-                  checked={effective.renameRules.enableRemoveDoubleSpaces}
-                  label={t('settings.removeDoubleSpaces')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      renameRules: { ...d.renameRules, enableRemoveDoubleSpaces: v },
-                    }))
-                  }
-                />
-              </div>
-              <div className="l4a-divider" />
-              <TextField
-                label={t('settings.maxFilenameLength')}
-                type="number"
-                min={0}
-                max={240}
-                value={effective.renameRules.maxFilenameLength}
-                onChange={(e) =>
-                  updateDraft((d) => ({
-                    ...d,
-                    renameRules: {
-                      ...d.renameRules,
-                      maxFilenameLength: Math.max(
-                        0,
-                        Math.min(240, Number.parseInt(e.target.value || '0', 10) || 0),
-                      ),
-                    },
-                  }))
-                }
-                trailing={
-                  <div className="l4a-row-wrap" style={{ gap: 4, flexWrap: 'nowrap' }}>
-                    <Button
-                      variant="outlined"
-                      size="sm"
-                      disabled={effective.renameRules.maxFilenameLength <= 0}
-                      onClick={() =>
-                        updateDraft((d) => ({
-                          ...d,
-                          renameRules: {
-                            ...d.renameRules,
-                            maxFilenameLength: Math.max(0, d.renameRules.maxFilenameLength - 10),
-                          },
-                        }))
-                      }
-                    >
-                      −
-                    </Button>
-                    <Button
-                      variant="outlined"
-                      size="sm"
-                      disabled={effective.renameRules.maxFilenameLength >= 240}
-                      onClick={() =>
-                        updateDraft((d) => ({
-                          ...d,
-                          renameRules: {
-                            ...d.renameRules,
-                            maxFilenameLength: Math.min(240, d.renameRules.maxFilenameLength + 10),
-                          },
-                        }))
-                      }
-                    >
-                      +
-                    </Button>
-                  </div>
-                }
-              />
-            </section>
+            <RenameSettingsSection
+              effectiveConfig={effective}
+              effectiveRenameRules={effectiveRenameRules}
+              isWindows={isWindows}
+              maxFilenameLengthError={maxFilenameLengthError}
+              onUpdateRenameRules={(updater) =>
+                updateDraft((d) => ({ ...d, renameRules: updater(d.renameRules) }))
+              }
+            />
           )}
 
           {section === 'appearance' && (
@@ -1072,7 +959,7 @@ export function SettingsView({
           <Button
             variant="filled"
             size="sm"
-            disabled={busy || filterStatusBusy || !dirty}
+            disabled={busy || filterStatusBusy || !dirty || maxFilenameLengthError}
             onClick={() => void handleSave()}
           >
             {(dirty ? pathsChanged : lastPathsChanged)

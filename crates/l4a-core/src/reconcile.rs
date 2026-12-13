@@ -2,7 +2,7 @@ use crate::db::repo::PhysicalFileRow;
 use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::file_changes::{occupied, regular_file, take_matching_dummy, FileChanges, StagedFile};
-use crate::ops::{append_os_suffix, build_target_vpk_name, strip_suffix_ascii_case};
+use crate::ops::{append_os_suffix, build_target_vpk_name_in_dir, strip_suffix_ascii_case};
 use crate::scanner::scan_and_commit;
 use chrono::Utc;
 use l4a_protocol::{
@@ -451,8 +451,15 @@ pub fn resolve_reconcile_issue(
                         }
                         _ => return Err(stale_file(Path::new(&workshop.record.path))),
                     };
-                    let name = build_target_vpk_name(Some(wid), None, &title, &config.rename_rules);
-                    let dest = Path::new(&config.loading_dir).join(name);
+                    let loading_dir = Path::new(&config.loading_dir);
+                    let name = build_target_vpk_name_in_dir(
+                        Some(wid),
+                        None,
+                        &title,
+                        &config.rename_rules,
+                        Some(loading_dir),
+                    );
+                    let dest = loading_dir.join(name);
                     if occupied(&dest)? || occupied(&append_os_suffix(&dest, ".disabled"))? {
                         return Err(CoreError::Conflict(format!(
                             "目标文件已存在: {}",
