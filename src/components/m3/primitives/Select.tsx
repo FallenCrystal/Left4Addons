@@ -47,7 +47,7 @@ export function Select<T extends string>({
     if (!open) return;
     const token = Symbol('select');
     overlayStack.push(token);
-    const onPointerDown = (e: MouseEvent) => {
+    const onPointerDown = (e: PointerEvent) => {
       if (!rootRef.current?.contains(e.target as Node)) {
         setOpen(false);
       }
@@ -62,10 +62,10 @@ export function Select<T extends string>({
         triggerRef.current?.focus();
       }
     };
-    window.addEventListener('mousedown', onPointerDown, true);
+    window.addEventListener('pointerdown', onPointerDown, true);
     window.addEventListener('keydown', onKeyDown, true);
     return () => {
-      window.removeEventListener('mousedown', onPointerDown, true);
+      window.removeEventListener('pointerdown', onPointerDown, true);
       window.removeEventListener('keydown', onKeyDown, true);
       const idx = overlayStack.lastIndexOf(token);
       if (idx >= 0) overlayStack.splice(idx, 1);
@@ -82,13 +82,16 @@ export function Select<T extends string>({
     return start;
   };
 
+  const initialActiveIndex = () =>
+    selectedIndex >= 0 ? selectedIndex : Math.max(0, findNextEnabledIndex(-1, 1));
+
   const handleTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (disabled || options.length === 0) return;
 
     if (!open) {
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
         e.preventDefault();
-        setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
+        setActiveIndex(initialActiveIndex());
         setOpen(true);
       }
       return;
@@ -118,7 +121,7 @@ export function Select<T extends string>({
     }
   };
 
-  const selectedOption = options[selectedIndex] ?? options[0];
+  const selectedOption = selectedIndex >= 0 ? options[selectedIndex] : undefined;
   const activeOption = options[activeIndex];
 
   useEffect(() => {
@@ -152,7 +155,7 @@ export function Select<T extends string>({
         onClick={() => {
           if (disabled) return;
           if (!open) {
-            setActiveIndex(selectedIndex >= 0 ? selectedIndex : 0);
+            setActiveIndex(initialActiveIndex());
           }
           setOpen((prev) => !prev);
         }}

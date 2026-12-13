@@ -374,22 +374,27 @@ impl LocalDb {
         conn: &Connection,
         only_id: Option<&FolderId>,
     ) -> Result<Vec<(AddonFolder, Vec<AddonId>)>, CoreError> {
+        let filter_id = only_id.map(FolderId::as_str);
         let mut folders = conn
             .prepare(
                 "SELECT id, parent_id, name, mode, color, note, sort_order, last_enabled_json
                  FROM org_folders WHERE (?1 IS NULL OR id = ?1)
                  ORDER BY COALESCE(parent_id, '') ASC, sort_order ASC, name COLLATE NOCASE ASC, id ASC",
             )?
-            .query_map(params![only_id.map(FolderId::as_str)], map_folder_row)?
+            .query_map(params![filter_id], map_folder_row)?
             .collect::<Result<Vec<_>, _>>()?;
         if folders.is_empty() {
             return Ok(folders);
         }
         let mut by_folder: HashMap<String, Vec<AddonId>> = HashMap::new();
         let mut stmt = conn.prepare(
-            "SELECT folder_id, addon_id FROM org_folder_addons ORDER BY sort_order ASC, addon_id ASC",
+            "SELECT folder_id, addon_id FROM org_folder_addons
+             WHERE (?1 IS NULL OR folder_id = ?1)
+             ORDER BY sort_order ASC, addon_id ASC",
         )?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?))))? {
+        for row in stmt.query_map(params![filter_id], |r| {
+            Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?)))
+        })? {
             let (fid, aid) = row?;
             by_folder.entry(fid).or_default().push(aid);
         }
@@ -488,16 +493,24 @@ impl LocalDb {
         Ok(())
     }
 
+    fn next_sort_order_tx(
+        tx: &Connection,
+        sql: &str,
+        param: Option<&str>,
+    ) -> Result<i32, CoreError> {
+        let max_order: Option<i32> = tx.query_row(sql, params![param], |r| r.get(0))?;
+        Ok(max_order.map_or(0, |v| v.saturating_add(1)))
+    }
+
     fn next_child_folder_sort_order_tx(
         tx: &Connection,
         parent_id: Option<&FolderId>,
     ) -> Result<i32, CoreError> {
-        let max_order: Option<i32> = tx.query_row(
+        Self::next_sort_order_tx(
+            tx,
             "SELECT MAX(sort_order) FROM org_folders WHERE parent_id IS ?1",
-            params![parent_id.map(FolderId::as_str)],
-            |r| r.get(0),
-        )?;
-        Ok(max_order.map_or(0, |v| v.saturating_add(1)))
+            parent_id.map(FolderId::as_str),
+        )
     }
 
     fn resolve_folder_sort_order_tx(
@@ -518,11 +531,11 @@ impl LocalDb {
     }
 
     fn next_folder_addon_sort_order_tx(tx: &Connection, folder_id: &str) -> Result<i32, CoreError> {
-        Ok(tx.query_row(
-            "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM org_folder_addons WHERE folder_id = ?1",
-            params![folder_id],
-            |r| r.get(0),
-        )?)
+        Self::next_sort_order_tx(
+            tx,
+            "SELECT MAX(sort_order) FROM org_folder_addons WHERE folder_id = ?1",
+            Some(folder_id),
+        )
     }
 
     fn upsert_folder_addons_tx(
@@ -655,11 +668,6 @@ impl LocalDb {
                             .query_map(params![folder_id.as_str()], |r| Ok(AddonId(r.get(0)?)))?
                             .collect::<Result<Vec<_>, _>>()?;
                         Self::upsert_folder_addons_tx(tx, pid.as_str(), &direct_addons, base_order)?;
-                    } else {
-                        tx.execute(
-                            "DELETE FROM org_folder_addons WHERE folder_id = ?1",
-                            params![folder_id.as_str()],
-                        )?;
                     }
                     tx.execute("DELETE FROM org_folders WHERE id = ?1", params![folder_id.as_str()])?;
                 }
@@ -712,7 +720,7 @@ impl LocalDb {
         Ok(())
     }
 
-    pub(crate) fn import_collection_to_folder(
+    pub fn import_collection_to_folder(
         &self,
         collection_id: WorkshopId,
         parent_id: Option<&FolderId>,
@@ -737,27 +745,32 @@ impl LocalDb {
                 .optional()?;
             let folder_id = match reused {
                 Some(id) => FolderId(id),
-                None => Self::save_folder_tx(
-                    tx,
-                    &SaveFolderRequest {
-                        id: None,
-                        parent_id: parent_id.cloned(),
-                        name: target_name,
-                        mode: FolderMode::Normal,
-                        color: None,
-                        note: format!("Steam Collection #{collection_id}"),
-                        sort_order: None,
-                    },
-                )?
-                .id,
+                None => {
+                    Self::save_folder_tx(
+                        tx,
+                        &SaveFolderRequest {
+                            id: None,
+                            parent_id: parent_id.cloned(),
+                            name: target_name,
+                            mode: FolderMode::Normal,
+                            color: None,
+                            note: format!("Steam Collection #{collection_id}"),
+                            sort_order: None,
+                        },
+                    )?
+                    .id
+                }
             };
 
             let mut stmt = tx.prepare(
-                "SELECT id FROM addons WHERE workshop_id = ?1 ORDER BY title COLLATE NOCASE ASC, id ASC",
+                "SELECT id FROM addons WHERE workshop_id = ?1 AND install_state = 'installed'
+                 ORDER BY title COLLATE NOCASE ASC, id ASC",
             )?;
             let mut to_move = Vec::new();
             for wid in &collection.member_workshop_ids {
-                for row in stmt.query_map(params![wid.as_u64() as i64], |r| Ok(AddonId(r.get(0)?)))? {
+                for row in
+                    stmt.query_map(params![wid.as_u64() as i64], |r| Ok(AddonId(r.get(0)?)))?
+                {
                     to_move.push(row?);
                 }
             }

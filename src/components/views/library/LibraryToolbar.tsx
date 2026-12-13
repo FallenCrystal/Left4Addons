@@ -9,13 +9,12 @@ import {
   List,
   ListFilter,
   RefreshCw,
-  Search,
-  X,
 } from 'lucide-react';
 import {
   Button,
   FilterChip,
   IconButton,
+  SearchField,
   SegmentedButton,
   Select,
 } from '../../m3/primitives';
@@ -94,24 +93,14 @@ export function LibraryToolbar({
   return (
     <>
       <header className="l4a-view-header">
-        <div className="md-search-bar">
-          <Search
-            size={18}
-            style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
-          />
-          <input
-            className="md-search-input"
-            value={query}
-            onChange={(e) => onQueryChange(e.target.value)}
-            placeholder={t('library.searchPlaceholder')}
-            aria-label={t('common.search')}
-          />
-          {query && (
-            <IconButton size="sm" label={t('common.clear')} onClick={() => onQueryChange('')}>
-              <X size={16} />
-            </IconButton>
-          )}
-        </div>
+        <SearchField
+          value={query}
+          onChange={onQueryChange}
+          placeholder={t('library.searchPlaceholder')}
+          ariaLabel={t('common.search')}
+          clearLabel={t('common.clear')}
+          iconSize={18}
+        />
 
         <Select<LibrarySort>
           ariaLabel={t('common.sort')}

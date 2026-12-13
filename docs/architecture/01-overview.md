@@ -59,4 +59,4 @@ flowchart TD
 
 重命名先校验整批目标。执行阶段遇到首个错误即停止，先前提交的项目保留。只清除记录时要求模组处于未安装状态。文件删除针对当前主文件和匹配的 Dummy，剩余的真实副本会被后续扫描重新识别。
 
-批次执行后统一刷新磁盘库存和对账告警。若返回 `refreshError`，可运行 `scan_workspace` 重试刷新，`items` 仍记录已提交的操作。`apply_profile` 在 `batch` 字段返回同一结果结构，启停数量按实际提交的项目统计。
+批次执行后统一刷新磁盘库存和对账告警。若返回 `refreshError`，可运行 `scan_workspace` 重试刷新，`items` 仍记录已提交的操作。`apply_profile`、`toggle_folder`、`toggle_addons_in_folder` 与 `roll_random_folder`（`FolderToggleReport`）均在 `batch` 字段返回同一结果结构，启停数量按实际提交的项目统计。

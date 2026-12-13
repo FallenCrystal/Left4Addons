@@ -343,6 +343,7 @@ export function useOrganizeActions({
       return runToggleAction(async () => {
         let enabledCount = 0;
         let disabledCount = 0;
+        let refreshError: FolderToggleReport['batch']['refreshError'];
         const skippedSet = new Set<string>();
         const selectedSet = new Set<string>();
         const items: FolderToggleReport['batch']['items'] = [];
@@ -350,6 +351,7 @@ export function useOrganizeActions({
           const r = await client.rollRandomFolder(fid);
           enabledCount += r.enabledCount;
           disabledCount += r.disabledCount;
+          if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
           for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
           for (const s of r.selectedAddonIds) selectedSet.add(s);
           items.push(...r.batch.items);
@@ -360,7 +362,51 @@ export function useOrganizeActions({
           disabledCount,
           selectedAddonIds: Array.from(selectedSet),
           skippedWorkshopOnly: Array.from(skippedSet),
-          batch: { items },
+          batch: refreshError ? { items, refreshError } : { items },
+        };
+      });
+    },
+    [client, runToggleAction],
+  );
+
+  const batchToggleWithRules = useCallback(
+    async (
+      plan: { unruledIds: string[]; ruledByFolder: ReadonlyMap<string, string[]> },
+      enabled: boolean,
+    ) => {
+      if (plan.unruledIds.length === 0 && plan.ruledByFolder.size === 0) return null;
+      return runToggleAction(async () => {
+        let enabledCount = 0;
+        let disabledCount = 0;
+        let refreshError: FolderToggleReport['batch']['refreshError'];
+        const skippedSet = new Set<string>();
+        const items: FolderToggleReport['batch']['items'] = [];
+
+        if (plan.unruledIds.length > 0) {
+          const batch = await client.toggleAddons(plan.unruledIds, enabled, false);
+          if (!refreshError && batch.refreshError) refreshError = batch.refreshError;
+          for (const item of batch.items) {
+            items.push(item);
+            if (item.status === 'applied') {
+              if (enabled) enabledCount += 1;
+              else disabledCount += 1;
+            }
+          }
+        }
+        for (const [fid, ids] of plan.ruledByFolder.entries()) {
+          const r = await client.toggleAddonsInFolder(fid, ids, enabled);
+          enabledCount += r.enabledCount;
+          disabledCount += r.disabledCount;
+          if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
+          for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
+          items.push(...r.batch.items);
+        }
+
+        return {
+          enabledCount,
+          disabledCount,
+          skippedWorkshopOnly: Array.from(skippedSet),
+          batch: refreshError ? { items, refreshError } : { items },
         };
       });
     },
@@ -422,6 +468,7 @@ export function useOrganizeActions({
     toggleAddonsInFolder,
     rollRandomFolder,
     rollAllRandomFolders,
+    batchToggleWithRules,
     importCollectionToFolder,
     saveProfile,
     deleteProfile,

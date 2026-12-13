@@ -1,12 +1,17 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { EyeOff, Pencil, Play, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Pencil, Play, SlidersHorizontal, Trash2 } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, LoadoutProfile } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import { resolveLibraryAddonCardFilter } from '../../../utils/contentFilter';
+import { AddonCover } from '../../m3/AddonCover';
 import { Button, EmptyState, IconButton } from '../../m3/primitives';
 import { computeProfileDiff, usePrioritizeFilterKeys, type MemberRowBadge } from './helpers';
-import { OrganizeMemberRow } from './OrganizeShared';
+import {
+  HiddenMemberCountPill,
+  OrganizeMemberRow,
+  OrganizePaneHero,
+} from './OrganizeShared';
 
 export interface PresetDetailPaneProps {
   profile: LoadoutProfile | null;
@@ -49,6 +54,7 @@ export function PresetDetailPane({
       ...profileDiff.toEnable,
       ...profileDiff.toDisable,
       ...profileDiff.unchangedEnabled,
+      ...profileDiff.skippedWorkshop,
     ];
     for (const id of profileDiff.missingIds) {
       const found = addonsById.get(id);
@@ -97,96 +103,103 @@ export function PresetDetailPane({
       label: t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length }),
       items: profileDiff.unchangedEnabled,
     },
+    {
+      key: 'skipped',
+      color: 'var(--md-sys-color-tertiary)',
+      label: t('organize.profileSkipped', { count: profileDiff.skippedWorkshop.length }),
+      badge: { text: t('organize.statusWorkshop'), tone: 'tertiary' },
+      items: profileDiff.skippedWorkshop,
+    },
   ];
 
   return (
     <div className="l4a-organize-detail-pane">
-      <div className="l4a-pane-hero">
-        <div className="l4a-pane-hero-lead">
-          <div className="l4a-hero-avatar" aria-hidden="true">
-            <SlidersHorizontal size={22} />
-          </div>
-          <div className="l4a-pane-hero-main">
-            <div className="l4a-row-wrap" style={{ gap: 8 }}>
-              <h2 className="md-title-large l4a-truncate">{profile.name}</h2>
-              <span className="md-pill" data-tone="secondary">
-                {t('common.items', { count: profile.enabledAddonIds.length })}
+      <OrganizePaneHero
+        icon={<SlidersHorizontal size={22} />}
+        title={profile.name}
+        titleClassName="md-title-large"
+        pills={
+          <span className="md-pill" data-tone="secondary">
+            {t('common.items', { count: profile.enabledAddonIds.length })}
+          </span>
+        }
+        subtitle={
+          profile.description ? (
+            <p
+              className="md-body-small"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
+            >
+              {profile.description}
+            </p>
+          ) : null
+        }
+        meta={
+          <div className="md-chip-row" style={{ marginTop: 6 }}>
+            {noChange ? (
+              <span className="md-pill" data-tone="primary">
+                {t('organize.profileDiffNoChange')}
               </span>
-            </div>
-            {profile.description && (
-              <p
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
-              >
-                {profile.description}
-              </p>
+            ) : (
+              <>
+                {profileDiff.toEnable.length > 0 && (
+                  <span className="md-pill" data-tone="primary">
+                    {t('organize.profileDiffEnable', { count: profileDiff.toEnable.length })}
+                  </span>
+                )}
+                {profileDiff.toDisable.length > 0 && (
+                  <span className="md-pill" data-tone="tertiary">
+                    {t('organize.profileDiffDisable', { count: profileDiff.toDisable.length })}
+                  </span>
+                )}
+              </>
             )}
-            <div className="md-chip-row" style={{ marginTop: 6 }}>
-              {noChange ? (
-                <span className="md-pill" data-tone="primary">
-                  {t('organize.profileDiffNoChange')}
-                </span>
-              ) : (
-                <>
-                  {profileDiff.toEnable.length > 0 && (
-                    <span className="md-pill" data-tone="primary">
-                      {t('organize.profileDiffEnable', { count: profileDiff.toEnable.length })}
-                    </span>
-                  )}
-                  {profileDiff.toDisable.length > 0 && (
-                    <span className="md-pill" data-tone="tertiary">
-                      {t('organize.profileDiffDisable', { count: profileDiff.toDisable.length })}
-                    </span>
-                  )}
-                </>
-              )}
-              <span className="md-pill" data-tone="surface">
-                {t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length })}
+            <span className="md-pill" data-tone="surface">
+              {t('organize.profileDiffKeep', { count: profileDiff.unchangedEnabled.length })}
+            </span>
+            {profileDiff.skippedWorkshop.length > 0 && (
+              <span className="md-pill" data-tone="tertiary">
+                {t('organize.profileSkipped', { count: profileDiff.skippedWorkshop.length })}
               </span>
-              {profileDiff.missingIds.length > 0 && (
-                <span className="md-pill" data-tone="error">
-                  {t('organize.profileMissing', { count: profileDiff.missingIds.length })}
-                </span>
-              )}
-              {hiddenCount > 0 && (
-                <span className="md-pill" data-tone="surface">
-                  <EyeOff size={12} />
-                  {t('filter.filteredCount', { count: hiddenCount })}
-                </span>
-              )}
-            </div>
+            )}
+            {profileDiff.missingIds.length > 0 && (
+              <span className="md-pill" data-tone="error">
+                {t('organize.profileMissing', { count: profileDiff.missingIds.length })}
+              </span>
+            )}
+            <HiddenMemberCountPill count={hiddenCount} />
           </div>
-        </div>
-
-        <div className="l4a-pane-hero-actions">
-          <Button
-            variant={noChange ? 'tonal' : 'filled'}
-            size="sm"
-            disabled={busy}
-            icon={<Play size={14} />}
-            onClick={() => onApplyProfile(profile.id)}
-          >
-            {t('common.apply')}
-          </Button>
-          <Button
-            variant="tonal"
-            size="sm"
-            disabled={busy}
-            icon={<Pencil size={14} />}
-            onClick={() => onEditProfile(profile)}
-          >
-            {t('common.edit')}
-          </Button>
-          <IconButton
-            size="sm"
-            label={t('common.delete')}
-            disabled={busy}
-            onClick={() => onDeleteProfile(profile.id)}
-          >
-            <Trash2 size={15} />
-          </IconButton>
-        </div>
-      </div>
+        }
+        actions={
+          <>
+            <Button
+              variant={noChange ? 'tonal' : 'filled'}
+              size="sm"
+              disabled={busy}
+              icon={<Play size={14} />}
+              onClick={() => onApplyProfile(profile.id)}
+            >
+              {t('common.apply')}
+            </Button>
+            <Button
+              variant="tonal"
+              size="sm"
+              disabled={busy}
+              icon={<Pencil size={14} />}
+              onClick={() => onEditProfile(profile)}
+            >
+              {t('common.edit')}
+            </Button>
+            <IconButton
+              size="sm"
+              label={t('common.delete')}
+              disabled={busy}
+              onClick={() => onDeleteProfile(profile.id)}
+            >
+              <Trash2 size={15} />
+            </IconButton>
+          </>
+        }
+      />
 
       {sections.map(
         (sec) =>
@@ -212,6 +225,52 @@ export function PresetDetailPane({
               </div>
             </section>
           ),
+      )}
+
+      {profileDiff.missingIds.length > 0 && (
+        <section className="l4a-organize-section">
+          <span className="md-label-medium" style={{ color: 'var(--md-sys-color-error)' }}>
+            {t('organize.missingInProfile')} ({profileDiff.missingIds.length})
+          </span>
+          <div className="l4a-list">
+            {profileDiff.missingIds.map((missingId) => {
+              const known = addonsById.get(missingId);
+              if (known) {
+                return (
+                  <OrganizeMemberRow
+                    key={known.id}
+                    addon={known}
+                    namePreference={namePreference}
+                    busy={busy}
+                    includeHiddenAsRedacted
+                    badge={{ text: t('organize.memberMissing'), tone: 'error' }}
+                    onSelectAddon={onSelectAddon}
+                    onOpenInFileManager={onOpenInFileManager}
+                  />
+                );
+              }
+              return (
+                <div
+                  key={missingId}
+                  className="l4a-list-row l4a-list-row-dense"
+                  style={{ cursor: 'default' }}
+                >
+                  <div className="l4a-picker-thumb">
+                    <AddonCover compact title={missingId} />
+                  </div>
+                  <div className="l4a-list-main">
+                    <span className="md-title-small md-mono l4a-truncate">{missingId}</span>
+                  </div>
+                  <div className="l4a-list-trailing">
+                    <span className="md-pill" data-tone="error">
+                      {t('organize.memberMissing')}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
       )}
     </div>
   );

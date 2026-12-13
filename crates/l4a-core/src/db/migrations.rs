@@ -251,26 +251,27 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
         .prepare("SELECT 1 FROM schema_migrations WHERE version = 3")?
         .exists([])?;
     if !v3_applied {
-        let legacy_groups: Vec<(String, String, String, Option<String>)> = {
-            let mut stmt = tx.prepare(
-                "SELECT id, name, tags_json, color FROM user_groups ORDER BY name COLLATE NOCASE ASC, id ASC",
-            )?;
-            let rows = stmt.query_map([], |r| {
+        let legacy_groups = tx
+            .prepare("SELECT id, name, tags_json, color FROM user_groups ORDER BY name COLLATE NOCASE ASC, id ASC")?
+            .query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, Option<String>>(3)?,
                 ))
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
 
-        for (idx, (id, name, tags_json, color)) in legacy_groups.into_iter().enumerate() {
+        for (idx, (raw_id, raw_name, tags_json, color)) in legacy_groups.into_iter().enumerate() {
+            let folder_id = raw_id.trim();
+            if folder_id.is_empty() {
+                continue;
+            }
+            let name = match raw_name.trim() {
+                "" => folder_id,
+                trimmed => trimmed,
+            };
             let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
             let note = tags
                 .into_iter()
@@ -279,35 +280,28 @@ pub fn run_migrations(conn: &Connection) -> Result<(), CoreError> {
                 .collect::<Vec<_>>()
                 .join(", ");
             tx.execute(
-                r#"
-                INSERT OR IGNORE INTO org_folders (id, parent_id, name, mode, color, note, sort_order, last_enabled_json)
-                VALUES (?1, NULL, ?2, 'normal', ?3, ?4, ?5, '[]')
-                "#,
-                rusqlite::params![id, name, color, note, idx as i64],
+                "INSERT OR IGNORE INTO org_folders (id, parent_id, name, mode, color, note, sort_order, last_enabled_json)
+                 VALUES (?1, NULL, ?2, 'normal', ?3, ?4, ?5, '[]')",
+                rusqlite::params![folder_id, name, color, note, idx as i64],
             )?;
 
-            let member_ids: Vec<String> = {
-                let mut mstmt = tx.prepare(
-                    "SELECT addon_id FROM user_group_addons WHERE group_id = ?1 ORDER BY addon_id ASC",
-                )?;
-                let rows = mstmt.query_map(rusqlite::params![&id], |r| r.get::<_, String>(0))?;
-                let mut out = Vec::new();
-                for row in rows {
-                    out.push(row?);
-                }
-                out
-            };
+            let member_ids = tx
+                .prepare("SELECT addon_id FROM user_group_addons WHERE group_id = ?1 ORDER BY addon_id ASC")?
+                .query_map(rusqlite::params![&raw_id], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
 
             for (pos, addon_id) in member_ids.into_iter().enumerate() {
-                tx.execute(
-                    "INSERT OR IGNORE INTO org_folder_addons (addon_id, folder_id, sort_order) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![addon_id, id, pos as i64],
-                )?;
+                let trimmed_aid = addon_id.trim();
+                if !trimmed_aid.is_empty() {
+                    tx.execute(
+                        "INSERT OR IGNORE INTO org_folder_addons (addon_id, folder_id, sort_order) VALUES (?1, ?2, ?3)",
+                        rusqlite::params![trimmed_aid, folder_id, pos as i64],
+                    )?;
+                }
             }
         }
 
         crate::db::LocalDb::align_bundle_folders_tx(&tx)?;
-
         tx.execute(
             "INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'))",
             [],

@@ -34,7 +34,6 @@ interface ActiveDropZone {
   folderId: string | null;
   label: string;
   valid: boolean;
-  autoExpandFolderId: string | null;
 }
 
 interface DragSession {
@@ -79,8 +78,10 @@ export function evaluateOrganizeDrop(
       return { applicable: false, valid: false };
     }
     const target = folders.find((f) => f.id === targetFolderId);
-    const alreadyAllInTarget =
-      Boolean(target) && source.addonIds.every((id) => target!.addonIds.includes(id));
+    if (!target) {
+      return { applicable: false, valid: false };
+    }
+    const alreadyAllInTarget = source.addonIds.every((id) => target.addonIds.includes(id));
     return alreadyAllInTarget
       ? { applicable: false, valid: false }
       : { applicable: true, valid: true };
@@ -94,6 +95,9 @@ export function evaluateOrganizeDrop(
     return { applicable: canPromoteToRoot, valid: canPromoteToRoot };
   }
   if (!targetFolderId || targetFolderId === source.folderId || targetFolderId === source.parentId) {
+    return { applicable: false, valid: false };
+  }
+  if (!folders.some((f) => f.id === targetFolderId)) {
     return { applicable: false, valid: false };
   }
   if (collectDescendantFolderIds(source.folderId, folders).has(targetFolderId)) {
@@ -123,11 +127,14 @@ export function useOrganizeDragDrop({
     initialY: number;
   } | null>(null);
   const [hoveredZone, setHoveredZone] = useState<ActiveDropZone | null>(null);
+  const [autoExpandFolderId, setAutoExpandFolderId] = useState<string | null>(null);
 
   const ghostRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<DragSession | null>(null);
   const hoveredZoneRef = useRef<ActiveDropZone | null>(null);
+  const autoExpandIdRef = useRef<string | null>(null);
   const swallowClickCleanupRef = useRef<(() => void) | null>(null);
+  const swallowNextReleaseRef = useRef(false);
   const autoScrollRafRef = useRef<number | null>(null);
   const wheelRafRef = useRef<number | null>(null);
 
@@ -150,30 +157,35 @@ export function useOrganizeDragDrop({
     };
   });
 
-  const autoExpandId = hoveredZone?.valid ? hoveredZone.autoExpandFolderId : null;
   useEffect(() => {
-    if (!autoExpandId || latestRef.current.expandedIds.has(autoExpandId)) return;
-    if (!latestRef.current.folders.some((f) => f.parentId === autoExpandId)) return;
+    if (!autoExpandFolderId || latestRef.current.expandedIds.has(autoExpandFolderId)) return;
+    if (!latestRef.current.folders.some((f) => f.parentId === autoExpandFolderId)) return;
     const timer = window.setTimeout(() => {
-      if (!latestRef.current.expandedIds.has(autoExpandId)) {
-        latestRef.current.onExpandFolder(autoExpandId);
+      if (!latestRef.current.expandedIds.has(autoExpandFolderId)) {
+        latestRef.current.onExpandFolder(autoExpandFolderId);
       }
     }, AUTO_EXPAND_DELAY_MS);
     return () => window.clearTimeout(timer);
-  }, [autoExpandId]);
+  }, [autoExpandFolderId]);
 
-  const updateHoveredZone = useCallback((next: ActiveDropZone | null) => {
-    const prev = hoveredZoneRef.current;
-    if (
-      prev?.zoneKey === next?.zoneKey &&
-      prev?.valid === next?.valid &&
-      prev?.label === next?.label
-    ) {
-      return;
-    }
-    hoveredZoneRef.current = next;
-    setHoveredZone(next);
-  }, []);
+  const updateHoverTarget = useCallback(
+    (nextZone: ActiveDropZone | null, nextAutoExpandId: string | null) => {
+      const prev = hoveredZoneRef.current;
+      if (
+        prev?.zoneKey !== nextZone?.zoneKey ||
+        prev?.valid !== nextZone?.valid ||
+        prev?.label !== nextZone?.label
+      ) {
+        hoveredZoneRef.current = nextZone;
+        setHoveredZone(nextZone);
+      }
+      if (autoExpandIdRef.current !== nextAutoExpandId) {
+        autoExpandIdRef.current = nextAutoExpandId;
+        setAutoExpandFolderId(nextAutoExpandId);
+      }
+    },
+    [],
+  );
 
   const stopRafs = useCallback(() => {
     if (typeof window === 'undefined') return;
@@ -192,10 +204,34 @@ export function useOrganizeDragDrop({
     swallowClickCleanupRef.current = null;
   }, []);
 
+  const armOneTickClickSwallow = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    clearSwallowClick();
+    let timer = 0;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('click', swallowClick, true);
+      window.removeEventListener('pointerdown', cleanup, true);
+      if (swallowClickCleanupRef.current === cleanup) {
+        swallowClickCleanupRef.current = null;
+      }
+    };
+    const swallowClick = (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cleanup();
+    };
+    swallowClickCleanupRef.current = cleanup;
+    window.addEventListener('click', swallowClick, true);
+    window.addEventListener('pointerdown', cleanup, true);
+    timer = window.setTimeout(cleanup, 0);
+  }, [clearSwallowClick]);
+
   const clearDragSession = useCallback(
-    (suppressClick: boolean) => {
+    (clickMode: 'none' | 'immediate' | 'on_next_release') => {
       sessionRef.current = null;
       hoveredZoneRef.current = null;
+      autoExpandIdRef.current = null;
       stopRafs();
       clearSwallowClick();
       if (typeof document !== 'undefined') {
@@ -203,46 +239,50 @@ export function useOrganizeDragDrop({
       }
       setActiveDrag(null);
       setHoveredZone(null);
+      setAutoExpandFolderId(null);
 
-      if (suppressClick && typeof window !== 'undefined') {
-        let timer = 0;
-        const cleanup = () => {
-          window.clearTimeout(timer);
-          window.removeEventListener('click', swallowClick, true);
-          window.removeEventListener('pointerdown', cleanup, true);
-          if (swallowClickCleanupRef.current === cleanup) {
-            swallowClickCleanupRef.current = null;
-          }
-        };
-        const swallowClick = (ev: MouseEvent) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          cleanup();
-        };
-        swallowClickCleanupRef.current = cleanup;
-        window.addEventListener('click', swallowClick, true);
-        window.addEventListener('pointerdown', cleanup, true);
-        timer = window.setTimeout(cleanup, 0);
+      if (clickMode === 'immediate') {
+        swallowNextReleaseRef.current = false;
+        armOneTickClickSwallow();
+      } else if (clickMode === 'on_next_release') {
+        swallowNextReleaseRef.current = true;
+      } else {
+        swallowNextReleaseRef.current = false;
       }
     },
-    [clearSwallowClick, stopRafs],
+    [armOneTickClickSwallow, clearSwallowClick, stopRafs],
   );
 
   useEffect(() => {
-    const resolveZoneAtPoint = (
+    const resolveAtPoint = (
       clientX: number,
       clientY: number,
       fallbackTarget: EventTarget | null,
       source: OrganizeDragSource,
-    ): ActiveDropZone | null => {
-      let zoneEl: Element | null =
-        typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
-          ? (document.elementFromPoint(clientX, clientY)?.closest?.('[data-organize-drop-zone]') ??
-            null)
-          : null;
-      if (!zoneEl && fallbackTarget instanceof Element) {
-        zoneEl = fallbackTarget.closest?.('[data-organize-drop-zone]') ?? null;
+    ): { zone: ActiveDropZone | null; autoExpandId: string | null } => {
+      if (
+        typeof window !== 'undefined' &&
+        window.innerWidth > 0 &&
+        window.innerHeight > 0 &&
+        (clientX < 0 ||
+          clientY < 0 ||
+          clientX > window.innerWidth ||
+          clientY > window.innerHeight)
+      ) {
+        return { zone: null, autoExpandId: null };
       }
+
+      const hitEl =
+        typeof document !== 'undefined' && typeof document.elementFromPoint === 'function'
+          ? document.elementFromPoint(clientX, clientY)
+          : null;
+      let zoneEl: Element | null = hitEl
+        ? (hitEl.closest?.('[data-organize-drop-zone]') ?? null)
+        : fallbackTarget instanceof Element
+          ? (fallbackTarget.closest?.('[data-organize-drop-zone]') ?? null)
+          : null;
+
+      let candidateAutoExpandId: string | null = null;
       while (zoneEl) {
         const zoneKey = zoneEl.getAttribute('data-organize-drop-zone') ?? '';
         const kind = (zoneEl.getAttribute('data-organize-drop-kind') ??
@@ -251,20 +291,31 @@ export function useOrganizeDragDrop({
         const label = zoneEl.getAttribute('data-organize-drop-label') ?? '';
         const autoExpand = zoneEl.getAttribute('data-organize-auto-expand') === 'true';
 
+        if (!candidateAutoExpandId && autoExpand && folderId) {
+          const blockedDescendant =
+            source.kind === 'folder' &&
+            collectDescendantFolderIds(source.folderId, latestRef.current.folders).has(folderId);
+          if (!blockedDescendant) {
+            candidateAutoExpandId = folderId;
+          }
+        }
+
         const verdict = evaluateOrganizeDrop(source, kind, folderId, latestRef.current.folders);
         if (verdict.applicable) {
           return {
-            zoneKey,
-            kind,
-            folderId,
-            label,
-            valid: verdict.valid,
-            autoExpandFolderId: autoExpand && folderId ? folderId : null,
+            zone: {
+              zoneKey,
+              kind,
+              folderId,
+              label,
+              valid: verdict.valid,
+            },
+            autoExpandId: verdict.valid ? candidateAutoExpandId : null,
           };
         }
         zoneEl = zoneEl.parentElement?.closest?.('[data-organize-drop-zone]') ?? null;
       }
-      return null;
+      return { zone: null, autoExpandId: candidateAutoExpandId };
     };
 
     let lastFrameTime = 0;
@@ -318,7 +369,8 @@ export function useOrganizeDragDrop({
         });
 
       if (scrolledAny) {
-        updateHoveredZone(resolveZoneAtPoint(x, y, null, source));
+        const hit = resolveAtPoint(x, y, null, source);
+        updateHoverTarget(hit.zone, hit.autoExpandId);
       }
       autoScrollRafRef.current = window.requestAnimationFrame(runAutoScrollFrame);
     };
@@ -356,7 +408,8 @@ export function useOrganizeDragDrop({
       if (ghostRef.current) {
         ghostRef.current.style.transform = `translate3d(${e.clientX + 14}px, ${e.clientY + 14}px, 0)`;
       }
-      updateHoveredZone(resolveZoneAtPoint(e.clientX, e.clientY, e.target, session.source));
+      const hit = resolveAtPoint(e.clientX, e.clientY, e.target, session.source);
+      updateHoverTarget(hit.zone, hit.autoExpandId);
     };
 
     const handleWheelWhileDragging = () => {
@@ -366,11 +419,16 @@ export function useOrganizeDragDrop({
         wheelRafRef.current = null;
         const curr = sessionRef.current;
         if (!curr?.active) return;
-        updateHoveredZone(resolveZoneAtPoint(curr.x, curr.y, null, curr.source));
+        const hit = resolveAtPoint(curr.x, curr.y, null, curr.source);
+        updateHoverTarget(hit.zone, hit.autoExpandId);
       });
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      if (swallowNextReleaseRef.current) {
+        swallowNextReleaseRef.current = false;
+        armOneTickClickSwallow();
+      }
       const session = sessionRef.current;
       if (!session || e.pointerId !== session.pointerId) return;
       if (!session.active) {
@@ -379,9 +437,8 @@ export function useOrganizeDragDrop({
       }
 
       const { source } = session;
-      const zone =
-        resolveZoneAtPoint(e.clientX, e.clientY, e.target, source) ?? hoveredZoneRef.current;
-      clearDragSession(true);
+      const { zone } = resolveAtPoint(e.clientX, e.clientY, e.target, source);
+      clearDragSession('immediate');
 
       if (!zone || !zone.valid || latestRef.current.busy) return;
       if (source.kind === 'addons') {
@@ -400,19 +457,19 @@ export function useOrganizeDragDrop({
     const handlePointerCancel = (e: PointerEvent) => {
       const session = sessionRef.current;
       if (session && e.pointerId === session.pointerId) {
-        clearDragSession(false);
+        clearDragSession('none');
       }
     };
 
     const handleAbort = () => {
-      if (sessionRef.current) clearDragSession(false);
+      if (sessionRef.current) clearDragSession('none');
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && sessionRef.current?.active) {
         e.preventDefault();
         e.stopPropagation();
-        clearDragSession(false);
+        clearDragSession('on_next_release');
       }
     };
 
@@ -426,6 +483,8 @@ export function useOrganizeDragDrop({
     return () => {
       sessionRef.current = null;
       hoveredZoneRef.current = null;
+      autoExpandIdRef.current = null;
+      swallowNextReleaseRef.current = false;
       stopRafs();
       clearSwallowClick();
       if (typeof document !== 'undefined') {
@@ -439,11 +498,19 @@ export function useOrganizeDragDrop({
       window.removeEventListener('blur', handleAbort);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [clearDragSession, clearSwallowClick, stopRafs, updateHoveredZone]);
+  }, [armOneTickClickSwallow, clearDragSession, clearSwallowClick, stopRafs, updateHoverTarget]);
 
   const startPointerDrag = useCallback(
     (e: ReactPointerEvent<HTMLElement>, source: OrganizeDragSource) => {
-      if (latestRef.current.busy || e.button !== 0) return;
+      if (
+        (e.pointerType === 'touch' && e.isPrimary === false) ||
+        latestRef.current.busy ||
+        e.button !== 0 ||
+        sessionRef.current !== null
+      ) {
+        return;
+      }
+      swallowNextReleaseRef.current = false;
       const targetEl = e.target instanceof Element ? e.target : null;
       if (targetEl?.closest(INTERACTIVE_NO_DRAG_SELECTOR)) return;
       sessionRef.current = {
@@ -500,7 +567,6 @@ export function useOrganizeDragDrop({
           <div
             ref={ghostRef}
             className="l4a-drag-ghost"
-            data-drop-valid={hoveredZone ? (hoveredZone.valid ? 'true' : 'invalid') : 'idle'}
             style={{
               transform: `translate3d(${activeDrag.initialX + 14}px, ${activeDrag.initialY + 14}px, 0)`,
             }}

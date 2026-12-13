@@ -1,4 +1,9 @@
-import { useState, type CSSProperties, type MouseEvent as ReactMouseEvent } from 'react';
+import {
+  useState,
+  type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
+  type ReactNode,
+} from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Bookmark,
@@ -17,6 +22,7 @@ import type {
   TrackedCollectionRecord,
 } from '../../../api/ipc';
 import { IconButton } from '../../m3/primitives';
+import { getVisibleCollectionWorkshopIds } from './helpers';
 import { FolderModeIcon } from './OrganizeShared';
 import type {
   FolderTreeIndex,
@@ -25,20 +31,112 @@ import type {
 } from './treeHelpers';
 import type { useOrganizeDragDrop } from './useOrganizeDragDrop';
 
-export { FolderModeIcon };
+type DragDropController = ReturnType<typeof useOrganizeDragDrop>;
+
+function TreeNavRow({
+  active,
+  icon,
+  label,
+  count,
+  statusDot,
+  dropZoneAttrs,
+  onContextMenu,
+  onClick,
+}: {
+  active: boolean;
+  icon: ReactNode;
+  label: string;
+  count: ReactNode;
+  statusDot?: 'all' | 'partial' | 'off' | 'conflict';
+  dropZoneAttrs?: ReturnType<DragDropController['getDropZoneAttrs']>;
+  onContextMenu?: (e: ReactMouseEvent<HTMLDivElement>) => void;
+  onClick: () => void;
+}) {
+  return (
+    <div
+      className="l4a-tree-row"
+      data-active={active ? 'true' : 'false'}
+      {...dropZoneAttrs}
+      onContextMenu={onContextMenu}
+    >
+      <button
+        type="button"
+        className="l4a-tree-select"
+        aria-current={active ? 'page' : undefined}
+        onClick={onClick}
+      >
+        {icon}
+        <span className="l4a-tree-label l4a-truncate">{label}</span>
+        {statusDot && (
+          <span className="l4a-tree-status-dot" data-state={statusDot} aria-hidden="true" />
+        )}
+        <span className="l4a-tree-count">{count}</span>
+      </button>
+    </div>
+  );
+}
+
+function CollapsibleTreeSection({
+  title,
+  count,
+  open,
+  onToggle,
+  addLabel,
+  busy,
+  onAdd,
+  isEmpty,
+  emptyLabel,
+  children,
+}: {
+  title: string;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+  addLabel: string;
+  busy: boolean;
+  onAdd: () => void;
+  isEmpty: boolean;
+  emptyLabel: string;
+  children: ReactNode;
+}) {
+  return (
+    <div className="l4a-tree-section">
+      <div className="l4a-tree-section-head">
+        <button
+          type="button"
+          className="l4a-tree-section-toggle"
+          aria-expanded={open}
+          onClick={onToggle}
+        >
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+          <span className="md-label-medium l4a-tree-section-title">{title}</span>
+          <span className="l4a-tree-count">{count}</span>
+        </button>
+        <IconButton size="sm" label={addLabel} disabled={busy} onClick={onAdd}>
+          <Plus size={14} />
+        </IconButton>
+      </div>
+      {open &&
+        (isEmpty ? (
+          <div className="l4a-tree-empty md-body-small">{emptyLabel}</div>
+        ) : (
+          children
+        ))}
+    </div>
+  );
+}
 
 export interface OrganizeTreeSidebarProps {
   selection: OrganizeSelection;
   onSelect: (next: OrganizeSelection) => void;
   tree: FolderTreeIndex;
   dnd: ReturnType<typeof useOrganizeDragDrop>;
-  totalAddonsCount: number;
   bundlesCount: number;
   profiles: LoadoutProfile[];
   collections: TrackedCollectionRecord[];
   addonsByWorkshopId: ReadonlyMap<string, AddonSummary>;
   hiddenAddonIds: ReadonlySet<string>;
-  expandedIds: Set<string>;
+  expandedIds: ReadonlySet<string>;
   onToggleExpand: (folderId: string) => void;
   busy: boolean;
   onCreateFolder: (parentId: string | null) => void;
@@ -55,7 +153,6 @@ export function OrganizeTreeSidebar({
   onSelect,
   tree,
   dnd,
-  totalAddonsCount,
   bundlesCount,
   profiles,
   collections,
@@ -82,9 +179,13 @@ export function OrganizeTreeSidebar({
     const isExpanded = expandedIds.has(folder.id);
     const isActive = selection.kind === 'folder' && selection.id === folder.id;
     const isBeingDragged = dnd.draggingFolderId === folder.id;
-    const hasConflict = node.hasSubtreeConflict;
-    const hasEnabled = node.hasAnyEnabled;
-    const allEnabled = node.isEffectivelyActive;
+    const dotState = node.hasSubtreeConflict
+      ? 'conflict'
+      : node.isEffectivelyActive
+        ? 'all'
+        : node.hasAnyEnabled
+          ? 'partial'
+          : 'off';
 
     const rowStyle = {
       paddingLeft: `calc(6px + ${depth} * var(--tree-indent, 14px))`,
@@ -147,19 +248,7 @@ export function OrganizeTreeSidebar({
             </span>
             <span className="l4a-tree-label l4a-truncate">{folder.name}</span>
             {node.subtreeLoading.length > 0 && (
-              <span
-                className="l4a-tree-status-dot"
-                data-state={
-                  hasConflict
-                    ? 'conflict'
-                    : allEnabled
-                      ? 'all'
-                      : hasEnabled
-                        ? 'partial'
-                        : 'off'
-                }
-                aria-hidden="true"
-              />
+              <span className="l4a-tree-status-dot" data-state={dotState} aria-hidden="true" />
             )}
             <span className="l4a-tree-count">{node.recursiveItemCount}</span>
           </button>
@@ -178,65 +267,37 @@ export function OrganizeTreeSidebar({
       data-organize-scroll-container="true"
       aria-label={t('organize.treeNavLabel')}
     >
-      {/* Smart Views */}
       <div className="l4a-tree-section">
-        <div
-          className="l4a-tree-row"
-          data-active={selection.kind === 'all' ? 'true' : 'false'}
-        >
-          <button
-            type="button"
-            className="l4a-tree-select"
-            aria-current={selection.kind === 'all' ? 'page' : undefined}
-            onClick={() => onSelect({ kind: 'all' })}
-          >
-            <Package size={15} style={{ flexShrink: 0 }} />
-            <span className="l4a-tree-label l4a-truncate">{t('organize.viewAll')}</span>
-            <span className="l4a-tree-count">{totalAddonsCount}</span>
-          </button>
-        </div>
-
-        <div
-          className="l4a-tree-row"
-          data-active={selection.kind === 'unorganized' ? 'true' : 'false'}
-          {...dnd.getDropZoneAttrs({
+        <TreeNavRow
+          active={selection.kind === 'all'}
+          icon={<Package size={15} style={{ flexShrink: 0 }} />}
+          label={t('organize.viewAll')}
+          count={tree.totalItemCount}
+          onClick={() => onSelect({ kind: 'all' })}
+        />
+        <TreeNavRow
+          active={selection.kind === 'unorganized'}
+          icon={<Inbox size={15} style={{ flexShrink: 0 }} />}
+          label={t('organize.viewUnorganized')}
+          count={tree.unorganizedItemCount}
+          dropZoneAttrs={dnd.getDropZoneAttrs({
             zoneKey: 'tree:unorganized',
             kind: 'unorganized',
             label: t('organize.viewUnorganized'),
           })}
-        >
-          <button
-            type="button"
-            className="l4a-tree-select"
-            aria-current={selection.kind === 'unorganized' ? 'page' : undefined}
-            onClick={() => onSelect({ kind: 'unorganized' })}
-          >
-            <Inbox size={15} style={{ flexShrink: 0 }} />
-            <span className="l4a-tree-label l4a-truncate">{t('organize.viewUnorganized')}</span>
-            <span className="l4a-tree-count">{tree.unorganizedAddonIds.length}</span>
-          </button>
-        </div>
-
-        <div
-          className="l4a-tree-row"
-          data-active={selection.kind === 'bundles' ? 'true' : 'false'}
-        >
-          <button
-            type="button"
-            className="l4a-tree-select"
-            aria-current={selection.kind === 'bundles' ? 'page' : undefined}
-            onClick={() => onSelect({ kind: 'bundles' })}
-          >
-            <Layers size={15} style={{ flexShrink: 0 }} />
-            <span className="l4a-tree-label l4a-truncate">{t('organize.bundles')}</span>
-            <span className="l4a-tree-count">{bundlesCount}</span>
-          </button>
-        </div>
+          onClick={() => onSelect({ kind: 'unorganized' })}
+        />
+        <TreeNavRow
+          active={selection.kind === 'bundles'}
+          icon={<Layers size={15} style={{ flexShrink: 0 }} />}
+          label={t('organize.bundles')}
+          count={bundlesCount}
+          onClick={() => onSelect({ kind: 'bundles' })}
+        />
       </div>
 
       <div className="l4a-divider" />
 
-      {/* Folder Tree */}
       <div className="l4a-tree-section" onContextMenu={onRootFoldersContextMenu}>
         <div
           className="l4a-tree-section-head"
@@ -280,132 +341,66 @@ export function OrganizeTreeSidebar({
 
       <div className="l4a-divider" />
 
-      {/* Presets */}
-      <div className="l4a-tree-section">
-        <div className="l4a-tree-section-head">
-          <button
-            type="button"
-            className="l4a-tree-section-toggle"
-            aria-expanded={presetsOpen}
-            onClick={() => setPresetsOpen((v) => !v)}
-          >
-            {presetsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span className="md-label-medium l4a-tree-section-title">
-              {t('organize.profiles')}
-            </span>
-            <span className="l4a-tree-count">{profiles.length}</span>
-          </button>
-          <IconButton
-            size="sm"
-            label={t('organize.newProfile')}
-            disabled={busy}
-            onClick={onCreateProfile}
-          >
-            <Plus size={14} />
-          </IconButton>
-        </div>
-
-        {presetsOpen &&
-          (profiles.length === 0 ? (
-            <div className="l4a-tree-empty md-body-small">{t('common.empty')}</div>
-          ) : (
-            profiles.map((profile) => {
-              const isActive = selection.kind === 'preset' && selection.id === profile.id;
-              return (
-                <div
-                  key={profile.id}
-                  className="l4a-tree-row"
-                  data-active={isActive ? 'true' : 'false'}
-                  onContextMenu={(e) => onPresetContextMenu(e, profile)}
-                >
-                  <button
-                    type="button"
-                    className="l4a-tree-select"
-                    aria-current={isActive ? 'page' : undefined}
-                    onClick={() => onSelect({ kind: 'preset', id: profile.id })}
-                  >
-                    <SlidersHorizontal size={14} style={{ flexShrink: 0 }} />
-                    <span className="l4a-tree-label l4a-truncate">{profile.name}</span>
-                    <span className="l4a-tree-count">{profile.enabledAddonIds.length}</span>
-                  </button>
-                </div>
-              );
-            })
-          ))}
-      </div>
+      <CollapsibleTreeSection
+        title={t('organize.profiles')}
+        count={profiles.length}
+        open={presetsOpen}
+        onToggle={() => setPresetsOpen((v) => !v)}
+        addLabel={t('organize.newProfile')}
+        busy={busy}
+        onAdd={onCreateProfile}
+        isEmpty={profiles.length === 0}
+        emptyLabel={t('common.empty')}
+      >
+        {profiles.map((profile) => (
+          <TreeNavRow
+            key={profile.id}
+            active={selection.kind === 'preset' && selection.id === profile.id}
+            icon={<SlidersHorizontal size={14} style={{ flexShrink: 0 }} />}
+            label={profile.name}
+            count={profile.enabledAddonIds.length}
+            onContextMenu={(e) => onPresetContextMenu(e, profile)}
+            onClick={() => onSelect({ kind: 'preset', id: profile.id })}
+          />
+        ))}
+      </CollapsibleTreeSection>
 
       <div className="l4a-divider" />
 
-      {/* Tracked Steam Collections */}
-      <div className="l4a-tree-section">
-        <div className="l4a-tree-section-head">
-          <button
-            type="button"
-            className="l4a-tree-section-toggle"
-            aria-expanded={collectionsOpen}
-            onClick={() => setCollectionsOpen((v) => !v)}
-          >
-            {collectionsOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span className="md-label-medium l4a-tree-section-title">
-              {t('organize.collections')}
-            </span>
-            <span className="l4a-tree-count">{collections.length}</span>
-          </button>
-          <IconButton
-            size="sm"
-            label={t('organize.newCollection')}
-            disabled={busy}
-            onClick={onTrackCollection}
-          >
-            <Plus size={14} />
-          </IconButton>
-        </div>
-
-        {collectionsOpen &&
-          (collections.length === 0 ? (
-            <div className="l4a-tree-empty md-body-small">{t('common.empty')}</div>
-          ) : (
-            collections.map((col) => {
-              const isActive =
-                selection.kind === 'collection' && selection.id === col.collectionId;
-              const visibleWids = col.memberWorkshopIds.filter((wid) => {
-                const local = addonsByWorkshopId.get(wid);
-                return !local || !hiddenAddonIds.has(local.id);
-              });
-              const installed = visibleWids.filter(
-                (wid) => addonsByWorkshopId.get(wid)?.installState === 'installed',
-              ).length;
-              return (
-                <div
-                  key={col.collectionId}
-                  className="l4a-tree-row"
-                  data-active={isActive ? 'true' : 'false'}
-                  onContextMenu={(e) => onCollectionContextMenu(e, col)}
-                >
-                  <button
-                    type="button"
-                    className="l4a-tree-select"
-                    aria-current={isActive ? 'page' : undefined}
-                    onClick={() => onSelect({ kind: 'collection', id: col.collectionId })}
-                  >
-                    <Bookmark size={14} style={{ flexShrink: 0 }} />
-                    <span className="l4a-tree-label l4a-truncate">{col.title}</span>
-                    {col.removedUpstreamIds.length > 0 && (
-                      <span
-                        className="l4a-tree-status-dot"
-                        data-state="conflict"
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span className="l4a-tree-count">
-                      {installed}/{visibleWids.length}
-                    </span>
-                  </button>
-                </div>
-              );
-            })
-          ))}
-      </div>
+      <CollapsibleTreeSection
+        title={t('organize.collections')}
+        count={collections.length}
+        open={collectionsOpen}
+        onToggle={() => setCollectionsOpen((v) => !v)}
+        addLabel={t('organize.newCollection')}
+        busy={busy}
+        onAdd={onTrackCollection}
+        isEmpty={collections.length === 0}
+        emptyLabel={t('common.empty')}
+      >
+        {collections.map((col) => {
+          const visibleWids = getVisibleCollectionWorkshopIds(
+            col,
+            addonsByWorkshopId,
+            hiddenAddonIds,
+          );
+          const installed = visibleWids.filter(
+            (wid) => addonsByWorkshopId.get(wid)?.installState === 'installed',
+          ).length;
+          return (
+            <TreeNavRow
+              key={col.collectionId}
+              active={selection.kind === 'collection' && selection.id === col.collectionId}
+              icon={<Bookmark size={14} style={{ flexShrink: 0 }} />}
+              label={col.title}
+              statusDot={col.removedUpstreamIds.length > 0 ? 'conflict' : undefined}
+              count={`${installed}/${visibleWids.length}`}
+              onContextMenu={(e) => onCollectionContextMenu(e, col)}
+              onClick={() => onSelect({ kind: 'collection', id: col.collectionId })}
+            />
+          );
+        })}
+      </CollapsibleTreeSection>
     </nav>
   );
 }

@@ -1,6 +1,7 @@
 import type { InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { useId, useRef } from 'react';
-import { Check } from 'lucide-react';
+import { Check, Search, X } from 'lucide-react';
+import { IconButton } from './actions';
 
 export interface SwitchProps {
   checked: boolean;
@@ -177,6 +178,52 @@ export function Tabs<T extends string>({
           </button>
         );
       })}
+    </div>
+  );
+}
+
+export interface SearchFieldProps {
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+  ariaLabel: string;
+  clearLabel: string;
+  className?: string;
+  iconSize?: number;
+  stopContextMenu?: boolean;
+}
+
+export function SearchField({
+  value,
+  onChange,
+  placeholder,
+  ariaLabel,
+  clearLabel,
+  className = '',
+  iconSize = 15,
+  stopContextMenu = false,
+}: SearchFieldProps) {
+  return (
+    <div
+      className={`md-search-bar ${className}`.trim()}
+      onContextMenu={stopContextMenu ? (e) => e.stopPropagation() : undefined}
+    >
+      <Search
+        size={iconSize}
+        style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
+      />
+      <input
+        className="md-search-input"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+      />
+      {value && (
+        <IconButton size="sm" label={clearLabel} onClick={() => onChange('')}>
+          <X size={14} />
+        </IconButton>
+      )}
     </div>
   );
 }

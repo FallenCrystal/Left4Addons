@@ -1,34 +1,55 @@
-import type { CSSProperties, ReactNode } from 'react';
+import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode } from 'react';
+import { useId } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  AlertTriangle,
+  ArrowUpCircle,
   CircleDot,
   Copy,
   Dices,
+  Download,
+  EyeOff,
   Folder,
   FolderInput,
   FolderOpen,
   Link2,
   Map as MapIcon,
-  Search,
-  X,
+  MoreVertical,
 } from 'lucide-react';
-import type { AddonNamePreference, AddonSummary, FolderMode } from '../../../api/ipc';
+import type { AddonNamePreference, AddonSummary, BundleRecord, FolderMode } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
+import type { LiveDownloadState } from '../../../state/useAppController';
 import {
   addonFilterKey,
-  formatDiagnosticVerdictBadge,
+  buildFilteredBundleMaps,
   formatRedactedAddonLabel,
+  getCardSearchRedaction,
   getFilteredAddonFallbackCover,
   resolveLibraryAddonCardFilter,
   type FilteredBundleMapItem,
 } from '../../../utils/contentFilter';
-import { formatAddonDisplayName, formatBytes } from '../../../utils/format';
+import { formatAddonDisplayName, formatBundleMemberLabel, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
-import { Button, FilterChip, IconButton, Switch } from '../../m3/primitives';
-import type { BundleSummaryInfo } from '../library/helpers';
-import type { MemberRowBadge } from './helpers';
+import { FilterCardOverlay, FilterStatusPills } from '../../m3/ContentFilterIndicators';
+import {
+  Button,
+  FilterChip,
+  IconButton,
+  SearchField,
+  SideSheet,
+  Switch,
+  Tabs,
+} from '../../m3/primitives';
+import {
+  isRemoteUnavailable,
+  resolveLibraryMetadataTitle,
+  summarizeBundle,
+  type BundleSummaryInfo,
+} from '../library/helpers';
+import {
+  resolveBundleCardState,
+  usePrioritizeFilterKeys,
+  type MemberRowBadge,
+} from './helpers';
 import type { FolderBadgeInfo } from './treeHelpers';
 
 export function FolderModeIcon({
@@ -78,15 +99,13 @@ export function FolderBadgeChip({
 }
 
 export function SheetFolderSection({
-  folderLabel,
-  folderColor,
+  badge,
   busy,
   gap = 6,
   onMove,
   onRemove,
 }: {
-  folderLabel?: string | null;
-  folderColor?: string;
+  badge?: FolderBadgeInfo | null;
   busy: boolean;
   gap?: number;
   onMove: () => void;
@@ -112,7 +131,7 @@ export function SheetFolderSection({
         </IconButton>
       </div>
       <div className="md-chip-row">
-        {!folderLabel ? (
+        {!badge ? (
           <span
             className="md-body-small"
             style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
@@ -121,20 +140,18 @@ export function SheetFolderSection({
           </span>
         ) : (
           <FilterChip
-            label={folderLabel}
+            label={badge.pathLabel}
             tone="surface"
             disabled={busy}
             icon={
-              folderColor ? (
-                <span
-                  style={{
-                    width: 8,
-                    height: 8,
-                    borderRadius: 999,
-                    backgroundColor: folderColor,
-                  }}
-                />
-              ) : undefined
+              <span
+                style={{
+                  display: 'inline-flex',
+                  color: badge.color || 'var(--md-sys-color-primary)',
+                }}
+              >
+                <FolderModeIcon mode={badge.mode} size={13} />
+              </span>
             }
             onClick={onMove}
             onRemove={onRemove}
@@ -213,26 +230,121 @@ export function OrganizeSearchField({
 }) {
   const { t } = useTranslation();
   return (
+    <SearchField
+      value={value}
+      onChange={onChange}
+      placeholder={placeholder}
+      ariaLabel={t('common.search')}
+      clearLabel={t('common.clear')}
+      className="l4a-pane-search"
+      stopContextMenu
+    />
+  );
+}
+
+export function OrganizePaneHero({
+  icon,
+  accentColor,
+  title,
+  titleClassName = 'md-title-medium',
+  pills,
+  subtitle,
+  meta,
+  extra,
+  actions,
+  moreLabel,
+  onContextMenu,
+  onOpenMenu,
+}: {
+  icon: ReactNode;
+  accentColor?: string;
+  title: string;
+  titleClassName?: string;
+  pills?: ReactNode;
+  subtitle?: ReactNode;
+  meta?: ReactNode;
+  extra?: ReactNode;
+  actions?: ReactNode;
+  moreLabel?: string;
+  onContextMenu?: (e: ReactMouseEvent<HTMLElement>) => void;
+  onOpenMenu?: (e: ReactMouseEvent<HTMLElement>) => void;
+}) {
+  const { t } = useTranslation();
+  return (
     <div
-      className="md-search-bar l4a-pane-search"
-      onContextMenu={(e) => e.stopPropagation()}
+      className="l4a-pane-hero"
+      style={accentColor ? ({ '--folder-accent': accentColor } as CSSProperties) : undefined}
+      onContextMenu={onContextMenu}
     >
-      <Search
-        size={15}
-        style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
-      />
-      <input
-        className="md-search-input"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder={placeholder}
-        aria-label={t('common.search')}
-      />
-      {value && (
-        <IconButton size="sm" label={t('common.clear')} onClick={() => onChange('')}>
-          <X size={14} />
-        </IconButton>
+      <div className="l4a-pane-hero-lead">
+        <div className="l4a-hero-avatar" aria-hidden="true">
+          {icon}
+        </div>
+        <div className="l4a-pane-hero-main">
+          <div className="l4a-row-wrap" style={{ gap: 8 }}>
+            <h2 className={`${titleClassName} l4a-truncate`}>{title}</h2>
+            {pills}
+          </div>
+          {subtitle}
+          {meta}
+          {extra}
+        </div>
+      </div>
+      {(actions || onOpenMenu) && (
+        <div className="l4a-pane-hero-actions">
+          {actions}
+          {onOpenMenu && (
+            <IconButton
+              size="sm"
+              label={moreLabel ?? t('organize.contextMenuLabel')}
+              onClick={onOpenMenu}
+            >
+              <MoreVertical size={15} />
+            </IconButton>
+          )}
+        </div>
       )}
+    </div>
+  );
+}
+
+export function OrganizeContextBar({
+  icon,
+  title,
+  countLabel,
+  subtitle,
+  actions,
+  onContextMenu,
+}: {
+  icon: ReactNode;
+  title: string;
+  countLabel: string;
+  subtitle: string;
+  actions?: ReactNode;
+  onContextMenu?: (e: ReactMouseEvent<HTMLElement>) => void;
+}) {
+  return (
+    <div className="l4a-context-bar" onContextMenu={onContextMenu}>
+      <div className="l4a-context-bar-lead">
+        <div className="l4a-context-bar-icon" aria-hidden="true">
+          {icon}
+        </div>
+        <div style={{ minWidth: 0, flex: 1 }}>
+          <div className="l4a-row-wrap" style={{ gap: 8 }}>
+            <h2 className="md-title-medium">{title}</h2>
+            <span className="md-pill" data-tone="secondary">
+              {countLabel}
+            </span>
+          </div>
+          <p
+            className="md-body-small l4a-truncate"
+            style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
+          >
+            {subtitle}
+          </p>
+        </div>
+      </div>
+      {actions}
     </div>
   );
 }
@@ -292,10 +404,14 @@ export interface OrganizeMemberRowProps {
   displayLabel?: string;
   indexBadge?: number;
   showFileName?: boolean;
+  showDirInMeta?: boolean;
   includeHiddenAsRedacted?: boolean;
+  forceShowHiddenCards?: boolean;
   badge?: MemberRowBadge;
   metaOverride?: ReactNode;
   trailingOverride?: ReactNode;
+  liveDownload?: LiveDownloadState;
+  onDownloadItem?: (workshopId: string, title?: string) => void;
   onSelectAddon: (addon: AddonSummary) => void;
   onOpenInFileManager: (path: string) => void;
   onToggleSingle?: (addon: AddonSummary, enabled: boolean) => void;
@@ -308,10 +424,14 @@ export function OrganizeMemberRow({
   displayLabel,
   indexBadge,
   showFileName,
+  showDirInMeta = true,
   includeHiddenAsRedacted = false,
+  forceShowHiddenCards = false,
   badge,
   metaOverride,
   trailingOverride,
+  liveDownload,
+  onDownloadItem,
   onSelectAddon,
   onOpenInFileManager,
   onToggleSingle,
@@ -322,18 +442,18 @@ export function OrganizeMemberRow({
 
   const cardKey = addonFilterKey(addon.id);
   const verdict = verdicts[cardKey];
-  const cardFilter = resolveLibraryAddonCardFilter(addon, filterCtx);
+  const cardFilter = resolveLibraryAddonCardFilter(addon, filterCtx, { forceShowHiddenCards });
 
   if (cardFilter.hiddenCard && !includeHiddenAsRedacted) {
     return null;
   }
 
   const installed = addon.installState === 'installed';
+  const remoteUnavailable = isRemoteUnavailable(addon);
+  const redaction = getCardSearchRedaction(cardFilter);
   const rawLabel = displayLabel ?? formatAddonDisplayName(addon, namePreference);
-  const redactLabel =
-    cardFilter.redactTitle ||
-    (includeHiddenAsRedacted && (cardFilter.hiddenCard || cardFilter.blurWholeCard));
-  const redactAuthor = cardFilter.redactMeta || (includeHiddenAsRedacted && cardFilter.hiddenCard);
+  const redactLabel = redaction.redactTitle || (includeHiddenAsRedacted && cardFilter.hiddenCard);
+  const redactAuthor = redaction.redactMeta || (includeHiddenAsRedacted && cardFilter.hiddenCard);
   const resolvedLabel = redactLabel
     ? formatRedactedAddonLabel(addon.workshopId, t, cardFilter.failureDisplay)
     : rawLabel;
@@ -376,26 +496,20 @@ export function OrganizeMemberRow({
               </span>
             )}
             <span className="md-title-small l4a-truncate">{resolvedLabel}</span>
-            <FilterFailureBadge state={cardFilter} />
-            {cardFilter.exclusionActive &&
-              cardFilter.exclusionDisplayLevel &&
-              cardFilter.exclusionDisplayLevel !== 'normal' && (
-                <span className="md-pill" data-tone="secondary">
-                  {t(`filter.levels.${cardFilter.exclusionDisplayLevel}`)}
-                </span>
-              )}
-            {cardFilter.exclusionInvalidated && (
-              <span className="md-pill" data-tone="error">
-                <AlertTriangle size={11} />
-                {t('filter.exclusionInvalidPill')}
+            <FilterStatusPills state={cardFilter} verdict={verdict} />
+            {addon.updateAvailable && (
+              <span className="md-pill" data-tone="tertiary">
+                <ArrowUpCircle size={11} />
               </span>
             )}
-            {cardFilter.showDiagnosticBadge && verdict && (
-              <span className="md-pill" data-tone="tertiary">
-                {formatDiagnosticVerdictBadge(verdict, cardFilter, {
-                  imageTag: t('filter.modImageShort'),
-                  textTag: t('filter.modTextShort'),
-                })}
+            {addon.installState === 'missing_file' && (
+              <span className="md-pill" data-tone="error">
+                {t('library.missingFile')}
+              </span>
+            )}
+            {addon.installState === 'uninstalled_known' && !badge && (
+              <span className="md-pill" data-tone="surface">
+                {t('scope.uninstalled')}
               </span>
             )}
             {badge && (
@@ -425,7 +539,7 @@ export function OrganizeMemberRow({
                     </span>
                   </>
                 )}
-                {addon.primaryDir && (
+                {showDirInMeta && addon.primaryDir && (
                   <>
                     <span>·</span>
                     <span>
@@ -449,9 +563,9 @@ export function OrganizeMemberRow({
         <div className="l4a-list-trailing">
           {trailingOverride !== undefined ? (
             trailingOverride
-          ) : (
+          ) : installed ? (
             <>
-              {installed && addon.currentPath && (
+              {addon.currentPath && (
                 <IconButton
                   size="sm"
                   label={t('common.openInExplorer')}
@@ -460,7 +574,7 @@ export function OrganizeMemberRow({
                   <FolderOpen size={15} />
                 </IconButton>
               )}
-              {installed && onToggleSingle && (
+              {onToggleSingle && (
                 <Switch
                   compact
                   checked={addon.enabled}
@@ -470,9 +584,249 @@ export function OrganizeMemberRow({
                 />
               )}
             </>
-          )}
+          ) : onDownloadItem && addon.workshopId && !remoteUnavailable ? (
+            <Button
+              variant="tonal"
+              size="sm"
+              disabled={Boolean(liveDownload)}
+              icon={<Download size={13} />}
+              onClick={() =>
+                onDownloadItem(
+                  addon.workshopId!,
+                  resolveLibraryMetadataTitle(addon, namePreference, filterCtx),
+                )
+              }
+            >
+              {liveDownload
+                ? liveDownload.cancelling
+                  ? t('common.cancelling')
+                  : `${liveDownload.percent}%`
+                : t('common.download')}
+            </Button>
+          ) : null}
         </div>
       </div>
     </div>
+  );
+}
+
+export interface BundleSheetRenderContext {
+  bundle: BundleRecord;
+  sheetTitle: string;
+  summary: BundleSummaryInfo;
+  visibleMembers: AddonSummary[];
+  hiddenMemberCount: number;
+  loadingIds: string[];
+  workshopIds: string[];
+}
+
+export function BundleSheetBase({
+  bundle,
+  addonsById,
+  namePreference,
+  busy,
+  activeTab,
+  onTabChange,
+  forceShowHiddenCards = false,
+  priorityOwner,
+  folderBadge,
+  liveDownloads,
+  showDirInMeta = true,
+  closeOnSelectAddon = false,
+  onMoveToFolder,
+  onRemoveFromFolder,
+  onClose,
+  onSelectAddon,
+  onToggleSingle,
+  onDownloadItem,
+  onOpenInFileManager,
+  onCopy,
+  renderHeaderTrailing,
+  renderSummaryRow,
+  renderFooter,
+}: {
+  bundle: BundleRecord | null;
+  addonsById: ReadonlyMap<string, AddonSummary>;
+  namePreference: AddonNamePreference;
+  busy: boolean;
+  activeTab: 'members' | 'maps';
+  onTabChange: (tab: 'members' | 'maps') => void;
+  forceShowHiddenCards?: boolean;
+  priorityOwner: string;
+  folderBadge?: FolderBadgeInfo | null;
+  liveDownloads?: Record<string, LiveDownloadState>;
+  showDirInMeta?: boolean;
+  closeOnSelectAddon?: boolean;
+  onMoveToFolder?: (addonIds: string[]) => void;
+  onRemoveFromFolder?: (addonIds: string[]) => void;
+  onClose: () => void;
+  onSelectAddon: (addon: AddonSummary) => void;
+  onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
+  onDownloadItem?: (workshopId: string, title?: string) => void;
+  onOpenInFileManager: (path: string) => void;
+  onCopy: (text: string) => void;
+  renderHeaderTrailing?: (ctx: BundleSheetRenderContext) => ReactNode;
+  renderSummaryRow: (ctx: BundleSheetRenderContext) => ReactNode;
+  renderFooter?: (ctx: BundleSheetRenderContext) => ReactNode;
+}) {
+  const { t } = useTranslation();
+  const bundleTabsId = useId();
+  const filterCtx = useContentFilterContext();
+
+  const allMembers = bundle
+    ? bundle.memberAddonIds
+        .map((id) => addonsById.get(id))
+        .filter((a): a is AddonSummary => Boolean(a))
+    : [];
+  const visibleMembers = allMembers.filter(
+    (m) => !resolveLibraryAddonCardFilter(m, filterCtx, { forceShowHiddenCards }).hiddenCard,
+  );
+  usePrioritizeFilterKeys(
+    forceShowHiddenCards ? allMembers : visibleMembers,
+    bundle ? priorityOwner : '',
+    { urgent: true },
+  );
+
+  const hiddenMemberCount = allMembers.length - visibleMembers.length;
+  const summary = bundle ? summarizeBundle(visibleMembers) : null;
+  const sheetTitle = bundle
+    ? resolveBundleCardState(bundle, visibleMembers, allMembers, filterCtx, t, {
+        forceShowHiddenCards,
+      }).displayName
+    : '';
+  const filteredMaps = bundle
+    ? buildFilteredBundleMaps(bundle, visibleMembers, allMembers, filterCtx)
+    : [];
+  const hasBundleMaps = filteredMaps.length > 0;
+  const effectiveTab: 'members' | 'maps' = hasBundleMaps ? activeTab : 'members';
+
+  const renderCtx: BundleSheetRenderContext | null =
+    bundle && summary
+      ? {
+          bundle,
+          sheetTitle,
+          summary,
+          visibleMembers,
+          hiddenMemberCount,
+          loadingIds: summary.loading.map((m) => m.id),
+          workshopIds: summary.workshopInstalled.map((m) => m.id),
+        }
+      : null;
+
+  return (
+    <SideSheet
+      open={Boolean(bundle)}
+      title={sheetTitle}
+      onClose={onClose}
+      headerTrailing={renderCtx ? renderHeaderTrailing?.(renderCtx) : undefined}
+      footer={renderCtx ? renderFooter?.(renderCtx) : undefined}
+    >
+      {renderCtx && (
+        <>
+          {hasBundleMaps && (
+            <Tabs
+              compact
+              idPrefix={bundleTabsId}
+              value={effectiveTab}
+              onChange={onTabChange}
+              tabs={[
+                {
+                  value: 'members',
+                  label: t('organize.members'),
+                  count: visibleMembers.length,
+                },
+                {
+                  value: 'maps',
+                  label: t('detail.maps'),
+                  count: filteredMaps.length,
+                },
+              ]}
+            />
+          )}
+
+          <div
+            className="md-sheet-body"
+            role={hasBundleMaps ? 'tabpanel' : undefined}
+            id={hasBundleMaps ? `${bundleTabsId}-panel-${effectiveTab}` : undefined}
+            aria-labelledby={hasBundleMaps ? `${bundleTabsId}-tab-${effectiveTab}` : undefined}
+          >
+            {effectiveTab === 'members' ? (
+              <>
+                {renderSummaryRow(renderCtx)}
+
+                {onMoveToFolder && (
+                  <SheetFolderSection
+                    badge={folderBadge}
+                    busy={busy}
+                    onMove={() => onMoveToFolder(renderCtx.bundle.memberAddonIds)}
+                    onRemove={
+                      onRemoveFromFolder && folderBadge
+                        ? () => onRemoveFromFolder(renderCtx.bundle.memberAddonIds)
+                        : undefined
+                    }
+                  />
+                )}
+
+                <div className="l4a-list">
+                  {visibleMembers.length === 0 ? (
+                    <div
+                      style={{
+                        padding: 20,
+                        textAlign: 'center',
+                        color: 'var(--md-sys-color-on-surface-variant)',
+                      }}
+                    >
+                      {t('common.empty')}
+                    </div>
+                  ) : (
+                    visibleMembers.map((member, idx) => (
+                      <OrganizeMemberRow
+                        key={member.id}
+                        addon={member}
+                        namePreference={namePreference}
+                        busy={busy}
+                        displayLabel={formatBundleMemberLabel(
+                          member,
+                          visibleMembers,
+                          namePreference,
+                          renderCtx.bundle.name,
+                        )}
+                        indexBadge={idx + 1}
+                        showFileName
+                        showDirInMeta={showDirInMeta}
+                        forceShowHiddenCards={forceShowHiddenCards}
+                        liveDownload={
+                          member.workshopId ? liveDownloads?.[member.workshopId] : undefined
+                        }
+                        onDownloadItem={onDownloadItem}
+                        onSelectAddon={(m) => {
+                          if (closeOnSelectAddon) onClose();
+                          onSelectAddon(m);
+                        }}
+                        onOpenInFileManager={onOpenInFileManager}
+                        onToggleSingle={onToggleSingle}
+                      />
+                    ))
+                  )}
+                </div>
+              </>
+            ) : (
+              <BundleMapsList maps={filteredMaps} onCopy={onCopy} />
+            )}
+          </div>
+        </>
+      )}
+    </SideSheet>
+  );
+}
+
+export function HiddenMemberCountPill({ count }: { count: number }) {
+  const { t } = useTranslation();
+  if (count <= 0) return null;
+  return (
+    <span className="md-pill" data-tone="surface">
+      <EyeOff size={12} />
+      {t('filter.filteredCount', { count })}
+    </span>
   );
 }
