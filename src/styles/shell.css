@@ -435,3 +435,52 @@
 .l4a-spacer {
   flex: 1;
 }
+
+@media (max-width: 900px), (max-height: 600px) {
+  .l4a-shell {
+    grid-template-columns: 68px minmax(0, 1fr);
+  }
+
+  .l4a-titlebar {
+    padding-left: 12px;
+  }
+
+  .l4a-titlebar-game-pill {
+    max-width: 200px;
+  }
+
+  .l4a-rail {
+    padding: 6px 4px 10px;
+    gap: 6px;
+  }
+
+  .l4a-rail-nav {
+    gap: 4px;
+    margin-top: 2px;
+  }
+
+  .l4a-rail-pill {
+    width: 48px;
+    height: 30px;
+  }
+
+  .l4a-rail-label {
+    font-size: 11px;
+    line-height: 14px;
+    max-width: 62px;
+  }
+
+  .l4a-view-header {
+    padding: 10px 16px 8px;
+    gap: 8px;
+  }
+
+  .l4a-view-toolbar {
+    padding: 0 16px 8px;
+    gap: 6px;
+  }
+
+  .l4a-view-scroll {
+    padding: 4px 16px 20px;
+  }
+}

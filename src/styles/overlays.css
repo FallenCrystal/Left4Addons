@@ -133,6 +133,29 @@
   flex-shrink: 0;
 }
 
+@media (max-height: 600px), (max-width: 820px) {
+  .md-scrim[data-center='true'] {
+    padding: 12px;
+  }
+
+  .md-dialog {
+    max-height: 92vh;
+  }
+
+  .md-dialog-header {
+    padding: 16px 18px 8px;
+  }
+
+  .md-dialog-body {
+    padding: 4px 18px 12px;
+    gap: 10px;
+  }
+
+  .md-dialog-actions {
+    padding: 8px 18px 14px;
+  }
+}
+
 /* ==========================================================================
    M3 Snackbar (Authentic M3 Anatomy, Animated & Dark-Mode Native)
    ========================================================================== */

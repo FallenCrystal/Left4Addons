@@ -694,3 +694,30 @@
   font-size: 11px;
   opacity: 0.78;
 }
+
+@media (max-width: 900px), (max-height: 600px) {
+  .l4a-view-header .md-btn {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+
+  .l4a-view-header .md-icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .md-segmented-item {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .md-chip {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 5px;
+  }
+}

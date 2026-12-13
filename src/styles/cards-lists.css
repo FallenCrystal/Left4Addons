@@ -707,3 +707,70 @@ body:not([data-l4a-dragging='true']) .l4a-list-row:hover {
   -webkit-box-orient: vertical;
   overflow: hidden;
 }
+
+@media (max-width: 900px), (max-height: 600px) {
+  .l4a-grid {
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
+    gap: 10px;
+  }
+
+  .l4a-card-grid-wide {
+    grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+    gap: 10px;
+  }
+
+  .l4a-addon-card-body {
+    gap: 5px;
+    padding: 8px 10px 9px;
+  }
+
+  .l4a-addon-title {
+    font-size: 13px;
+    line-height: 18px;
+    min-height: 18px;
+  }
+
+  .l4a-addon-card-footer {
+    padding-top: 5px;
+    gap: 6px;
+  }
+
+  .l4a-list-row {
+    min-height: 52px;
+    padding: 7px 12px;
+    gap: 10px;
+  }
+
+  .l4a-list-row-dense {
+    min-height: 46px;
+    padding: 6px 10px;
+    gap: 8px;
+  }
+
+  .l4a-list-thumb {
+    width: 52px;
+    height: 32px;
+  }
+
+  .l4a-list-trailing {
+    gap: 6px;
+  }
+
+  .l4a-list-trailing .l4a-folder-badge {
+    max-width: 118px;
+  }
+
+  .l4a-addon-meta {
+    gap: 6px;
+    overflow: hidden;
+  }
+
+  .l4a-addon-meta > .l4a-truncate {
+    min-width: 40px;
+  }
+
+  .l4a-batch-bar {
+    margin: 0 16px 8px;
+    padding: 6px 10px;
+  }
+}
