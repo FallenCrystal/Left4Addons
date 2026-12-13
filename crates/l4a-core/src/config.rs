@@ -50,14 +50,14 @@ impl AppPaths {
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct LegacyFilterMigration {
+pub(crate) struct StartupConfigMigration {
     pub(crate) legacy_catalog_mode: bool,
     pub(crate) legacy_llm_only_routing: bool,
     pub(crate) legacy_local_deployment: bool,
     pub(crate) rename_utf8_limit_normalized: bool,
 }
 
-impl LegacyFilterMigration {
+impl StartupConfigMigration {
     pub(crate) fn any(self) -> bool {
         self.legacy_catalog_mode
             || self.legacy_llm_only_routing
@@ -68,14 +68,14 @@ impl LegacyFilterMigration {
 
 pub(crate) fn load_config_with_migration(
     path: &Path,
-) -> Result<(AppConfig, LegacyFilterMigration), CoreError> {
+) -> Result<(AppConfig, StartupConfigMigration), CoreError> {
     if !path.exists() {
-        return Ok((AppConfig::default(), LegacyFilterMigration::default()));
+        return Ok((AppConfig::default(), StartupConfigMigration::default()));
     }
     let content = fs::read_to_string(path)?;
     let mut cfg =
         toml::from_str::<AppConfig>(&content).map_err(|e| CoreError::Config(e.to_string()))?;
-    let mut migration = LegacyFilterMigration::default();
+    let mut migration = StartupConfigMigration::default();
     if let Ok(raw) = toml::from_str::<toml::Value>(&content) {
         if let Some(filter_tbl) = raw.get("filter").and_then(toml::Value::as_table) {
             let was_enabled = cfg.filter.enabled;

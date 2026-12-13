@@ -354,5 +354,12 @@ describe('format utilities', () => {
     expect(isValidMaxFilenameLength(4)).toBe(false);
     expect(isValidMaxFilenameLength(9)).toBe(false);
     expect(isValidMaxFilenameLength(10)).toBe(true);
+
+    // Leading dots stripped before maxFilenameLength truncation & reserved-stem prefix stays bounded/idempotent
+    const noDotsMax10 = { ...rules, replaceDots: false, maxFilenameLength: 10 };
+    expect(sanitizeVpkFilename('...abcdefgh.vpk', noDotsMax10)).toBe('abcdef.vpk');
+    const reservedMax10 = sanitizeVpkFilename('CON.12345.vpk', noDotsMax10);
+    expect(reservedMax10).toBe('_CON.1.vpk');
+    expect(sanitizeVpkFilename(reservedMax10, noDotsMax10)).toBe(reservedMax10);
   });
 });

@@ -284,10 +284,6 @@ function clampStemToPathLimit(stem: string, baseDir: string): string {
   }
 
   const chars = Array.from(stem);
-  if (chars.length === 0) {
-    return `${stem}.vpk`;
-  }
-
   let lo = 1;
   let hi = chars.length;
   let best = 1;
@@ -303,7 +299,7 @@ function clampStemToPathLimit(stem: string, baseDir: string): string {
     }
   }
 
-  let truncated = chars.slice(0, best).join('').replace(/[. ]+$/g, '');
+  let truncated = chars.slice(0, best).join('').replace(/[.\s]+$/g, '');
   if (!truncated) {
     truncated = chars[0];
   }
@@ -350,6 +346,12 @@ export function previewFilenameByRules(
   return sanitizeVpkFilename(parts.join(' '), rules, options);
 }
 
+function truncateStemToMaxChars(stem: string, maxBase: number): string {
+  const chars = Array.from(stem);
+  const bounded = chars.length > maxBase ? chars.slice(0, maxBase).join('') : stem;
+  return bounded.replace(/^[.\s]+|[.\s]+$/g, '');
+}
+
 export function sanitizeVpkFilename(
   rawName: string,
   rules: RenameRuleConfig,
@@ -380,17 +382,20 @@ export function sanitizeVpkFilename(
   if (rules.enableRemoveDoubleSpaces) {
     out = out.replace(/ {2,}/g, ' ');
   }
-  if (rules.maxFilenameLength > 0) {
-    const maxBase = Math.max(1, rules.maxFilenameLength - 4);
-    const chars = Array.from(out);
-    if (chars.length > maxBase) {
-      out = chars.slice(0, maxBase).join('');
+
+  const maxBase = rules.maxFilenameLength > 0 ? Math.max(1, rules.maxFilenameLength - 4) : 0;
+  let cleaned = out.replace(/^[.\s]+|[.\s]+$/g, '');
+  if (maxBase > 0 && cleaned) {
+    cleaned = truncateStemToMaxChars(cleaned, maxBase);
+  }
+
+  let stem = cleaned || 'addon';
+  if (WIN_RESERVED_RE.test(stem.split('.', 1)[0])) {
+    stem = `_${stem}`;
+    if (maxBase > 0) {
+      stem = truncateStemToMaxChars(stem, maxBase) || 'addon';
     }
   }
-  out = out.trim();
-
-  const cleaned = out.replace(/^[. ]+|[. ]+$/g, '') || 'addon';
-  const stem = WIN_RESERVED_RE.test(cleaned.split('.', 1)[0]) ? `_${cleaned}` : cleaned;
 
   const baseDir = options?.baseDir?.trim();
   if (baseDir) {

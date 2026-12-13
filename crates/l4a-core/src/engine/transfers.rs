@@ -182,7 +182,7 @@ impl L4aEngine {
                     None,
                     &item.title,
                     &cfg.rename_rules,
-                    (!cfg.loading_dir.trim().is_empty()).then_some(loading_dir),
+                    Some(loading_dir),
                 );
                 let path = loading_dir.join(name);
                 check_download_target(&self.db, &cfg, workshop_id, &path)?;

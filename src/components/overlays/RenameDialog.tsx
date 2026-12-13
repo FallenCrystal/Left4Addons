@@ -14,6 +14,7 @@ import {
   stripLeadingBracketPrefixes,
 } from '../../utils/format';
 import { Button, Dialog, FilterChip, LinearProgress, TextField } from '../m3/primitives';
+import { RENAME_BOOL_RULE_OPTIONS } from '../views/settings/RenameSettingsSection';
 
 export interface SingleRenameDialogProps {
   addon: AddonSummary | null;
@@ -167,45 +168,14 @@ export function BatchRenameDialog({
       }
     >
       <div className="md-chip-row">
-        <FilterChip
-          label={t('settings.workshopIdPrefix')}
-          selected={effectiveRules.enableWorkshopIdPrefix}
-          onClick={() =>
-            setRules((r) => ({ ...r, enableWorkshopIdPrefix: !r.enableWorkshopIdPrefix }))
-          }
-        />
-        <FilterChip
-          label={t('settings.groupPrefix')}
-          selected={effectiveRules.enableGroupPrefix}
-          onClick={() => setRules((r) => ({ ...r, enableGroupPrefix: !r.enableGroupPrefix }))}
-        />
-        <FilterChip
-          label={t('settings.convertFullwidthToHalfwidth')}
-          selected={effectiveRules.convertFullwidthToHalfwidth}
-          onClick={() =>
-            setRules((r) => ({
-              ...r,
-              convertFullwidthToHalfwidth: !r.convertFullwidthToHalfwidth,
-            }))
-          }
-        />
-        <FilterChip
-          label={t('settings.replaceDots')}
-          selected={effectiveRules.replaceDots}
-          onClick={() => setRules((r) => ({ ...r, replaceDots: !r.replaceDots }))}
-        />
-        <FilterChip
-          label={t('settings.cleanNonAscii')}
-          selected={effectiveRules.cleanNonAscii}
-          onClick={() => setRules((r) => ({ ...r, cleanNonAscii: !r.cleanNonAscii }))}
-        />
-        <FilterChip
-          label={t('settings.removeDoubleSpaces')}
-          selected={effectiveRules.enableRemoveDoubleSpaces}
-          onClick={() =>
-            setRules((r) => ({ ...r, enableRemoveDoubleSpaces: !r.enableRemoveDoubleSpaces }))
-          }
-        />
+        {RENAME_BOOL_RULE_OPTIONS.map(({ key, labelKey }) => (
+          <FilterChip
+            key={key}
+            label={t(labelKey)}
+            selected={effectiveRules[key]}
+            onClick={() => setRules((r) => ({ ...r, [key]: !r[key] }))}
+          />
+        ))}
         <FilterChip
           label={t('settings.measureUtf8PathLimit')}
           selected={effectiveRules.measureUtf8PathLimit}

@@ -8,18 +8,12 @@ use l4a_protocol::{
     RenameRuleConfig, WorkshopId,
 };
 use l4a_vpk::{inspect_dummy_vpk, DummyInspection, DummySpec};
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
-static WIN_INVALID_RE: OnceLock<Regex> = OnceLock::new();
-
-fn win_invalid_re() -> &'static Regex {
-    WIN_INVALID_RE.get_or_init(|| Regex::new(r#"[\\/:*?"<>|]"#).unwrap())
-}
+pub use l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES;
 
 pub(crate) fn append_os_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os: OsString = path.as_os_str().to_os_string();
@@ -33,6 +27,10 @@ pub(crate) fn strip_suffix_ascii_case<'a>(input: &'a str, suffix: &str) -> Optio
         .get(start..)?
         .eq_ignore_ascii_case(suffix)
         .then(|| &input[..start])
+}
+
+fn is_win_invalid_char(c: char) -> bool {
+    matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
 }
 
 fn is_windows_reserved_name(stem: &str) -> bool {
@@ -64,9 +62,6 @@ fn is_windows_reserved_name(stem: &str) -> bool {
             | "LPT9"
     )
 }
-
-/// L4D2 底层组件绝对路径缓冲区为 `char _[128]`，扣除结尾 NUL 字节后最多容纳 127 字节。
-pub const L4D2_MAX_ADDON_PATH_BYTES: usize = l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES;
 
 /// 非 Windows 平台始终按 UTF-8 测量路径长度，不允许关闭该开关。
 pub fn normalize_rename_rules(rules: &mut RenameRuleConfig) {
@@ -129,24 +124,50 @@ pub fn measure_path_bytes(path: &Path, measure_utf8: bool) -> usize {
     }
 }
 
+fn split_dir_suffix(stem: &str, preserve_dir_suffix: bool) -> (&str, &str) {
+    if preserve_dir_suffix {
+        if let Some(head) = strip_suffix_ascii_case(stem, "_dir").filter(|head| {
+            !head
+                .trim_matches(|c: char| c == '.' || c.is_whitespace())
+                .is_empty()
+        }) {
+            return (head, &stem[head.len()..]);
+        }
+    }
+    (stem, "")
+}
+
+fn trim_truncated_head(truncated: &str) -> String {
+    let cleaned = truncated.trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if cleaned.is_empty() {
+        truncated.chars().take(1).collect()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+fn truncate_stem_to_max_chars(stem: &str, max_base: usize, preserve_dir_suffix: bool) -> String {
+    let (head, dir_suffix) = split_dir_suffix(stem, preserve_dir_suffix);
+    let max_head = max_base.saturating_sub(dir_suffix.chars().count()).max(1);
+    let bounded_head = if head.chars().count() > max_head {
+        let truncated: String = head.chars().take(max_head).collect();
+        trim_truncated_head(&truncated)
+    } else {
+        head.to_string()
+    };
+    format!("{bounded_head}{dir_suffix}")
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string()
+}
+
 fn clamp_stem_to_path_limit(
     stem: &str,
     base_dir: &Path,
     measure_utf8: bool,
     preserve_dir_suffix: bool,
 ) -> String {
-    let dir_suffix = if preserve_dir_suffix {
-        strip_suffix_ascii_case(stem, "_dir")
-            .filter(|head| !head.trim_matches(|c| c == '.' || c == ' ').is_empty())
-            .map(|head| &stem[head.len()..])
-    } else {
-        None
-    };
-
-    let (head, ext) = match dir_suffix {
-        Some(suffix) => (&stem[..stem.len() - suffix.len()], format!("{suffix}.vpk")),
-        None => (stem, ".vpk".to_string()),
-    };
+    let (head, dir_suffix) = split_dir_suffix(stem, preserve_dir_suffix);
+    let ext = format!("{dir_suffix}.vpk");
 
     let fits = |candidate_head: &str| {
         let full = base_dir.join(format!("{candidate_head}{ext}"));
@@ -179,20 +200,12 @@ fn clamp_stem_to_path_limit(
         }
     }
 
-    let mut truncated: String = chars[..best].iter().collect();
-    truncated = truncated.trim_end_matches(['.', ' ']).to_string();
-    if truncated.is_empty() {
-        truncated.push(chars[0]);
-    }
-    let reserved = match dir_suffix {
-        Some(suffix) => is_windows_reserved_name(&format!("{truncated}{suffix}")),
-        None => is_windows_reserved_name(&truncated),
-    };
-    if reserved {
+    let mut truncated = trim_truncated_head(&chars[..best].iter().collect::<String>());
+    if is_windows_reserved_name(&format!("{truncated}{dir_suffix}")) {
         let mut with_prefix = format!("_{truncated}");
         while with_prefix.chars().count() > 1 && !fits(&with_prefix) {
             with_prefix.pop();
-            while with_prefix.ends_with('.') || with_prefix.ends_with(' ') {
+            while with_prefix.ends_with(['.', ' ']) {
                 with_prefix.pop();
             }
         }
@@ -237,6 +250,23 @@ fn convert_fullwidth_char(c: char) -> char {
     }
 }
 
+fn collapse_double_spaces(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = false;
+    for ch in input.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                out.push(' ');
+            }
+            prev_space = true;
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
+}
+
 fn sanitize_vpk_filename_with_options(
     raw_name: &str,
     rules: &RenameRuleConfig,
@@ -249,81 +279,62 @@ fn sanitize_vpk_filename_with_options(
         .or_else(|| strip_suffix_ascii_case(raw_trimmed, ".vpk"))
         .unwrap_or(raw_trimmed);
 
-    let mut prepared: String = base
-        .chars()
-        .filter(|c| !c.is_control())
-        .map(|c| {
-            if rules.convert_fullwidth_to_halfwidth {
-                convert_fullwidth_char(c)
-            } else {
-                c
-            }
-        })
-        .collect();
-
-    if rules.replace_dots {
-        prepared = prepared.replace('.', "_");
-    }
-
-    let mut out = win_invalid_re().replace_all(&prepared, "_").into_owned();
-    if rules.clean_non_ascii {
-        let rep = match rules.invalid_char_replace {
-            InvalidCharReplace::Space => " ",
-            InvalidCharReplace::Empty => "",
-            InvalidCharReplace::Underscore => "_",
-        };
-        let mut cleaned = String::with_capacity(out.len());
-        for c in out.chars() {
-            if c.is_ascii() {
-                cleaned.push(c);
-            } else {
-                cleaned.push_str(rep);
-            }
+    let rep = match rules.invalid_char_replace {
+        InvalidCharReplace::Space => " ",
+        InvalidCharReplace::Empty => "",
+        InvalidCharReplace::Underscore => "_",
+    };
+    let mut cleaned = String::with_capacity(base.len());
+    for mut c in base.chars() {
+        if c.is_control() {
+            continue;
         }
-        out = cleaned;
-    }
-
-    out = out.trim().to_string();
-    if rules.enable_remove_double_spaces {
-        while out.contains("  ") {
-            out = out.replace("  ", " ");
+        if rules.convert_fullwidth_to_halfwidth {
+            c = convert_fullwidth_char(c);
         }
-    }
-    if rules.max_filename_length > 0 {
-        let max_base = rules.max_filename_length.saturating_sub(4).max(1);
-        let dir_suffix = if preserve_dir_suffix {
-            strip_suffix_ascii_case(&out, "_dir")
-                .filter(|head| !head.trim_matches(['.', ' ']).is_empty())
-                .map(|head| out[head.len()..].to_string())
+        if rules.replace_dots && c == '.' {
+            c = '_';
+        }
+        if is_win_invalid_char(c) {
+            c = '_';
+        }
+        if rules.clean_non_ascii && !c.is_ascii() {
+            cleaned.push_str(rep);
         } else {
-            None
-        };
-        if let Some(suffix) = dir_suffix {
-            let head = &out[..out.len() - suffix.len()];
-            let max_head = max_base.saturating_sub(suffix.chars().count()).max(1);
-            if head.chars().count() > max_head {
-                let truncated_head: String = head.chars().take(max_head).collect();
-                let cleaned_head = truncated_head.trim_end_matches(['.', ' ']);
-                let kept_head = if cleaned_head.is_empty() {
-                    truncated_head.chars().take(1).collect()
-                } else {
-                    cleaned_head.to_string()
-                };
-                out = format!("{kept_head}{suffix}");
-            }
-        } else if out.chars().count() > max_base {
-            out = out.chars().take(max_base).collect();
+            cleaned.push(c);
         }
     }
-    out = out.trim().to_string();
 
-    let trimmed = out.trim_matches(|c| c == '.' || c == ' ');
-    let final_base = if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+    let mut out = cleaned.trim().to_string();
+    if rules.enable_remove_double_spaces {
+        out = collapse_double_spaces(&out);
+    }
+
+    let mut stem = out
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .to_string();
+    if rules.max_filename_length > 0 && !stem.is_empty() {
+        let max_base = rules.max_filename_length.saturating_sub(4).max(1);
+        stem = truncate_stem_to_max_chars(&stem, max_base, preserve_dir_suffix);
+    }
+
+    let final_base = if stem.is_empty() {
         "addon".to_string()
-    } else if is_windows_reserved_name(trimmed) {
-        format!("_{trimmed}")
+    } else if is_windows_reserved_name(&stem) {
+        let prefixed = format!("_{stem}");
+        if rules.max_filename_length > 0 {
+            let max_base = rules.max_filename_length.saturating_sub(4).max(1);
+            let bounded = truncate_stem_to_max_chars(&prefixed, max_base, preserve_dir_suffix);
+            if bounded.is_empty() {
+                "addon".to_string()
+            } else {
+                bounded
+            }
+        } else {
+            prefixed
+        }
     } else {
-        trimmed.to_string()
+        stem
     };
 
     if let Some(dir) = base_dir.filter(|d| !d.as_os_str().is_empty()) {
@@ -535,29 +546,19 @@ pub(crate) fn apply_renames_checked(
     let mut plans = Vec::with_capacity(renames.len());
     let mut reserved_dests = HashSet::new();
     for (id, raw_name) in renames {
-        let addon_res = find_addon(&addons, id);
-        let base_dir = addon_res
-            .as_ref()
-            .ok()
-            .and_then(|addon| addon_path(config, addon).ok())
-            .and_then(Path::parent)
-            .or_else(|| {
-                (!config.loading_dir.trim().is_empty()).then(|| Path::new(&config.loading_dir))
-            });
-        let has_companions = addon_res
-            .as_ref()
-            .ok()
-            .and_then(|addon| addon_path(config, addon).ok())
-            .and_then(|src| companion_dir_chunks(src).ok())
-            .is_some_and(|chunks| !chunks.is_empty());
-        let vpk_name = sanitize_vpk_filename_with_options(
-            raw_name,
-            &config.rename_rules,
-            base_dir,
-            has_companions,
-        );
-        match addon_res.and_then(|addon| plan_rename(config, addon, &vpk_name, &mut reserved_dests))
-        {
+        let plan_result = find_addon(&addons, id).and_then(|addon| {
+            let source = addon_path(config, addon)?;
+            let companions = companion_dir_chunks(source)?;
+            let vpk_name = sanitize_vpk_filename_with_options(
+                raw_name,
+                &config.rename_rules,
+                source.parent(),
+                !companions.is_empty(),
+            );
+            let plan = plan_rename(config, addon, &vpk_name, &mut reserved_dests)?;
+            Ok(plan.map(|p| (p, companions)))
+        });
+        match plan_result {
             Ok(plan) => plans.push((id, plan)),
             Err(error) => {
                 let failure = AddonOperationOutcome::Failed {
@@ -583,10 +584,11 @@ pub(crate) fn apply_renames_checked(
     }
 
     let mut renamed = Vec::new();
-    let items = run_batch(plans, |id, plan| {
-        let Some(plan) = plan else { return Ok(false) };
+    let items = run_batch(plans, |id, entry| {
+        let Some((plan, companions)) = entry else {
+            return Ok(false);
+        };
         check(id)?;
-        let companions = companion_dir_chunks(plan.source)?;
         let companion_pairs = if !companions.is_empty() {
             let target_dir = plan
                 .target
@@ -1462,6 +1464,40 @@ mod tests {
         assert_eq!(
             sanitize_vpk_filename_with_options("CON.1_dir.vpk", &no_dots, Some(dir_reserved), true),
             "_CON.1_dir.vpk"
+        );
+
+        // Leading dots with replace_dots = false + max_filename_length must not collapse _dir stem to "_dir.vpk".
+        let no_dots_10 = RenameRuleConfig {
+            replace_dots: false,
+            max_filename_length: 10,
+            ..Default::default()
+        };
+        assert_eq!(
+            sanitize_vpk_filename_with_options("...abcdefgh_dir.vpk", &no_dots_10, None, true),
+            "ab_dir.vpk"
+        );
+
+        // Reserved stem prefixing stays within max_filename_length and remains idempotent.
+        let reserved_clamped = sanitize_vpk_filename("CON.12345.vpk", &no_dots_10);
+        assert_eq!(reserved_clamped, "_CON.1.vpk");
+        assert!(reserved_clamped.chars().count() <= 10);
+        assert_eq!(
+            sanitize_vpk_filename(&reserved_clamped, &no_dots_10),
+            reserved_clamped
+        );
+
+        let no_dots_14 = RenameRuleConfig {
+            replace_dots: false,
+            max_filename_length: 14,
+            ..Default::default()
+        };
+        let reserved_dir_clamped =
+            sanitize_vpk_filename_with_options("CON.12345_dir.vpk", &no_dots_14, None, true);
+        assert_eq!(reserved_dir_clamped, "_CON.1_dir.vpk");
+        assert!(reserved_dir_clamped.chars().count() <= 14);
+        assert_eq!(
+            sanitize_vpk_filename_with_options(&reserved_dir_clamped, &no_dots_14, None, true),
+            reserved_dir_clamped
         );
     }
 }

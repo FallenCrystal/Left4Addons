@@ -120,10 +120,10 @@ impl L4aEngine {
             }
         }
 
-        let (mut config, filter_migration) = load_config_with_migration(&paths.settings_path)?;
+        let (mut config, startup_migration) = load_config_with_migration(&paths.settings_path)?;
         config.download_concurrency = config.download_concurrency.clamp(1, 8);
         sanitize_filter_config_for_startup(&mut config.filter);
-        let mut config_needs_save = filter_migration.any();
+        let mut config_needs_save = startup_migration.any();
         if config.loading_dir.is_empty() {
             if let Some(detected) = crate::steam::detect_l4d2_addons_path() {
                 let loading = Path::new(&detected);
