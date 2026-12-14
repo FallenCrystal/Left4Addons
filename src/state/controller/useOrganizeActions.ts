@@ -495,17 +495,13 @@ export function useOrganizeActions({
           return report;
         }
 
-        const gameStatus = gameStatusRef.current;
-        const gameRunningUnhooked =
-          gameStatus.state !== 'stopped' && gameStatus.state !== 'hook_ready';
-
         if (report.appliedLive) {
           onLoadOrderAppliedLive?.();
           if (!hotplugNotified) {
             notify(tRef.current('priority.toastAppliedLive'));
           }
-        } else if (report.requiresRestart || gameRunningUnhooked) {
-          onLoadOrderSavedWhileUnhooked?.(gameStatus.pid ?? null);
+        } else if (report.requiresRestart) {
+          onLoadOrderSavedWhileUnhooked?.(gameStatusRef.current.pid ?? null);
           notify(tRef.current('priority.toastSavedRestartOrHook'));
         } else if (report.addonlistSynced) {
           notify(tRef.current('priority.toastSavedSynced'));

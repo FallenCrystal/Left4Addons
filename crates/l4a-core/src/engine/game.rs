@@ -281,70 +281,124 @@ fn paths_eq(a: &str, b: &str) -> bool {
     win_vpk_paths_eq(a, b)
 }
 
+/// Pre-resolved NTFS junction / symlink equivalence between a configured directory
+/// (`cfg.loading_dir` / `cfg.workshop_dir`) and L4D2's `<mod_dir>\addons`.
+struct EnginePathAliasResolver {
+    engine_addons: String,
+    engine_workshop: String,
+    norm_loading: String,
+    norm_workshop: String,
+    loading_junctioned: bool,
+    workshop_junctioned: bool,
+}
+
+impl EnginePathAliasResolver {
+    fn new(cfg: &AppConfig, mod_dir: &str) -> Self {
+        let norm_mod = normalize_win_vpk_path(mod_dir);
+        if norm_mod.is_empty() {
+            return Self {
+                engine_addons: String::new(),
+                engine_workshop: String::new(),
+                norm_loading: String::new(),
+                norm_workshop: String::new(),
+                loading_junctioned: false,
+                workshop_junctioned: false,
+            };
+        }
+        let engine_addons = format!(r"{norm_mod}\addons");
+        let engine_workshop = format!(r"{engine_addons}\workshop");
+        let norm_loading = normalize_win_vpk_path(&cfg.loading_dir);
+        let norm_workshop = normalize_win_vpk_path(&cfg.workshop_dir);
+
+        let same_canon = |raw_a: &Path, raw_b: &Path, norm_a: &str, norm_b: &str| -> bool {
+            if norm_a.is_empty() || norm_b.is_empty() || norm_a.eq_ignore_ascii_case(norm_b) {
+                return false;
+            }
+            match (std::fs::canonicalize(raw_a), std::fs::canonicalize(raw_b)) {
+                (Ok(ca), Ok(cb)) => ca == cb,
+                _ => false,
+            }
+        };
+        let mod_path = Path::new(mod_dir.trim());
+        let loading_junctioned = same_canon(
+            Path::new(cfg.loading_dir.trim()),
+            &mod_path.join("addons"),
+            &norm_loading,
+            &engine_addons,
+        );
+        let workshop_junctioned = same_canon(
+            Path::new(cfg.workshop_dir.trim()),
+            &mod_path.join("addons").join("workshop"),
+            &norm_workshop,
+            &engine_workshop,
+        );
+        Self {
+            engine_addons,
+            engine_workshop,
+            norm_loading,
+            norm_workshop,
+            loading_junctioned,
+            workshop_junctioned,
+        }
+    }
+
+    fn expand_slice(&self, paths: &[String]) -> Vec<String> {
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        if !self.loading_junctioned && !self.workshop_junctioned {
+            return paths.to_vec();
+        }
+        let mut out = Vec::with_capacity(paths.len() * 2);
+        for p in paths {
+            self.push_aliases(p, &mut out);
+        }
+        out
+    }
+
+    fn expand_one(&self, path: &str) -> Vec<String> {
+        let mut out = Vec::with_capacity(if self.loading_junctioned || self.workshop_junctioned {
+            2
+        } else {
+            1
+        });
+        self.push_aliases(path, &mut out);
+        out
+    }
+
+    fn push_aliases(&self, p: &str, out: &mut Vec<String>) {
+        push_unique_path(out, p.to_string());
+        if !self.loading_junctioned && !self.workshop_junctioned {
+            return;
+        }
+        let norm_p = normalize_win_vpk_path(p);
+        if self.workshop_junctioned {
+            if let Some(rel) = strip_win_dir_prefix(&norm_p, &self.norm_workshop) {
+                push_unique_path(out, format!(r"{}\{rel}", self.engine_workshop));
+                return;
+            }
+            if let Some(rel) = strip_win_dir_prefix(&norm_p, &self.engine_workshop) {
+                push_unique_path(out, format!(r"{}\{rel}", self.norm_workshop));
+                return;
+            }
+        }
+        if self.loading_junctioned {
+            if let Some(rel) = strip_win_dir_prefix(&norm_p, &self.norm_loading) {
+                push_unique_path(out, format!(r"{}\{rel}", self.engine_addons));
+            } else if let Some(rel) = strip_win_dir_prefix(&norm_p, &self.engine_addons) {
+                push_unique_path(out, format!(r"{}\{rel}", self.norm_loading));
+            }
+        }
+    }
+}
+
 /// Resolves NTFS junction / symlink equivalence between a configured directory (`cfg.loading_dir` /
 /// `cfg.workshop_dir`) and L4D2's `<mod_dir>\addons` so VPK paths match across junctions.
 fn expand_engine_path_aliases(paths: &[String], cfg: &AppConfig, mod_dir: &str) -> Vec<String> {
     if paths.is_empty() {
         return Vec::new();
     }
-    let norm_mod = normalize_win_vpk_path(mod_dir);
-    if norm_mod.is_empty() {
-        return paths.to_vec();
-    }
-    let engine_addons = format!(r"{norm_mod}\addons");
-    let engine_workshop = format!(r"{engine_addons}\workshop");
-    let norm_loading = normalize_win_vpk_path(&cfg.loading_dir);
-    let norm_workshop = normalize_win_vpk_path(&cfg.workshop_dir);
-
-    let same_canon = |raw_a: &Path, raw_b: &Path, norm_a: &str, norm_b: &str| -> bool {
-        if norm_a.is_empty() || norm_b.is_empty() || norm_a.eq_ignore_ascii_case(norm_b) {
-            return false;
-        }
-        match (std::fs::canonicalize(raw_a), std::fs::canonicalize(raw_b)) {
-            (Ok(ca), Ok(cb)) => ca == cb,
-            _ => false,
-        }
-    };
-    let mod_path = Path::new(mod_dir.trim());
-    let loading_junctioned = same_canon(
-        Path::new(cfg.loading_dir.trim()),
-        &mod_path.join("addons"),
-        &norm_loading,
-        &engine_addons,
-    );
-    let workshop_junctioned = same_canon(
-        Path::new(cfg.workshop_dir.trim()),
-        &mod_path.join("addons").join("workshop"),
-        &norm_workshop,
-        &engine_workshop,
-    );
-    if !loading_junctioned && !workshop_junctioned {
-        return paths.to_vec();
-    }
-
-    let mut out = Vec::with_capacity(paths.len() * 2);
-    for p in paths {
-        push_unique_path(&mut out, p.clone());
-        let norm_p = normalize_win_vpk_path(p);
-        if workshop_junctioned {
-            if let Some(rel) = strip_win_dir_prefix(&norm_p, &norm_workshop) {
-                push_unique_path(&mut out, format!(r"{engine_workshop}\{rel}"));
-                continue;
-            }
-            if let Some(rel) = strip_win_dir_prefix(&norm_p, &engine_workshop) {
-                push_unique_path(&mut out, format!(r"{norm_workshop}\{rel}"));
-                continue;
-            }
-        }
-        if loading_junctioned {
-            if let Some(rel) = strip_win_dir_prefix(&norm_p, &norm_loading) {
-                push_unique_path(&mut out, format!(r"{engine_addons}\{rel}"));
-            } else if let Some(rel) = strip_win_dir_prefix(&norm_p, &engine_addons) {
-                push_unique_path(&mut out, format!(r"{norm_loading}\{rel}"));
-            }
-        }
-    }
-    out
+    EnginePathAliasResolver::new(cfg, mod_dir).expand_slice(paths)
 }
 
 fn path_in_list_with_junctions(
@@ -2192,9 +2246,10 @@ fn compute_reordered_vpks(
     if before.len() < 2 || after.len() < 2 {
         return Vec::new();
     }
+    let aliases = EnginePathAliasResolver::new(cfg, mod_dir);
     let mut before_pos: HashMap<String, usize> = HashMap::with_capacity(before.len() * 2);
     for (idx, path) in before.iter().enumerate() {
-        for alias in expand_engine_path_aliases(std::slice::from_ref(path), cfg, mod_dir) {
+        for alias in aliases.expand_one(path) {
             let key = win_vpk_match_key(&alias);
             if !key.is_empty() {
                 before_pos.entry(key).or_insert(idx);
@@ -2205,7 +2260,8 @@ fn compute_reordered_vpks(
     let mut common: Vec<(usize, &String)> = Vec::new();
     let mut seen_pos: HashSet<usize> = HashSet::new();
     for path in after {
-        let matched = expand_engine_path_aliases(std::slice::from_ref(path), cfg, mod_dir)
+        let matched = aliases
+            .expand_one(path)
             .into_iter()
             .find_map(|alias| before_pos.get(&win_vpk_match_key(&alias)).copied());
         if let Some(pos) = matched {

@@ -1298,11 +1298,19 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
             let mut skipped_non_acp = false;
             let mut reloaded_models_in_scope = false;
+            let prev_desired = self.desired_enabled_addon_vpks.clone();
             if has_vpk_mutations || lock_for_models {
                 let mut scope = self.enter_mutation_scope(lock_for_models);
                 report.unmounted_vpks =
                     scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, false);
                 scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
+                if desired_order_changed_after_unmounts(
+                    &prev_desired,
+                    &scope.desired_enabled_addon_vpks,
+                    &norm_unmounts,
+                ) {
+                    scope.session_reordered = true;
+                }
 
                 if !effective_mounts.is_empty() || (!restricted && hints.force_full_reload) {
                     let head_order = scope.build_in_game_head_order(
@@ -1329,11 +1337,12 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     reloaded_models_in_scope = true;
                 }
             } else {
-                let prev_desired = self.desired_enabled_addon_vpks.clone();
                 self.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
-                if self.desired_enabled_addon_vpks != prev_desired
-                    && !self.desired_enabled_addon_vpks.is_empty()
-                {
+                if desired_order_changed_after_unmounts(
+                    &prev_desired,
+                    &self.desired_enabled_addon_vpks,
+                    &norm_unmounts,
+                ) {
                     self.session_reordered = true;
                 }
             }
@@ -1439,6 +1448,25 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
         HookRpcResponse::HotplugApplied { report, snapshot }
     }
+}
+
+fn desired_order_changed_after_unmounts(
+    prev_desired: &[String],
+    next_desired: &[String],
+    unmounts: &[String],
+) -> bool {
+    if next_desired.is_empty() {
+        return false;
+    }
+    let surviving_prev: Vec<&String> = prev_desired
+        .iter()
+        .filter(|path| !unmounts.iter().any(|u| vpk_paths_equivalent(path, u)))
+        .collect();
+    surviving_prev.len() != next_desired.len()
+        || surviving_prev
+            .iter()
+            .zip(next_desired.iter())
+            .any(|(a, b)| !vpk_paths_equivalent(a, b))
 }
 
 /// Parses a single newline-delimited JSON RPC request frame and returns the serialized JSON line

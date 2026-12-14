@@ -960,8 +960,8 @@ export function App() {
               {
                 label: t('priority.reloadAddons'),
                 variant: 'primary',
+                disabled: ctrl.gameBusy,
                 onClick: () => {
-                  ctrl.dismissHotplugReloadToast();
                   void ctrl.syncGameHotplug(true);
                 },
               },

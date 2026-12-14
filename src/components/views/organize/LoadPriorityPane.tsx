@@ -246,12 +246,15 @@ export function LoadPriorityPane({
         }
         return;
       }
-      if (matchesBundleSearch(row.bundle, row.members, trimmedQuery, filterCtx)) {
+      const allMembers = row.bundle.memberAddonIds
+        .map((id) => addonsById.get(id))
+        .filter((a): a is AddonSummary => Boolean(a));
+      if (matchesBundleSearch(row.bundle, row.members, trimmedQuery, filterCtx, allMembers)) {
         out.push({ row, scopeIndex });
       }
     });
     return out;
-  }, [allScopeRows, isSearching, trimmedQuery, filterCtx]);
+  }, [allScopeRows, addonsById, isSearching, trimmedQuery, filterCtx]);
 
   const visibleAddonsForFilter = useMemo(() => {
     const out: AddonSummary[] = [];

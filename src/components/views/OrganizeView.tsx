@@ -37,12 +37,7 @@ import type {
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../state/useAppController';
-import {
-  getAddonSearchRedaction,
-  resolveBundleCoverPresentation,
-  resolveLibraryAddonCardFilter,
-} from '../../utils/contentFilter';
-import { matchesAddonSearch } from '../../utils/format';
+import { resolveLibraryAddonCardFilter } from '../../utils/contentFilter';
 import {
   Button,
   ContextMenu,
@@ -57,15 +52,18 @@ import { CollectionDetailPane } from './organize/CollectionDetailPane';
 import { FolderExplorerPane } from './organize/FolderExplorerPane';
 import {
   getVisibleCollectionWorkshopIds,
+  matchesBundleSearch,
   resolveContextMenuPoint,
 } from './organize/helpers';
 import { LoadPriorityPane } from './organize/LoadPriorityPane';
 import { OrganizeTreeSidebar } from './organize/OrganizeTreeSidebar';
 import { PresetDetailPane } from './organize/PresetDetailPane';
 import {
+  areOrdersEqual,
   boostAddonIdsToTop,
   buildPriorityRankMaps,
   demoteAddonIdsToBottom,
+  didCommittedLoadOrderChange,
   resolveEffectiveLoadOrder,
 } from './organize/priorityHelpers';
 import {
@@ -211,6 +209,33 @@ export function OrganizeView({
   const [revealedSelectionId, setRevealedSelectionId] = useState<string | null>(null);
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
   const [priorityDraftOverride, setPriorityDraftOverride] = useState<string[] | null>(null);
+  const [trackedLoadPriority, setTrackedLoadPriority] = useState<{
+    customOrderActive: boolean;
+    orderedAddonIds: readonly string[];
+  }>(() => ({
+    customOrderActive: Boolean(loadPriority?.customOrderActive),
+    orderedAddonIds: loadPriority?.orderedAddonIds ?? [],
+  }));
+  const currentCustomOrderActive = Boolean(loadPriority?.customOrderActive);
+  const currentOrderedAddonIds = loadPriority?.orderedAddonIds ?? [];
+  if (
+    trackedLoadPriority.customOrderActive !== currentCustomOrderActive ||
+    !areOrdersEqual(trackedLoadPriority.orderedAddonIds, currentOrderedAddonIds)
+  ) {
+    if (
+      priorityDraftOverride !== null &&
+      didCommittedLoadOrderChange(trackedLoadPriority, {
+        customOrderActive: currentCustomOrderActive,
+        orderedAddonIds: currentOrderedAddonIds,
+      })
+    ) {
+      setPriorityDraftOverride(null);
+    }
+    setTrackedLoadPriority({
+      customOrderActive: currentCustomOrderActive,
+      orderedAddonIds: currentOrderedAddonIds,
+    });
+  }
 
   const addonsById = useMemo(() => new Map(addons.map((a) => [a.id, a])), [addons]);
   const addonsByWorkshopId = useMemo(() => {
@@ -262,7 +287,9 @@ export function OrganizeView({
     (targetIds: string[]) => {
       if (!onSaveLoadOrder || targetIds.length === 0) return;
       const next = boostAddonIdsToTop(effectiveLoadOrder, targetIds);
-      void onSaveLoadOrder(next);
+      void onSaveLoadOrder(next).then((ok) => {
+        if (ok) setPriorityDraftOverride(null);
+      });
     },
     [effectiveLoadOrder, onSaveLoadOrder],
   );
@@ -271,7 +298,9 @@ export function OrganizeView({
     (targetIds: string[]) => {
       if (!onSaveLoadOrder || targetIds.length === 0) return;
       const next = demoteAddonIdsToBottom(effectiveLoadOrder, targetIds);
-      void onSaveLoadOrder(next);
+      void onSaveLoadOrder(next).then((ok) => {
+        if (ok) setPriorityDraftOverride(null);
+      });
     },
     [effectiveLoadOrder, onSaveLoadOrder],
   );
@@ -629,10 +658,12 @@ export function OrganizeView({
 
   const openBundleContextMenu = useCallback(
     (e: ReactMouseEvent, entry: BundleViewEntry, displayName: string) => {
-      const { bundle, visibleMembers } = entry;
+      const { bundle, allMembers, visibleMembers } = entry;
       const summary = summarizeBundle(visibleMembers);
       const toggleableIds = summary.loading.map((m) => m.id);
-      const installedIds = summary.installed.map((m) => m.id);
+      const installedIds = allMembers
+        .filter((m) => m.installState === 'installed')
+        .map((m) => m.id);
       const folderId = tree.bundleToFolderId.get(bundle.id);
       const entries: ContextMenuEntry[] = [
         {
@@ -764,18 +795,9 @@ export function OrganizeView({
   const needle = query.trim().toLowerCase();
   const visibleBundleEntries = useMemo(() => {
     if (!needle) return accessibleBundleEntries;
-    return accessibleBundleEntries.filter(({ bundle, allMembers, visibleMembers }) => {
-      const pres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
-        allMembers,
-        bundleCoverImage: bundle.coverImage,
-        bundleName: bundle.name,
-      });
-      const bundleTitleRedacted = pres.redactTitle || pres.blurWholeCard;
-      if (!bundleTitleRedacted && bundle.name.toLowerCase().includes(needle)) return true;
-      return visibleMembers.some((addon) =>
-        matchesAddonSearch(addon, needle, getAddonSearchRedaction(addon, filterCtx)),
-      );
-    });
+    return accessibleBundleEntries.filter(({ bundle, allMembers, visibleMembers }) =>
+      matchesBundleSearch(bundle, visibleMembers, needle, filterCtx, allMembers),
+    );
   }, [accessibleBundleEntries, needle, filterCtx]);
 
   const randomFolders = useMemo(

@@ -10,6 +10,7 @@ import {
   computePriorityDropTarget,
   computeRowRankDeltas,
   demoteAddonIdsToBottom,
+  didCommittedLoadOrderChange,
   reconcileDraftOrder,
   reorderPriorityRow,
   resolveEffectiveLoadOrder,
@@ -305,6 +306,113 @@ describe('priorityHelpers', () => {
       'ws:b',
     ]);
   });
+
+  it('anchors collapsed bundle reorders on visible members without wrong jumps or deadlocks', () => {
+    const p1Disabled = makeAddon('ws:p1', 'Camp Part 1', {
+      enabled: false,
+      categories: ['Campaign'],
+      maps: [{ code: 'c_01', name: 'M1' }],
+    });
+    const p2 = makeAddon('ws:p2', 'Camp Part 2', { categories: ['Campaign'] });
+    const p3 = makeAddon('ws:p3', 'Camp Part 3', { categories: ['Campaign'] });
+    const modA = makeAddon('ws:a', 'Mod A');
+    const modB = makeAddon('ws:b', 'Mod B');
+    const modC = makeAddon('ws:c', 'Mod C');
+    const map = new Map([p1Disabled, p2, p3, modA, modB, modC].map((x) => [x.id, x]));
+    const bundle: BundleRecord = {
+      id: 'b-camp',
+      name: 'Camp',
+      kind: 'campaign_parts',
+      locked: false,
+      memberAddonIds: ['ws:p1', 'ws:p2', 'ws:p3'],
+      maps: [{ code: 'c_01', name: 'M1' }],
+    };
+
+    // Scenario 1 (wrong-jump regression): disabled P1 precedes A while visible bundle sits after A.
+    const jumpOrder = ['ws:p1', 'ws:a', 'ws:p2', 'ws:p3', 'ws:c'];
+    const jumpRows = buildPriorityDisplayRows({
+      orderedAddonIds: jumpOrder,
+      addonsById: map,
+      bundles: [bundle],
+      collapseBundles: true,
+      scope: 'enabled',
+    });
+    expect(jumpRows.map((r) => r.key)).toEqual(['addon:ws:a', 'bundle:b-camp', 'addon:ws:c']);
+    // Moving C up once (2 -> 1) must land right before P2 (between A and Bundle), NOT before A!
+    expect(reorderPriorityRow(jumpOrder, jumpRows, 2, 1)).toEqual([
+      'ws:p1',
+      'ws:a',
+      'ws:c',
+      'ws:p2',
+      'ws:p3',
+    ]);
+
+    // Scenario 2 (move-down deadlock regression): disabled P1 sits between A and B while visible bundle sits after B.
+    const deadlockOrder = ['ws:a', 'ws:p1', 'ws:b', 'ws:p2', 'ws:p3'];
+    const deadlockRows = buildPriorityDisplayRows({
+      orderedAddonIds: deadlockOrder,
+      addonsById: map,
+      bundles: [bundle],
+      collapseBundles: true,
+      scope: 'enabled',
+    });
+    expect(deadlockRows.map((r) => r.key)).toEqual(['addon:ws:a', 'addon:ws:b', 'bundle:b-camp']);
+    // Moving A down past B (0 -> 1) must land between B and P2 instead of splicing back before P1!
+    expect(reorderPriorityRow(deadlockOrder, deadlockRows, 0, 1)).toEqual([
+      'ws:p1',
+      'ws:b',
+      'ws:a',
+      'ws:p2',
+      'ws:p3',
+    ]);
+
+    // Moving the collapsed bundle itself still coalesces all installed parts (including disabled P1) atomically.
+    expect(reorderPriorityRow(deadlockOrder, deadlockRows, 2, 0)).toEqual([
+      'ws:p1',
+      'ws:p2',
+      'ws:p3',
+      'ws:a',
+      'ws:b',
+    ]);
+  });
+
+  it('detects committed load order changes while preserving drafts across addon installs/deletions', () => {
+    // Switching customOrderActive on or off always invalidates local draft.
+    expect(
+      didCommittedLoadOrderChange(
+        { customOrderActive: false, orderedAddonIds: ['ws:1', 'ws:2'] },
+        { customOrderActive: true, orderedAddonIds: ['ws:2', 'ws:1'] },
+      ),
+    ).toBe(true);
+    expect(
+      didCommittedLoadOrderChange(
+        { customOrderActive: true, orderedAddonIds: ['ws:2', 'ws:1'] },
+        { customOrderActive: false, orderedAddonIds: ['ws:1', 'ws:2'] },
+      ),
+    ).toBe(true);
+
+    // Background install or purge that keeps surviving order intact must NOT clear an unsaved draft.
+    expect(
+      didCommittedLoadOrderChange(
+        { customOrderActive: true, orderedAddonIds: ['ws:1', 'ws:2', 'ws:3'] },
+        { customOrderActive: true, orderedAddonIds: ['ws:1', 'ws:2', 'ws:3', 'ws:4'] },
+      ),
+    ).toBe(false);
+    expect(
+      didCommittedLoadOrderChange(
+        { customOrderActive: true, orderedAddonIds: ['ws:1', 'ws:2', 'ws:3'] },
+        { customOrderActive: true, orderedAddonIds: ['ws:1', 'ws:3'] },
+      ),
+    ).toBe(false);
+
+    // External reorder (e.g. boost from AddonDetailSheet) must invalidate the stale draft.
+    expect(
+      didCommittedLoadOrderChange(
+        { customOrderActive: true, orderedAddonIds: ['ws:1', 'ws:2', 'ws:3'] },
+        { customOrderActive: true, orderedAddonIds: ['ws:3', 'ws:1', 'ws:2'] },
+      ),
+    ).toBe(true);
+  });
 });
 
 describe('previewEngine load priority methods', () => {
@@ -321,12 +429,18 @@ describe('previewEngine load priority methods', () => {
     const report = await previewEngine.setAddonLoadOrder(reversed);
     expect(report.addonlistSynced).toBe(true);
     expect(report.orderedCount).toBe(reversed.length);
+    expect(report.requiresRestart).toBe(false);
 
     const afterSet = await previewEngine.getDashboardSnapshot();
     expect(afterSet.loadPriority?.customOrderActive).toBe(true);
     expect(afterSet.loadPriority?.orderedAddonIds).toEqual(reversed);
 
+    // Empty order does not require restart even when saving cleanly.
+    const emptyReport = await previewEngine.setAddonLoadOrder([]);
+    expect(emptyReport.requiresRestart).toBe(false);
+
     // Purge first addon in custom order -> removed cleanly from orderedAddonIds
+    await previewEngine.setAddonLoadOrder(reversed);
     const purgedId = reversed[0];
     await previewEngine.deleteAddons([purgedId], true, true);
     const afterPurge = await previewEngine.getDashboardSnapshot();
