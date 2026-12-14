@@ -1,4 +1,4 @@
-use super::{i64_from_str_or_num, send_json, u64_from_str_or_num};
+use super::{i64_from_str_or_num, send_post, u64_from_str_or_num};
 use crate::mirror::MirrorRouter;
 use crate::workshop::error::WorkshopError;
 use crate::workshop::provider::{ProviderCapabilities, WorkshopProvider};
@@ -8,7 +8,6 @@ use l4a_protocol::{
     MetadataSource, WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopFileType, WorkshopId,
     WorkshopItemRecord, WorkshopItemStatus,
 };
-use reqwest::Method;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -189,20 +188,12 @@ impl WorkshopProvider for SteamWebApiProvider {
                 params.push((format!("publishedfileids[{idx}]"), id.to_string()));
             }
 
-            let envelope: PublishedFileDetailsEnvelope = send_json(
+            let envelope: PublishedFileDetailsEnvelope = send_post(
                 &self.mirror,
-                Method::POST,
                 &url,
                 self.timeout,
                 "steam_web_api.item_details",
-                false,
-                |req, _, method| {
-                    if *method == Method::POST {
-                        req.form(&params)
-                    } else {
-                        req
-                    }
-                },
+                |req| req.form(&params),
             )
             .await?;
             let details = envelope
@@ -329,20 +320,12 @@ impl WorkshopProvider for SteamWebApiProvider {
             ("publishedfileids[0]".to_string(), collection_id.to_string()),
         ];
 
-        let envelope: CollectionDetailsEnvelope = send_json(
+        let envelope: CollectionDetailsEnvelope = send_post(
             &self.mirror,
-            Method::POST,
             &url,
             self.timeout,
             "steam_web_api.collection_details",
-            false,
-            |req, _, method| {
-                if *method == Method::POST {
-                    req.form(&params)
-                } else {
-                    req
-                }
-            },
+            |req| req.form(&params),
         )
         .await?;
         let details = envelope

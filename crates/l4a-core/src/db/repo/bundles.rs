@@ -1,7 +1,5 @@
-use super::group_rows_by_parent;
 use super::metadata::{is_valid_local_cover_key, normalize_valid_remote_cover_url, serialize_enum};
-use super::LocalDb;
-use super::RowExt;
+use super::{exec_require_found, group_rows_by_parent, query_all, to_json_array, LocalDb, RowExt};
 use crate::error::CoreError;
 use l4a_protocol::{AddonId, BundleId, BundleKind, BundleRecord};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -54,16 +52,18 @@ impl LocalDb {
     }
 
     pub(super) fn list_bundles_tx(conn: &Connection) -> Result<Vec<BundleRecord>, CoreError> {
-        let mut bundles = conn
-            .prepare("SELECT id, name, kind, locked, maps_json, cover_image FROM bundles ORDER BY name COLLATE NOCASE ASC")?
-            .query_map([], |r| {
+        let mut bundles: Vec<BundleRecord> = query_all(
+            conn,
+            "SELECT id, name, kind, locked, maps_json, cover_image FROM bundles ORDER BY name COLLATE NOCASE ASC",
+            [],
+            |r| {
                 Ok(BundleRecord {
                     id: BundleId(r.get(0)?),
                     name: r.get(1)?,
                     kind: r.get_enum(2, BundleKind::Manual)?,
                     locked: r.get_bool(3)?,
                     member_addon_ids: Vec::new(),
-                    maps: r.get_json(4, Vec::new)?,
+                    maps: r.get_json_or_default(4)?,
                     cover_image: r.get::<_, Option<String>>(5)?.and_then(|c| {
                         normalize_valid_remote_cover_url(&c).or_else(|| {
                             let t = c.trim();
@@ -71,8 +71,8 @@ impl LocalDb {
                         })
                     }),
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            },
+        )?;
         if bundles.is_empty() {
             return Ok(bundles);
         }
@@ -127,7 +127,7 @@ impl LocalDb {
                 bundle.name,
                 serialize_enum(&bundle.kind),
                 i64::from(bundle.locked),
-                serde_json::to_string(&bundle.maps).unwrap_or_else(|_| "[]".into()),
+                to_json_array(&bundle.maps),
                 bundle.cover_image,
             ],
         )?;
@@ -159,25 +159,21 @@ impl LocalDb {
     }
 
     pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError> {
-        if self
-            .lock_conn()?
-            .execute("DELETE FROM bundles WHERE id = ?1", params![id.as_str()])?
-            == 0
-        {
-            return Err(CoreError::NotFound(format!("Bundle {id}")));
-        }
-        Ok(())
+        exec_require_found(
+            &*self.lock_conn()?,
+            "DELETE FROM bundles WHERE id = ?1",
+            params![id.as_str()],
+            || format!("Bundle {id}"),
+        )
     }
 
     pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError> {
-        if self.lock_conn()?.execute(
+        exec_require_found(
+            &*self.lock_conn()?,
             "UPDATE bundles SET locked = ?2 WHERE id = ?1",
             params![id.as_str(), i64::from(locked)],
-        )? == 0
-        {
-            return Err(CoreError::NotFound(format!("Bundle {id}")));
-        }
-        Ok(())
+            || format!("Bundle {id}"),
+        )
     }
 
     pub(super) fn multi_part_bundles_tx(tx: &Connection) -> Result<Vec<Vec<AddonId>>, CoreError> {
@@ -203,10 +199,12 @@ impl LocalDb {
         if bundles.is_empty() {
             return Ok(());
         }
-        let mut folder_by_addon: HashMap<AddonId, String> = tx
-            .prepare("SELECT addon_id, folder_id FROM org_folder_addons")?
-            .query_map([], |r| Ok((AddonId(r.get(0)?), r.get::<_, String>(1)?)))?
-            .collect::<Result<HashMap<_, _>, _>>()?;
+        let mut folder_by_addon: HashMap<AddonId, String> = query_all(
+            tx,
+            "SELECT addon_id, folder_id FROM org_folder_addons",
+            [],
+            |r| Ok((AddonId(r.get(0)?), r.get(1)?)),
+        )?;
         if folder_by_addon.is_empty() {
             return Ok(());
         }

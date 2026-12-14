@@ -35,9 +35,7 @@ function formatActiveSingleUnitName(
   const allKnown = unit.bundle.memberAddonIds
     .map((id) => addonsById.get(id))
     .filter((a): a is AddonSummary => Boolean(a));
-  const visibleMembers = unit.members.filter(
-    (m) => !resolveLibraryAddonCardFilter(m, filterCtx).hiddenCard,
-  );
+  const visibleMembers = unit.members.filter((m) => !resolveLibraryAddonCardFilter(m, filterCtx).hiddenCard);
   return resolveBundleCardState(unit.bundle, visibleMembers, allKnown, filterCtx, t).displayName;
 }
 
@@ -159,37 +157,17 @@ export function SubfolderTileGrid({
       <div className="l4a-folder-grid">
         {subfolders.map((childNode) => {
           const { folder } = childNode;
-          const isBeingDragged = dnd.draggingFolderId === folder.id;
-          const showRadioOnTile = isParentSingle && childNode.subtreeLoading.length > 0;
-          const showLockstepSwitchOnTile =
-            !isParentSingle &&
-            folder.mode === 'lockstep' &&
-            childNode.subtreeLoading.length > 0;
-          const showRollOnTile =
-            !isParentSingle &&
-            folder.mode === 'single_random' &&
-            childNode.subtreeLoading.length > 0;
-          const hasTrailingControls =
-            showRollOnTile || showRadioOnTile || showLockstepSwitchOnTile;
+          const hasLoading = childNode.subtreeLoading.length > 0;
+          const showRadioOnTile = isParentSingle && hasLoading;
+          const showLockstepSwitchOnTile = !isParentSingle && folder.mode === 'lockstep' && hasLoading;
+          const showRollOnTile = !isParentSingle && folder.mode === 'single_random' && hasLoading;
+          const hasTrailingControls = showRollOnTile || showRadioOnTile || showLockstepSwitchOnTile;
           const showChevron = !showRadioOnTile && !showLockstepSwitchOnTile;
           const childLockstepChecked =
-            childNode.subtreeLoading.length > 0 &&
-            childNode.subtreeEnabledLoading.length === childNode.subtreeLoading.length;
-          const tileStyle = {
-            '--folder-accent': folder.color || undefined,
-          } as CSSProperties;
+            hasLoading && childNode.subtreeEnabledLoading.length === childNode.subtreeLoading.length;
 
-          const status = resolveFolderStatus(
-            childNode,
-            true,
-            addonsById,
-            namePreference,
-            filterCtx,
-            t,
-          );
-          const baseParts: string[] = [
-            t('common.items', { count: childNode.recursiveItemCount }),
-          ];
+          const status = resolveFolderStatus(childNode, true, addonsById, namePreference, filterCtx, t);
+          const baseParts: string[] = [t('common.items', { count: childNode.recursiveItemCount })];
           if (folder.mode === 'normal' && childNode.children.length > 0) {
             baseParts.push(t('organize.subfolderCount', { count: childNode.children.length }));
           } else if (folder.mode === 'lockstep') {
@@ -201,11 +179,9 @@ export function SubfolderTileGrid({
             <article
               key={folder.id}
               className="l4a-folder-tile l4a-draggable-item"
-              style={tileStyle}
-              data-dragging={isBeingDragged ? 'true' : 'false'}
-              data-radio-active={
-                showRadioOnTile && childNode.hasAnyEnabled ? 'true' : 'false'
-              }
+              style={{ '--folder-accent': folder.color || undefined } as CSSProperties}
+              data-dragging={dnd.draggingFolderId === folder.id ? 'true' : 'false'}
+              data-radio-active={showRadioOnTile && childNode.hasAnyEnabled ? 'true' : 'false'}
               {...dnd.getDropZoneAttrs({
                 zoneKey: `tile:${folder.id}`,
                 kind: 'folder',
@@ -214,13 +190,9 @@ export function SubfolderTileGrid({
               })}
               onContextMenu={(e) => onFolderContextMenu(e, childNode)}
               onClick={(e) => {
-                if (
-                  e.target instanceof Element &&
-                  e.target.closest('button, [role="radio"], [role="switch"]')
-                ) {
-                  return;
+                if (!(e.target instanceof Element && e.target.closest('button, [role="radio"], [role="switch"]'))) {
+                  onSelect({ kind: 'folder', id: folder.id });
                 }
-                onSelect({ kind: 'folder', id: folder.id });
               }}
               onPointerDown={(e) =>
                 dnd.startPointerDrag(e, {
@@ -246,13 +218,7 @@ export function SubfolderTileGrid({
                     {status.isConflict && (
                       <>
                         <span>·</span>
-                        <span
-                          style={{
-                            color: 'var(--md-sys-color-error)',
-                            fontWeight: 600,
-                            flexShrink: 0,
-                          }}
-                        >
+                        <span style={{ color: 'var(--md-sys-color-error)', fontWeight: 600, flexShrink: 0 }}>
                           {status.text}
                         </span>
                       </>
@@ -267,10 +233,7 @@ export function SubfolderTileGrid({
               </button>
 
               {hasTrailingControls && (
-                <div
-                  className="l4a-folder-tile-trailing"
-                  onClick={(e) => e.stopPropagation()}
-                >
+                <div className="l4a-folder-tile-trailing" onClick={(e) => e.stopPropagation()}>
                   {showRollOnTile && (
                     <IconButton
                       size="sm"
@@ -287,16 +250,13 @@ export function SubfolderTileGrid({
                       checked={childNode.hasAnyEnabled}
                       disabled={busy}
                       label={folder.name}
-                      tooltip={
+                      tooltip={t(
                         hasSingleConflict || !childNode.hasAnyEnabled
-                          ? t('organize.singleClickToSelect')
-                          : t('organize.singleClickToDisable')
-                      }
+                          ? 'organize.singleClickToSelect'
+                          : 'organize.singleClickToDisable',
+                      )}
                       onSelect={() =>
-                        onToggleFolder(
-                          folder.id,
-                          hasSingleConflict ? true : !childNode.hasAnyEnabled,
-                        )
+                        onToggleFolder(folder.id, hasSingleConflict ? true : !childNode.hasAnyEnabled)
                       }
                     />
                   )}

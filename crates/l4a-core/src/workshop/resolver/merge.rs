@@ -57,6 +57,18 @@ pub(super) fn apply_fetch_outcome(
     }
 }
 
+fn fill_opt<T>(slot: &mut Option<T>, incoming: Option<T>) {
+    if slot.is_none() {
+        *slot = incoming;
+    }
+}
+
+fn fill_vec<T>(slot: &mut Vec<T>, incoming: Vec<T>) {
+    if slot.is_empty() && !incoming.is_empty() {
+        *slot = incoming;
+    }
+}
+
 pub(super) fn merge_item_fields(existing: &mut WorkshopItemRecord, incoming: WorkshopItemRecord) {
     if incoming.file_type == WorkshopFileType::Collection {
         existing.file_type = WorkshopFileType::Collection;
@@ -93,42 +105,21 @@ pub(super) fn merge_item_fields(existing: &mut WorkshopItemRecord, incoming: Wor
     if existing.title.trim().is_empty() && !incoming.title.trim().is_empty() {
         existing.title = incoming.title;
     }
-    if existing.description.is_none() {
-        existing.description = incoming.description;
-    }
-    if existing.creator_steam_id.is_none() {
-        existing.creator_steam_id = incoming.creator_steam_id;
-    }
-    if existing.creator_name.is_none() {
-        existing.creator_name = incoming.creator_name;
-    }
-    if existing.preview_url.is_none() {
-        existing.preview_url = incoming.preview_url;
-    }
-    if existing.previews.is_empty() && !incoming.previews.is_empty() {
-        existing.previews = incoming.previews;
-    }
-    if existing.file_url.is_none() {
-        existing.file_url = incoming.file_url;
-    }
-    if existing.file_size.is_none() {
-        existing.file_size = incoming.file_size;
-    }
-    if existing.time_created.is_none() {
-        existing.time_created = incoming.time_created;
-    }
-    if existing.time_updated.is_none() {
-        existing.time_updated = incoming.time_updated;
-    }
-    if existing.tags.is_empty() && !incoming.tags.is_empty() {
-        existing.tags = incoming.tags;
-    }
-    if existing.dependencies.is_empty() && !incoming.dependencies.is_empty() {
-        existing.dependencies = incoming.dependencies;
-    }
-    if existing.collection_children.is_empty() && !incoming.collection_children.is_empty() {
-        existing.collection_children = incoming.collection_children;
-    }
+    fill_opt(&mut existing.description, incoming.description);
+    fill_opt(&mut existing.creator_steam_id, incoming.creator_steam_id);
+    fill_opt(&mut existing.creator_name, incoming.creator_name);
+    fill_opt(&mut existing.preview_url, incoming.preview_url);
+    fill_vec(&mut existing.previews, incoming.previews);
+    fill_opt(&mut existing.file_url, incoming.file_url);
+    fill_opt(&mut existing.file_size, incoming.file_size);
+    fill_opt(&mut existing.time_created, incoming.time_created);
+    fill_opt(&mut existing.time_updated, incoming.time_updated);
+    fill_vec(&mut existing.tags, incoming.tags);
+    fill_vec(&mut existing.dependencies, incoming.dependencies);
+    fill_vec(
+        &mut existing.collection_children,
+        incoming.collection_children,
+    );
 }
 
 pub(super) fn normalize_item_urls(item: &mut WorkshopItemRecord) {

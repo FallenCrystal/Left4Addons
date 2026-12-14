@@ -34,6 +34,17 @@ struct Cli {
     log_keep: usize,
 }
 
+struct LoadedBootstrap {
+    store: Arc<l4a_server::config::CatalogConfigStore>,
+    auth: Arc<l4a_server::auth::AdminAuthManager>,
+    bind_addr: String,
+    db_path: PathBuf,
+    pool_size: usize,
+    initial_user: String,
+    initial_pass: String,
+    generated_password: bool,
+}
+
 struct RuntimeHandles {
     worker_token: CancellationToken,
 }
@@ -67,16 +78,7 @@ async fn serve() -> anyhow::Result<()> {
     let config_path = cli.config.clone();
     let db_override = cli.db_path.clone();
     let bind_override = cli.bind.clone();
-    let (
-        store,
-        auth,
-        bind_addr,
-        db_path,
-        pool_size,
-        initial_user,
-        initial_pass,
-        generated_password,
-    ) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+    let boot = tokio::task::spawn_blocking(move || -> anyhow::Result<LoadedBootstrap> {
         let (cfg, generated_password) =
             l4a_server::config::CatalogConfig::load_or_init(&config_path)?;
         let bind_addr = bind_override.unwrap_or_else(|| cfg.server.bind.clone());
@@ -94,7 +96,7 @@ async fn serve() -> anyhow::Result<()> {
             initial_pass.clone(),
             session_ttl_hours,
         ));
-        Ok((
+        Ok(LoadedBootstrap {
             store,
             auth,
             bind_addr,
@@ -103,34 +105,36 @@ async fn serve() -> anyhow::Result<()> {
             initial_user,
             initial_pass,
             generated_password,
-        ))
+        })
     })
     .await??;
 
-    if generated_password {
+    if boot.generated_password {
         // The plaintext password goes to the console only, never into the persistent log files.
         println!(
-            "已生成并保存初始管理员密码，请使用以下账号密码登录控制台: username={initial_user} password={initial_pass} (config={})",
+            "已生成并保存初始管理员密码，请使用以下账号密码登录控制台: username={} password={} (config={})",
+            boot.initial_user,
+            boot.initial_pass,
             cli.config.display()
         );
         tracing::info!(
             config = %cli.config.display(),
-            username = %initial_user,
+            username = %boot.initial_user,
             "Generated and saved initial admin password (plaintext printed to console only; also available in config [admin].password)"
         );
     }
 
-    let listener = TcpListener::bind(&bind_addr).await?;
+    let listener = TcpListener::bind(&boot.bind_addr).await?;
     let (app, bootstrap_handle) = build_bootstrap_router(
-        store.clone(),
-        auth.clone(),
+        boot.store.clone(),
+        boot.auth.clone(),
         "正在打开本地 SQLite 缓存数据库…",
     );
     tracing::info!(
-        bind = %bind_addr,
+        bind = %boot.bind_addr,
         config = %cli.config.display(),
-        db = %db_path.display(),
-        console = %format!("http://{bind_addr}/admin/"),
+        db = %boot.db_path.display(),
+        console = %format!("http://{}/admin/", boot.bind_addr),
         "l4a-server HTTP listener started; opening catalog database in background"
     );
 
@@ -146,28 +150,24 @@ async fn serve() -> anyhow::Result<()> {
     }
 
     let init_task = {
-        let store = store.clone();
-        let auth = auth.clone();
         let bootstrap = bootstrap_handle.clone();
         let shutdown = shutdown_token.clone();
         let config_display = cli.config.clone();
-        let db_path_for_open = db_path.clone();
-        let bind_for_log = bind_addr.clone();
         tokio::spawn(async move {
             let progress = bootstrap.progress().clone();
-            let db_for_blocking = db_path_for_open.clone();
+            let db_for_blocking = boot.db_path.clone();
             let config_for_blocking = config_display.clone();
             let open_res = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 tracing::info!(
                     config = %config_for_blocking.display(),
                     db = %db_for_blocking.display(),
-                    read_pool_size = pool_size,
+                    read_pool_size = boot.pool_size,
                     "Opening catalog database"
                 );
                 let repo = Arc::new(
                     l4a_server::db::ServerRepo::open_with_pool_size_and_progress(
                         &db_for_blocking,
-                        pool_size,
+                        boot.pool_size,
                         Some(&progress),
                     )?,
                 );
@@ -205,16 +205,17 @@ async fn serve() -> anyhow::Result<()> {
             }
 
             let upstream: Arc<dyn l4a_server::upstream::WorkshopUpstream> =
-                Arc::new(l4a_server::upstream::SteamCmClient::new(store.clone()));
-            let state = ServerState::with_components_and_auth(store, repo, auth, upstream);
+                Arc::new(l4a_server::upstream::SteamCmClient::new(boot.store.clone()));
+            let state =
+                ServerState::with_components_and_auth(boot.store, repo, boot.auth, upstream);
             if shutdown.is_cancelled() {
                 return Ok(None);
             }
             let worker_token = state.sync.spawn_background_workers();
             bootstrap.mark_ready(state);
             tracing::info!(
-                bind = %bind_for_log,
-                db = %db_path_for_open.display(),
+                bind = %boot.bind_addr,
+                db = %boot.db_path.display(),
                 "l4a-server (SteamKit CM Catalog) database ready"
             );
             Ok::<_, anyhow::Error>(Some(RuntimeHandles { worker_token }))

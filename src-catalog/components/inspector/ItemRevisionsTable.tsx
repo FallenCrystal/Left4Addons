@@ -1,5 +1,6 @@
 import { formatTimestamp, type ItemRevisionEntry } from '../../api';
-import { itemStatusTone } from '../shared/statusTone';
+import { StatusPill } from '../shared/ui';
+import { itemStatusTone } from '../shared/hooks';
 
 export interface ItemRevisionsTableProps {
   revisions: ItemRevisionEntry[];
@@ -27,9 +28,7 @@ export function ItemRevisionsTable({ revisions }: ItemRevisionsTableProps) {
               <tr key={rev.id}>
                 <td className="md-body-small">{formatTimestamp(rev.recordedAt)}</td>
                 <td>
-                  <span className="md-pill" data-tone={itemStatusTone(rev.status)}>
-                    {rev.status}
-                  </span>
+                  <StatusPill tone={itemStatusTone(rev.status)}>{rev.status}</StatusPill>
                 </td>
                 <td className="md-mono md-body-small">{rev.timeUpdated ?? '—'}</td>
                 <td className="md-mono md-body-small">{rev.dependencies.length}</td>

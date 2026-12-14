@@ -311,8 +311,12 @@ export function usePrioritizeFilterKeys(
   useEffect(() => {
     if (!owner) return;
     prioritizeFilterTargets(sig ? sig.split('\0') : [], { owner, urgent });
+  }, [owner, prioritizeFilterTargets, sig, urgent]);
+
+  useEffect(() => {
+    if (!owner) return;
     return () => {
       prioritizeFilterTargets([], { owner });
     };
-  }, [owner, prioritizeFilterTargets, sig, urgent]);
+  }, [owner, prioritizeFilterTargets]);
 }

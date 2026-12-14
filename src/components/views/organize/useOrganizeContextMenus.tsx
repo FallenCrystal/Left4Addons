@@ -1,4 +1,4 @@
-import { useCallback, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { useCallback, useState, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowDown,
@@ -47,89 +47,66 @@ export function isInteractiveContextTarget(target: EventTarget | null): boolean 
   );
 }
 
-export function buildInspectMenuEntry(
+const menuEntry = (
+  id: string,
   label: string,
+  icon: ReactNode,
   onSelect: () => void,
-  id = 'inspect',
-): ContextMenuEntry {
-  return {
-    id,
-    label,
-    icon: <Eye size={15} />,
-    onSelect,
-  };
-}
+  opts?: { disabled?: boolean; tone?: 'danger' },
+): ContextMenuEntry => ({
+  id,
+  label,
+  icon,
+  onSelect,
+  ...(opts?.disabled !== undefined ? { disabled: opts.disabled } : {}),
+  ...(opts?.tone ? { tone: opts.tone } : {}),
+});
 
-export function buildOpenExplorerMenuEntry(
+const divider = (id: string): ContextMenuEntry => ({ type: 'divider', id });
+
+export const buildInspectMenuEntry = (label: string, onSelect: () => void, id = 'inspect') =>
+  menuEntry(id, label, <Eye size={15} />, onSelect);
+
+export const buildOpenExplorerMenuEntry = (
   label: string,
   filePath: string,
   onOpenInFileManager: (path: string) => void,
   id = 'open-explorer',
-): ContextMenuEntry {
-  return {
-    id,
-    label,
-    icon: <FolderOpen size={15} />,
-    onSelect: () => onOpenInFileManager(filePath),
-  };
-}
+) => menuEntry(id, label, <FolderOpen size={15} />, () => onOpenInFileManager(filePath));
 
-export function buildFilterLibraryMenuEntry(
+export const buildFilterLibraryMenuEntry = (
   label: string,
   onSelect: () => void,
   id = 'filter-library',
-): ContextMenuEntry {
-  return {
-    id,
-    label,
-    icon: <ExternalLink size={15} />,
-    onSelect,
-  };
-}
+) => menuEntry(id, label, <ExternalLink size={15} />, onSelect);
 
-export function buildToggleItemMenuEntry(
+export const buildToggleItemMenuEntry = (
   nextEnabled: boolean,
   label: string,
   disabled: boolean,
   onSelect: () => void,
   id = 'toggle',
-): ContextMenuEntry {
-  return {
+) =>
+  menuEntry(
     id,
     label,
-    icon: nextEnabled ? <Power size={15} /> : <PowerOff size={15} />,
-    disabled,
+    nextEnabled ? <Power size={15} /> : <PowerOff size={15} />,
     onSelect,
-  };
-}
+    { disabled },
+  );
 
-export function buildCreateBundleMenuEntry(
+export const buildCreateBundleMenuEntry = (
   label: string,
   disabled: boolean,
   onSelect: () => void,
   id = 'create-bundle',
-): ContextMenuEntry {
-  return {
-    id,
-    label,
-    icon: <Layers size={15} />,
-    disabled,
-    onSelect,
-  };
-}
+) => menuEntry(id, label, <Layers size={15} />, onSelect, { disabled });
 
-export function buildOpenFolderMenuEntry(
+export const buildOpenFolderMenuEntry = (
   label: string,
   onSelect: () => void,
   id = 'open-folder',
-): ContextMenuEntry {
-  return {
-    id,
-    label,
-    icon: <Folder size={15} />,
-    onSelect,
-  };
-}
+) => menuEntry(id, label, <Folder size={15} />, onSelect);
 
 export function buildPriorityMoveMenuEntries({
   busy,
@@ -155,34 +132,18 @@ export function buildPriorityMoveMenuEntries({
   onMoveBottom: () => void;
 }): ContextMenuEntry[] {
   return [
-    {
-      id: 'move-top',
-      label: labels.top,
-      icon: <ArrowUpToLine size={15} />,
+    menuEntry('move-top', labels.top, <ArrowUpToLine size={15} />, onMoveTop, {
       disabled: busy || isFirst,
-      onSelect: onMoveTop,
-    },
-    {
-      id: 'move-up',
-      label: labels.up,
-      icon: <ArrowUp size={15} />,
+    }),
+    menuEntry('move-up', labels.up, <ArrowUp size={15} />, onMoveUp, {
       disabled: busy || !canMoveUp,
-      onSelect: onMoveUp,
-    },
-    {
-      id: 'move-down',
-      label: labels.down,
-      icon: <ArrowDown size={15} />,
+    }),
+    menuEntry('move-down', labels.down, <ArrowDown size={15} />, onMoveDown, {
       disabled: busy || !canMoveDown,
-      onSelect: onMoveDown,
-    },
-    {
-      id: 'move-bottom',
-      label: labels.bottom,
-      icon: <ArrowDownToLine size={15} />,
+    }),
+    menuEntry('move-bottom', labels.bottom, <ArrowDownToLine size={15} />, onMoveBottom, {
       disabled: busy || isLast,
-      onSelect: onMoveBottom,
-    },
+    }),
   ];
 }
 
@@ -201,26 +162,14 @@ export function buildPriorityActionMenuEntries({
   onBoost?: () => void;
   onDemote?: () => void;
 }): ContextMenuEntry[] {
-  const entries: ContextMenuEntry[] = [];
-  if (onBoost) {
-    entries.push({
-      id: `${idPrefix}-boost`,
-      label: boostLabel,
-      icon: <ArrowUpToLine size={15} />,
-      disabled: busy,
-      onSelect: onBoost,
-    });
-  }
-  if (onDemote) {
-    entries.push({
-      id: `${idPrefix}-demote`,
-      label: demoteLabel,
-      icon: <ArrowDownToLine size={15} />,
-      disabled: busy,
-      onSelect: onDemote,
-    });
-  }
-  return entries;
+  return [
+    ...(onBoost
+      ? [menuEntry(`${idPrefix}-boost`, boostLabel, <ArrowUpToLine size={15} />, onBoost, { disabled: busy })]
+      : []),
+    ...(onDemote
+      ? [menuEntry(`${idPrefix}-demote`, demoteLabel, <ArrowDownToLine size={15} />, onDemote, { disabled: busy })]
+      : []),
+  ];
 }
 
 export function buildFolderMoveMenuEntries({
@@ -244,25 +193,20 @@ export function buildFolderMoveMenuEntries({
   onMove: () => void;
   onRemove: () => void;
 }): ContextMenuEntry[] {
-  const entries: ContextMenuEntry[] = [
-    {
-      id: moveId,
-      label: moveLabel,
-      icon: <FolderInput size={15} />,
-      disabled: busy,
-      onSelect: onMove,
-    },
+  return [
+    menuEntry(moveId, moveLabel, <FolderInput size={15} />, onMove, { disabled: busy }),
+    ...(canRemove
+      ? [
+          menuEntry(
+            removeId,
+            removeLabel,
+            removeIcon === 'folder' ? <FolderOpen size={15} /> : <Inbox size={15} />,
+            onRemove,
+            { disabled: busy },
+          ),
+        ]
+      : []),
   ];
-  if (canRemove) {
-    entries.push({
-      id: removeId,
-      label: removeLabel,
-      icon: removeIcon === 'folder' ? <FolderOpen size={15} /> : <Inbox size={15} />,
-      disabled: busy,
-      onSelect: onRemove,
-    });
-  }
-  return entries;
 }
 
 export interface UseOrganizeContextMenusParams {
@@ -296,36 +240,37 @@ export interface UseOrganizeContextMenusParams {
   onOpenInFileManager: (path: string) => void;
 }
 
-export function useOrganizeContextMenus({
-  busy,
-  effectiveSelection,
-  tree,
-  addonsByWorkshopId,
-  hiddenAddonIds,
-  canSaveLoadOrder,
-  handleSelect,
-  handleImportCollection,
-  handleBoostPriority,
-  handleDemotePriority,
-  setInspectedBundleId,
-  onCreateFolder,
-  onEditFolder,
-  onDeleteFolder,
-  onManageFolderMembers,
-  onToggleFolder,
-  onRollRandomFolder,
-  onApplyProfile,
-  onEditProfile,
-  onDeleteProfile,
-  onUntrackCollection,
-  onBulkToggle,
-  onToggleBundleLock,
-  onDeleteBundle,
-  onOpenMoveToFolderDialog,
-  onMoveAddonsToFolder,
-  onOpenFilterInLibrary,
-  onOpenInFileManager,
-}: UseOrganizeContextMenusParams) {
+export function useOrganizeContextMenus(p: UseOrganizeContextMenusParams) {
+  const {
+    busy,
+    effectiveSelection,
+    tree,
+    addonsByWorkshopId,
+    hiddenAddonIds,
+    canSaveLoadOrder,
+    handleSelect,
+    handleImportCollection,
+    handleBoostPriority,
+    handleDemotePriority,
+    setInspectedBundleId,
+    onCreateFolder,
+    onEditFolder,
+    onDeleteFolder,
+    onManageFolderMembers,
+    onToggleFolder,
+    onRollRandomFolder,
+    onApplyProfile,
+    onEditProfile,
+    onDeleteProfile,
+    onUntrackCollection,
+    onBulkToggle,
+    onToggleBundleLock,
+    onDeleteBundle,
+    onOpenMoveToFolderDialog,
+    onMoveAddonsToFolder,
+    onOpenFilterInLibrary,
+    onOpenInFileManager,
+  } = p;
   const { t } = useTranslation();
   const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
 
@@ -350,108 +295,79 @@ export function useOrganizeContextMenus({
         node.subtreeLoading.length > 0 &&
         node.subtreeEnabledLoading.length === node.subtreeLoading.length;
 
-      const entries: ContextMenuEntry[] = [];
-      if (!isCurrent) {
-        entries.push(
-          {
-            id: 'open',
-            label: t('common.open'),
-            icon: <FolderOpen size={15} />,
-            onSelect: () => handleSelect({ kind: 'folder', id: folder.id }),
-          },
-          { type: 'divider', id: 'div-open' },
-        );
-      }
-
-      entries.push(
-        {
-          id: 'new-subfolder',
-          label: t('organize.newSubfolder'),
-          icon: <FolderPlus size={15} />,
-          disabled: busy,
-          onSelect: () => onCreateFolder(folder.id),
-        },
-        {
-          id: 'add-members',
-          label: t('organize.addMembers'),
-          icon: <Plus size={15} />,
-          disabled: busy,
-          onSelect: () => onManageFolderMembers(folder),
-        },
-        { type: 'divider', id: 'div-manage' },
-      );
-
+      const toggleEntries: ContextMenuEntry[] = [];
       if (node.subtreeLoading.length > 0) {
         if (folder.mode === 'single_random') {
-          entries.push({
-            id: 'roll-random',
-            label: t('organize.rollRandom'),
-            icon: <Dices size={15} />,
-            disabled: busy,
-            onSelect: () => onRollRandomFolder(folder.id),
-          });
+          toggleEntries.push(
+            menuEntry('roll-random', t('organize.rollRandom'), <Dices size={15} />, () =>
+              onRollRandomFolder(folder.id), { disabled: busy }),
+          );
         }
         if (folder.mode === 'lockstep') {
-          entries.push({
-            id: 'toggle-lockstep',
-            label: lockstepAllEnabled ? t('organize.disableAll') : t('organize.enableAll'),
-            icon: lockstepAllEnabled ? <PowerOff size={15} /> : <Power size={15} />,
-            disabled: busy,
-            onSelect: () => onToggleFolder(folder.id, !lockstepAllEnabled),
-          });
+          toggleEntries.push(
+            buildToggleItemMenuEntry(
+              !lockstepAllEnabled,
+              lockstepAllEnabled ? t('organize.disableAll') : t('organize.enableAll'),
+              busy,
+              () => onToggleFolder(folder.id, !lockstepAllEnabled),
+              'toggle-lockstep',
+            ),
+          );
         } else {
           if (folder.mode === 'normal' && node.canEnableMore) {
-            entries.push({
-              id: 'enable-all',
-              label: t('organize.enableAll'),
-              icon: <Power size={15} />,
-              disabled: busy,
-              onSelect: () => onToggleFolder(folder.id, true),
-            });
+            toggleEntries.push(
+              buildToggleItemMenuEntry(true, t('organize.enableAll'), busy, () =>
+                onToggleFolder(folder.id, true), 'enable-all'),
+            );
           }
           if (node.hasAnyEnabled) {
-            entries.push({
-              id: 'disable-all',
-              label: isSingle ? t('organize.disableActive') : t('organize.disableAll'),
-              icon: <PowerOff size={15} />,
-              disabled: busy,
-              onSelect: () => onToggleFolder(folder.id, false),
-            });
+            toggleEntries.push(
+              buildToggleItemMenuEntry(
+                false,
+                isSingle ? t('organize.disableActive') : t('organize.disableAll'),
+                busy,
+                () => onToggleFolder(folder.id, false),
+                'disable-all',
+              ),
+            );
           }
         }
       }
 
-      if (canSaveLoadOrder && node.subtreeInstalledCount > 0) {
-        entries.push({
-          id: 'boost-folder-priority',
-          label: t('priority.boostFolderToTop'),
-          icon: <ArrowUpToLine size={15} />,
-          disabled: busy,
-          onSelect: () => handleBoostPriority(node.subtreeAddonIds),
-        });
-      }
-
-      entries.push(
+      const entries: ContextMenuEntry[] = [
+        ...(!isCurrent
+          ? [
+              menuEntry('open', t('common.open'), <FolderOpen size={15} />, () =>
+                handleSelect({ kind: 'folder', id: folder.id })),
+              divider('div-open'),
+            ]
+          : []),
+        menuEntry('new-subfolder', t('organize.newSubfolder'), <FolderPlus size={15} />, () =>
+          onCreateFolder(folder.id), { disabled: busy }),
+        menuEntry('add-members', t('organize.addMembers'), <Plus size={15} />, () =>
+          onManageFolderMembers(folder), { disabled: busy }),
+        divider('div-manage'),
+        ...toggleEntries,
+        ...(canSaveLoadOrder && node.subtreeInstalledCount > 0
+          ? [
+              menuEntry(
+                'boost-folder-priority',
+                t('priority.boostFolderToTop'),
+                <ArrowUpToLine size={15} />,
+                () => handleBoostPriority(node.subtreeAddonIds),
+                { disabled: busy },
+              ),
+            ]
+          : []),
         buildFilterLibraryMenuEntry(t('organize.filterInLibrary'), () =>
           onOpenFilterInLibrary({ label: node.pathLabel, addonIds: node.subtreeAddonIds }),
         ),
-        { type: 'divider', id: 'div-danger' },
-        {
-          id: 'edit-folder',
-          label: t('organize.editFolder'),
-          icon: <Pencil size={15} />,
-          disabled: busy,
-          onSelect: () => onEditFolder(folder),
-        },
-        {
-          id: 'delete-folder',
-          label: t('organize.deleteFolder'),
-          icon: <Trash2 size={15} />,
-          tone: 'danger',
-          disabled: busy,
-          onSelect: () => onDeleteFolder(folder),
-        },
-      );
+        divider('div-danger'),
+        menuEntry('edit-folder', t('organize.editFolder'), <Pencil size={15} />, () =>
+          onEditFolder(folder), { disabled: busy }),
+        menuEntry('delete-folder', t('organize.deleteFolder'), <Trash2 size={15} />, () =>
+          onDeleteFolder(folder), { disabled: busy, tone: 'danger' }),
+      ];
       openMenuAt(e, entries, folder.name);
     },
     [
@@ -476,13 +392,8 @@ export function useOrganizeContextMenus({
     (e: ReactMouseEvent) => {
       if (isInteractiveContextTarget(e.target)) return;
       openMenuAt(e, [
-        {
-          id: 'new-folder',
-          label: t('organize.newFolder'),
-          icon: <FolderPlus size={15} />,
-          disabled: busy,
-          onSelect: () => onCreateFolder(null),
-        },
+        menuEntry('new-folder', t('organize.newFolder'), <FolderPlus size={15} />, () =>
+          onCreateFolder(null), { disabled: busy }),
       ]);
     },
     [busy, onCreateFolder, openMenuAt, t],
@@ -493,29 +404,13 @@ export function useOrganizeContextMenus({
       openMenuAt(
         e,
         [
-          {
-            id: 'apply-preset',
-            label: t('common.apply'),
-            icon: <Play size={15} />,
-            disabled: busy,
-            onSelect: () => onApplyProfile(profile.id),
-          },
-          {
-            id: 'edit-preset',
-            label: t('common.edit'),
-            icon: <Pencil size={15} />,
-            disabled: busy,
-            onSelect: () => onEditProfile(profile),
-          },
-          { type: 'divider', id: 'div-preset' },
-          {
-            id: 'delete-preset',
-            label: t('common.delete'),
-            icon: <Trash2 size={15} />,
-            tone: 'danger',
-            disabled: busy,
-            onSelect: () => onDeleteProfile(profile.id),
-          },
+          menuEntry('apply-preset', t('common.apply'), <Play size={15} />, () =>
+            onApplyProfile(profile.id), { disabled: busy }),
+          menuEntry('edit-preset', t('common.edit'), <Pencil size={15} />, () =>
+            onEditProfile(profile), { disabled: busy }),
+          divider('div-preset'),
+          menuEntry('delete-preset', t('common.delete'), <Trash2 size={15} />, () =>
+            onDeleteProfile(profile.id), { disabled: busy, tone: 'danger' }),
         ],
         profile.name,
       ),
@@ -528,27 +423,16 @@ export function useOrganizeContextMenus({
       openMenuAt(
         e,
         [
-          {
-            id: 'import-collection',
-            label: t('organize.importToFolder'),
-            icon: <FolderPlus size={15} />,
-            disabled: busy,
-            onSelect: () => handleImportCollection(col.collectionId),
-          },
+          menuEntry('import-collection', t('organize.importToFolder'), <FolderPlus size={15} />, () =>
+            handleImportCollection(col.collectionId), { disabled: busy }),
           buildFilterLibraryMenuEntry(
             t('organize.filterInLibrary'),
             () => onOpenFilterInLibrary({ label: col.title, workshopIds: visibleWids }),
             'filter-collection',
           ),
-          { type: 'divider', id: 'div-collection' },
-          {
-            id: 'untrack-collection',
-            label: t('organize.untrack'),
-            icon: <Trash2 size={15} />,
-            tone: 'danger',
-            disabled: busy,
-            onSelect: () => onUntrackCollection(col.collectionId),
-          },
+          divider('div-collection'),
+          menuEntry('untrack-collection', t('organize.untrack'), <Trash2 size={15} />, () =>
+            onUntrackCollection(col.collectionId), { disabled: busy, tone: 'danger' }),
         ],
         col.title,
       );
@@ -570,36 +454,31 @@ export function useOrganizeContextMenus({
       const { bundle, allMembers, visibleMembers } = entry;
       const summary = summarizeBundle(visibleMembers);
       const toggleableIds = summary.loading.map((m) => m.id);
-      const installedIds = allMembers
-        .filter((m) => m.installState === 'installed')
-        .map((m) => m.id);
+      const installedIds = allMembers.filter((m) => m.installState === 'installed').map((m) => m.id);
       const folderId = tree.bundleToFolderId.get(bundle.id);
+      const nextEnabled = !summary.allLoadingEnabled;
+
       const entries: ContextMenuEntry[] = [
-        buildInspectMenuEntry(
-          t('common.inspect'),
-          () => setInspectedBundleId(bundle.id),
-          'inspect-bundle',
+        buildInspectMenuEntry(t('common.inspect'), () => setInspectedBundleId(bundle.id), 'inspect-bundle'),
+        ...(toggleableIds.length > 0
+          ? [
+              buildToggleItemMenuEntry(
+                nextEnabled,
+                nextEnabled ? t('common.enable') : t('common.disable'),
+                busy,
+                () => onBulkToggle(toggleableIds, nextEnabled),
+                'toggle-bundle',
+              ),
+            ]
+          : []),
+        divider('div-bundle-org'),
+        menuEntry(
+          'lock-bundle',
+          bundle.locked ? t('organize.unlock') : t('organize.lock'),
+          bundle.locked ? <Unlock size={15} /> : <Lock size={15} />,
+          () => onToggleBundleLock(bundle.id, !bundle.locked),
+          { disabled: busy },
         ),
-      ];
-      if (toggleableIds.length > 0) {
-        const nextEnabled = !summary.allLoadingEnabled;
-        entries.push({
-          id: 'toggle-bundle',
-          label: nextEnabled ? t('common.enable') : t('common.disable'),
-          icon: nextEnabled ? <Power size={15} /> : <PowerOff size={15} />,
-          disabled: busy,
-          onSelect: () => onBulkToggle(toggleableIds, nextEnabled),
-        });
-      }
-      entries.push(
-        { type: 'divider', id: 'div-bundle-org' },
-        {
-          id: 'lock-bundle',
-          label: bundle.locked ? t('organize.unlock') : t('organize.lock'),
-          icon: bundle.locked ? <Unlock size={15} /> : <Lock size={15} />,
-          disabled: busy,
-          onSelect: () => onToggleBundleLock(bundle.id, !bundle.locked),
-        },
         ...buildFolderMoveMenuEntries({
           moveId: 'move-bundle',
           removeId: 'remove-bundle-folder',
@@ -611,53 +490,39 @@ export function useOrganizeContextMenus({
           onMove: () => onOpenMoveToFolderDialog(bundle.memberAddonIds),
           onRemove: () => onMoveAddonsToFolder(bundle.memberAddonIds, null),
         }),
-      );
-      if (installedIds.length > 0 && canSaveLoadOrder) {
-        entries.push(
-          ...buildPriorityActionMenuEntries({
-            idPrefix: 'bundle',
-            busy,
-            boostLabel: t('priority.boostToTop'),
-            demoteLabel: t('priority.demoteToBottom'),
-            onBoost: () => handleBoostPriority(installedIds),
-            onDemote: () => handleDemotePriority(installedIds),
-          }),
-        );
-      }
-      entries.push(
+        ...(installedIds.length > 0 && canSaveLoadOrder
+          ? buildPriorityActionMenuEntries({
+              idPrefix: 'bundle',
+              busy,
+              boostLabel: t('priority.boostToTop'),
+              demoteLabel: t('priority.demoteToBottom'),
+              onBoost: () => handleBoostPriority(installedIds),
+              onDemote: () => handleDemotePriority(installedIds),
+            })
+          : []),
         buildFilterLibraryMenuEntry(
           t('organize.filterInLibrary'),
-          () =>
-            onOpenFilterInLibrary({
-              label: displayName,
-              addonIds: visibleMembers.map((m) => m.id),
-            }),
+          () => onOpenFilterInLibrary({ label: displayName, addonIds: visibleMembers.map((m) => m.id) }),
           'filter-bundle',
         ),
-      );
-      if (summary.firstPath) {
-        entries.push(
-          buildOpenExplorerMenuEntry(
-            t('common.openInExplorer'),
-            summary.firstPath,
-            onOpenInFileManager,
-            'open-bundle-explorer',
-          ),
-        );
-      }
-      if (bundle.kind === 'manual') {
-        entries.push(
-          { type: 'divider', id: 'div-bundle-del' },
-          {
-            id: 'delete-bundle',
-            label: t('common.delete'),
-            icon: <Trash2 size={15} />,
-            tone: 'danger',
-            disabled: busy,
-            onSelect: () => onDeleteBundle(bundle.id),
-          },
-        );
-      }
+        ...(summary.firstPath
+          ? [
+              buildOpenExplorerMenuEntry(
+                t('common.openInExplorer'),
+                summary.firstPath,
+                onOpenInFileManager,
+                'open-bundle-explorer',
+              ),
+            ]
+          : []),
+        ...(bundle.kind === 'manual'
+          ? [
+              divider('div-bundle-del'),
+              menuEntry('delete-bundle', t('common.delete'), <Trash2 size={15} />, () =>
+                onDeleteBundle(bundle.id), { disabled: busy, tone: 'danger' }),
+            ]
+          : []),
+      ];
       openMenuAt(e, entries, displayName);
     },
     [

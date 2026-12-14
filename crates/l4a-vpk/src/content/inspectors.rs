@@ -263,19 +263,12 @@ pub(super) fn inspect_materials(dir: &str, stem: &str, ext: &str, sig: &mut Cont
     }
     if dir_is_or_under(dir, "materials/models") {
         sig.has_model_material = true;
-        if dir_is_or_under(dir, "materials/models/survivors") {
+        if dir_is_or_under(dir, "materials/models/survivors")
+            || dir_is_or_under(dir, "materials/models/weapons/arms")
+        {
             let matched = dir
                 .strip_prefix("materials/models/survivors/")
-                .and_then(|sub| match_survivor_in_stem(sub.split('/').next().unwrap_or("")))
-                .or_else(|| match_survivor_in_stem(stem));
-            if let Some(surv) = matched {
-                sig.targets.insert(surv);
-            }
-            return;
-        }
-        if dir_is_or_under(dir, "materials/models/weapons/arms") {
-            let matched = dir
-                .strip_prefix("materials/models/weapons/arms/")
+                .or_else(|| dir.strip_prefix("materials/models/weapons/arms/"))
                 .and_then(|sub| sub.split('/').find_map(match_survivor_in_stem))
                 .or_else(|| match_survivor_in_stem(stem));
             if let Some(surv) = matched {

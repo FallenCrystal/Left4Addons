@@ -1,4 +1,4 @@
-use super::{group_rows_by_parent, LocalDb};
+use super::{group_rows_by_parent, query_all, LocalDb};
 use crate::error::CoreError;
 use l4a_protocol::{AddonId, LoadoutProfile, ProfileId};
 use rusqlite::{params, Connection};
@@ -7,17 +7,19 @@ use std::collections::HashSet;
 impl LocalDb {
     pub fn list_profiles(&self) -> Result<Vec<LoadoutProfile>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut profiles = conn
-            .prepare("SELECT id, name, description FROM loadout_profiles ORDER BY name COLLATE NOCASE ASC")?
-            .query_map([], |r| {
+        let mut profiles: Vec<LoadoutProfile> = query_all(
+            &conn,
+            "SELECT id, name, description FROM loadout_profiles ORDER BY name COLLATE NOCASE ASC",
+            [],
+            |r| {
                 Ok(LoadoutProfile {
                     id: ProfileId(r.get(0)?),
                     name: r.get(1)?,
                     description: r.get(2)?,
                     enabled_addon_ids: Vec::new(),
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+            },
+        )?;
         if profiles.is_empty() {
             return Ok(profiles);
         }
@@ -64,12 +66,12 @@ impl LocalDb {
 
     pub fn list_load_order(&self) -> Result<Vec<AddonId>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT addon_id FROM addon_load_order ORDER BY position ASC, addon_id ASC")?;
-        let rows = stmt
-            .query_map([], |r| Ok(AddonId(r.get(0)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        query_all(
+            &conn,
+            "SELECT addon_id FROM addon_load_order ORDER BY position ASC, addon_id ASC",
+            [],
+            |r| Ok(AddonId(r.get(0)?)),
+        )
     }
 
     pub fn replace_load_order(&self, addon_ids: &[AddonId]) -> Result<(), CoreError> {

@@ -342,6 +342,10 @@ fn resolve_group_with_legacy<F: Fn(&str) -> bool>(
     true
 }
 
+fn invalid_data(msg: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
 pub(super) fn decode_addonlist_bytes_with_codec<C, F>(
     raw: &[u8],
     codec: &C,
@@ -359,10 +363,7 @@ where
         Some((enc, bom_len)) if enc == encoding_rs::UTF_8 => {
             let rest = &raw[bom_len..];
             if rest.contains(&0) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "addonlist.txt contains NUL bytes",
-                ));
+                return Err(invalid_data("addonlist.txt contains NUL bytes"));
             }
             if let Ok(text) = std::str::from_utf8(rest) {
                 return Ok(text.to_owned());
@@ -372,20 +373,12 @@ where
         Some((enc, bom_len)) => {
             let rest = &raw[bom_len..];
             if rest.is_empty() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "addonlist.txt contains truncated UTF-16 data",
-                ));
+                return Err(invalid_data("addonlist.txt contains truncated UTF-16 data"));
             }
-            let decoded = decode_with_encoding_rs_strict(enc, rest).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "addonlist.txt contains invalid UTF-16 data",
-                )
-            })?;
+            let decoded = decode_with_encoding_rs_strict(enc, rest)
+                .ok_or_else(|| invalid_data("addonlist.txt contains invalid UTF-16 data"))?;
             if !has_valid_addonlist_structure(&decoded) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
+                return Err(invalid_data(
                     "addonlist.txt does not contain a valid AddonList block",
                 ));
             }
@@ -395,12 +388,8 @@ where
     };
 
     if body.contains(&0) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "addonlist.txt contains NUL bytes",
-        ));
+        return Err(invalid_data("addonlist.txt contains NUL bytes"));
     }
-
     if body.is_ascii() {
         return Ok(String::from_utf8(body.to_vec()).expect("ASCII is valid UTF-8"));
     }
@@ -417,24 +406,20 @@ where
                 };
             }
             let utf8 = std::str::from_utf8(line).ok().map(str::to_owned);
-            let acp = if codec.is_non_utf8() {
-                codec.decode_strict(line)
-            } else {
-                None
-            };
+            let acp = codec
+                .is_non_utf8()
+                .then(|| codec.decode_strict(line))
+                .flatten();
             match (utf8, acp) {
                 (Some(text), None) => DecodedLine::Resolved {
                     text,
                     non_utf8: false,
                 },
-                (None, Some(acp)) => {
-                    let acp_hits = count_disk_hits(&acp, key_exists);
-                    DecodedLine::AcpOnly {
-                        raw: line,
-                        acp,
-                        acp_hits,
-                    }
-                }
+                (None, Some(acp)) => DecodedLine::AcpOnly {
+                    raw: line,
+                    acp_hits: count_disk_hits(&acp, key_exists),
+                    acp,
+                },
                 (Some(utf8), Some(acp)) => DecodedLine::Ambiguous { utf8, acp },
                 (None, None) => DecodedLine::Unresolved { raw: line },
             }
@@ -448,40 +433,26 @@ where
 
     // If any unresolved lines remain, try a single legacy encoding across just those lines,
     // then per-line disk-verified legacy decoding. Fail closed if any line remains unresolved.
-    if !resolve_group_with_legacy(&mut lines, false, key_exists) {
-        for line in &mut lines {
-            if let DecodedLine::Unresolved { raw } = *line {
-                let Some(text) =
-                    best_group_legacy_decode(&[raw], key_exists).and_then(|mut v| v.pop())
-                else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "stream did not contain valid UTF-8 or system ANSI text",
-                    ));
-                };
-                *line = DecodedLine::Resolved {
-                    text,
-                    non_utf8: true,
-                };
-            }
-        }
-    }
-
-    // Per-line legacy check for any remaining zero-hit ACP lines (e.g. a mixed CP1252 + GBK
+    let group_ok = resolve_group_with_legacy(&mut lines, false, key_exists);
+    // Also check per-line legacy for any remaining zero-hit ACP lines (e.g. a mixed CP1252 + GBK
     // file where one line matched CP1252 on disk and another line matches GBK on disk).
     for line in &mut lines {
-        if let DecodedLine::AcpOnly {
-            raw, acp_hits: 0, ..
-        } = *line
-        {
-            if let Some(text) =
-                best_group_legacy_decode(&[raw], key_exists).and_then(|mut v| v.pop())
-            {
-                *line = DecodedLine::Resolved {
-                    text,
-                    non_utf8: true,
-                };
-            }
+        let (raw, must_resolve) = match *line {
+            DecodedLine::Unresolved { raw } if !group_ok => (raw, true),
+            DecodedLine::AcpOnly {
+                raw, acp_hits: 0, ..
+            } => (raw, false),
+            _ => continue,
+        };
+        if let Some(text) = best_group_legacy_decode(&[raw], key_exists).and_then(|mut v| v.pop()) {
+            *line = DecodedLine::Resolved {
+                text,
+                non_utf8: true,
+            };
+        } else if must_resolve {
+            return Err(invalid_data(
+                "stream did not contain valid UTF-8 or system ANSI text",
+            ));
         }
     }
 
@@ -523,8 +494,7 @@ where
     }
 
     if used_non_utf8 && !has_valid_addonlist_structure(&decoded) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
+        return Err(invalid_data(
             "addonlist.txt does not contain a valid AddonList block",
         ));
     }

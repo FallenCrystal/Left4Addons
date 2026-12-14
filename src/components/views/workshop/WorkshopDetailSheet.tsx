@@ -9,8 +9,8 @@ import {
   formatRedactedAddonLabel,
   hasFilterableWorkshopContent,
   isAddonTitleRedacted,
-  resolveCardFilterState,
   resolveDetailFilterState,
+  resolveWorkshopCardFilter,
   resolveWorkshopVerdict,
   workshopFilterKey,
 } from '../../../utils/contentFilter';
@@ -87,38 +87,14 @@ export function WorkshopDetailSheet({
         hasTargetFailed: activeKey ? failedTargetKeys.has(activeKey) : false,
         hasContent: activeItem ? hasFilterableWorkshopContent(activeItem) : false,
       }),
-    [
-      filterConfig,
-      activeKey,
-      activeRevealed,
-      activeVerdict,
-      activeGalleryUrls.length,
-      failedTargetKeys,
-      activeItem,
-    ],
+    [filterConfig, activeKey, activeRevealed, activeVerdict, activeGalleryUrls.length, failedTargetKeys, activeItem],
   );
   const activeCardFilter = useMemo(
     () =>
-      activeItem && activeKey
-        ? resolveCardFilterState({
-            config: filterConfig,
-            scope: 'workshop',
-            verdict: activeVerdict,
-            revealed: activeRevealed,
-            forceShowHiddenCards: showingFilteredCards,
-            hasTargetFailed: failedTargetKeys.has(activeKey),
-            hasContent: hasFilterableWorkshopContent(activeItem),
-          })
+      activeItem
+        ? resolveWorkshopCardFilter(activeItem, filterCtx, { forceShowHiddenCards: showingFilteredCards })
         : null,
-    [
-      activeItem,
-      activeKey,
-      activeRevealed,
-      activeVerdict,
-      failedTargetKeys,
-      filterConfig,
-      showingFilteredCards,
-    ],
+    [activeItem, filterCtx, showingFilteredCards],
   );
   const activeDetailTextShielded = Boolean(
     activeCardFilter &&
@@ -132,8 +108,21 @@ export function WorkshopDetailSheet({
       ? formatRedactedAddonLabel(activeItem.workshopId, t, activeDetailFilter.failureDisplay)
       : activeItem.title
     : '';
-
   const effectiveActiveDependencies = depCheck.effectiveDependencies;
+
+  const renderGalleryCover = (src: string | undefined, title: string, imageIdx: number) => {
+    const mode = activeDetailFilter.imageModeAt(imageIdx);
+    return (
+      <AddonCover
+        src={src}
+        title={title}
+        category={activeDetailTextShielded ? undefined : activeItem?.tags[0]}
+        filterMode={mode}
+        evaluation={activeDetailFilter}
+        allowPeek={mode === 'blur'}
+      />
+    );
+  };
 
   return (
     <SideSheet
@@ -143,22 +132,20 @@ export function WorkshopDetailSheet({
       footer={
         activeItem && (
           <>
-            <Button
-              variant="text"
-              size="sm"
-              icon={<ExternalLink size={14} />}
-              onClick={() => onOpenExternal(buildSteamProtocolUrl(activeItem.workshopId))}
-            >
-              {t('detail.openSteam')}
-            </Button>
-            <Button
-              variant="text"
-              size="sm"
-              icon={<ExternalLink size={14} />}
-              onClick={() => onOpenExternal(buildWorkshopUrl(activeItem.workshopId))}
-            >
-              {t('detail.openWeb')}
-            </Button>
+            {[
+              { label: t('detail.openSteam'), url: buildSteamProtocolUrl(activeItem.workshopId) },
+              { label: t('detail.openWeb'), url: buildWorkshopUrl(activeItem.workshopId) },
+            ].map((ext) => (
+              <Button
+                key={ext.label}
+                variant="text"
+                size="sm"
+                icon={<ExternalLink size={14} />}
+                onClick={() => onOpenExternal(ext.url)}
+              >
+                {ext.label}
+              </Button>
+            ))}
             <WorkshopPrimaryAction
               item={activeItem}
               local={localByWorkshopId.get(activeItem.workshopId)}
@@ -185,31 +172,18 @@ export function WorkshopDetailSheet({
 
           {activeKey && activeDetailTextShielded && !activeDetailFilter.pendingEvaluation && (
             <div className="l4a-row-wrap">
-              <Button
-                variant="tonal"
-                size="sm"
-                icon={<Eye size={14} />}
-                onClick={() => revealCard(activeKey)}
-              >
-                {t(activeDetailFilter.failureDisplay === 'notice'
-                  ? 'filter.evalFailedReveal'
-                  : 'filter.blurCardOverlay')}
+              <Button variant="tonal" size="sm" icon={<Eye size={14} />} onClick={() => revealCard(activeKey)}>
+                {t(
+                  activeDetailFilter.failureDisplay === 'notice'
+                    ? 'filter.evalFailedReveal'
+                    : 'filter.blurCardOverlay',
+                )}
               </Button>
             </div>
           )}
 
-          <div
-            className="l4a-addon-cover-wrap"
-            style={{ borderRadius: 'var(--md-sys-shape-corner-medium)' }}
-          >
-            <AddonCover
-              src={activeGalleryUrls[0] ?? activeItem.previewUrl}
-              title={activeDisplayTitle}
-              category={activeDetailTextShielded ? undefined : activeItem.tags[0]}
-              filterMode={activeDetailFilter.imageModeAt(0)}
-              evaluation={activeDetailFilter}
-              allowPeek={activeDetailFilter.imageModeAt(0) === 'blur'}
-            />
+          <div className="l4a-addon-cover-wrap" style={{ borderRadius: 'var(--md-sys-shape-corner-medium)' }}>
+            {renderGalleryCover(activeGalleryUrls[0] ?? activeItem.previewUrl, activeDisplayTitle, 0)}
             {activeDetailFilter.failureDisplay && (
               <div className="l4a-cover-overlay-top">
                 <FilterFailureBadge state={activeDetailFilter} />
@@ -219,26 +193,15 @@ export function WorkshopDetailSheet({
 
           {activeGalleryUrls.length > 1 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <span
-                className="md-label-medium"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
+              <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {t('filter.screenshots', { count: activeGalleryUrls.length - 1 })}
               </span>
               <div className="l4a-gallery-grid">
                 {activeGalleryUrls.slice(1).map((url, offset) => {
                   const imageIdx = offset + 1;
-                  const imgMode = activeDetailFilter.imageModeAt(imageIdx);
                   return (
                     <div key={`${imageIdx}:${url}`} className="l4a-gallery-item">
-                      <AddonCover
-                        src={url}
-                        title={`${activeDisplayTitle} #${imageIdx + 1}`}
-                        category={activeDetailTextShielded ? undefined : activeItem.tags[0]}
-                        filterMode={imgMode}
-                        evaluation={activeDetailFilter}
-                        allowPeek={imgMode === 'blur'}
-                      />
+                      {renderGalleryCover(url, `${activeDisplayTitle} #${imageIdx + 1}`, imageIdx)}
                     </div>
                   );
                 })}
@@ -248,41 +211,16 @@ export function WorkshopDetailSheet({
 
           <KvGrid
             items={[
-              {
-                key: 'workshopId',
-                label: t('detail.workshopId'),
-                value: activeItem.workshopId,
-                mono: true,
-                selectable: true,
-              },
+              { key: 'workshopId', label: t('detail.workshopId'), value: activeItem.workshopId, mono: true, selectable: true },
               {
                 key: 'author',
                 label: t('detail.author'),
-                value: activeDetailTextShielded
-                  ? t('filter.redactedAuthor')
-                  : activeItem.creatorName || t('common.unknown'),
+                value: activeDetailTextShielded ? t('filter.redactedAuthor') : activeItem.creatorName || t('common.unknown'),
               },
-              {
-                key: 'size',
-                label: t('detail.size'),
-                value: activeItem.fileSize ? formatBytes(activeItem.fileSize) : '—',
-              },
-              {
-                key: 'subscriptions',
-                label: t('workshop.subscriptions'),
-                value: formatCompactNumber(activeItem.subscriptions),
-              },
-              {
-                key: 'remoteUpdated',
-                label: t('detail.remoteUpdated'),
-                value: formatTimestamp(activeItem.timeUpdated),
-              },
-              {
-                key: 'source',
-                label: t('workshop.source'),
-                value: activeItem.source,
-                mono: true,
-              },
+              { key: 'size', label: t('detail.size'), value: activeItem.fileSize ? formatBytes(activeItem.fileSize) : '—' },
+              { key: 'subscriptions', label: t('workshop.subscriptions'), value: formatCompactNumber(activeItem.subscriptions) },
+              { key: 'remoteUpdated', label: t('detail.remoteUpdated'), value: formatTimestamp(activeItem.timeUpdated) },
+              { key: 'source', label: t('workshop.source'), value: activeItem.source, mono: true },
             ]}
           />
 
@@ -327,9 +265,7 @@ export function WorkshopDetailSheet({
                   const childLocal = localByWorkshopId.get(cid);
                   const installed = childLocal?.installState === 'installed';
                   const safeChildTitle =
-                    childLocal && !isAddonTitleRedacted(childLocal, filterCtx)
-                      ? childLocal.title
-                      : undefined;
+                    childLocal && !isAddonTitleRedacted(childLocal, filterCtx) ? childLocal.title : undefined;
                   return (
                     <Button
                       key={cid}

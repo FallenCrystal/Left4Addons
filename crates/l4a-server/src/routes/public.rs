@@ -1,4 +1,6 @@
-use super::{err_resp, internal_err, ApiResult, RouteState, WorkshopIdPath, MAX_BATCH_SIZE};
+use super::{
+    err_resp, internal_err, not_found, ApiResult, RouteState, WorkshopIdPath, MAX_BATCH_SIZE,
+};
 use crate::db::ServerRepo;
 use crate::sync::with_catalog_source;
 use axum::{
@@ -39,14 +41,14 @@ pub(super) async fn get_item(
     WorkshopIdPath(wid): WorkshopIdPath,
     Query(query): Query<RefreshQuery>,
 ) -> ApiResult<WorkshopItemRecord> {
-    let item = state
+    state
         .server
         .sync
         .resolve_single_item(wid, query.refresh)
         .await
         .map_err(internal_err)?
-        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("未找到工坊条目 {wid}")))?;
-    Ok(Json(item))
+        .map(Json)
+        .ok_or_else(|| not_found(format!("未找到工坊条目 {wid}")))
 }
 
 pub(super) async fn batch_items(
@@ -61,13 +63,13 @@ pub(super) async fn batch_items(
     }
     let mut seen = HashSet::with_capacity(req.ids.len());
     let deduped: Vec<WorkshopId> = req.ids.into_iter().filter(|id| seen.insert(*id)).collect();
-    let resp = state
+    state
         .server
         .sync
         .resolve_batch(&deduped, req.force_refresh)
         .await
-        .map_err(internal_err)?;
-    Ok(Json(resp))
+        .map(Json)
+        .map_err(internal_err)
 }
 
 pub(super) async fn get_collection(
@@ -81,7 +83,7 @@ pub(super) async fn get_collection(
         .resolve_collection(cid, query.refresh)
         .await
         .map_err(internal_err)?
-        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("未找到合集 {cid}")))?;
+        .ok_or_else(|| not_found(format!("未找到合集 {cid}")))?;
     col.items = col.items.into_iter().map(with_catalog_source).collect();
     Ok(Json(col))
 }

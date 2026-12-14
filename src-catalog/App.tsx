@@ -4,12 +4,9 @@ import {
   Cable,
   Database,
   LogOut,
-  Moon,
   RefreshCw,
-  Server,
   Shield,
   Sliders,
-  Sun,
 } from 'lucide-react';
 import {
   ApiError,
@@ -27,14 +24,14 @@ import {
   Button,
   Callout,
   EmptyState,
-  IconButton,
   LoadingIndicator,
   Snackbar,
   TooltipHost,
 } from '../src/components/m3/primitives';
 import { useThemePreference } from '../src/hooks/useThemePreference';
 import { useSnackbar } from '../src/shared/useSnackbar';
-import { connectionTone } from './components/shared/statusTone';
+import { BrandThemeHeader, StatusPill } from './components/shared/ui';
+import { connectionTone } from './components/shared/hooks';
 import { LoginScreen } from './components/LoginScreen';
 import { OverviewPanel } from './components/OverviewPanel';
 import { WorkshopCachePanel } from './components/WorkshopCachePanel';
@@ -114,9 +111,7 @@ export function App() {
       }
       const message = formatErrorMessage(err);
       setOverviewError(message);
-      if (hasOverviewRef.current) {
-        notify(message, 'error');
-      }
+      if (hasOverviewRef.current) notify(message, 'error');
     } finally {
       if (inFlightOverviewEpochRef.current === reqEpoch) {
         inFlightOverviewEpochRef.current = null;
@@ -128,8 +123,7 @@ export function App() {
     let cancelled = false;
     getAdminSession()
       .then((res) => {
-        if (cancelled) return;
-        if (res.authenticated && res.username) {
+        if (!cancelled && res.authenticated && res.username) {
           setUsername(res.username);
           void refreshOverview();
         }
@@ -152,18 +146,13 @@ export function App() {
       const currentInFlight =
         inFlightOverviewEpochRef.current !== null &&
         inFlightOverviewEpochRef.current === overviewEpochRef.current;
-      if (document.visibilityState === 'hidden' || currentInFlight) {
-        return;
-      }
+      if (document.visibilityState === 'hidden' || currentInFlight) return;
       void refreshOverview();
     };
     const onVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        pollIfActive();
-      }
+      if (document.visibilityState === 'visible') pollIfActive();
     };
-    const intervalMs = isBootstrapRetrying ? 3000 : 8000;
-    const pollTimer = window.setInterval(pollIfActive, intervalMs);
+    const pollTimer = window.setInterval(pollIfActive, isBootstrapRetrying ? 3000 : 8000);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.clearInterval(pollTimer);
@@ -191,14 +180,18 @@ export function App() {
   const handleInspectorUpdated = useCallback(() => {
     void refreshOverview();
   }, [refreshOverview]);
-  const handleSteamUpdated = useCallback((nextSteam: CatalogSteamStatus) => {
+  const patchOverview = useCallback((patch: Partial<CatalogOverviewResponse>) => {
     overviewEpochRef.current += 1;
-    setOverview((prev) => (prev ? { ...prev, steam: nextSteam } : prev));
+    setOverview((prev) => (prev ? { ...prev, ...patch } : prev));
   }, []);
-  const handleMcpUpdated = useCallback((nextMcp: CatalogMcpStatus) => {
-    overviewEpochRef.current += 1;
-    setOverview((prev) => (prev ? { ...prev, mcp: nextMcp } : prev));
-  }, []);
+  const handleSteamUpdated = useCallback(
+    (steam: CatalogSteamStatus) => patchOverview({ steam }),
+    [patchOverview],
+  );
+  const handleMcpUpdated = useCallback(
+    (mcp: CatalogMcpStatus) => patchOverview({ mcp }),
+    [patchOverview],
+  );
 
   if (checking) {
     return (
@@ -230,42 +223,26 @@ export function App() {
     <div className="cat-app">
       <TooltipHost />
       <aside className="cat-sidebar">
-        <div className="l4a-row-wrap cat-between">
-          <div className="cat-brand">
-            <div className="cat-brand-mark">
-              <Server size={18} />
-            </div>
-            <div>
-              <div className="md-title-medium">Left4Addons</div>
-              <div className="md-body-small cat-muted">Catalog Console</div>
-            </div>
-          </div>
-          <IconButton
-            variant="standard"
-            size="sm"
-            label="切换深浅色主题"
-            onClick={toggleTheme}
-          >
-            {resolvedTheme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-          </IconButton>
-        </div>
+        <BrandThemeHeader
+          title="Left4Addons"
+          subtitle="Catalog Console"
+          theme={resolvedTheme}
+          onToggleTheme={toggleTheme}
+        />
 
         <nav className="l4a-settings-nav" style={{ width: '100%' }} aria-label="主导航">
-          {NAV_ITEMS.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className="l4a-settings-nav-item"
-                data-active={tab === item.id}
-                onClick={() => setTab(item.id)}
-              >
-                <Icon size={16} />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+          {NAV_ITEMS.map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className="l4a-settings-nav-item"
+              data-active={tab === id}
+              onClick={() => setTab(id)}
+            >
+              <Icon size={16} />
+              <span>{label}</span>
+            </button>
+          ))}
         </nav>
 
         <div className="cat-sidebar-footer">
@@ -273,9 +250,9 @@ export function App() {
             <div className="cat-steam-mini">
               <div className="l4a-row-wrap cat-between">
                 <span className="md-label-medium">Steam CM</span>
-                <span className="md-pill" data-tone={connectionTone(overview.steam.connectionState)}>
+                <StatusPill tone={connectionTone(overview.steam.connectionState)}>
                   {overview.steam.connectionState}
-                </span>
+                </StatusPill>
               </div>
               <span className="md-body-small md-mono cat-muted">
                 {overview.steam.mode === 'account'
@@ -298,10 +275,7 @@ export function App() {
 
       <main className="cat-main">
         {tab === 'items' && (
-          <WorkshopCachePanel
-            onInspectItem={setInspectedId}
-            onNotify={notify}
-          />
+          <WorkshopCachePanel onInspectItem={setInspectedId} onNotify={notify} />
         )}
 
         {overview ? (

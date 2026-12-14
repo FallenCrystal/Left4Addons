@@ -50,6 +50,11 @@ impl VpkArchive {
             })
             .cloned()
     }
+
+    pub(crate) fn read_entry_bytes(&mut self, archive_path: &Path, key: &str) -> Option<Vec<u8>> {
+        let entry = self.entries.get(key)?;
+        read_vpk_entry_from_path(archive_path, &mut self.file, entry).ok()
+    }
 }
 
 pub(crate) fn read_c_string(buf: &[u8], offset: &mut usize) -> String {

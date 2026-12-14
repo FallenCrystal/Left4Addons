@@ -5,25 +5,31 @@ use l4a_protocol::WorkshopFetchOutcome;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
+fn make_coordinator(
+    repo: Arc<ServerRepo>,
+    upstream: Arc<MockWorkshopUpstream>,
+) -> Arc<CatalogSyncCoordinator> {
+    CatalogSyncCoordinator::new(
+        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
+        repo,
+        upstream,
+    )
+}
+
 #[tokio::test]
 async fn public_deadline_returns_cache_while_the_refresh_is_waiting_to_write() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
     repo.with_transaction(|tx| {
         tx.execute(
-            "INSERT INTO workshop_items
-                (workshop_id, file_type, status, title, file_url, source, fetched_at, last_verified_at)
+            "INSERT INTO workshop_items (workshop_id, file_type, status, title, file_url, source, fetched_at, last_verified_at)
              VALUES (1, 'item', 'active', 'Map', 'cached-link', 'steam_kit', ?1, ?1)",
             [Utc::now().to_rfc3339()],
         )?;
         Ok(())
     })
     .unwrap();
-    let coordinator = CatalogSyncCoordinator::new(
-        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
-        Arc::clone(&repo),
-        Arc::new(MockWorkshopUpstream::new()),
-    );
+    let coordinator = make_coordinator(Arc::clone(&repo), Arc::new(MockWorkshopUpstream::new()));
 
     let (locked_tx, locked_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
@@ -57,11 +63,7 @@ async fn backfill_recovery_clears_last_sync_error_without_clearing_on_done_noop(
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let coordinator = CatalogSyncCoordinator::new(
-        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
-        Arc::clone(&repo),
-        upstream.clone(),
-    );
+    let coordinator = make_coordinator(Arc::clone(&repo), upstream.clone());
 
     upstream.set_fail_fetches(true);
     assert!(coordinator.run_backfill_step_once().await.is_err());
@@ -81,7 +83,6 @@ async fn backfill_recovery_clears_last_sync_error_without_clearing_on_done_noop(
         .last_sync_error
         .is_none());
 
-    // Cursor is now DONE; an incremental error must not be wiped by a no-op backfill tick.
     upstream.set_fail_fetches(true);
     assert!(coordinator.run_incremental_once().await.is_err());
     assert!(coordinator
@@ -115,19 +116,14 @@ async fn listing_recheck_wraps_cursor_within_a_single_tick_after_exact_batch_bou
         )
     };
     repo.upsert_item(&item, false, true).unwrap();
-    let mut refreshed = item.clone();
+    let mut refreshed = item;
     refreshed.fetched_at = Utc::now();
     upstream.insert_outcome(
         WorkshopId(10),
         WorkshopFetchOutcome::Found { item: refreshed },
     );
 
-    let coordinator = CatalogSyncCoordinator::new(
-        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
-        Arc::clone(&repo),
-        upstream.clone(),
-    );
-    // Simulate cursor sitting past all remaining stale items after an exact DETAILS_BATCH_SIZE batch.
+    let coordinator = make_coordinator(Arc::clone(&repo), upstream.clone());
     let mut cursor = Some((old_time.timestamp() + 10, WorkshopId(999)));
     coordinator
         .recheck_listings(&mut cursor, 86_400)
@@ -142,14 +138,12 @@ async fn status_cache_ignores_stale_data_version_at_same_write_seq() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("catalog.db");
     let repo = Arc::new(ServerRepo::open(&db_path).unwrap());
-    let coordinator = CatalogSyncCoordinator::new(
-        Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
-        Arc::clone(&repo),
-        Arc::new(MockWorkshopUpstream::new()),
-    );
+    let coordinator = make_coordinator(Arc::clone(&repo), Arc::new(MockWorkshopUpstream::new()));
 
-    let initial = coordinator.status().await.unwrap();
-    assert_eq!(initial.high_water_time_updated, None);
+    assert_eq!(
+        coordinator.status().await.unwrap().high_water_time_updated,
+        None
+    );
     let stale_snapshot = coordinator
         .metrics
         .lock()
@@ -158,26 +152,27 @@ async fn status_cache_ignores_stale_data_version_at_same_write_seq() {
         .clone()
         .expect("initial status must populate cached_state");
 
-    // Advance SQLite externally so `data_version` increases while `write_seq` stays unchanged.
-    let other = rusqlite::Connection::open(&db_path).unwrap();
-    other
+    rusqlite::Connection::open(&db_path)
+        .unwrap()
         .execute(
             "INSERT INTO sync_state (key, value) VALUES (?1, ?2)",
             [STATE_INCREMENTAL_SCAN, r#"{"checkpoint":777}"#],
         )
         .unwrap();
 
-    let fresh = coordinator.status().await.unwrap();
-    assert_eq!(fresh.high_water_time_updated, Some(777));
-
-    // Simulate an older in-flight `status()` completing after the newer snapshot landed.
+    assert_eq!(
+        coordinator.status().await.unwrap().high_water_time_updated,
+        Some(777)
+    );
     {
         let mut metrics = coordinator.metrics.lock().unwrap();
         apply_cached_status_snapshot(&mut metrics, repo.write_seq(), &stale_snapshot);
     }
 
-    let after_stale_commit = coordinator.status().await.unwrap();
-    assert_eq!(after_stale_commit.high_water_time_updated, Some(777));
+    assert_eq!(
+        coordinator.status().await.unwrap().high_water_time_updated,
+        Some(777)
+    );
     assert_eq!(
         coordinator
             .metrics

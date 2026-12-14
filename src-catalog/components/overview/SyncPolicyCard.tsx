@@ -1,16 +1,15 @@
 import { useState, type ReactNode } from 'react';
 import { dequal } from 'dequal';
 import { Save } from 'lucide-react';
-import { formatErrorMessage, updateSyncConfig, type CatalogSyncConfigDto } from '../../api';
+import { updateSyncConfig, type CatalogSyncConfigDto } from '../../api';
 import {
   Button,
   NumericTextField,
   SettingRow,
   Switch,
 } from '../../../src/components/m3/primitives';
-
-const MIN_LISTING_RECHECK_TTL = 60;
-const MAX_LISTING_RECHECK_TTL = 604_800;
+import { SectionCard } from '../shared/ui';
+import { useBusyAction, type NotifyFn } from '../shared/hooks';
 
 type SyncBoolKey = 'enableReadThrough' | 'enableIncrementalSync' | 'enableBackfill';
 type SyncIntKey =
@@ -18,7 +17,8 @@ type SyncIntKey =
   | 'incrementalIntervalSecs'
   | 'incrementalPagesPerTick'
   | 'backfillIntervalSecs'
-  | 'backfillBatchSize';
+  | 'backfillBatchSize'
+  | 'listingRecheckTtlSecs';
 
 const SYNC_TOGGLES: ReadonlyArray<{ key: SyncBoolKey; title: string; desc: ReactNode }> = [
   {
@@ -49,26 +49,36 @@ const SYNC_TOGGLES: ReadonlyArray<{ key: SyncBoolKey; title: string; desc: React
 
 const SYNC_INT_FIELDS: ReadonlyArray<{
   key: SyncIntKey;
+  id?: string;
   label: string;
   min: number;
   max?: number;
+  fallback?: number;
 }> = [
   { key: 'itemTtlSecs', label: '单条缓存 TTL (秒)', min: 30 },
   { key: 'incrementalIntervalSecs', label: '增量轮询间隔 (秒)', min: 30 },
   { key: 'incrementalPagesPerTick', label: '每轮增量页数', min: 1, max: 20 },
   { key: 'backfillIntervalSecs', label: '全量回填间隔 (秒)', min: 2 },
   { key: 'backfillBatchSize', label: '全量单批条数 (1-100)', min: 1, max: 100 },
+  {
+    key: 'listingRecheckTtlSecs',
+    id: 'listing-recheck-ttl',
+    label: '目录可见性复查周期 (秒)',
+    min: 60,
+    max: 604_800,
+    fallback: 86_400,
+  },
 ];
 
 export interface SyncPolicyCardProps {
   config: CatalogSyncConfigDto;
   onRefresh: () => Promise<void>;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardProps) {
   const [draft, setDraft] = useState<CatalogSyncConfigDto | null>(null);
-  const [savingSync, setSavingSync] = useState(false);
+  const { busy: savingSync, run } = useBusyAction(onNotify);
 
   const effective = draft ?? config;
   const dirty = draft !== null && !dequal(effective, config);
@@ -79,24 +89,17 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
 
   const handleSaveConfig = async () => {
     const savedDraft = draft;
-    const payload = savedDraft ?? config;
-    setSavingSync(true);
-    try {
-      await updateSyncConfig(payload);
+    await run(async () => {
+      await updateSyncConfig(savedDraft ?? config);
       await onRefresh();
       setDraft((curr) => (curr === savedDraft ? null : curr));
-      onNotify('同步策略已保存并写入 catalog.toml');
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setSavingSync(false);
-    }
+    }, '同步策略已保存并写入 catalog.toml');
   };
 
   return (
-    <section className="l4a-section-card">
-      <div className="l4a-row-wrap cat-between">
-        <h3 className="md-title-medium">缓存刷新与同步策略 (持久化至 catalog.toml)</h3>
+    <SectionCard
+      title="缓存刷新与同步策略 (持久化至 catalog.toml)"
+      actions={
         <Button
           variant="filled"
           size="sm"
@@ -106,8 +109,8 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
         >
           {savingSync ? '保存中…' : '保存策略'}
         </Button>
-      </div>
-
+      }
+    >
       <div>
         {SYNC_TOGGLES.map((item) => (
           <SettingRow key={item.key} label={item.title} hint={item.desc}>
@@ -124,26 +127,17 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
         {SYNC_INT_FIELDS.map((spec) => (
           <NumericTextField
             key={spec.key}
+            id={spec.id}
             label={spec.label}
             className="md-mono"
             integer
             min={spec.min}
             max={spec.max ?? Number.MAX_SAFE_INTEGER}
-            value={effective[spec.key]}
+            value={effective[spec.key] ?? spec.fallback ?? 0}
             onCommit={(next) => updateDraft((d) => ({ ...d, [spec.key]: next }))}
           />
         ))}
-        <NumericTextField
-          id="listing-recheck-ttl"
-          label="目录可见性复查周期 (秒)"
-          className="md-mono"
-          integer
-          min={MIN_LISTING_RECHECK_TTL}
-          max={MAX_LISTING_RECHECK_TTL}
-          value={effective.listingRecheckTtlSecs ?? 86_400}
-          onCommit={(next) => updateDraft((d) => ({ ...d, listingRecheckTtlSecs: next }))}
-        />
       </div>
-    </section>
+    </SectionCard>
   );
 }

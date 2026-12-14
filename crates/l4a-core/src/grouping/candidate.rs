@@ -1,9 +1,8 @@
 use super::parsing::{
-    clean_root_title, contains_fix_marker, extract_explicit_release_key,
-    is_boilerplate_description, is_sdk_boilerplate_title, is_standalone_fix_title,
-    normalize_comparison_text, normalize_non_placeholder_author, normalize_version_token,
-    parse_part_from_title, push_unique_str, root_key_len_valid, strip_filename_decorations,
-    strip_trailing_version,
+    clean_root_pair, contains_fix_marker, extract_explicit_release_key, is_boilerplate_description,
+    is_sdk_boilerplate_title, is_standalone_fix_title, normalize_comparison_text,
+    normalize_non_placeholder_author, normalize_version_token, parse_part_from_title,
+    push_unique_str, strip_filename_decorations,
 };
 use l4a_protocol::{AddonSummary, WorkshopItemRecord};
 
@@ -186,9 +185,7 @@ impl BundleCandidate {
                 push_unique_str(&mut metadata_root_keys, &p.root_key);
                 push_unique_str(&mut metadata_display_roots, &p.root_display);
             }
-            let base_clean = clean_root_title(&strip_trailing_version(raw_title));
-            let base_key = normalize_comparison_text(&base_clean);
-            if root_key_len_valid(&base_key) {
+            if let Some((base_clean, base_key)) = clean_root_pair(raw_title) {
                 push_unique_str(&mut metadata_root_keys, &base_key);
                 push_unique_str(&mut metadata_display_roots, &base_clean);
             }
@@ -208,8 +205,8 @@ impl BundleCandidate {
 
         let file_clean_root_key = file_stem
             .as_deref()
-            .map(|s| normalize_comparison_text(&clean_root_title(&strip_trailing_version(s))))
-            .filter(|k| root_key_len_valid(k));
+            .and_then(clean_root_pair)
+            .map(|(_, k)| k);
 
         let has_explicit_part_role =
             metadata_part.is_some() || file_part.as_ref().is_some_and(|p| !p.bare_numeric);
@@ -218,8 +215,8 @@ impl BundleCandidate {
             .as_deref()
             .or(clean_workshop_title.as_deref());
         let identical_group_title_key = primary_meta_for_identical
-            .map(|t| normalize_comparison_text(&clean_root_title(&strip_trailing_version(t))))
-            .filter(|k| root_key_len_valid(k));
+            .and_then(clean_root_pair)
+            .map(|(_, k)| k);
 
         let is_boilerplate_title = primary_meta_for_identical.is_some_and(is_sdk_boilerplate_title);
         let is_standalone_fix_only_title =
@@ -294,29 +291,21 @@ impl BundleCandidate {
     }
 
     pub(super) fn effective_release_key(&self, prefer_file: bool) -> Option<&str> {
-        if prefer_file {
-            self.file_release_key
-                .as_deref()
-                .or(self.title_release_key.as_deref())
+        let (first, second) = if prefer_file {
+            (&self.file_release_key, &self.title_release_key)
         } else {
-            self.title_release_key
-                .as_deref()
-                .or(self.file_release_key.as_deref())
-        }
+            (&self.title_release_key, &self.file_release_key)
+        };
+        first.as_deref().or(second.as_deref())
     }
 
     pub(super) fn part_rank_for(&self, prefer_file: bool) -> Option<u32> {
-        if prefer_file {
-            self.file_part
-                .as_ref()
-                .map(|p| p.order_rank)
-                .or_else(|| self.metadata_part.as_ref().map(|p| p.order_rank))
+        let (first, second) = if prefer_file {
+            (&self.file_part, &self.metadata_part)
         } else {
-            self.metadata_part
-                .as_ref()
-                .map(|p| p.order_rank)
-                .or_else(|| self.file_part.as_ref().map(|p| p.order_rank))
-        }
+            (&self.metadata_part, &self.file_part)
+        };
+        first.as_ref().or(second.as_ref()).map(|p| p.order_rank)
     }
 
     /// 检查除共享战役词根外的附加后缀中是否含有「修复 / 补丁 / 缺失材质 / 汉化」等独立补丁标记。

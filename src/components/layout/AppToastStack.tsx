@@ -71,9 +71,7 @@ export function AppToastStack({
             label: t('priority.reloadAddons'),
             variant: 'primary',
             disabled: ctrl.gameBusy,
-            onClick: () => {
-              void ctrl.syncGameHotplug(true);
-            },
+            onClick: () => void ctrl.syncGameHotplug(true),
           },
           {
             label: t('priority.reloadLater'),
@@ -102,17 +100,13 @@ export function AppToastStack({
             onClick: () => {
               ctrl.downloadMissingDependencies(
                 uniqueMissingDeps.map((dep) => {
-                  const depLocal = addonsByWid.get(dep.workshopId);
                   const redacted = isLinkedWorkshopTitleRedacted(
                     dep.workshopId,
-                    depLocal,
+                    addonsByWid.get(dep.workshopId),
                     dep.title,
                     filterCtx,
                   );
-                  return {
-                    workshopId: dep.workshopId,
-                    title: redacted ? undefined : dep.title,
-                  };
+                  return { workshopId: dep.workshopId, title: redacted ? undefined : dep.title };
                 }),
               );
             },

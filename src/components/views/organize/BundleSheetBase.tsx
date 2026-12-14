@@ -1,5 +1,4 @@
-import type { ReactNode } from 'react';
-import { useId } from 'react';
+import { useId, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Copy, Tag } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
@@ -38,11 +37,7 @@ export function BundleMapsList({
         const { map: m, coverMode, redactText } = entry;
         const mapTitle = redactText ? m.code : m.name;
         return (
-          <div
-            key={`${m.code}-${idx}`}
-            className="l4a-list-row"
-            style={{ minHeight: 56, cursor: 'default' }}
-          >
+          <div key={`${m.code}-${idx}`} className="l4a-list-row" style={{ minHeight: 56, cursor: 'default' }}>
             {m.imagePath && (
               <div className="l4a-list-thumb">
                 <AddonCover
@@ -57,10 +52,7 @@ export function BundleMapsList({
             )}
             <div className="l4a-list-main">
               <span className="md-title-small">{mapTitle}</span>
-              <span
-                className="md-body-small md-mono"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
+              <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {m.code}
               </span>
             </div>
@@ -150,34 +142,22 @@ export function BundleSheetBase({
   const filterCtx = useContentFilterContext();
 
   const allMembers = bundle
-    ? bundle.memberAddonIds
-        .map((id) => addonsById.get(id))
-        .filter((a): a is AddonSummary => Boolean(a))
+    ? bundle.memberAddonIds.map((id) => addonsById.get(id)).filter((a): a is AddonSummary => Boolean(a))
     : [];
   const visibleMembers = allMembers.filter(
     (m) => !resolveLibraryAddonCardFilter(m, filterCtx, { forceShowHiddenCards }).hiddenCard,
   );
-  usePrioritizeFilterKeys(
-    forceShowHiddenCards ? allMembers : visibleMembers,
-    bundle ? priorityOwner : '',
-    { urgent: true },
-  );
+  usePrioritizeFilterKeys(forceShowHiddenCards ? allMembers : visibleMembers, bundle ? priorityOwner : '', {
+    urgent: true,
+  });
 
-  const hiddenMemberCount = allMembers.length - visibleMembers.length;
   const summary = bundle ? summarizeBundle(visibleMembers) : null;
   const bundleCardState = bundle
-    ? resolveBundleCardState(bundle, visibleMembers, allMembers, filterCtx, t, {
-        forceShowHiddenCards,
-      })
+    ? resolveBundleCardState(bundle, visibleMembers, allMembers, filterCtx, t, { forceShowHiddenCards })
     : null;
   const sheetTitle = bundleCardState?.displayName ?? '';
   const bundleContentTags = bundleCardState
-    ? resolveFilteredBundleContentTags(
-        visibleMembers,
-        bundleCardState.coverPres,
-        filterCtx,
-        forceShowHiddenCards,
-      )
+    ? resolveFilteredBundleContentTags(visibleMembers, bundleCardState.coverPres, filterCtx, forceShowHiddenCards)
     : [];
   const filteredMaps = bundle
     ? buildFilteredBundleMaps(bundle, visibleMembers, allMembers, filterCtx)
@@ -193,7 +173,7 @@ export function BundleSheetBase({
           summary,
           allMembers,
           visibleMembers,
-          hiddenMemberCount,
+          hiddenMemberCount: allMembers.length - visibleMembers.length,
           loadingIds: summary.loading.map((m) => m.id),
           workshopIds: summary.workshopInstalled.map((m) => m.id),
         }
@@ -216,16 +196,8 @@ export function BundleSheetBase({
               value={effectiveTab}
               onChange={onTabChange}
               tabs={[
-                {
-                  value: 'members',
-                  label: t('organize.members'),
-                  count: visibleMembers.length,
-                },
-                {
-                  value: 'maps',
-                  label: t('detail.maps'),
-                  count: filteredMaps.length,
-                },
+                { value: 'members', label: t('organize.members'), count: visibleMembers.length },
+                { value: 'maps', label: t('detail.maps'), count: filteredMaps.length },
               ]}
             />
           )}
@@ -304,9 +276,7 @@ export function BundleSheetBase({
                         showFileName
                         showDirInMeta={showDirInMeta}
                         forceShowHiddenCards={forceShowHiddenCards}
-                        liveDownload={
-                          member.workshopId ? liveDownloads?.[member.workshopId] : undefined
-                        }
+                        liveDownload={member.workshopId ? liveDownloads?.[member.workshopId] : undefined}
                         onDownloadItem={onDownloadItem}
                         onSelectAddon={(m) => {
                           if (closeOnSelectAddon) onClose();

@@ -42,7 +42,7 @@ export type {
   PrioritizeFilterTargetsOptions,
 } from './contentFilterQueue';
 
-export interface UseContentFilterParams {
+interface UseContentFilterParams {
   client: DesktopClient;
   snapshot: DashboardSnapshot | null;
   snapshotRef?: RefObject<DashboardSnapshot | null>;
@@ -54,43 +54,24 @@ export interface UseContentFilterParams {
 }
 
 export function useContentFilter({
-  client,
-  snapshot,
-  snapshotRef,
-  tRef,
-  commitSnapshot,
-  nextSnapshotSeq,
-  notify,
-  setBusy,
+  client, snapshot, snapshotRef, tRef, commitSnapshot, nextSnapshotSeq, notify, setBusy,
 }: UseContentFilterParams) {
   const defaultConfig = useMemo(() => createDefaultFilterConfig(), []);
   const filterConfig: ClientFilterConfig = snapshot?.config.filter ?? defaultConfig;
-
-  const computedPolicySignature = useMemo(
-    () => computeFilterPolicySignature(filterConfig),
-    [filterConfig],
-  );
+  const computedPolicySignature = useMemo(() => computeFilterPolicySignature(filterConfig), [filterConfig]);
   const policySignature = snapshot?.filterPolicySignature?.trim() || computedPolicySignature;
+
   const [cacheGenerationFloor, setCacheGenerationFloor] = useState(0);
   const snapshotCacheGeneration = snapshot?.filterCacheGeneration ?? 0;
   const cacheGeneration = Math.max(cacheGenerationFloor, snapshotCacheGeneration);
 
   const [verdictStore, setVerdictStore] = useState<VerdictStoreState>(() => ({
-    policySig: policySignature,
-    cacheGeneration,
-    map: {},
-    revisions: {},
+    policySig: policySignature, cacheGeneration, map: {}, revisions: {},
   }));
   const [filterEvaluationLog, setFilterEvaluationLog] = useState<FilterEvaluationLogEntry[]>([]);
   const evaluationLogId = useRef(0);
-  const [revealedStore, setRevealedStore] = useState<FilterTargetKeys>(() => ({
-    policySig: policySignature,
-    keys: new Set(),
-  }));
-  const [failedStore, setFailedStore] = useState<FilterTargetKeys>(() => ({
-    policySig: policySignature,
-    keys: new Set(),
-  }));
+  const [revealedStore, setRevealedStore] = useState<FilterTargetKeys>(() => ({ policySig: policySignature, keys: new Set() }));
+  const [failedStore, setFailedStore] = useState<FilterTargetKeys>(() => ({ policySig: policySignature, keys: new Set() }));
   const [evalRetryNonce, setEvalRetryNonce] = useState(0);
 
   const [hydrationTracker, setHydrationTracker] = useState<{
@@ -99,13 +80,7 @@ export function useContentFilter({
     cached: FilterItemVerdict[] | undefined;
     policySig: string;
     cacheGeneration: number;
-  }>({
-    addons: undefined,
-    addonRevs: new Map(),
-    cached: undefined,
-    policySig: policySignature,
-    cacheGeneration,
-  });
+  }>({ addons: undefined, addonRevs: new Map(), cached: undefined, policySig: policySignature, cacheGeneration });
 
   // Reconcile addon revisions and hydrate complete revision-matching cachedFilterVerdicts at t = 0ms
   if (
@@ -116,34 +91,20 @@ export function useContentFilter({
   ) {
     const currentRevByKey = buildAddonRevMap(snapshot?.addons);
     const staleAddonKeys = findStaleAddonKeys(hydrationTracker.addonRevs, currentRevByKey);
-
     setHydrationTracker({
-      addons: snapshot?.addons,
-      addonRevs: currentRevByKey,
-      cached: snapshot?.cachedFilterVerdicts,
-      policySig: policySignature,
-      cacheGeneration,
+      addons: snapshot?.addons, addonRevs: currentRevByKey, cached: snapshot?.cachedFilterVerdicts,
+      policySig: policySignature, cacheGeneration,
     });
-
     if (staleAddonKeys.size > 0) {
       setFailedStore((prev) => removeTargetKeys(prev, policySignature, staleAddonKeys));
       setRevealedStore((prev) => removeTargetKeys(prev, policySignature, staleAddonKeys));
     }
-
     setVerdictStore((prev) =>
-      reconcileVerdictStore(
-        prev,
-        snapshot,
-        currentRevByKey,
-        policySignature,
-        cacheGeneration,
-        snapshotCacheGeneration,
-      ),
+      reconcileVerdictStore(prev, snapshot, currentRevByKey, policySignature, cacheGeneration, snapshotCacheGeneration),
     );
   }
 
-  const verdictStoreIsCurrent =
-    verdictStore.policySig === policySignature && verdictStore.cacheGeneration === cacheGeneration;
+  const verdictStoreIsCurrent = verdictStore.policySig === policySignature && verdictStore.cacheGeneration === cacheGeneration;
   const filterVerdicts = verdictStoreIsCurrent ? verdictStore.map : EMPTY_VERDICTS;
   const evaluatedRevisions = verdictStoreIsCurrent ? verdictStore.revisions : EMPTY_REVISIONS;
   const revealedCardIds = useMemo(
@@ -154,12 +115,9 @@ export function useContentFilter({
     () => (failedStore.policySig === policySignature ? failedStore.keys : EMPTY_STRING_SET),
     [failedStore, policySignature],
   );
-
   const exclusionsByAddonId = useMemo(() => {
     const map = new Map<string, FilterExclusionRecord>();
-    for (const excl of snapshot?.filterExclusions ?? []) {
-      map.set(excl.addonId, excl);
-    }
+    for (const excl of snapshot?.filterExclusions ?? []) map.set(excl.addonId, excl);
     return map;
   }, [snapshot?.filterExclusions]);
 
@@ -186,15 +144,8 @@ export function useContentFilter({
       setFailedStore((prev) => {
         const next = new Set(prev.policySig === sig ? prev.keys : []);
         let changed = prev.policySig !== sig;
-        for (const key of completedKeys) {
-          if (next.delete(key)) changed = true;
-        }
-        for (const { targetKey } of issues) {
-          if (!next.has(targetKey)) {
-            next.add(targetKey);
-            changed = true;
-          }
-        }
+        for (const key of completedKeys) if (next.delete(key)) changed = true;
+        for (const { targetKey } of issues) if (!next.has(targetKey)) { next.add(targetKey); changed = true; }
         return changed ? { policySig: sig, keys: next } : prev;
       });
       appendEvaluationLog(issues);
@@ -205,18 +156,12 @@ export function useContentFilter({
   const targetStillEligible = useCallback(
     (targetKey: string, revision?: string) => {
       const latest = snapshotRef?.current ?? latestSnapshotRef.current;
-      if (
-        !isAutomaticFilterTargetEnabled(targetKey, latest?.config.filter ?? filterConfigRef.current)
-      ) {
-        return false;
-      }
+      if (!isAutomaticFilterTargetEnabled(targetKey, latest?.config.filter ?? filterConfigRef.current)) return false;
       if (targetKey.startsWith('addon:')) {
         return (
           revision !== undefined &&
           currentRevByKeyRef.current.get(targetKey) === revision &&
-          !latest?.filterExclusions.some(
-            (entry) => entry.fingerprintValid && addonFilterKey(entry.addonId) === targetKey,
-          )
+          !latest?.filterExclusions.some((e) => e.fingerprintValid && addonFilterKey(e.addonId) === targetKey)
         );
       }
       const registered = workshopRegistryRef.current.get(targetKey);
@@ -227,12 +172,7 @@ export function useContentFilter({
 
   const mergeVerdicts = useCallback(
     (incoming: FilterItemVerdict[]) => {
-      const accepted = applyAcceptedVerdicts(
-        incoming,
-        filterVerdictsRef.current,
-        evaluatedRevisionsRef.current,
-        targetStillEligible,
-      );
+      const accepted = applyAcceptedVerdicts(incoming, filterVerdictsRef.current, evaluatedRevisionsRef.current, targetStillEligible);
       if (accepted.length === 0) return;
 
       const sig = policySigRef.current;
@@ -244,11 +184,8 @@ export function useContentFilter({
         const revisions = { ...(samePolicy ? prev.revisions : {}) };
         for (const verdict of accepted) {
           map[verdict.targetKey] = verdict;
-          if (verdict.complete !== false && verdict.revisionHint != null) {
-            revisions[verdict.targetKey] = verdict.revisionHint;
-          } else {
-            delete revisions[verdict.targetKey];
-          }
+          if (verdict.complete !== false && verdict.revisionHint != null) revisions[verdict.targetKey] = verdict.revisionHint;
+          else delete revisions[verdict.targetKey];
         }
         return { policySig: sig, cacheGeneration: generation, map, revisions };
       });
@@ -258,31 +195,15 @@ export function useContentFilter({
 
   const isCurrentEvaluation = useCallback((targetKey: string, revision: string) => {
     const verdict = filterVerdictsRef.current[targetKey];
-    return Boolean(
-      evaluatedRevisionsRef.current[targetKey] === revision && verdict && verdict.complete !== false,
-    );
+    return Boolean(evaluatedRevisionsRef.current[targetKey] === revision && verdict && verdict.complete !== false);
   }, []);
 
   const {
-    enqueueTargets,
-    prioritizeFilterTargets,
-    resetQueueState,
-    clearFailedSigs,
-    deleteFailedSig,
-    deleteFailedSigsForTargetKeys,
-    removeQueuedTargetIfRev,
+    enqueueTargets, prioritizeFilterTargets, resetQueueState, clearFailedSigs,
+    deleteFailedSig, deleteFailedSigsForTargetKeys, removeQueuedTargetIfRev,
   } = useFilterEvaluationQueue({
-    client,
-    snapshotRef,
-    latestSnapshotRef,
-    policySigRef,
-    filterConfigRef,
-    cacheGenerationRef,
-    workshopRegistryRef,
-    targetStillEligible,
-    isCurrentEvaluation,
-    mergeVerdicts,
-    updateFailedTargets,
+    client, snapshotRef, latestSnapshotRef, policySigRef, filterConfigRef, cacheGenerationRef,
+    workshopRegistryRef, targetStillEligible, isCurrentEvaluation, mergeVerdicts, updateFailedTargets,
   });
 
   const clearEvaluationState = useCallback(
@@ -291,18 +212,11 @@ export function useContentFilter({
       evaluatedRevisionsRef.current = {};
       filterVerdictsRef.current = {};
       if (options?.clearVerdictStore) {
-        setVerdictStore({
-          policySig: sig,
-          cacheGeneration: cacheGenerationRef.current,
-          map: {},
-          revisions: {},
-        });
+        setVerdictStore({ policySig: sig, cacheGeneration: cacheGenerationRef.current, map: {}, revisions: {} });
       }
       setRevealedStore({ policySig: sig, keys: new Set() });
       setFailedStore({ policySig: sig, keys: new Set() });
-      if (options?.bumpRetry) {
-        setEvalRetryNonce((n) => n + 1);
-      }
+      if (options?.bumpRetry) setEvalRetryNonce((n) => n + 1);
     },
     [resetQueueState],
   );
@@ -340,51 +254,23 @@ export function useContentFilter({
   useEffect(() => {
     const wasEnabled = prevEnabledRef.current;
     prevEnabledRef.current = filterConfig.enabled;
-    if (filterConfig.enabled && !wasEnabled) {
-      retryFailedEvaluations();
-    }
+    if (filterConfig.enabled && !wasEnabled) retryFailedEvaluations();
   }, [filterConfig.enabled, retryFailedEvaluations]);
 
-  // Automatic Library evaluation (skipping addons with a valid fingerprint exclusion)
   useEffect(() => {
     if (!filterConfig.enabled || !filterConfig.applyToLibrary || !snapshot) return;
-    const targets: FilterEvaluationTarget[] = [];
-    for (const addon of snapshot.addons) {
-      if (!exclusionsByAddonId.get(addon.id)?.fingerprintValid) {
-        targets.push(buildAddonFilterTarget(addon));
-      }
-    }
-    enqueueTargets(targets);
-  }, [
-    cacheGeneration,
-    enqueueTargets,
-    evalRetryNonce,
-    exclusionsByAddonId,
-    filterConfig.applyToLibrary,
-    filterConfig.enabled,
-    policySignature,
-    snapshot,
-  ]);
+    enqueueTargets(
+      snapshot.addons.filter((a) => !exclusionsByAddonId.get(a.id)?.fingerprintValid).map(buildAddonFilterTarget),
+    );
+  }, [cacheGeneration, enqueueTargets, evalRetryNonce, exclusionsByAddonId, filterConfig.applyToLibrary, filterConfig.enabled, policySignature, snapshot]);
 
-  // Re-evaluate registered Workshop items when filter settings or policy change
   useEffect(() => {
     if (!filterConfig.enabled || !filterConfig.applyToWorkshop) return;
     enqueueTargets(Array.from(workshopRegistryRef.current.values()));
-  }, [
-    cacheGeneration,
-    enqueueTargets,
-    evalRetryNonce,
-    filterConfig.applyToWorkshop,
-    filterConfig.enabled,
-    policySignature,
-    snapshot?.cachedFilterVerdicts,
-  ]);
+  }, [cacheGeneration, enqueueTargets, evalRetryNonce, filterConfig.applyToWorkshop, filterConfig.enabled, policySignature, snapshot?.cachedFilterVerdicts]);
 
   const registerWorkshopItems = useCallback(
-    (
-      items: WorkshopItemRecord[],
-      options?: { onlyIfMissing?: boolean; priority?: FilterEvalPriority },
-    ) => {
+    (items: WorkshopItemRecord[], options?: { onlyIfMissing?: boolean; priority?: FilterEvalPriority }) => {
       if (items.length === 0) return;
       const onlyIfMissing = options?.onlyIfMissing ?? false;
       const sig = policySigRef.current;
@@ -409,9 +295,7 @@ export function useContentFilter({
       }
       if (workshopRegistryRef.current.size > 160) {
         const keys = Array.from(workshopRegistryRef.current.keys());
-        for (let i = 0; i < keys.length - 120; i += 1) {
-          workshopRegistryRef.current.delete(keys[i]);
-        }
+        for (let i = 0; i < keys.length - 120; i += 1) workshopRegistryRef.current.delete(keys[i]);
       }
       if (targets.length > 0 && filterConfig.enabled && filterConfig.applyToWorkshop) {
         enqueueTargets(targets, { priority: options?.priority });
@@ -422,38 +306,19 @@ export function useContentFilter({
 
   const handleFilterVerdictsUpdated = useCallback(
     (verdicts: FilterItemVerdict[], eventPolicySignature?: string, generation = 0) => {
-      if (
-        eventPolicySignature !== policySigRef.current ||
-        generation !== cacheGenerationRef.current
-      ) {
-        return;
-      }
+      if (eventPolicySignature !== policySigRef.current || generation !== cacheGenerationRef.current) return;
       const completedKeys: string[] = [];
       for (const verdict of verdicts) {
-        if (
-          verdict.targetKey.startsWith('sandbox:') ||
-          verdict.complete === false ||
-          !targetStillEligible(verdict.targetKey, verdict.revisionHint)
-        ) {
-          continue;
-        }
+        if (verdict.targetKey.startsWith('sandbox:') || verdict.complete === false || !targetStillEligible(verdict.targetKey, verdict.revisionHint)) continue;
         const rev = verdict.revisionHint ?? '';
         deleteFailedSig(eventPolicySignature, verdict.targetKey, rev);
         removeQueuedTargetIfRev(verdict.targetKey, rev);
         completedKeys.push(verdict.targetKey);
       }
-      if (completedKeys.length > 0) {
-        updateFailedTargets(eventPolicySignature, [], completedKeys);
-      }
+      if (completedKeys.length > 0) updateFailedTargets(eventPolicySignature, [], completedKeys);
       mergeVerdicts(verdicts);
     },
-    [
-      deleteFailedSig,
-      mergeVerdicts,
-      removeQueuedTargetIfRev,
-      targetStillEligible,
-      updateFailedTargets,
-    ],
+    [deleteFailedSig, mergeVerdicts, removeQueuedTargetIfRev, targetStillEligible, updateFailedTargets],
   );
 
   const revealCard = useCallback((cardKey: string) => {
@@ -479,30 +344,12 @@ export function useContentFilter({
   );
 
   const serviceActions = useFilterServiceActions({
-    client,
-    tRef,
-    commitSnapshot,
-    nextSnapshotSeq,
-    notify,
-    setBusy,
-    appendEvaluationLog,
-    retryFailedEvaluations,
-    resetLocalVerdicts,
+    client, tRef, commitSnapshot, nextSnapshotSeq, notify, setBusy, appendEvaluationLog, retryFailedEvaluations, resetLocalVerdicts,
   });
 
   return {
-    filterConfig,
-    filterVerdicts,
-    evaluatedRevisions,
-    exclusionsByAddonId,
-    filterEvaluationLog,
-    revealedCardIds,
-    failedTargetKeys,
-    revealCard,
-    retryFailedEvaluations,
-    prioritizeFilterTargets,
-    registerWorkshopItems,
-    handleFilterVerdictsUpdated,
-    ...serviceActions,
+    filterConfig, filterVerdicts, evaluatedRevisions, exclusionsByAddonId, filterEvaluationLog,
+    revealedCardIds, failedTargetKeys, revealCard, retryFailedEvaluations,
+    prioritizeFilterTargets, registerWorkshopItems, handleFilterVerdictsUpdated, ...serviceActions,
   };
 }

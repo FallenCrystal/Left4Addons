@@ -22,12 +22,40 @@ const SHUTDOWN_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-fn configure_tokio_cmd(cmd: &mut tokio::process::Command) {
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+fn with_stderr_tail(msg: impl std::fmt::Display, stderr_tail: &Mutex<String>) -> String {
+    let tail = stderr_tail.lock().unwrap().trim().to_string();
+    if tail.is_empty() {
+        msg.to_string()
+    } else {
+        format!("{msg}: {tail}")
     }
-    let _ = cmd;
+}
+
+enum TimedCallError<E> {
+    Cancelled(&'static str),
+    TimedOut(&'static str),
+    Inner(E),
+}
+
+async fn run_cancellable_timeout<T, E, F>(
+    shutdown_token: &CancellationToken,
+    timeout: Duration,
+    cancel_msg: &'static str,
+    timeout_msg: &'static str,
+    fut: F,
+) -> Result<T, TimedCallError<E>>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    tokio::select! {
+        biased;
+        () = shutdown_token.cancelled() => Err(TimedCallError::Cancelled(cancel_msg)),
+        res = tokio::time::timeout(timeout, fut) => match res {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(err)) => Err(TimedCallError::Inner(err)),
+            Err(_) => Err(TimedCallError::TimedOut(timeout_msg)),
+        },
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,7 +152,8 @@ pub(super) async fn spawn_worker_process(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    configure_tokio_cmd(&mut cmd);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
 
     let audit = CommandAudit::start(purpose, cmd.as_std());
     let mut child = match cmd.spawn() {
@@ -192,36 +221,32 @@ pub(super) async fn spawn_worker_process(
     });
 
     let mut reader = BufReader::new(stdout);
-    let ready_res = tokio::select! {
-        biased;
-        () = shutdown_token.cancelled() => {
-            Err(CoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "应用正在关闭，已取消本地过滤进程启动",
-            )))
-        }
-        res = tokio::time::timeout(STARTUP_TIMEOUT, read_ready_event(&mut reader)) => {
-            match res {
-                Ok(inner) => inner,
-                Err(_) => Err(CoreError::Network("等待本地过滤进程就绪超时 (30s)".into())),
-            }
-        }
-    };
-
-    let ready = match ready_res {
+    let ready = match run_cancellable_timeout(
+        shutdown_token,
+        STARTUP_TIMEOUT,
+        "应用正在关闭，已取消本地过滤进程启动",
+        "等待本地过滤进程就绪超时 (30s)",
+        read_ready_event(&mut reader),
+    )
+    .await
+    {
         Ok(ev) => ev,
         Err(err) => {
             drop(stdin);
             let _ = child.kill().await;
             let _ = child.wait().await;
             let _ = tokio::time::timeout(Duration::from_millis(200), stderr_task).await;
-            let tail = stderr_tail.lock().unwrap().trim().to_string();
-            let detail = if tail.is_empty() {
-                err.to_string()
-            } else {
-                format!("{err}: {tail}")
-            };
-            return Err(CoreError::Unsupported(detail));
+            return Err(match err {
+                TimedCallError::Cancelled(msg) => {
+                    CoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, msg))
+                }
+                TimedCallError::TimedOut(msg) => {
+                    CoreError::Unsupported(with_stderr_tail(msg, &stderr_tail))
+                }
+                TimedCallError::Inner(inner) => {
+                    CoreError::Unsupported(with_stderr_tail(inner, &stderr_tail))
+                }
+            });
         }
     };
 
@@ -294,64 +319,50 @@ async fn exchange_jsonl(
         )));
     };
 
-    let write_fut = async {
-        stdin.write_all(json_line.as_bytes()).await?;
-        stdin.write_all(b"\n").await?;
-        stdin.flush().await
-    };
-    tokio::select! {
-        biased;
-        () = shutdown_token.cancelled() => {
-            return Err(StdioCallError::Transport(CoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "操作在应用退出时被取消",
-            ))));
-        }
-        res = tokio::time::timeout(REQUEST_TIMEOUT, write_fut) => {
-            match res {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => {
-                    return Err(StdioCallError::Transport(CoreError::Network(format!(
-                        "写入本地过滤进程 stdin 失败: {err}"
-                    ))));
-                }
-                Err(_) => {
-                    return Err(StdioCallError::Transport(CoreError::Network(
-                        "写入本地过滤进程 stdin 超时".into(),
-                    )));
-                }
+    run_cancellable_timeout(
+        shutdown_token,
+        REQUEST_TIMEOUT,
+        "操作在应用退出时被取消",
+        "写入本地过滤进程 stdin 超时",
+        async {
+            stdin.write_all(json_line.as_bytes()).await?;
+            stdin.write_all(b"\n").await?;
+            stdin.flush().await?;
+            Ok::<(), std::io::Error>(())
+        },
+    )
+    .await
+    .map_err(|e| {
+        StdioCallError::Transport(match e {
+            TimedCallError::Cancelled(msg) => {
+                CoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, msg))
             }
-        }
-    }
+            TimedCallError::TimedOut(msg) => CoreError::Network(msg.into()),
+            TimedCallError::Inner(io) => {
+                CoreError::Network(format!("写入本地过滤进程 stdin 失败: {io}"))
+            }
+        })
+    })?;
 
-    let val = tokio::select! {
-        biased;
-        () = shutdown_token.cancelled() => {
-            return Err(StdioCallError::Transport(CoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::Interrupted,
-                "操作在应用退出时被取消",
-            ))));
-        }
-        res = tokio::time::timeout(REQUEST_TIMEOUT, read_json_response(&mut worker.stdout)) => {
-            match res {
-                Ok(Ok(val)) => val,
-                Ok(Err(err)) => {
-                    let tail = worker.stderr_tail.lock().unwrap().trim().to_string();
-                    let msg = if tail.is_empty() {
-                        err.to_string()
-                    } else {
-                        format!("{err}: {tail}")
-                    };
-                    return Err(StdioCallError::Transport(CoreError::Network(msg)));
-                }
-                Err(_) => {
-                    return Err(StdioCallError::Transport(CoreError::Network(
-                        "等待本地过滤进程推理响应超时 (30s)".into(),
-                    )));
-                }
+    let val = run_cancellable_timeout(
+        shutdown_token,
+        REQUEST_TIMEOUT,
+        "操作在应用退出时被取消",
+        "等待本地过滤进程推理响应超时 (30s)",
+        read_json_response(&mut worker.stdout),
+    )
+    .await
+    .map_err(|e| {
+        StdioCallError::Transport(match e {
+            TimedCallError::Cancelled(msg) => {
+                CoreError::Io(std::io::Error::new(std::io::ErrorKind::Interrupted, msg))
             }
-        }
-    };
+            TimedCallError::TimedOut(msg) => CoreError::Network(msg.into()),
+            TimedCallError::Inner(err) => {
+                CoreError::Network(with_stderr_tail(err, &worker.stderr_tail))
+            }
+        })
+    })?;
 
     if val.get("id").and_then(serde_json::Value::as_u64) != Some(expected_id) {
         return Err(StdioCallError::Transport(CoreError::Network(format!(
@@ -403,73 +414,87 @@ async fn read_bounded_line(
     Ok(n)
 }
 
-async fn read_ready_event(reader: &mut BufReader<ChildStdout>) -> Result<ReadyEvent, CoreError> {
-    let mut scanned = 0usize;
-    let mut buf = Vec::with_capacity(512);
+async fn scan_stdout_lines<T>(
+    reader: &mut BufReader<ChildStdout>,
+    (max_line_bytes, max_noise_bytes, count_empty): (usize, usize, bool),
+    eof_err: impl FnOnce() -> CoreError,
+    overflow_err: impl FnOnce() -> CoreError,
+    mut parse_line: impl FnMut(&str) -> Option<T>,
+    ignore_msg: &'static str,
+) -> Result<T, CoreError> {
+    let mut noise_bytes = 0usize;
+    let mut buf = Vec::with_capacity(1024);
     loop {
-        let remaining = MAX_READY_SCAN_BYTES.saturating_sub(scanned);
-        if remaining == 0 {
-            return Err(CoreError::Unsupported(
-                "本地过滤进程启动输出超出 64 KiB 仍未收到 ready 就绪事件".into(),
-            ));
-        }
-        let n = read_bounded_line(reader, &mut buf, remaining).await?;
+        let limit = if count_empty {
+            let rem = max_noise_bytes.saturating_sub(noise_bytes);
+            if rem == 0 {
+                return Err(overflow_err());
+            }
+            max_line_bytes.min(rem)
+        } else {
+            max_line_bytes
+        };
+        let n = read_bounded_line(reader, &mut buf, limit).await?;
         if n == 0 {
-            return Err(CoreError::Unsupported(
-                "本地过滤进程在就绪前提前退出".into(),
-            ));
+            return Err(eof_err());
         }
-        scanned += n;
+        if count_empty {
+            noise_bytes += n;
+        }
         let line = String::from_utf8_lossy(&buf);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(ev) = serde_json::from_str::<ReadyEvent>(trimmed) {
-            if ev.event.as_deref() == Some("ready") {
-                return Ok(ev);
-            }
+        if let Some(parsed) = parse_line(trimmed) {
+            return Ok(parsed);
+        }
+        if !count_empty {
+            noise_bytes = noise_bytes.saturating_add(n);
         }
         tracing::warn!(
             target: "l4a::filter_worker",
             line = %l4a_logging::redact::truncate(trimmed, 400),
-            "Ignored non-ready stdout line while waiting for local filter startup"
+            "{ignore_msg}"
         );
+        if !count_empty && noise_bytes > max_noise_bytes {
+            return Err(overflow_err());
+        }
     }
+}
+
+async fn read_ready_event(reader: &mut BufReader<ChildStdout>) -> Result<ReadyEvent, CoreError> {
+    scan_stdout_lines(
+        reader,
+        (MAX_READY_SCAN_BYTES, MAX_READY_SCAN_BYTES, true),
+        || CoreError::Unsupported("本地过滤进程在就绪前提前退出".into()),
+        || CoreError::Unsupported("本地过滤进程启动输出超出 64 KiB 仍未收到 ready 就绪事件".into()),
+        |trimmed| {
+            serde_json::from_str::<ReadyEvent>(trimmed)
+                .ok()
+                .filter(|ev| ev.event.as_deref() == Some("ready"))
+        },
+        "Ignored non-ready stdout line while waiting for local filter startup",
+    )
+    .await
 }
 
 async fn read_json_response(
     reader: &mut BufReader<ChildStdout>,
 ) -> Result<serde_json::Value, CoreError> {
-    let mut noise_bytes = 0usize;
-    let mut buf = Vec::with_capacity(1024);
-    loop {
-        let n = read_bounded_line(reader, &mut buf, MAX_RESPONSE_LINE_BYTES).await?;
-        if n == 0 {
-            return Err(CoreError::Network("本地过滤进程 stdout 已提前关闭".into()));
-        }
-        let line = String::from_utf8_lossy(&buf);
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if val.is_object() {
-                return Ok(val);
-            }
-        }
-        noise_bytes = noise_bytes.saturating_add(n);
-        tracing::warn!(
-            target: "l4a::filter_worker",
-            line = %l4a_logging::redact::truncate(trimmed, 400),
-            "Ignored non-JSON stdout line from local filter worker"
-        );
-        if noise_bytes > MAX_NOISE_SCAN_BYTES {
-            return Err(CoreError::Network(
-                "本地过滤进程持续输出非 JSON 杂讯，已中止本次请求".into(),
-            ));
-        }
-    }
+    scan_stdout_lines(
+        reader,
+        (MAX_RESPONSE_LINE_BYTES, MAX_NOISE_SCAN_BYTES, false),
+        || CoreError::Network("本地过滤进程 stdout 已提前关闭".into()),
+        || CoreError::Network("本地过滤进程持续输出非 JSON 杂讯，已中止本次请求".into()),
+        |trimmed| {
+            serde_json::from_str::<serde_json::Value>(trimmed)
+                .ok()
+                .filter(serde_json::Value::is_object)
+        },
+        "Ignored non-JSON stdout line from local filter worker",
+    )
+    .await
 }
 
 fn log_worker_stderr_line(pid: Option<u32>, line: &str) {

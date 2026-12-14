@@ -1,6 +1,4 @@
-use super::{
-    internal_err, spawn_detached, AdminActor, ApiError, ApiResult, AuthRouteState, RouteState,
-};
+use super::{internal_err, AdminActor, ApiError, ApiResult, AuthRouteState, RouteState};
 use crate::auth::{build_clear_session_cookie, build_session_cookie};
 use axum::{
     extract::State,
@@ -54,42 +52,33 @@ pub(super) async fn admin_change_password(
     headers: HeaderMap,
     Json(req): Json<AdminChangePasswordRequest>,
 ) -> ApiResult<Value> {
-    spawn_detached(async move {
-        let auth = state.server.auth.clone();
-        let config_store = state.server.config_store.clone();
-        tokio::task::spawn_blocking(move || {
-            auth.change_password(
-                &req.current_password,
-                &req.new_password,
-                &headers,
-                |password| {
-                    config_store
-                        .update(|cfg| cfg.admin.password = password.to_owned())
-                        .map(|_| ())
-                        .map_err(|err| {
-                            tracing::error!(error = %err, "Failed to save admin password");
-                            (
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                "无法保存管理员密码".into(),
-                            )
-                        })
-                },
-            )
+    let auth = state.server.auth.clone();
+    let config_store = state.server.config_store.clone();
+    state
+        .run_audited(actor, "password_change", async move {
+            tokio::task::spawn_blocking(move || {
+                auth.change_password(
+                    &req.current_password,
+                    &req.new_password,
+                    &headers,
+                    |password| {
+                        config_store
+                            .update(|cfg| cfg.admin.password = password.to_owned())
+                            .map(|_| ())
+                            .map_err(|err| {
+                                tracing::error!(error = %err, "Failed to save admin password");
+                                (
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "无法保存管理员密码".into(),
+                                )
+                            })
+                    },
+                )
+            })
+            .await
+            .map_err(|err| internal_err(err.into()))??;
+            Ok(((), "管理员更新控制台密码并持久化至配置文件".into()))
         })
-        .await
-        .map_err(|err| internal_err(err.into()))??;
-
-        state
-            .audit(
-                actor,
-                "password_change",
-                "管理员更新控制台密码并持久化至配置文件".into(),
-            )
-            .await;
-
-        Ok(())
-    })
-    .await?;
-
+        .await?;
     Ok(Json(json!({ "ok": true })))
 }

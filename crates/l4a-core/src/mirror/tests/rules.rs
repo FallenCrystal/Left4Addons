@@ -1,4 +1,4 @@
-use super::support::base_rule;
+use super::support::{base_rule, rule_with};
 use crate::mirror::{MirrorError, MirrorRouter};
 use std::collections::HashMap;
 use tempfile::tempdir;
@@ -27,10 +27,10 @@ fn object_rule_rewrites_subdomain_host_and_headers() {
 
 #[test]
 fn string_rule_handles_optional_group_wildcard_and_port() {
-    let mut r = base_rule("$2.proxy.local:8443");
-    r.rules = Some("[www.]?*.steamcommunity.com".to_string());
-
-    let router = MirrorRouter::from_rules(vec![r]);
+    let router = MirrorRouter::from_rules(vec![rule_with(
+        "[www.]?*.steamcommunity.com",
+        "$2.proxy.local:8443",
+    )]);
     let res = router.resolve("https://www.workshop.steamcommunity.com/sharedfiles?id=1");
     assert_eq!(
         res.url,
@@ -44,8 +44,10 @@ fn semicolon_rules_and_invalid_regex_are_handled_gracefully() {
     let mut invalid = base_rule("broken.local");
     invalid.regex = Some("[unclosed".to_string());
 
-    let mut multi = base_rule("cdn.mirror.local");
-    multi.rules = Some("cdn.steamstatic.com; community.steamstatic.com".to_string());
+    let multi = rule_with(
+        "cdn.steamstatic.com; community.steamstatic.com",
+        "cdn.mirror.local",
+    );
 
     let router = MirrorRouter::from_rules(vec![invalid, multi]);
     assert_eq!(router.rule_count(), 1);
@@ -81,13 +83,10 @@ fn loads_rules_from_json_file_and_handles_missing_file() {
 
 #[test]
 fn rewrites_ports_cleanly_including_clearing_and_port_80() {
-    let mut clear_port = base_rule("cdn.mirror.local");
-    clear_port.rules = Some("api.example.com:9000".to_string());
-
-    let mut keep_80 = base_rule("proxy.local:80");
-    keep_80.rules = Some("cdn.example.com".to_string());
-
-    let router = MirrorRouter::from_rules(vec![clear_port, keep_80]);
+    let router = MirrorRouter::from_rules(vec![
+        rule_with("api.example.com:9000", "cdn.mirror.local"),
+        rule_with("cdn.example.com", "proxy.local:80"),
+    ]);
     assert_eq!(
         router.resolve("https://api.example.com:9000/a.vpk").url,
         "https://cdn.mirror.local/a.vpk"
@@ -100,8 +99,7 @@ fn rewrites_ports_cleanly_including_clearing_and_port_80() {
 
 #[test]
 fn routes_legacy_steam_cdn_links_according_to_mirror_and_https_policy() {
-    let mut rule = base_rule("mirror.local:8080");
-    rule.rules = Some("cloud.steampowered.com".to_string());
+    let mut rule = rule_with("cloud.steampowered.com", "mirror.local:8080");
     rule.keep_host = true;
     let router = MirrorRouter::from_rules(vec![rule]);
     let url = "http://cloud.steampowered.com/ugc/123/cover.jpg";

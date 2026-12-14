@@ -16,18 +16,10 @@ export function rebuildBundles(ctx: PreviewContext): BundleRecord[] {
   return structuredClone(ctx.state.bundles);
 }
 
-export function createManualBundle(
-  ctx: PreviewContext,
-  name: string,
-  memberAddonIds: string[],
-): BundleRecord {
+export function createManualBundle(ctx: PreviewContext, name: string, memberAddonIds: string[]): BundleRecord {
   const bundle: BundleRecord = {
-    id: `bundle-manual-${Date.now()}`,
-    name,
-    kind: 'manual',
-    locked: true,
-    memberAddonIds: [...memberAddonIds],
-    maps: [],
+    id: `bundle-manual-${Date.now()}`, name, kind: 'manual', locked: true,
+    memberAddonIds: [...memberAddonIds], maps: [],
   };
   ctx.state.bundles.push(bundle);
   ctx.alignBundleFolders();
@@ -44,19 +36,11 @@ export function setBundleLocked(ctx: PreviewContext, bundleId: string, locked: b
   if (bundle) bundle.locked = locked;
 }
 
-export function trackCollection(
-  ctx: PreviewContext,
-  collectionId: string,
-  autoSync: boolean,
-): TrackedCollectionRecord {
+export function trackCollection(ctx: PreviewContext, collectionId: string, autoSync: boolean): TrackedCollectionRecord {
   const meta = PREVIEW_CATALOG.find((item) => item.workshopId === collectionId);
   const record: TrackedCollectionRecord = {
-    collectionId,
-    title: meta?.title ?? `Collection ${collectionId}`,
-    description: meta?.description,
-    autoSync,
-    memberWorkshopIds: [...(meta?.collectionChildren ?? [])],
-    removedUpstreamIds: [],
+    collectionId, title: meta?.title ?? `Collection ${collectionId}`, description: meta?.description,
+    autoSync, memberWorkshopIds: [...(meta?.collectionChildren ?? [])], removedUpstreamIds: [],
     lastSyncedAt: new Date().toISOString(),
   };
   const idx = ctx.state.collections.findIndex((c) => c.collectionId === collectionId);
@@ -71,8 +55,9 @@ export function untrackCollection(ctx: PreviewContext, collectionId: string): vo
 
 export function saveProfile(ctx: PreviewContext, profile: LoadoutProfile): LoadoutProfile {
   const idx = ctx.state.profiles.findIndex((p) => p.id === profile.id);
-  if (idx >= 0) ctx.state.profiles[idx] = structuredClone(profile);
-  else ctx.state.profiles.push(structuredClone(profile));
+  const next = structuredClone(profile);
+  if (idx >= 0) ctx.state.profiles[idx] = next;
+  else ctx.state.profiles.push(next);
   return ctx.commitValue(profile);
 }
 
@@ -86,23 +71,16 @@ export function applyProfile(ctx: PreviewContext, profileId: string): ProfileApp
   if (!profile) throw new IpcError('not_found', `预设不存在: ${profileId}`);
   const desired = new Set(profile.enabledAddonIds);
   const byId = ctx.addonMap();
-  const missingAddons: string[] = [];
+  const missingAddons = [...desired].filter((aid) => byId.get(aid)?.installState !== 'installed');
   const skippedWorkshopOnly: string[] = [];
-  for (const aid of desired) {
-    const found = byId.get(aid);
-    if (!found || found.installState !== 'installed') {
-      missingAddons.push(aid);
-    }
-  }
   let enabledCount = 0;
   let disabledCount = 0;
   const items: AddonBatchReport['items'] = [];
+
   for (const addon of ctx.state.addons) {
     if (addon.installState !== 'installed') continue;
     if (addon.primaryDir !== 'loading') {
-      if (desired.has(addon.id) !== addon.enabled) {
-        skippedWorkshopOnly.push(addon.id);
-      }
+      if (desired.has(addon.id) !== addon.enabled) skippedWorkshopOnly.push(addon.id);
       continue;
     }
     const shouldEnable = desired.has(addon.id);
@@ -114,23 +92,13 @@ export function applyProfile(ctx: PreviewContext, profileId: string): ProfileApp
     }
   }
   ctx.emitSnapshotUpdated();
-  return {
-    profileId,
-    enabledCount,
-    disabledCount,
-    skippedWorkshopOnly,
-    missingAddons,
-    batch: { items },
-  };
+  return { profileId, enabledCount, disabledCount, skippedWorkshopOnly, missingAddons, batch: { items } };
 }
 
-export function setAddonLoadOrder(
-  ctx: PreviewContext,
-  addonIds: string[],
-): LoadPriorityApplyReport {
+export function setAddonLoadOrder(ctx: PreviewContext, addonIds: string[]): LoadPriorityApplyReport {
   const validIds = new Set(ctx.state.addons.map((a) => a.id));
-  const deduped: string[] = [];
   const seen = new Set<string>();
+  const deduped: string[] = [];
   for (const id of addonIds) {
     if (validIds.has(id) && !seen.has(id)) {
       seen.add(id);
@@ -140,13 +108,8 @@ export function setAddonLoadOrder(
   ctx.customLoadOrder = deduped;
   ctx.state.loadPriority = ctx.buildLoadPriorityState();
   ctx.emitSnapshotUpdated();
-  const hasEnabledReal = ctx.state.addons.some(
-    (a) => a.installState === 'installed' && a.enabled && seen.has(a.id),
-  );
-  const runningUnhooked =
-    ctx.gameStatus.state !== 'stopped' &&
-    ctx.gameStatus.state !== 'hook_ready' &&
-    ctx.gameStatus.state !== 'error';
+  const hasEnabledReal = ctx.state.addons.some((a) => a.installState === 'installed' && a.enabled && seen.has(a.id));
+  const runningUnhooked = !['stopped', 'hook_ready', 'error'].includes(ctx.gameStatus.state);
   return {
     orderedCount: deduped.length,
     addonlistSynced: true,
@@ -166,10 +129,6 @@ export function searchByMapCode(ctx: PreviewContext, query: string): AddonSummar
   const needle = query.trim().toLowerCase();
   if (!needle) return [];
   return structuredClone(
-    ctx.state.addons.filter((a) =>
-      a.maps.some(
-        (m) => m.code.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle),
-      ),
-    ),
+    ctx.state.addons.filter((a) => a.maps.some((m) => m.code.toLowerCase().includes(needle) || m.name.toLowerCase().includes(needle))),
   );
 }

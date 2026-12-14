@@ -8,21 +8,18 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum AddonDirType {
-    Loading,
-    Workshop,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum InstallState {
-    Installed,
-    UninstalledKnown,
-    MissingFile,
+crate::snake_enum! {
+    #[derive(Hash)]
+    pub enum AddonDirType {
+        Loading,
+        Workshop,
+    }
+    #[derive(Hash)]
+    pub enum InstallState {
+        Installed,
+        UninstalledKnown,
+        MissingFile,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -122,46 +119,43 @@ pub struct AddonSummary {
     pub addon_info: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum ReconcileIssueKind {
-    /// `loading/` 存在托管 VPK，且 `workshop/` 出现新的真实 VPK（原 Dummy 被游戏更新覆写）。
-    DummyOverwrittenByGameUpdate,
-    /// `workshop/` 出现全新未托管的真实 VPK（游戏启动或联机自动下载了新组件）。
-    NewWorkshopAutoDownload,
-    /// 两个目录存在完全相同指纹的真实 VPK。
-    DuplicateIdenticalVpk,
-    /// `workshop/` 存在孤儿 Dummy，但 `loading/` 对应真实 VPK 已不在。
-    OrphanDummy,
-    /// Dummy 仍为旧版 v1 或元信息指纹与 `loading/` 真实 VPK 不一致。
-    StaleDummyMetadata,
-    /// `workshop/` 目录内存在 `.vpk.disabled` 文件。
-    DisabledWorkshopConflict,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum ReconcileAction {
-    /// 采用 `workshop/` 更新覆盖 `loading/`（保留自定义文件名、启用状态和所有分组），并重建 v2 Dummy。
-    AdoptWorkshopUpdate,
-    /// 丢弃 `workshop/` 更新，保留当前 `loading/` 版本并重建 v2 Dummy。
-    KeepLocalAndRegenerateDummy,
-    /// 删除 `loading/` 旧副本，回归由 `workshop/` 直接托管。
-    KeepWorkshopDeleteLoading,
-    /// 将 `workshop/` 新组件移入 `loading/`（按重命名规则）并在 `workshop/` 生成 v2 Dummy。
-    ImportToLoadingAndCreateDummy,
-    /// 保留在 `workshop/` 作为普通工坊模组管理。
-    LeaveInWorkshop,
-    /// 删除孤儿 Dummy 文件。
-    RemoveOrphanDummy,
-    /// 基于当前 `loading/` 真实 VPK 重新生成或升级为 v2 Dummy。
-    RefreshDummy,
-    /// 将 `workshop/` 中被禁用的文件恢复为 `.vpk`。
-    EnableWorkshopFile,
-    /// 暂时忽略此对账提示。
-    Ignore,
+crate::snake_enum! {
+    #[derive(Hash)]
+    pub enum ReconcileIssueKind {
+        /// `loading/` 存在托管 VPK，且 `workshop/` 出现新的真实 VPK（原 Dummy 被游戏更新覆写）。
+        DummyOverwrittenByGameUpdate,
+        /// `workshop/` 出现全新未托管的真实 VPK（游戏启动或联机自动下载了新组件）。
+        NewWorkshopAutoDownload,
+        /// 两个目录存在完全相同指纹的真实 VPK。
+        DuplicateIdenticalVpk,
+        /// `workshop/` 存在孤儿 Dummy，但 `loading/` 对应真实 VPK 已不在。
+        OrphanDummy,
+        /// Dummy 仍为旧版 v1 或元信息指纹与 `loading/` 真实 VPK 不一致。
+        StaleDummyMetadata,
+        /// `workshop/` 目录内存在 `.vpk.disabled` 文件。
+        DisabledWorkshopConflict,
+    }
+    #[derive(Hash)]
+    pub enum ReconcileAction {
+        /// 采用 `workshop/` 更新覆盖 `loading/`（保留自定义文件名、启用状态和所有分组），并重建 v2 Dummy。
+        AdoptWorkshopUpdate,
+        /// 丢弃 `workshop/` 更新，保留当前 `loading/` 版本并重建 v2 Dummy。
+        KeepLocalAndRegenerateDummy,
+        /// 删除 `loading/` 旧副本，回归由 `workshop/` 直接托管。
+        KeepWorkshopDeleteLoading,
+        /// 将 `workshop/` 新组件移入 `loading/`（按重命名规则）并在 `workshop/` 生成 v2 Dummy。
+        ImportToLoadingAndCreateDummy,
+        /// 保留在 `workshop/` 作为普通工坊模组管理。
+        LeaveInWorkshop,
+        /// 删除孤儿 Dummy 文件。
+        RemoveOrphanDummy,
+        /// 基于当前 `loading/` 真实 VPK 重新生成或升级为 v2 Dummy。
+        RefreshDummy,
+        /// 将 `workshop/` 中被禁用的文件恢复为 `.vpk`。
+        EnableWorkshopFile,
+        /// 暂时忽略此对账提示。
+        Ignore,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,13 +278,12 @@ pub struct SyncReport {
     pub warnings: Vec<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum BundleKind {
-    DependencyGraph,
-    CampaignParts,
-    Manual,
+crate::snake_enum! {
+    pub enum BundleKind {
+        DependencyGraph,
+        CampaignParts,
+        Manual,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -326,19 +319,19 @@ pub struct TrackedCollectionRecord {
     pub last_synced_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FolderMode {
-    /// 普通多选文件夹：子项自由启停，支持整组批量开关。
-    #[default]
-    Normal,
-    /// 单选互斥文件夹：同一时间仅保留一个直接子项（组件、整合包或子文件夹）启用。
-    Single,
-    /// 随机单选文件夹：单选互斥，并支持一键随机切换。
-    SingleRandom,
-    /// 联动文件夹：切换任意成员时同步切换整个文件夹内托管组件。
-    Lockstep,
+crate::snake_enum! {
+    #[derive(Hash, Default)]
+    pub enum FolderMode {
+        /// 普通多选文件夹：子项自由启停，支持整组批量开关。
+        #[default]
+        Normal,
+        /// 单选互斥文件夹：同一时间仅保留一个直接子项（组件、整合包或子文件夹）启用。
+        Single,
+        /// 随机单选文件夹：单选互斥，并支持一键随机切换。
+        SingleRandom,
+        /// 联动文件夹：切换任意成员时同步切换整个文件夹内托管组件。
+        Lockstep,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -381,15 +374,15 @@ pub struct SaveFolderRequest {
     pub sort_order: Option<i32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FolderDeletePolicy {
-    /// 删除文件夹，并将直接子文件夹与直接组件上移至父文件夹（或未整理）。
-    #[default]
-    PromoteChildren,
-    /// 删除该文件夹及其全部子文件夹，树下所有组件回到未整理状态（不删除磁盘文件）。
-    UngroupSubtree,
+crate::snake_enum! {
+    #[derive(Hash, Default)]
+    pub enum FolderDeletePolicy {
+        /// 删除文件夹，并将直接子文件夹与直接组件上移至父文件夹（或未整理）。
+        #[default]
+        PromoteChildren,
+        /// 删除该文件夹及其全部子文件夹，树下所有组件回到未整理状态（不删除磁盘文件）。
+        UngroupSubtree,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -430,14 +423,14 @@ pub struct ProfileApplyReport {
     pub batch: AddonBatchReport,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum InvalidCharReplace {
-    Space,
-    #[default]
-    Underscore,
-    Empty,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum InvalidCharReplace {
+        Space,
+        #[default]
+        Underscore,
+        Empty,
+    }
 }
 
 /// L4D2 底层组件绝对路径缓冲区为 `char _[128]`，扣除结尾 NUL 字节后最多容纳 127 字节。
@@ -488,22 +481,21 @@ pub struct RenamePreviewItem {
     pub conflict: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum DesktopErrorCode {
-    InvalidInput,
-    NotFound,
-    Conflict,
-    Io,
-    Database,
-    Config,
-    Vpk,
-    Network,
-    Unsupported,
-    Cancelled,
-    Workshop,
-    RecoveryRequired,
+crate::snake_enum! {
+    pub enum DesktopErrorCode {
+        InvalidInput,
+        NotFound,
+        Conflict,
+        Io,
+        Database,
+        Config,
+        Vpk,
+        Network,
+        Unsupported,
+        Cancelled,
+        Workshop,
+        RecoveryRequired,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -541,24 +533,21 @@ pub struct AddonBatchReport {
     pub refresh_error: Option<DesktopError>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum GameUpdateDummyPolicy {
-    #[default]
-    Ask,
-    AutoAdoptKeepCustomizations,
-    AutoKeepLocalRegenerateDummy,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum AddonNamePreference {
-    #[default]
-    WorkshopTitle,
-    AddonTitle,
-    FileName,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum GameUpdateDummyPolicy {
+        #[default]
+        Ask,
+        AutoAdoptKeepCustomizations,
+        AutoKeepLocalRegenerateDummy,
+    }
+    #[derive(Default)]
+    pub enum AddonNamePreference {
+        #[default]
+        WorkshopTitle,
+        AddonTitle,
+        FileName,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -657,24 +646,19 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum TaskKind {
-    Download,
-    Sync,
-    Scan,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum TaskStatus {
-    Queued,
-    Running,
-    Completed,
-    Failed,
-    Cancelled,
+crate::snake_enum! {
+    pub enum TaskKind {
+        Download,
+        Sync,
+        Scan,
+    }
+    pub enum TaskStatus {
+        Queued,
+        Running,
+        Completed,
+        Failed,
+        Cancelled,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

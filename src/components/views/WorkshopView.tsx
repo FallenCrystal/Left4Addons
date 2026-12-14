@@ -106,22 +106,23 @@ export function WorkshopView({
     localByWorkshopId,
   });
 
-  const handleTrackCollection = async (collectionId: string) => {
-    if (trackingCollectionIds.has(collectionId)) return;
+  const updateTracking = (id: string, active: boolean) => {
     setTrackingCollectionIds((prev) => {
+      if (prev.has(id) === active) return prev;
       const next = new Set(prev);
-      next.add(collectionId);
+      if (active) next.add(id);
+      else next.delete(id);
       return next;
     });
+  };
+
+  const handleTrackCollection = async (collectionId: string) => {
+    if (trackingCollectionIds.has(collectionId)) return;
+    updateTracking(collectionId, true);
     try {
       await onTrackCollection(collectionId, true);
     } finally {
-      setTrackingCollectionIds((prev) => {
-        if (!prev.has(collectionId)) return prev;
-        const next = new Set(prev);
-        next.delete(collectionId);
-        return next;
-      });
+      updateTracking(collectionId, false);
     }
   };
 

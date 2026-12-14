@@ -1,9 +1,9 @@
 use super::support::{
-    base_rule, distinct_serving_conns, serve_http_stream, settle_keep_alive_pool,
-    start_keep_alive_server, start_self_signed_tls_server, test_tls_config, RecordedRequest,
+    distinct_serving_conns, empty_router, routed_send, rule_with, serve_http_stream,
+    settle_keep_alive_pool, start_keep_alive_server, start_self_signed_tls_server, test_router,
+    test_tls_config, RecordedRequest,
 };
 use crate::mirror::pool::{RedirectMode, MAX_CUSTOM_TIMEOUT_CLIENTS};
-use crate::mirror::rules::apply_resolved_headers;
 use crate::mirror::MirrorRouter;
 use reqwest::{Method, StatusCode};
 use std::sync::{Arc, Mutex};
@@ -55,52 +55,40 @@ async fn reuses_http2_connection_and_preserves_host_overrides_over_http1() {
         }
     });
 
-    let mut h2_rule = base_rule(&target);
-    h2_rule.rules = Some("h2.mirror.test".into());
+    let mut h2_rule = rule_with("h2.mirror.test", &target);
     h2_rule.insecure_tls = true;
     let mut keep_host_rule = h2_rule.clone();
     keep_host_rule.rules = Some("keep-host.mirror.test".into());
     keep_host_rule.keep_host = true;
-    let router = MirrorRouter::from_rules(vec![h2_rule, keep_host_rule]);
-    router.set_no_proxy_for_testing(true);
+    let router = test_router(vec![h2_rule, keep_host_rule]);
 
     for timeout in [Duration::from_secs(4), Duration::from_secs(5)] {
-        let (client, resolved) = router
-            .resolve_and_client(
-                "https://h2.mirror.test/item",
-                false,
-                RedirectMode::None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let response = apply_resolved_headers(client.get(&resolved.url), &resolved)
-            .timeout(timeout)
-            .send()
-            .await
-            .unwrap();
+        let response = routed_send(
+            &router,
+            Method::GET,
+            "https://h2.mirror.test/item",
+            Some(timeout),
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(response.version(), reqwest::Version::HTTP_2);
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await.unwrap();
     }
     assert_eq!(*h2_connections.lock().unwrap(), [1, 1]);
 
-    let (client, resolved) = router
-        .resolve_and_client(
-            "https://keep-host.mirror.test/item",
-            false,
-            RedirectMode::None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
-    let response = apply_resolved_headers(client.get(&resolved.url), &resolved)
-        .timeout(Duration::from_secs(5))
-        .send()
-        .await
-        .unwrap();
+    let response = routed_send(
+        &router,
+        Method::GET,
+        "https://keep-host.mirror.test/item",
+        Some(Duration::from_secs(5)),
+        None,
+        None,
+        None,
+    )
+    .await;
     assert_eq!(response.version(), reqwest::Version::HTTP_11);
     let requests = h1_requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -111,8 +99,7 @@ async fn reuses_http2_connection_and_preserves_host_overrides_over_http1() {
 async fn reuses_client_and_tcp_connection_across_different_request_timeouts() {
     let (base_url, log) =
         start_keep_alive_server(|_| ("200 OK".into(), String::new(), "ok".into())).await;
-    let router = MirrorRouter::empty();
-    router.set_no_proxy_for_testing(true);
+    let router = empty_router();
 
     for (method, path, timeout) in [
         (Method::GET, "/get", Some(Duration::from_secs(5))),
@@ -120,21 +107,16 @@ async fn reuses_client_and_tcp_connection_across_different_request_timeouts() {
         (Method::GET, "/get", Some(Duration::from_secs(30))),
         (Method::POST, "/post", None),
     ] {
-        let (client, resolved) = router
-            .resolve_and_client(
-                &format!("{base_url}{path}"),
-                false,
-                RedirectMode::None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let mut req = apply_resolved_headers(client.request(method, &resolved.url), &resolved);
-        if let Some(t) = timeout {
-            req = req.timeout(t);
-        }
-        let resp = req.body("payload").send().await.unwrap();
+        let resp = routed_send(
+            &router,
+            method,
+            &format!("{base_url}{path}"),
+            timeout,
+            None,
+            None,
+            Some("payload"),
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "ok");
         settle_keep_alive_pool().await;
@@ -153,29 +135,23 @@ async fn reuses_client_and_tcp_connection_across_different_request_timeouts() {
 async fn cloned_router_shares_cached_client_pool_and_tcp_connection() {
     let (base_url, log) =
         start_keep_alive_server(|_| ("200 OK".into(), String::new(), "shared".into())).await;
-    let router = MirrorRouter::empty();
-    router.set_no_proxy_for_testing(true);
+    let router = empty_router();
     let cloned = router.clone();
 
     for (r, path, timeout) in [
         (&router, "/a", Duration::from_secs(10)),
         (&cloned, "/b", Duration::from_secs(20)),
     ] {
-        let (client, resolved) = r
-            .resolve_and_client(
-                &format!("{base_url}{path}"),
-                false,
-                RedirectMode::None,
-                None,
-                None,
-                None,
-            )
-            .unwrap();
-        let resp = apply_resolved_headers(client.get(&resolved.url), &resolved)
-            .timeout(timeout)
-            .send()
-            .await
-            .unwrap();
+        let resp = routed_send(
+            r,
+            Method::GET,
+            &format!("{base_url}{path}"),
+            Some(timeout),
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(resp.text().await.unwrap(), "shared");
         settle_keep_alive_pool().await;
     }
@@ -190,24 +166,19 @@ async fn cloned_router_shares_cached_client_pool_and_tcp_connection() {
 async fn streaming_client_reuses_client_and_tcp_connection() {
     let (base_url, log) =
         start_keep_alive_server(|_| ("200 OK".into(), String::new(), "chunk-data".into())).await;
-    let router = MirrorRouter::empty();
-    router.set_no_proxy_for_testing(true);
+    let router = empty_router();
 
     for path in ["/file1.vpk", "/file2.vpk"] {
-        let (client, resolved) = router
-            .resolve_and_client(
-                &format!("{base_url}{path}"),
-                false,
-                RedirectMode::None,
-                None,
-                Some(Duration::from_secs(15)),
-                Some(Duration::from_secs(60)),
-            )
-            .unwrap();
-        let resp = apply_resolved_headers(client.get(&resolved.url), &resolved)
-            .send()
-            .await
-            .unwrap();
+        let resp = routed_send(
+            &router,
+            Method::GET,
+            &format!("{base_url}{path}"),
+            None,
+            Some(Duration::from_secs(15)),
+            Some(Duration::from_secs(60)),
+            None,
+        )
+        .await;
         assert_eq!(resp.text().await.unwrap(), "chunk-data");
         settle_keep_alive_pool().await;
     }
@@ -227,70 +198,49 @@ async fn no_redirect_get_and_post_preserve_policy_and_reuse_connection_for_insec
         )
     })
     .await;
-    let target = base_url.strip_prefix("https://").unwrap().to_string();
-    let mut rule = base_rule(&target);
-    rule.rules = Some("filter.mirror.test".to_string());
+    let target = base_url.strip_prefix("https://").unwrap();
+    let mut rule = rule_with("filter.mirror.test", target);
     rule.insecure_tls = true;
     rule.keep_host = true;
 
-    let router = MirrorRouter::from_rules(vec![rule]);
-    router.set_no_proxy_for_testing(true);
+    let router = test_router(vec![rule]);
 
-    let (client, resolved) = router
-        .resolve_and_client(
-            "https://filter.mirror.test/info",
-            false,
-            RedirectMode::None,
-            None,
-            None,
-            None,
-        )
-        .unwrap();
+    let resolved = router.resolve_with_https_only("https://filter.mirror.test/info", false);
     assert_eq!(
         resolved.original_host.as_deref(),
         Some("filter.mirror.test")
     );
     assert!(resolved.insecure_tls);
-    let resp = apply_resolved_headers(client.get(&resolved.url), &resolved)
-        .timeout(Duration::from_secs(10))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    let _ = resp.bytes().await.unwrap();
-    settle_keep_alive_pool().await;
 
-    let (client, resolved) = router
-        .resolve_and_client(
-            "https://filter.mirror.test/predict",
-            false,
-            RedirectMode::None,
+    for (method, path, body) in [
+        (Method::GET, "/info", None),
+        (Method::POST, "/predict", Some("{}")),
+    ] {
+        let resp = routed_send(
+            &router,
+            method,
+            &format!("https://filter.mirror.test{path}"),
+            Some(Duration::from_secs(10)),
             None,
             None,
-            None,
+            body,
         )
-        .unwrap();
-    let resp = apply_resolved_headers(client.post(&resolved.url), &resolved)
-        .timeout(Duration::from_secs(10))
-        .body("{}")
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), StatusCode::FOUND);
-    let _ = resp.bytes().await.unwrap();
+        .await;
+        assert_eq!(resp.status(), StatusCode::FOUND);
+        let _ = resp.bytes().await.unwrap();
+        settle_keep_alive_pool().await;
+    }
 
     let entries = log.lock().unwrap();
     assert_eq!(entries.len(), 2);
     assert_eq!(entries[0].method, "GET");
     assert_eq!(entries[1].method, "POST");
-    assert_eq!(
-        entries[0].headers.get("host").map(String::as_str),
-        Some("filter.mirror.test")
-    );
-    assert_eq!(
-        entries[1].headers.get("host").map(String::as_str),
-        Some("filter.mirror.test")
-    );
+    for entry in entries.iter() {
+        assert_eq!(
+            entry.headers.get("host").map(String::as_str),
+            Some("filter.mirror.test")
+        );
+    }
     drop(entries);
     assert_eq!(router.cached_client_count(), 1);
     assert_eq!(distinct_serving_conns(&log), 1);

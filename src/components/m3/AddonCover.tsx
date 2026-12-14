@@ -1,18 +1,8 @@
-import { useEffect, useState } from 'react';
+import { createElement, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Box,
-  Crosshair,
-  Eye,
-  EyeOff,
-  FileCode2,
-  Image as ImageIcon,
-  LayoutTemplate,
-  Map as MapIcon,
-  Music,
-  Palette,
-  Skull,
-  User,
+  Box, Crosshair, Eye, EyeOff, FileCode2, Image as ImageIcon,
+  LayoutTemplate, Map as MapIcon, Music, Palette, Skull, User, type LucideIcon,
 } from 'lucide-react';
 import { isTauriRuntime, readCachedImage, workshopCoverUrl } from '../../api/ipc';
 import type { CoverFilterMode, FilterEvaluationDisplay } from '../../utils/contentFilter';
@@ -29,11 +19,7 @@ function resolveDirectUrl(src?: string): string | undefined {
     const remoteUrl = src.startsWith('//') ? `https:${src}` : src;
     return isTauriRuntime() ? workshopCoverUrl(remoteUrl) : remoteUrl;
   }
-  if (
-    src.startsWith('data:') ||
-    src.startsWith('blob:') ||
-    (src.startsWith('/') && !src.includes('\\') && !/\p{Cc}/u.test(src))
-  ) {
+  if (src.startsWith('data:') || src.startsWith('blob:') || (src.startsWith('/') && !src.includes('\\') && !/\p{Cc}/u.test(src))) {
     return src;
   }
 }
@@ -42,31 +28,22 @@ function isLocalCacheKey(src?: string): boolean {
   return Boolean(src && /^[a-zA-Z0-9._-]+\.(?:jpe?g|png|webp)$/i.test(src) && !src.includes('..'));
 }
 
-function mimeForCacheKey(key: string): string {
-  const lower = key.toLowerCase();
-  if (lower.endsWith('.png')) return 'image/png';
-  if (lower.endsWith('.webp')) return 'image/webp';
-  return 'image/jpeg';
-}
-
 function loadCachedImageUrl(cacheKey: string): Promise<string | null> {
   const cached = cacheUrlMap.get(cacheKey);
   if (cached) return Promise.resolve(cached);
-
   const existing = inFlightCacheLoads.get(cacheKey);
   if (existing) return existing;
 
+  const lower = cacheKey.toLowerCase();
+  const mime = lower.endsWith('.png') ? 'image/png' : lower.endsWith('.webp') ? 'image/webp' : 'image/jpeg';
   const promise = readCachedImage(cacheKey)
     .then((bytes) => {
-      const blob = new Blob([new Uint8Array(bytes)], { type: mimeForCacheKey(cacheKey) });
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
       cacheUrlMap.set(cacheKey, url);
       return url;
     })
     .catch(() => null)
-    .finally(() => {
-      inFlightCacheLoads.delete(cacheKey);
-    });
+    .finally(() => { inFlightCacheLoads.delete(cacheKey); });
 
   inFlightCacheLoads.set(cacheKey, promise);
   return promise;
@@ -74,41 +51,27 @@ function loadCachedImageUrl(cacheKey: string): Promise<string | null> {
 
 function hashSeed(input: string): number {
   let hash = 0;
-  for (let i = 0; i < input.length; i += 1) {
-    hash = (hash * 31 + input.charCodeAt(i)) >>> 0;
-  }
+  for (let i = 0; i < input.length; i += 1) hash = (hash * 31 + input.charCodeAt(i)) >>> 0;
   return hash;
 }
 
-function CategoryGlyph({ category, size }: { category?: string; size: number }) {
-  switch (category) {
-    case 'Campaign':
-    case 'Campaigns':
-    case 'Map':
-    case 'Maps':
-      return <MapIcon size={size} strokeWidth={1.6} />;
-    case 'Survivor':
-    case 'Survivors':
-      return <User size={size} strokeWidth={1.6} />;
-    case 'Weapon':
-    case 'Weapons':
-      return <Crosshair size={size} strokeWidth={1.6} />;
-    case 'Audio':
-    case 'Sounds':
-      return <Music size={size} strokeWidth={1.6} />;
-    case 'Script':
-    case 'Scripts':
-      return <FileCode2 size={size} strokeWidth={1.6} />;
-    case 'Infected':
-      return <Skull size={size} strokeWidth={1.6} />;
-    case 'UI':
-      return <LayoutTemplate size={size} strokeWidth={1.6} />;
-    case 'Skin':
-      return <Palette size={size} strokeWidth={1.6} />;
-    default:
-      return <Box size={size} strokeWidth={1.6} />;
-  }
-}
+const CATEGORY_ICONS = new Map<string, LucideIcon>([
+  ['Campaign', MapIcon],
+  ['Campaigns', MapIcon],
+  ['Map', MapIcon],
+  ['Maps', MapIcon],
+  ['Survivor', User],
+  ['Survivors', User],
+  ['Weapon', Crosshair],
+  ['Weapons', Crosshair],
+  ['Audio', Music],
+  ['Sounds', Music],
+  ['Script', FileCode2],
+  ['Scripts', FileCode2],
+  ['Infected', Skull],
+  ['UI', LayoutTemplate],
+  ['Skin', Palette],
+]);
 
 const TONAL_PAIR_VARS = [
   ['var(--md-sys-color-primary-container)', 'var(--md-sys-color-on-primary-container)'],
@@ -150,9 +113,7 @@ export function AddonCover({
 
   if (trackedSrcKey !== srcKey) {
     setTrackedSrcKey(srcKey);
-    if (failedCandidates.length > 0) {
-      setFailedCandidates([]);
-    }
+    if (failedCandidates.length > 0) setFailedCandidates([]);
   }
   if (trackedResetKey !== resetKey) {
     setTrackedResetKey(resetKey);
@@ -160,9 +121,8 @@ export function AddonCover({
     if (peeked) setPeeked(false);
   }
 
-  const markFailed = (candidate: string) => {
+  const markFailed = (candidate: string) =>
     setFailedCandidates((prev) => (prev.includes(candidate) ? prev : [...prev, candidate]));
-  };
 
   const validCandidates = [src, fallbackSrc].filter(
     (v, idx, arr): v is string =>
@@ -170,9 +130,7 @@ export function AddonCover({
       arr.indexOf(v) === idx &&
       Boolean(resolveDirectUrl(v) || (isTauriRuntime() && isLocalCacheKey(v))),
   );
-  const nonFailedCandidates = validCandidates.filter(
-    (candidate) => !failedCandidates.includes(candidate),
-  );
+  const nonFailedCandidates = validCandidates.filter((c) => !failedCandidates.includes(c));
   const hasValidCandidate = nonFailedCandidates.length > 0;
 
   const isLazyDeferred = filterMode === 'lazy' && hasValidCandidate && !lazyLoaded;
@@ -181,7 +139,6 @@ export function AddonCover({
   const showFailureNotice = evaluation?.failureDisplay === 'notice';
 
   const activeSrc = skipImageLoad ? undefined : nonFailedCandidates[0];
-
   const directUrl = resolveDirectUrl(activeSrc);
   const shouldLoadCache = Boolean(
     !skipImageLoad && activeSrc && !directUrl && isTauriRuntime() && isLocalCacheKey(activeSrc),
@@ -194,13 +151,11 @@ export function AddonCover({
     let active = true;
     void loadCachedImageUrl(activeSrc).then((url) => {
       if (!active) return;
-      if (!url) {
-        markFailed(activeSrc);
-      } else {
+      if (!url) markFailed(activeSrc);
+      else
         setResolvedCacheUrls((prev) =>
           prev[activeSrc] === url ? prev : { ...prev, [activeSrc]: url },
         );
-      }
     });
     return () => {
       active = false;
@@ -209,11 +164,7 @@ export function AddonCover({
 
   if (filterMode === 'hide') {
     return (
-      <div
-        className="l4a-cover-filtered"
-        data-filter-mode="hide"
-        data-compact={compact ? 'true' : 'false'}
-      >
+      <div className="l4a-cover-filtered" data-filter-mode="hide" data-compact={String(compact)}>
         {evaluation?.pendingEvaluation ? (
           !evaluation.blurWholeCard && <FilterProgress size={compact ? 15 : 22} />
         ) : (
@@ -233,15 +184,11 @@ export function AddonCover({
   if (isLazyDeferred) {
     const lazyText = t('filter.lazyLoadPreview');
     return (
-      <div
-        className="l4a-cover-filtered"
-        data-filter-mode="lazy"
-        data-compact={compact ? 'true' : 'false'}
-      >
+      <div className="l4a-cover-filtered" data-filter-mode="lazy" data-compact={String(compact)}>
         <button
           type="button"
           className="l4a-cover-lazy-btn"
-          data-compact={compact ? 'true' : 'false'}
+          data-compact={String(compact)}
           aria-label={lazyText}
           onClick={(e) => {
             e.stopPropagation();
@@ -258,62 +205,33 @@ export function AddonCover({
   const resolvedUrl = directUrl ?? cachedImmediate ?? cachedStateUrl;
   const pair = TONAL_PAIR_VARS[hashSeed(title) % TONAL_PAIR_VARS.length];
 
-  const visualContent =
-    activeSrc && resolvedUrl ? (
-      <img
-        src={resolvedUrl}
-        alt={title}
-        className="l4a-cover-img"
-        loading="lazy"
-        draggable={false}
-        onError={() => markFailed(activeSrc)}
-      />
-    ) : (
+  const visualContent = activeSrc && resolvedUrl ? (
+    <img src={resolvedUrl} alt={title} className="l4a-cover-img" loading="lazy" draggable={false} onError={() => markFailed(activeSrc)} />
+  ) : (
+    <div className="l4a-cover-fallback" style={{ backgroundColor: pair[0], color: pair[1] }}>
       <div
-        className="l4a-cover-fallback"
         style={{
-          backgroundColor: pair[0],
-          color: pair[1],
+          position: 'absolute', width: compact ? 42 : 120, height: compact ? 42 : 120,
+          borderRadius: '32%', backgroundColor: 'currentColor', opacity: 0.08, transform: 'rotate(24deg) translate(28%, 18%)',
         }}
-      >
-        <div
-          style={{
-            position: 'absolute',
-            width: compact ? 42 : 120,
-            height: compact ? 42 : 120,
-            borderRadius: '32%',
-            backgroundColor: 'currentColor',
-            opacity: 0.08,
-            transform: 'rotate(24deg) translate(28%, 18%)',
-          }}
-        />
-        <div style={{ opacity: 0.85, display: 'grid', placeItems: 'center' }}>
-          <CategoryGlyph category={category} size={compact ? 18 : 30} />
-        </div>
+      />
+      <div style={{ opacity: 0.85, display: 'grid', placeItems: 'center' }}>
+        {createElement((category ? CATEGORY_ICONS.get(category) : undefined) ?? Box, {
+          size: compact ? 18 : 30,
+          strokeWidth: 1.6,
+        })}
       </div>
-    );
+    </div>
+  );
 
   if (filterMode === 'blur' && hasValidCandidate) {
     const blurred = !isPeeked;
     return (
-      <div
-        className="l4a-cover-blur-wrap"
-        data-filter-mode="blur"
-        data-blurred={blurred ? 'true' : 'false'}
-      >
-        <div className="l4a-cover-blur-stage" data-blurred={blurred ? 'true' : 'false'}>
-          {visualContent}
-        </div>
-        <div className="l4a-cover-blur-overlay" data-compact={compact ? 'true' : 'false'}>
+      <div className="l4a-cover-blur-wrap" data-filter-mode="blur" data-blurred={String(blurred)}>
+        <div className="l4a-cover-blur-stage" data-blurred={String(blurred)}>{visualContent}</div>
+        <div className="l4a-cover-blur-overlay" data-compact={String(compact)}>
           {allowPeek && !compact ? (
-            <button
-              type="button"
-              className="l4a-cover-peek-btn"
-              onClick={(e) => {
-                e.stopPropagation();
-                setPeeked((v) => !v);
-              }}
-            >
+            <button type="button" className="l4a-cover-peek-btn" onClick={(e) => { e.stopPropagation(); setPeeked((v) => !v); }}>
               {isPeeked ? <EyeOff size={13} /> : <Eye size={13} />}
               <span>{isPeeked ? t('filter.peekHide') : t('filter.peekShow')}</span>
             </button>

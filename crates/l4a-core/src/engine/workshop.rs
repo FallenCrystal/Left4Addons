@@ -64,17 +64,7 @@ impl L4aEngine {
         let (mut resp, _) = resolver.search(query).await?;
         for item in &mut resp.items {
             dedup_dependencies(item.workshop_id, &mut item.dependencies);
-            for dep in &mut item.dependencies {
-                let has_title = dep
-                    .title
-                    .as_deref()
-                    .is_some_and(|title| !title.trim().is_empty());
-                if !has_title {
-                    if let Ok(Some(cached)) = self.db.cached_workshop_title(dep.workshop_id) {
-                        dep.title = Some(cached);
-                    }
-                }
-            }
+            fill_cached_dep_titles(&self.db, &mut item.dependencies);
         }
         Ok(resp)
     }
@@ -104,42 +94,27 @@ impl L4aEngine {
         let fetched = resolver
             .fetch_items_with_dep_authority(&[workshop_id])
             .await;
+        let cached_result = || -> Result<Option<DependencyCheckResult>, CoreError> {
+            let cached = self.db.list_active_dependencies(workshop_id)?;
+            Ok((!cached.is_empty()).then_some(DependencyCheckResult {
+                workshop_id,
+                dependencies: cached,
+                authoritative: true,
+            }))
+        };
         let (outcomes, deps_authoritative) = match fetched {
             Ok((outcomes, deps_auth, _)) => (outcomes, deps_auth),
             Err(err) => {
-                let cached = self.db.list_active_dependencies(workshop_id)?;
-                if !cached.is_empty() {
-                    return Ok(DependencyCheckResult {
-                        workshop_id,
-                        dependencies: cached,
-                        authoritative: true,
-                    });
+                if let Some(cached) = cached_result()? {
+                    return Ok(cached);
                 }
                 return Err(err.into());
             }
         };
 
-        let found_item = outcomes.into_iter().find_map(|outcome| match outcome {
-            WorkshopFetchOutcome::Found { item }
-                if item.workshop_id == workshop_id
-                    && !matches!(
-                        item.status,
-                        WorkshopItemStatus::Removed | WorkshopItemStatus::PrivateOrUnavailable
-                    ) =>
-            {
-                Some(item)
-            }
-            _ => None,
-        });
-
-        let Some(mut item) = found_item else {
-            let cached = self.db.list_active_dependencies(workshop_id)?;
-            if !cached.is_empty() {
-                return Ok(DependencyCheckResult {
-                    workshop_id,
-                    dependencies: cached,
-                    authoritative: true,
-                });
+        let Some(mut item) = find_active_found_item(outcomes, workshop_id) else {
+            if let Some(cached) = cached_result()? {
+                return Ok(cached);
             }
             return Err(CoreError::NotFound(format!(
                 "工坊条目不可用或已下架: {workshop_id}"
@@ -155,9 +130,7 @@ impl L4aEngine {
         }
 
         dedup_dependencies(workshop_id, &mut item.dependencies);
-        let authoritative_remote = deps_authoritative.contains(&workshop_id)
-            || source_provides_dependencies(item.source)
-            || !item.dependencies.is_empty();
+        let authoritative_remote = is_deps_authoritative(&deps_authoritative, &item);
 
         if !item.dependencies.is_empty() {
             let cancel = CancellationToken::new();
@@ -295,6 +268,44 @@ pub(super) async fn resolve_missing_dependency_titles(
     resolved
 }
 
+fn find_active_found_item(
+    outcomes: Vec<WorkshopFetchOutcome>,
+    wid: WorkshopId,
+) -> Option<WorkshopItemRecord> {
+    outcomes.into_iter().find_map(|outcome| match outcome {
+        WorkshopFetchOutcome::Found { item }
+            if item.workshop_id == wid
+                && !matches!(
+                    item.status,
+                    WorkshopItemStatus::Removed | WorkshopItemStatus::PrivateOrUnavailable
+                ) =>
+        {
+            Some(item)
+        }
+        _ => None,
+    })
+}
+
+fn is_deps_authoritative(deps_auth: &HashSet<WorkshopId>, item: &WorkshopItemRecord) -> bool {
+    deps_auth.contains(&item.workshop_id)
+        || source_provides_dependencies(item.source)
+        || !item.dependencies.is_empty()
+}
+
+fn fill_cached_dep_titles(db: &LocalDb, deps: &mut [WorkshopDependency]) {
+    for dep in deps {
+        let has_title = dep
+            .title
+            .as_deref()
+            .is_some_and(|title| !title.trim().is_empty());
+        if !has_title {
+            if let Ok(Some(cached)) = db.cached_workshop_title(dep.workshop_id) {
+                dep.title = Some(cached);
+            }
+        }
+    }
+}
+
 pub(super) async fn fetch_workshop_item(
     resolver: &WorkshopResolver,
     workshop_id: WorkshopId,
@@ -302,24 +313,9 @@ pub(super) async fn fetch_workshop_item(
     let (outcomes, deps_auth, _) = resolver
         .fetch_items_with_dep_authority(&[workshop_id])
         .await?;
-    let item = outcomes
-        .into_iter()
-        .find_map(|outcome| match outcome {
-            WorkshopFetchOutcome::Found { item }
-                if item.workshop_id == workshop_id
-                    && !matches!(
-                        item.status,
-                        WorkshopItemStatus::Removed | WorkshopItemStatus::PrivateOrUnavailable
-                    ) =>
-            {
-                Some(item)
-            }
-            _ => None,
-        })
+    let item = find_active_found_item(outcomes, workshop_id)
         .ok_or_else(|| CoreError::NotFound(format!("工坊条目不可用或已下架: {workshop_id}")))?;
-    let authoritative_deps = deps_auth.contains(&workshop_id)
-        || source_provides_dependencies(item.source)
-        || !item.dependencies.is_empty();
+    let authoritative_deps = is_deps_authoritative(&deps_auth, &item);
     Ok((item, authoritative_deps))
 }
 

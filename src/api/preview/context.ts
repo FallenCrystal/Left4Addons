@@ -21,7 +21,7 @@ export const DEFAULT_LOCAL_FILTER_META = {
   visionProvider: 'CPUExecutionProvider',
 } as const;
 
-export function createInitialFilterStatus(): LocalFilterStatus {
+function createInitialFilterStatus(): LocalFilterStatus {
   return {
     configured: true,
     serviceState: 'running',

@@ -99,7 +99,7 @@ impl CountsDelta {
         }
     }
 
-    fn add_bucket(&mut self, b: ItemCountBucket, sign: i64) {
+    pub(super) fn add_bucket(&mut self, b: ItemCountBucket, sign: i64) {
         self.total_items += sign;
         match b.status {
             WorkshopItemStatus::Active => self.active_items += sign,

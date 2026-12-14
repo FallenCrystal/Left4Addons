@@ -2,16 +2,11 @@ import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { useCallback, useMemo } from 'react';
 import type { GameInstanceStatus, LoadoutProfile } from '../../api/ipc';
 import { translateBackendMessage } from '../../utils/format';
-import {
-  formatErr,
-  runBusyAction,
-  runToggleAction,
-  type ToggleSummaryContext,
-} from './actionHelpers';
+import { formatErr, runBusyAction, runToggleAction, type ToggleSummaryContext } from './actionHelpers';
 import type { BatchDialogPayload, DesktopClient, NotifyFn, TranslateFn } from './types';
 import { useFolderActions } from './useFolderActions';
 
-export interface UseOrganizeActionsParams {
+interface UseOrganizeActionsParams {
   client: DesktopClient;
   gameStatusRef: RefObject<GameInstanceStatus>;
   getHotplugNotifySeq: () => number;
@@ -27,141 +22,39 @@ export interface UseOrganizeActionsParams {
 }
 
 export function useOrganizeActions({
-  client,
-  gameStatusRef,
-  getHotplugNotifySeq,
-  getLastHotplugSnackId,
-  getLatestSnack,
-  tRef,
-  notify,
-  refresh,
-  setBusy,
-  setBatchReport,
-  onLoadOrderSavedWhileUnhooked,
-  onLoadOrderAppliedLive,
+  client, gameStatusRef, getHotplugNotifySeq, getLastHotplugSnackId, getLatestSnack,
+  tRef, notify, refresh, setBusy, setBatchReport, onLoadOrderSavedWhileUnhooked, onLoadOrderAppliedLive,
 }: UseOrganizeActionsParams) {
   const ctx = useMemo<ToggleSummaryContext>(
-    () => ({
-      gameStatusRef,
-      getHotplugNotifySeq,
-      getLastHotplugSnackId,
-      getLatestSnack,
-      tRef,
-      notify,
-      refresh,
-      setBusy,
-      setBatchReport,
-    }),
-    [
-      gameStatusRef,
-      getHotplugNotifySeq,
-      getLastHotplugSnackId,
-      getLatestSnack,
-      notify,
-      refresh,
-      setBatchReport,
-      setBusy,
-      tRef,
-    ],
+    () => ({ gameStatusRef, getHotplugNotifySeq, getLastHotplugSnackId, getLatestSnack, tRef, notify, refresh, setBusy, setBatchReport }),
+    [gameStatusRef, getHotplugNotifySeq, getLastHotplugSnackId, getLatestSnack, notify, refresh, setBatchReport, setBusy, tRef],
   );
 
   const folderActions = useFolderActions({ client, ctx });
+  const doneMsg = useCallback(() => tRef.current('common.done'), [tRef]);
 
-  const rebuildBundles = useCallback(async () => {
-    await runBusyAction(
-      ctx,
-      () => client.rebuildBundles(),
-      undefined,
-      (bundles) => tRef.current('toast.bundleRebuilt', { count: bundles.length }),
-    );
-  }, [client, ctx, tRef]);
-
+  const rebuildBundles = useCallback(
+    () => runBusyAction(ctx, () => client.rebuildBundles(), undefined, (b) => tRef.current('toast.bundleRebuilt', { count: b.length })),
+    [client, ctx, tRef],
+  );
   const createManualBundle = useCallback(
-    (name: string, memberAddonIds: string[]) =>
-      runBusyAction(
-        ctx,
-        async () => {
-          await client.createManualBundle(name, memberAddonIds);
-          return true;
-        },
-        false,
-        () => tRef.current('common.done'),
-      ),
-    [client, ctx, tRef],
+    (name: string, memberAddonIds: string[]) => runBusyAction(ctx, async () => { await client.createManualBundle(name, memberAddonIds); return true; }, false, doneMsg),
+    [client, ctx, doneMsg],
   );
-
-  const deleteBundle = useCallback(
-    async (bundleId: string) => {
-      await runBusyAction(
-        ctx,
-        () => client.deleteBundle(bundleId),
-        undefined,
-        () => tRef.current('common.done'),
-      );
-    },
-    [client, ctx, tRef],
-  );
-
-  const setBundleLocked = useCallback(
-    async (bundleId: string, locked: boolean) => {
-      await runBusyAction(ctx, () => client.setBundleLocked(bundleId, locked), undefined);
-    },
-    [client, ctx],
-  );
-
+  const deleteBundle = useCallback((bundleId: string) => runBusyAction(ctx, () => client.deleteBundle(bundleId), undefined, doneMsg), [client, ctx, doneMsg]);
+  const setBundleLocked = useCallback((bundleId: string, locked: boolean) => runBusyAction(ctx, () => client.setBundleLocked(bundleId, locked), undefined), [client, ctx]);
   const trackCollection = useCallback(
     (collectionId: string, autoSync: boolean) =>
-      runBusyAction(
-        ctx,
-        () => client.trackCollection(collectionId, autoSync),
-        null,
-        (record) => tRef.current('toast.collectionTracked', { title: record.title }),
-      ),
+      runBusyAction(ctx, () => client.trackCollection(collectionId, autoSync), null, (r) => tRef.current('toast.collectionTracked', { title: r.title })),
     [client, ctx, tRef],
   );
-
-  const untrackCollection = useCallback(
-    async (collectionId: string) => {
-      await runBusyAction(
-        ctx,
-        () => client.untrackCollection(collectionId),
-        undefined,
-        () => tRef.current('common.done'),
-      );
-    },
-    [client, ctx, tRef],
-  );
-
+  const untrackCollection = useCallback((collectionId: string) => runBusyAction(ctx, () => client.untrackCollection(collectionId), undefined, doneMsg), [client, ctx, doneMsg]);
   const saveProfile = useCallback(
-    (profile: LoadoutProfile) =>
-      runBusyAction(
-        ctx,
-        async () => {
-          await client.saveProfile(profile);
-          return true;
-        },
-        false,
-        () => tRef.current('common.done'),
-      ),
-    [client, ctx, tRef],
+    (profile: LoadoutProfile) => runBusyAction(ctx, async () => { await client.saveProfile(profile); return true; }, false, doneMsg),
+    [client, ctx, doneMsg],
   );
-
-  const deleteProfile = useCallback(
-    async (profileId: string) => {
-      await runBusyAction(
-        ctx,
-        () => client.deleteProfile(profileId),
-        undefined,
-        () => tRef.current('common.done'),
-      );
-    },
-    [client, ctx, tRef],
-  );
-
-  const applyProfile = useCallback(
-    (profileId: string) => runToggleAction(ctx, () => client.applyProfile(profileId)),
-    [client, ctx],
-  );
+  const deleteProfile = useCallback((profileId: string) => runBusyAction(ctx, () => client.deleteProfile(profileId), undefined, doneMsg), [client, ctx, doneMsg]);
+  const applyProfile = useCallback((profileId: string) => runToggleAction(ctx, () => client.applyProfile(profileId)), [client, ctx]);
 
   const setAddonLoadOrder = useCallback(
     async (addonIds: string[]) => {
@@ -169,39 +62,28 @@ export function useOrganizeActions({
       const seqBefore = getHotplugNotifySeq();
       try {
         const report = await client.setAddonLoadOrder(addonIds);
-        const refreshed = await refresh();
-        if (!refreshed) return report;
+        if (!(await refresh())) return report;
 
         const hotplugNotified = getHotplugNotifySeq() !== seqBefore;
-        const translatedWarnings = report.warnings
-          .map((w) => translateBackendMessage(w, tRef.current))
-          .filter(Boolean);
+        const translatedWarnings = report.warnings.map((w) => translateBackendMessage(w, tRef.current)).filter(Boolean);
         const hasErrorWarning = report.warnings.some((w) => w.includes('errors.'));
 
         if (translatedWarnings.length > 0) {
           if (hasErrorWarning || !hotplugNotified) {
-            const base = report.addonlistSynced
-              ? tRef.current('priority.toastSavedSynced')
-              : tRef.current('priority.toastSavedOnly');
-            notify([base, ...translatedWarnings].join(' · '), {
-              tone: hasErrorWarning ? 'error' : 'default',
-            });
+            const base = report.addonlistSynced ? tRef.current('priority.toastSavedSynced') : tRef.current('priority.toastSavedOnly');
+            notify([base, ...translatedWarnings].join(' · '), { tone: hasErrorWarning ? 'error' : 'default' });
           }
           return report;
         }
 
         if (report.appliedLive) {
           onLoadOrderAppliedLive?.();
-          if (!hotplugNotified) {
-            notify(tRef.current('priority.toastAppliedLive'));
-          }
+          if (!hotplugNotified) notify(tRef.current('priority.toastAppliedLive'));
         } else if (report.requiresRestart) {
           onLoadOrderSavedWhileUnhooked?.(gameStatusRef.current.pid ?? null);
           notify(tRef.current('priority.toastSavedRestartOrHook'));
-        } else if (report.addonlistSynced) {
-          notify(tRef.current('priority.toastSavedSynced'));
         } else {
-          notify(tRef.current('priority.toastSavedOnly'));
+          notify(tRef.current(report.addonlistSynced ? 'priority.toastSavedSynced' : 'priority.toastSavedOnly'));
         }
         return report;
       } catch (err) {
@@ -211,42 +93,16 @@ export function useOrganizeActions({
         setBusy(false);
       }
     },
-    [
-      client,
-      gameStatusRef,
-      getHotplugNotifySeq,
-      notify,
-      onLoadOrderAppliedLive,
-      onLoadOrderSavedWhileUnhooked,
-      refresh,
-      setBusy,
-      tRef,
-    ],
+    [client, gameStatusRef, getHotplugNotifySeq, notify, onLoadOrderAppliedLive, onLoadOrderSavedWhileUnhooked, refresh, setBusy, tRef],
   );
 
   const resetAddonLoadOrder = useCallback(
-    () =>
-      runBusyAction(
-        ctx,
-        () => client.resetAddonLoadOrder(),
-        null,
-        () => tRef.current('priority.toastReset'),
-      ),
+    () => runBusyAction(ctx, () => client.resetAddonLoadOrder(), null, () => tRef.current('priority.toastReset')),
     [client, ctx, tRef],
   );
 
   return {
-    rebuildBundles,
-    createManualBundle,
-    deleteBundle,
-    setBundleLocked,
-    trackCollection,
-    untrackCollection,
-    ...folderActions,
-    saveProfile,
-    deleteProfile,
-    applyProfile,
-    setAddonLoadOrder,
-    resetAddonLoadOrder,
+    rebuildBundles, createManualBundle, deleteBundle, setBundleLocked, trackCollection, untrackCollection,
+    ...folderActions, saveProfile, deleteProfile, applyProfile, setAddonLoadOrder, resetAddonLoadOrder,
   };
 }

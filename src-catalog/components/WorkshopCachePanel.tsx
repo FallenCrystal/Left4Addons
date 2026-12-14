@@ -1,22 +1,20 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useState, type FormEvent, type MouseEvent } from 'react';
 import { Link2, RefreshCw, Search } from 'lucide-react';
-import type { FormEvent, MouseEvent } from 'react';
 import {
   formatBytes,
   formatErrorMessage,
   formatTimestamp,
   refreshAdminItem,
   searchCatalogItems,
-  type SearchResponse,
   type WorkshopItemStatus,
 } from '../api';
 import { Button, PaginationBar, Select, TextField } from '../../src/components/m3/primitives';
-import { CatalogPageHeader } from './shared/CatalogPageHeader';
-import { itemStatusTone } from './shared/statusTone';
+import { CatalogPageHeader, StatusPill } from './shared/ui';
+import { itemStatusTone, useReloadableQuery, type NotifyFn } from './shared/hooks';
 
 export interface WorkshopCachePanelProps {
   onInspectItem: (workshopId: string) => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 const STATUS_OPTIONS: { value: WorkshopItemStatus | ''; label: string }[] = [
@@ -40,38 +38,18 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
   const [status, setStatus] = useState<WorkshopItemStatus | ''>('');
   const [sort, setSort] = useState('updated');
   const [page, setPage] = useState(1);
-  const [loading, setLoading] = useState(true);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
-  const [data, setData] = useState<SearchResponse | null>(null);
-  const [reloadTick, setReloadTick] = useState(0);
 
   const pageSize = 25;
-
-  const reloadPage = () => {
-    setLoading(true);
-    setReloadTick((n) => n + 1);
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    void searchCatalogItems({ q, tag, status, sort, page, pageSize })
-      .then((res) => {
-        if (!cancelled) setData(res);
-      })
-      .catch((err) => {
-        if (!cancelled) onNotify(formatErrorMessage(err), 'error');
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [onNotify, page, q, reloadTick, sort, status, tag]);
+  const fetchItems = useCallback(
+    () => searchCatalogItems({ q, tag, status, sort, page, pageSize }),
+    [page, q, sort, status, tag],
+  );
+  const { data, loading, reload } = useReloadableQuery(fetchItems, onNotify);
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (page === 1) reloadPage();
+    if (page === 1) reload();
     else setPage(1);
   };
 
@@ -80,7 +58,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
     setRefreshingId(workshopId);
     try {
       await refreshAdminItem(workshopId);
-      reloadPage();
+      reload();
       onNotify(`已从 Steam CM 强制刷新 #${workshopId}`);
     } catch (err) {
       onNotify(formatErrorMessage(err), 'error');
@@ -105,7 +83,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
           <Button
             variant="tonal"
             icon={<RefreshCw size={14} className={loading ? 'md-spin' : undefined} />}
-            onClick={reloadPage}
+            onClick={reload}
           >
             刷新列表
           </Button>
@@ -184,12 +162,9 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
                 >
                   <td className="md-mono">#{item.workshopId}</td>
                   <td>
-                    <span
-                      className="md-pill"
-                      data-tone={item.fileType === 'collection' ? 'secondary' : 'surface'}
-                    >
+                    <StatusPill tone={item.fileType === 'collection' ? 'secondary' : 'surface'}>
                       {item.fileType === 'collection' ? '合集' : '组件'}
-                    </span>
+                    </StatusPill>
                   </td>
                   <td>
                     <div className="md-label-large">{item.title}</div>
@@ -199,22 +174,18 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
                   </td>
                   <td>
                     <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                      <span className="md-pill" data-tone={itemStatusTone(item.status)}>
-                        {item.status}
-                      </span>
+                      <StatusPill tone={itemStatusTone(item.status)}>{item.status}</StatusPill>
                       {item.source === 'admin_override' && (
-                        <span className="md-pill" data-tone="tertiary">
-                          覆写锁定
-                        </span>
+                        <StatusPill tone="tertiary">覆写锁定</StatusPill>
                       )}
                     </div>
                   </td>
                   <td>
                     {item.fileUrl ? (
-                      <span className="md-pill" data-tone="primary">
+                      <StatusPill tone="primary">
                         <Link2 size={11} />
                         <span>{formatBytes(item.fileSize)}</span>
-                      </span>
+                      </StatusPill>
                     ) : (
                       <span className="md-body-small cat-muted">无直链</span>
                     )}

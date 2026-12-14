@@ -39,15 +39,8 @@ export function formatUnhookedEnableToast(
   count: number,
   t: TranslateFn,
 ): string | null {
-  if (count <= 0 || gameStatus.state === 'stopped' || gameStatus.state === 'hook_ready') {
-    return null;
-  }
-  return t(
-    gameStatus.canAttachHook
-      ? 'game.toastEnabledWhileUnhookedCanHook'
-      : 'game.toastEnabledWhileUnhooked',
-    { count },
-  );
+  if (count <= 0 || gameStatus.state === 'stopped' || gameStatus.state === 'hook_ready') return null;
+  return t(gameStatus.canAttachHook ? 'game.toastEnabledWhileUnhookedCanHook' : 'game.toastEnabledWhileUnhooked', { count });
 }
 
 export async function runBusyAction<T, F>(
@@ -59,8 +52,7 @@ export async function runBusyAction<T, F>(
   ctx.setBusy(true);
   try {
     const result = await fn();
-    const refreshed = await ctx.refresh();
-    if (refreshed && toastMessage) {
+    if ((await ctx.refresh()) && toastMessage) {
       const msg = toastMessage(result);
       if (msg) ctx.notify(msg);
     }
@@ -87,16 +79,14 @@ export async function runBatchMutation(
     if (counts.hasIssue) {
       ctx.setBatchReport({ batch: report });
     } else if (refreshed && ctx.getHotplugNotifySeq() === seqBefore) {
-      if (counts.applied > 0) {
-        const unhookedMsg = options?.enabledAction
-          ? formatUnhookedEnableToast(ctx.gameStatusRef.current, counts.applied, ctx.tRef.current)
-          : null;
-        ctx.notify(
-          unhookedMsg ?? ctx.tRef.current('toast.appliedCount', { count: counts.applied }),
-        );
-      } else {
-        ctx.notify(ctx.tRef.current('toast.unchangedAll'));
-      }
+      const unhookedMsg = counts.applied > 0 && options?.enabledAction
+        ? formatUnhookedEnableToast(ctx.gameStatusRef.current, counts.applied, ctx.tRef.current)
+        : null;
+      ctx.notify(
+        counts.applied > 0
+          ? (unhookedMsg ?? ctx.tRef.current('toast.appliedCount', { count: counts.applied }))
+          : ctx.tRef.current('toast.unchangedAll'),
+      );
     }
     return report;
   } catch (err) {
@@ -107,14 +97,14 @@ export async function runBatchMutation(
   }
 }
 
-export function notifyToggleSummary(
+function notifyToggleSummary(
   ctx: ToggleSummaryContext,
   report: ToggleSummaryReport,
   seqBefore: number,
   refreshed: boolean,
 ): void {
-  const counts = summarizeBatchReport(report.batch);
-  if (counts.hasIssue) {
+  const t = ctx.tRef.current;
+  if (summarizeBatchReport(report.batch).hasIssue) {
     ctx.setBatchReport({
       batch: report.batch,
       profileSummary: {
@@ -128,57 +118,27 @@ export function notifyToggleSummary(
   }
   if (!refreshed) return;
 
-  const hotplugNotified = ctx.getHotplugNotifySeq() !== seqBefore;
   const extraNotes: string[] = [];
-  if (report.skippedWorkshopOnly.length > 0) {
-    extraNotes.push(
-      ctx.tRef.current('organize.profileSkipped', {
-        count: report.skippedWorkshopOnly.length,
-      }),
-    );
-  }
-  if ((report.missingAddons?.length ?? 0) > 0) {
-    extraNotes.push(
-      ctx.tRef.current('organize.profileMissing', { count: report.missingAddons!.length }),
-    );
-  }
+  if (report.skippedWorkshopOnly.length > 0) extraNotes.push(t('organize.profileSkipped', { count: report.skippedWorkshopOnly.length }));
+  if ((report.missingAddons?.length ?? 0) > 0) extraNotes.push(t('organize.profileMissing', { count: report.missingAddons!.length }));
 
-  if (hotplugNotified) {
+  if (ctx.getHotplugNotifySeq() !== seqBefore) {
     if (extraNotes.length > 0) {
       const latestSnack = ctx.getLatestSnack?.();
       const hotplugSnackId = ctx.getLastHotplugSnackId?.();
-      const hotplugMsg =
-        latestSnack && hotplugSnackId != null && latestSnack.id === hotplugSnackId
-          ? latestSnack.message
-          : undefined;
+      const hotplugMsg = latestSnack && hotplugSnackId != null && latestSnack.id === hotplugSnackId ? latestSnack.message : undefined;
       ctx.notify([hotplugMsg, ...extraNotes].filter(Boolean).join(' · '));
     }
     return;
   }
 
-  const unhookedMsg = formatUnhookedEnableToast(
-    ctx.gameStatusRef.current,
-    report.enabledCount,
-    ctx.tRef.current,
+  const unhookedMsg = formatUnhookedEnableToast(ctx.gameStatusRef.current, report.enabledCount, t);
+  const head = unhookedMsg ?? (
+    report.enabledCount === 0 && report.disabledCount === 0
+      ? t('toast.unchangedAll')
+      : t('organize.profileApplied', { enabled: report.enabledCount, disabled: report.disabledCount })
   );
-  if (unhookedMsg) {
-    ctx.notify([unhookedMsg, ...extraNotes].join(' · '));
-    return;
-  }
-
-  if (report.enabledCount === 0 && report.disabledCount === 0) {
-    ctx.notify([ctx.tRef.current('toast.unchangedAll'), ...extraNotes].join(' · '));
-    return;
-  }
-
-  const parts = [
-    ctx.tRef.current('organize.profileApplied', {
-      enabled: report.enabledCount,
-      disabled: report.disabledCount,
-    }),
-    ...extraNotes,
-  ];
-  ctx.notify(parts.join(' · '));
+  ctx.notify([head, ...extraNotes].join(' · '));
 }
 
 export async function runToggleAction<R extends ToggleSummaryReport>(
@@ -189,8 +149,7 @@ export async function runToggleAction<R extends ToggleSummaryReport>(
   const seqBefore = ctx.getHotplugNotifySeq();
   try {
     const report = await fn();
-    const refreshed = await ctx.refresh();
-    notifyToggleSummary(ctx, report, seqBefore, refreshed);
+    notifyToggleSummary(ctx, report, seqBefore, await ctx.refresh());
     return report;
   } catch (err) {
     ctx.notify(formatErr(err, ctx.tRef.current), { tone: 'error' });
@@ -200,9 +159,7 @@ export async function runToggleAction<R extends ToggleSummaryReport>(
   }
 }
 
-export function buildWorkshopTitleStubs(
-  prompts: readonly MissingDependencyPrompt[],
-): WorkshopItemRecord[] {
+export function buildWorkshopTitleStubs(prompts: readonly MissingDependencyPrompt[]): WorkshopItemRecord[] {
   if (prompts.length === 0) return [];
   const nowIso = new Date().toISOString();
   const stubs: WorkshopItemRecord[] = [];
@@ -212,22 +169,13 @@ export function buildWorkshopTitleStubs(
     if (!trimmed || seen.has(wid)) return;
     seen.add(wid);
     stubs.push({
-      workshopId: wid,
-      fileType: 'item',
-      status: 'active',
-      title: trimmed,
-      tags: [],
-      dependencies: [],
-      collectionChildren: [],
-      source: 'catalog_server',
-      fetchedAt: nowIso,
+      workshopId: wid, fileType: 'item', status: 'active', title: trimmed,
+      tags: [], dependencies: [], collectionChildren: [], source: 'catalog_server', fetchedAt: nowIso,
     });
   };
   for (const prompt of prompts) {
     pushStub(prompt.parentWorkshopId, prompt.parentTitle);
-    for (const dep of prompt.dependencies) {
-      pushStub(dep.workshopId, dep.title);
-    }
+    for (const dep of prompt.dependencies) pushStub(dep.workshopId, dep.title);
   }
   return stubs;
 }

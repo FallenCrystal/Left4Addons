@@ -59,18 +59,13 @@ export function OrganizeMemberRow({
 }: OrganizeMemberRowProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const { verdicts, revealCard } = filterCtx;
-
   const cardKey = addonFilterKey(addon.id);
-  const verdict = verdicts[cardKey];
+  const verdict = filterCtx.verdicts[cardKey];
   const cardFilter = resolveLibraryAddonCardFilter(addon, filterCtx, { forceShowHiddenCards });
 
-  if (cardFilter.hiddenCard && !includeHiddenAsRedacted) {
-    return null;
-  }
+  if (cardFilter.hiddenCard && !includeHiddenAsRedacted) return null;
 
   const installed = addon.installState === 'installed';
-  const remoteUnavailable = isRemoteUnavailable(addon);
   const redaction = getCardSearchRedaction(cardFilter);
   const rawLabel = displayLabel ?? formatAddonDisplayName(addon, namePreference);
   const redactLabel = redaction.redactTitle || (includeHiddenAsRedacted && cardFilter.hiddenCard);
@@ -87,7 +82,7 @@ export function OrganizeMemberRow({
       data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
       data-pending-eval={cardFilter.pendingEvaluation ? 'true' : undefined}
     >
-      <FilterCardOverlay state={cardFilter} onReveal={() => revealCard(cardKey)} />
+      <FilterCardOverlay state={cardFilter} onReveal={() => filterCtx.revealCard(cardKey)} />
 
       <div
         className="l4a-blur-row-inner"
@@ -105,11 +100,7 @@ export function OrganizeMemberRow({
             evaluation={cardFilter}
           />
         </div>
-        <button
-          type="button"
-          className="l4a-card-trigger l4a-list-main"
-          onClick={() => onSelectAddon(addon)}
-        >
+        <button type="button" className="l4a-card-trigger l4a-list-main" onClick={() => onSelectAddon(addon)}>
           <div className="l4a-row-wrap" style={{ gap: 6 }}>
             {indexBadge !== undefined && (
               <span className="md-pill md-mono" data-tone="secondary">
@@ -164,9 +155,7 @@ export function OrganizeMemberRow({
                   <>
                     <span>·</span>
                     <span>
-                      {addon.primaryDir === 'loading'
-                        ? t('library.loadingDir')
-                        : t('library.workshopDir')}
+                      {t(addon.primaryDir === 'loading' ? 'library.loadingDir' : 'library.workshopDir')}
                     </span>
                   </>
                 )}
@@ -205,7 +194,7 @@ export function OrganizeMemberRow({
                 />
               )}
             </>
-          ) : onDownloadItem && addon.workshopId && !remoteUnavailable ? (
+          ) : onDownloadItem && addon.workshopId && !isRemoteUnavailable(addon) ? (
             <Button
               variant="tonal"
               size="sm"

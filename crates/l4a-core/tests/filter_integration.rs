@@ -1,7 +1,6 @@
 mod support;
 
 use axum::{
-    extract::State as AxumState,
     http::{header, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -11,159 +10,261 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use image::{ImageBuffer, Rgb};
 use l4a_core::steam::MockSteamBridge;
-use l4a_core::{EventSink, L4aEngine, NullEventSink};
+use l4a_core::{EventSink, L4aEngine};
 use l4a_protocol::{
-    AppConfig, ClientFilterConfig, CoreEvent, ExclusionDisplayLevel, FilterDecisionSource,
-    FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict, FilterProbabilities,
-    FilterTargetOutcome, LocalFilterServiceState, RawFilterPredictRequest,
-    UpsertFilterExclusionRequest,
+    AddonId, AppConfig, ClientFilterConfig, CoreEvent, DashboardSnapshot, ExclusionDisplayLevel,
+    FilterDecisionSource, FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict,
+    FilterProbabilities, FilterTargetOutcome, InstallState, LocalFilterServiceState,
+    LocalFilterStatus, RawFilterPredictRequest, UpsertFilterExclusionRequest, WorkshopId,
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tempfile::tempdir;
+use std::time::Duration;
+use tempfile::{tempdir, TempDir};
+use tokio::sync::{mpsc, Notify};
 
-use support::{
-    create_test_vpk, make_engine, make_engine_with_events, start_router, RecordedEvents,
-};
+use support::{create_test_vpk, make_engine_with_events, start_router, RecordedEvents};
 
 fn python_executable() -> &'static str {
-    for candidate in ["python3", "python"] {
-        if Command::new(candidate)
-            .arg("--version")
-            .output()
-            .is_ok_and(|out| out.status.success())
-        {
-            return candidate;
-        }
-    }
-    panic!("python3 or python is required for stdio filter integration tests")
+    ["python3", "python"]
+        .into_iter()
+        .find(|c| {
+            Command::new(c)
+                .arg("--version")
+                .output()
+                .is_ok_and(|o| o.status.success())
+        })
+        .expect("python3 or python is required for stdio filter integration tests")
 }
 
-/// Local `--stdio` worker that forwards predict requests to a mock HTTP server.
-///
-/// Production only supports local stdio workers; these tests keep their axum mocks as the
-/// "model" and bridge them through a real JSONL subprocess. A base URL without a `/predict`
-/// path is probed at `/api/v1/filter/predict` first and then `/predict`.
-fn http_bridge_command(dir: &Path, url: &str) -> String {
-    let script = dir.join("http_bridge_worker.py");
-    std::fs::write(
-        &script,
-        r#"import json, sys, urllib.request, urllib.error
-from urllib.parse import urlparse
-URL = sys.argv[1]
-if urlparse(URL).path.rstrip("/").endswith("/predict"):
-    CANDIDATES = [URL]
-else:
-    base = URL.rstrip("/")
-    CANDIDATES = [base + "/api/v1/filter/predict", base + "/predict"]
-
-def post(url, body):
-    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        return json.loads(resp.read())
-
-def predict(body):
-    last = None
-    for url in CANDIDATES:
-        try:
-            return post(url, body)
-        except urllib.error.HTTPError as err:
-            last = err
-            if err.code != 404:
-                break
-    raise last
-
-print(json.dumps({"event": "ready", "model": "HttpBridge", "version": "0", "vision_provider": "cpu"}), flush=True)
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    req_id = req.get("id")
-    op = req.get("op", "predict")
-    if op == "health":
-        print(json.dumps({"id": req_id, "status": "ok", "model": "HttpBridge", "version": "0", "vision_provider": "cpu"}), flush=True)
-    elif op == "shutdown":
-        print(json.dumps({"id": req_id, "status": "shutting_down"}), flush=True)
-        break
-    else:
-        body = {k: v for k, v in req.items() if k not in ("id", "op")}
-        try:
-            out = predict(body)
-            out["id"] = req_id
-            print(json.dumps(out), flush=True)
-        except Exception as err:
-            print(json.dumps({"id": req_id, "error": "bridge: %s" % err}), flush=True)
-"#,
-    )
-    .unwrap();
-    format!(
-        "\"{}\" \"{}\" \"{url}\"",
-        python_executable(),
-        script.display()
-    )
-}
-
-fn write_stdio_worker(
+fn write_py_worker(
     dir: &Path,
     file: &str,
-    model: &str,
-    version: &str,
-    provider: &str,
+    info: (&str, &str, &str),
+    setup_py: &str,
     predict_py: &str,
+    extra_arg: Option<&str>,
 ) -> String {
     let py = python_executable();
     let script = dir.join(file);
+    let (model, version, provider) = info;
     std::fs::write(
         &script,
         format!(
             r#"import json, sys
 INFO = {{"model": {model:?}, "version": {version:?}, "vision_provider": {provider:?}}}
+{setup_py}
 print(json.dumps({{"event": "ready", **INFO}}), flush=True)
 for raw in sys.stdin:
     line = raw.strip()
-    if not line:
-        continue
+    if not line: continue
     req = json.loads(line)
-    req_id = req.get("id")
-    op = req.get("op", "predict")
-    if op == "health":
-        print(json.dumps({{"id": req_id, "status": "ok", **INFO}}), flush=True)
+    req_id, op = req.get("id"), req.get("op", "predict")
+    if op == "health": print(json.dumps({{"id": req_id, "status": "ok", **INFO}}), flush=True)
     elif op == "shutdown":
         print(json.dumps({{"id": req_id, "status": "shutting_down"}}), flush=True)
         break
     elif op == "predict":
 {predict_py}
-    else:
-        print(json.dumps({{"id": req_id, "error": f"unknown op: {{op}}"}}), flush=True)
+    else: print(json.dumps({{"id": req_id, "error": f"unknown op: {{op}}"}}), flush=True)
 "#
         ),
     )
     .unwrap();
-    format!("\"{py}\" \"{}\"", script.display())
-}
-
-struct ChannelEventSink {
-    tx: tokio::sync::mpsc::UnboundedSender<CoreEvent>,
-}
-
-impl EventSink for ChannelEventSink {
-    fn emit(&self, event: CoreEvent) {
-        let _ = self.tx.send(event);
+    match extra_arg {
+        Some(arg) => format!("\"{py}\" \"{}\" \"{arg}\"", script.display()),
+        None => format!("\"{py}\" \"{}\"", script.display()),
     }
 }
 
-fn jpeg_response(bytes: Vec<u8>) -> Response {
-    (
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, "image/jpeg")],
-        bytes,
+fn http_bridge_command(dir: &Path, url: &str) -> String {
+    write_py_worker(
+        dir,
+        "http_bridge_worker.py",
+        ("HttpBridge", "0", "cpu"),
+        r#"import urllib.request, urllib.error
+from urllib.parse import urlparse
+URL = sys.argv[1]
+CANDIDATES = [URL] if urlparse(URL).path.rstrip("/").endswith("/predict") else [URL.rstrip("/") + "/api/v1/filter/predict", URL.rstrip("/") + "/predict"]
+def predict(body):
+    last = None
+    for u in CANDIDATES:
+        try:
+            req = urllib.request.Request(u, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=30) as resp: return json.loads(resp.read())
+        except urllib.error.HTTPError as err:
+            last = err
+            if err.code != 404: break
+    raise last"#,
+        r#"        body = {k: v for k, v in req.items() if k not in ("id", "op")}
+        try:
+            out = predict(body)
+            out["id"] = req_id
+            print(json.dumps(out), flush=True)
+        except Exception as err:
+            print(json.dumps({"id": req_id, "error": "bridge: %s" % err}), flush=True)"#,
+        Some(url),
     )
-        .into_response()
+}
+
+struct DualEventSink {
+    recorded: Arc<RecordedEvents>,
+    tx: mpsc::UnboundedSender<CoreEvent>,
+}
+
+impl EventSink for DualEventSink {
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.tx.send(event.clone());
+        self.recorded.emit(event);
+    }
+}
+
+struct FilterHarness {
+    dir: TempDir,
+    loading_dir: PathBuf,
+    engine: Arc<L4aEngine>,
+    events: Arc<RecordedEvents>,
+    rx: mpsc::UnboundedReceiver<CoreEvent>,
+}
+
+impl FilterHarness {
+    fn new(https_only: bool, configure: impl FnOnce(&Path, &mut ClientFilterConfig)) -> Self {
+        let dir = tempdir().unwrap();
+        let loading_dir = dir.path().join("addons");
+        std::fs::create_dir_all(&loading_dir).unwrap();
+        let mut filter = ClientFilterConfig::default();
+        configure(dir.path(), &mut filter);
+        let events = Arc::new(RecordedEvents::default());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let sink = Arc::new(DualEventSink {
+            recorded: events.clone(),
+            tx,
+        });
+        let engine = Arc::new(make_engine_with_events(
+            dir.path(),
+            AppConfig {
+                loading_dir: loading_dir.to_string_lossy().into_owned(),
+                https_only,
+                filter,
+                ..Default::default()
+            },
+            Arc::new(MockSteamBridge::new(false)),
+            sink,
+        ));
+        Self {
+            dir,
+            loading_dir,
+            engine,
+            events,
+            rx,
+        }
+    }
+
+    fn bridge(
+        url: &str,
+        https_only: bool,
+        loopback: bool,
+        configure: impl FnOnce(&mut ClientFilterConfig),
+    ) -> Self {
+        let h = Self::new(https_only, |dir, cfg| {
+            cfg.enabled = true;
+            cfg.local_command = http_bridge_command(dir, url);
+            configure(cfg);
+        });
+        if loopback {
+            h.engine.set_allow_loopback_image_urls_for_testing(true);
+        }
+        h
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    fn write_vpk(&self, file_name: &str, title: &str, payload: &[u8]) -> PathBuf {
+        let path = self.loading_dir.join(file_name);
+        create_test_vpk(&path, title, "Mapper", false, None, payload);
+        path
+    }
+
+    async fn eval(&self, targets: Vec<FilterEvaluationTarget>) -> FilterEvaluationBatchResponse {
+        self.engine.evaluate_filter_items(targets).await.unwrap()
+    }
+
+    async fn eval_ok(&self, targets: Vec<FilterEvaluationTarget>) -> Vec<FilterItemVerdict> {
+        let batch = self.eval(targets).await;
+        assert!(
+            batch.policy_signature.starts_with("pol_"),
+            "unexpected policy_signature: {}",
+            batch.policy_signature
+        );
+        batch
+            .items
+            .into_iter()
+            .map(|item| match item.outcome {
+                FilterTargetOutcome::Completed { verdict, complete } => {
+                    assert_eq!(verdict.complete, complete);
+                    verdict
+                }
+                FilterTargetOutcome::Failed { error } => {
+                    panic!("target {} failed: {error}", item.target_key)
+                }
+            })
+            .collect()
+    }
+
+    async fn eval_one(&self, target: FilterEvaluationTarget) -> FilterItemVerdict {
+        self.eval_ok(vec![target]).await.into_iter().next().unwrap()
+    }
+
+    fn spawn_eval(
+        &self,
+        targets: Vec<FilterEvaluationTarget>,
+    ) -> tokio::task::JoinHandle<FilterEvaluationBatchResponse> {
+        let eng = self.engine.clone();
+        tokio::spawn(async move { eng.evaluate_filter_items(targets).await.unwrap() })
+    }
+
+    async fn update_filter(&self, f: impl FnOnce(&mut ClientFilterConfig)) {
+        let mut cfg = self.engine.config();
+        f(&mut cfg.filter);
+        self.engine.save_config_nonblocking(cfg).await.unwrap();
+    }
+
+    fn upsert_excl(
+        &self,
+        addon_id: &AddonId,
+        display_level: ExclusionDisplayLevel,
+        bind_fingerprint: Option<bool>,
+        note: Option<&str>,
+    ) -> DashboardSnapshot {
+        self.engine
+            .upsert_filter_exclusion(UpsertFilterExclusionRequest {
+                addon_id: addon_id.clone(),
+                display_level,
+                bind_fingerprint,
+                note: note.map(str::to_owned),
+            })
+            .unwrap()
+    }
+
+    fn drain_verdict_keys(&mut self) -> Vec<String> {
+        let mut keys = Vec::new();
+        while let Ok(ev) = self.rx.try_recv() {
+            if let CoreEvent::FilterVerdictsUpdated { verdicts, .. } = ev {
+                keys.extend(verdicts.into_iter().map(|v| v.target_key));
+            }
+        }
+        keys
+    }
+
+    async fn status(&self) -> LocalFilterStatus {
+        self.engine.get_local_filter_status().await.unwrap()
+    }
 }
 
 fn eval_target(key: &str, title: &str) -> FilterEvaluationTarget {
@@ -180,373 +281,292 @@ fn eval_target(key: &str, title: &str) -> FilterEvaluationTarget {
     }
 }
 
-fn make_filter_engine_with_events(
-    root: &Path,
-    https_only: bool,
-    filter: ClientFilterConfig,
-    events: Arc<dyn EventSink>,
-) -> Arc<L4aEngine> {
-    let loading_dir = root.join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    Arc::new(make_engine_with_events(
-        root,
-        AppConfig {
-            loading_dir: loading_dir.to_string_lossy().into_owned(),
-            https_only,
-            filter,
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-        events,
-    ))
+trait TargetExt {
+    fn desc(self, d: &str) -> Self;
+    fn tags(self, tags: &[&str]) -> Self;
+    fn images(self, imgs: &[&str]) -> Self;
+    fn rev(self, r: &str) -> Self;
+    fn bypass(self) -> Self;
 }
 
-fn make_filter_engine(root: &Path, https_only: bool, filter: ClientFilterConfig) -> Arc<L4aEngine> {
-    make_filter_engine_with_events(root, https_only, filter, Arc::new(NullEventSink))
+impl TargetExt for FilterEvaluationTarget {
+    fn desc(mut self, d: &str) -> Self {
+        self.description = Some(d.into());
+        self
+    }
+    fn tags(mut self, tags: &[&str]) -> Self {
+        self.tags = tags.iter().map(|s| (*s).into()).collect();
+        self
+    }
+    fn images(mut self, imgs: &[&str]) -> Self {
+        self.image_sources = imgs.iter().map(|s| (*s).into()).collect();
+        self
+    }
+    fn rev(mut self, r: &str) -> Self {
+        self.revision_hint = Some(r.into());
+        self
+    }
+    fn bypass(mut self) -> Self {
+        self.bypass_cache = true;
+        self
+    }
 }
 
-/// Request body accepted by the mocked prediction handlers (snake_case or camelCase keys).
-#[derive(Debug, Clone, Default, serde::Deserialize)]
-#[allow(dead_code)]
-struct FilterPredictRequest {
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    description: Option<String>,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default, alias = "imageBase64")]
-    image_base64: Option<String>,
-    #[serde(default, alias = "imagesBase64")]
-    images_base64: Vec<String>,
-    #[serde(default, alias = "imageUrls")]
-    image_urls: Vec<String>,
+fn jpeg_response(bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/jpeg")],
+        bytes,
+    )
+        .into_response()
 }
 
-fn unwrap_verdicts(batch: FilterEvaluationBatchResponse) -> Vec<FilterItemVerdict> {
-    assert!(
-        batch.policy_signature.starts_with("pol_"),
-        "expected canonical policy_signature starting with pol_, got {}",
-        batch.policy_signature
-    );
-    batch
-        .items
-        .into_iter()
-        .map(|item| match item.outcome {
-            FilterTargetOutcome::Completed { verdict, complete } => {
-                assert_eq!(verdict.complete, complete);
-                verdict
-            }
-            FilterTargetOutcome::Failed { error } => {
-                panic!(
-                    "expected target {} to succeed, failed with: {error}",
-                    item.target_key
-                )
-            }
-        })
-        .collect()
-}
-
-fn make_tiny_jpeg(r: u8, g: u8, b: u8) -> Vec<u8> {
+fn make_tiny_jpeg(r: u8, g: u8, b: u8) -> (Vec<u8>, String, String) {
     let img: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(4, 4, Rgb([r, g, b]));
     let mut cursor = Cursor::new(Vec::new());
     img.write_to(&mut cursor, image::ImageFormat::Jpeg).unwrap();
-    cursor.into_inner()
+    let bytes = cursor.into_inner();
+    let b64 = STANDARD.encode(&bytes);
+    let data_url = format!("data:image/jpeg;base64,{b64}");
+    (bytes, b64, data_url)
 }
 
-#[derive(Default)]
-struct MockFilterState {
-    predict_calls: AtomicUsize,
-    img1_bytes: Vec<u8>,
-    img2_bytes: Vec<u8>,
+fn text_probs(p: f32) -> FilterProbabilities {
+    FilterProbabilities {
+        prob: p,
+        gore_prob: 0.01,
+        nsfw_prob: p,
+        text_prob: Some(p),
+        title_prob: Some(p),
+        ..Default::default()
+    }
+}
+
+fn expect_completed(outcome: &FilterTargetOutcome) -> (&FilterItemVerdict, bool) {
+    match outcome {
+        FilterTargetOutcome::Completed { verdict, complete } => (verdict, *complete),
+        other => panic!("expected Completed, got {other:?}"),
+    }
+}
+
+async fn start_predict_server<F, Fut, R>(path: &str, handler: F) -> String
+where
+    F: Fn(Json<RawFilterPredictRequest>) -> Fut + Clone + Send + Sync + 'static,
+    Fut: std::future::Future<Output = R> + Send,
+    R: IntoResponse,
+{
+    start_router(Router::new().route(path, post(handler))).await
+}
+
+async fn start_gated_predict_server(
+    path: &str,
+    gate_marker: &'static str,
+    prob: f32,
+) -> (String, Arc<Notify>, Arc<Notify>) {
+    let (started, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (s, r) = (started.clone(), release.clone());
+    let url = start_predict_server(path, move |Json(req): Json<RawFilterPredictRequest>| {
+        let (s, r) = (s.clone(), r.clone());
+        async move {
+            let title = req.title.unwrap_or_default();
+            if title.contains(gate_marker) {
+                s.notify_one();
+                r.notified().await;
+            }
+            Json(text_probs(if title.contains("[FLAG]") {
+                0.91
+            } else {
+                prob
+            }))
+        }
+    })
+    .await;
+    (url, started, release)
 }
 
 #[tokio::test]
 async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
-    let img1 = make_tiny_jpeg(20, 180, 40); // safe green image
-    let img2 = make_tiny_jpeg(240, 20, 180); // sensitive image
-    let img2_b64 = STANDARD.encode(&img2);
+    let (img1, _, _) = make_tiny_jpeg(20, 180, 40);
+    let (img2, img2_b64, _) = make_tiny_jpeg(240, 20, 180);
+    let predict_calls = Arc::new(AtomicUsize::new(0));
+    let calls_srv = predict_calls.clone();
 
-    let mock_state = Arc::new(MockFilterState {
-        img1_bytes: img1.clone(),
-        img2_bytes: img2.clone(),
+    let modal = |p, gore, nsfw, txt, title_p, desc, img, per: Vec<f32>| FilterProbabilities {
+        prob: p,
+        gore_prob: gore,
+        nsfw_prob: nsfw,
+        text_prob: Some(txt),
+        title_prob: Some(title_p),
+        description_prob: Some(desc),
+        image_prob: Some(img),
+        per_image_probs: per,
         ..Default::default()
-    });
-
-    let state_for_predict = mock_state.clone();
-    let img2_b64_pred = img2_b64.clone();
-    let predict_handler = move |AxumState(st): AxumState<Arc<MockFilterState>>,
-                                Json(req): Json<FilterPredictRequest>| async move {
-        st.predict_calls.fetch_add(1, Ordering::SeqCst);
-        let title = req.title.unwrap_or_default();
-
-        let probs = if title.contains("[LOW]") {
-            FilterProbabilities {
-                prob: 0.05,
-                gore_prob: 0.01,
-                nsfw_prob: 0.04,
-                text_prob: Some(0.03),
-                title_prob: Some(0.02),
-                description_prob: Some(0.02),
-                image_prob: Some(0.04),
-                per_image_probs: vec![0.04],
-                ..Default::default()
-            }
-        } else if title.contains("[HIGH_IMG_ONLY]") {
-            FilterProbabilities {
-                prob: 0.89,
-                gore_prob: 0.02,
-                nsfw_prob: 0.88,
-                text_prob: Some(0.03),
-                title_prob: Some(0.02),
-                description_prob: Some(0.02),
-                image_prob: Some(0.89),
-                image_gore_prob: Some(0.02),
-                image_nsfw_prob: Some(0.88),
-                per_image_probs: vec![0.89],
-                ..Default::default()
-            }
-        } else if title.contains("[HIGH_TXT_ONLY]") {
-            FilterProbabilities {
-                prob: 0.91,
-                gore_prob: 0.01,
-                nsfw_prob: 0.90,
-                text_prob: Some(0.91),
-                text_gore_prob: Some(0.01),
-                text_nsfw_prob: Some(0.90),
-                title_prob: Some(0.88),
-                description_prob: Some(0.04),
-                image_prob: Some(0.02),
-                per_image_probs: vec![0.02],
-                ..Default::default()
-            }
-        } else if title.contains("[MULTI_IMG]") {
-            let per_img: Vec<f32> = req
-                .images_base64
-                .iter()
-                .map(|b64| if b64 == &img2_b64_pred { 0.92 } else { 0.03 })
-                .collect();
-            FilterProbabilities {
-                prob: 0.92,
-                gore_prob: 0.02,
-                nsfw_prob: 0.91,
-                text_prob: Some(0.02),
-                title_prob: Some(0.02),
-                description_prob: Some(0.01),
-                image_prob: Some(0.92),
-                per_image_probs: per_img,
-                ..Default::default()
-            }
-        } else {
-            FilterProbabilities::default()
-        };
-
-        Json(probs)
     };
 
-    let img1_route_state = mock_state.clone();
-    let img2_route_state = mock_state.clone();
-    let app = Router::new()
-        .route("/api/v1/filter/predict", post(predict_handler))
-        .route(
-            "/img/safe.jpg",
-            get(move || {
-                let bytes = img1_route_state.img1_bytes.clone();
-                async move { jpeg_response(bytes) }
-            }),
+    let base_url = start_router(
+        Router::new()
+            .route(
+                "/api/v1/filter/predict",
+                post(move |Json(req): Json<RawFilterPredictRequest>| {
+                    let (calls, img2_b64) = (calls_srv.clone(), img2_b64.clone());
+                    async move {
+                        calls.fetch_add(1, Ordering::SeqCst);
+                        let title = req.title.unwrap_or_default();
+                        let probs = if title.contains("[LOW]") {
+                            modal(0.05, 0.01, 0.04, 0.03, 0.02, 0.02, 0.04, vec![0.04])
+                        } else if title.contains("[HIGH_IMG_ONLY]") {
+                            FilterProbabilities {
+                                image_gore_prob: Some(0.02),
+                                image_nsfw_prob: Some(0.88),
+                                ..modal(0.89, 0.02, 0.88, 0.03, 0.02, 0.02, 0.89, vec![0.89])
+                            }
+                        } else if title.contains("[HIGH_TXT_ONLY]") {
+                            FilterProbabilities {
+                                text_gore_prob: Some(0.01),
+                                text_nsfw_prob: Some(0.90),
+                                ..modal(0.91, 0.01, 0.90, 0.91, 0.88, 0.04, 0.02, vec![0.02])
+                            }
+                        } else if title.contains("[MULTI_IMG]") {
+                            let per = req
+                                .images_base64
+                                .iter()
+                                .map(|b| if b == &img2_b64 { 0.92 } else { 0.03 })
+                                .collect();
+                            modal(0.92, 0.02, 0.91, 0.02, 0.02, 0.01, 0.92, per)
+                        } else {
+                            FilterProbabilities::default()
+                        };
+                        Json(probs)
+                    }
+                }),
+            )
+            .route(
+                "/img/safe.jpg",
+                get(move || async move { jpeg_response(img1.clone()) }),
+            )
+            .route(
+                "/img/nsfw.jpg",
+                get(move || async move { jpeg_response(img2.clone()) }),
+            ),
+    )
+    .await;
+
+    let h = FilterHarness::bridge(&base_url, false, true, |c| {
+        c.enable_direct_flag = true;
+        c.flag_threshold = 0.72;
+        c.subdivide_modalities = true;
+        c.modality_threshold = 0.30;
+    });
+
+    let (safe_url, nsfw_url) = (
+        format!("{base_url}/img/safe.jpg"),
+        format!("{base_url}/img/nsfw.jpg"),
+    );
+
+    let low = h
+        .eval_one(
+            eval_target("ws:1001", "[LOW] Normal Campaign Map")
+                .desc("A regular 4-chapter co-op campaign")
+                .tags(&["Campaign"])
+                .images(&[&safe_url]),
         )
-        .route(
-            "/img/nsfw.jpg",
-            get(move || {
-                let bytes = img2_route_state.img2_bytes.clone();
-                async move { jpeg_response(bytes) }
-            }),
+        .await;
+    assert!(!low.flagged && low.decision_source == FilterDecisionSource::ModelSafe);
+
+    let high_img = h
+        .eval_one(
+            eval_target("ws:1002", "[HIGH_IMG_ONLY] innocuous skin name")
+                .desc("clean text description")
+                .tags(&["Survivors"])
+                .images(&[&nsfw_url]),
         )
-        .with_state(state_for_predict);
-    let base_url = start_router(app).await;
-
-    let dir = tempdir().unwrap();
-    let events = Arc::new(RecordedEvents::default());
-    let engine = make_filter_engine_with_events(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &base_url),
-            enable_direct_flag: true,
-            flag_threshold: 0.72,
-            subdivide_modalities: true,
-            modality_threshold: 0.30,
-            ..Default::default()
-        },
-        events.clone(),
-    );
-    engine.set_allow_loopback_image_urls_for_testing(true);
-
-    let safe_img_url = format!("{base_url}/img/safe.jpg");
-    let nsfw_img_url = format!("{base_url}/img/nsfw.jpg");
-
-    // 1. Low score < flag_threshold -> ModelSafe
-    let low_verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                description: Some("A regular 4-chapter co-op campaign".into()),
-                tags: vec!["Campaign".into()],
-                image_sources: vec![safe_img_url.clone()],
-                ..eval_target("ws:1001", "[LOW] Normal Campaign Map")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert_eq!(low_verdicts.len(), 1);
-    assert!(!low_verdicts[0].flagged);
+        .await;
+    assert!(high_img.flagged && high_img.decision_source == FilterDecisionSource::ModelDirectFlag);
+    assert!(high_img.image_sensitive && !high_img.text_sensitive);
     assert_eq!(
-        low_verdicts[0].decision_source,
-        FilterDecisionSource::ModelSafe
+        (
+            &high_img.evaluated_image_indices,
+            &high_img.sensitive_image_indices
+        ),
+        (&vec![0], &vec![0])
     );
 
-    // 2. High score >= flag_threshold -> ModelDirectFlag + Image-only subdivision
-    let high_img_verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                description: Some("clean text description".into()),
-                tags: vec!["Survivors".into()],
-                image_sources: vec![nsfw_img_url.clone()],
-                ..eval_target("ws:1002", "[HIGH_IMG_ONLY] innocuous skin name")
-            }])
-            .await
-            .unwrap(),
+    let sub = h
+        .eval_ok(vec![
+            eval_target("ws:1005", "[HIGH_TXT_ONLY] Explicit R18 Title")
+                .desc("Innocent body text")
+                .tags(&["Skin"])
+                .images(&[&safe_url]),
+            eval_target("ws:1006", "[MULTI_IMG] Pack With Mixed Screenshots")
+                .desc("Pack of textures")
+                .tags(&["Skin"])
+                .images(&[&safe_url, &nsfw_url]),
+        ])
+        .await;
+    assert!(
+        sub[0].flagged
+            && sub[0].text_sensitive
+            && sub[0].title_sensitive
+            && !sub[0].description_sensitive
+            && !sub[0].image_sensitive
+            && sub[0].sensitive_image_indices.is_empty()
     );
-    assert!(high_img_verdicts[0].flagged);
+    assert!(sub[1].flagged && !sub[1].text_sensitive && sub[1].image_sensitive);
     assert_eq!(
-        high_img_verdicts[0].decision_source,
-        FilterDecisionSource::ModelDirectFlag
-    );
-    assert!(high_img_verdicts[0].image_sensitive);
-    assert!(!high_img_verdicts[0].text_sensitive);
-    assert_eq!(high_img_verdicts[0].evaluated_image_indices, vec![0]);
-    assert_eq!(high_img_verdicts[0].sensitive_image_indices, vec![0]);
-
-    // 3. Modality subdivision: text-only sensitive & multi-image specific index
-    let sub_verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![
-                FilterEvaluationTarget {
-                    description: Some("Innocent body text".into()),
-                    tags: vec!["Skin".into()],
-                    image_sources: vec![safe_img_url.clone()],
-                    ..eval_target("ws:1005", "[HIGH_TXT_ONLY] Explicit R18 Title")
-                },
-                FilterEvaluationTarget {
-                    description: Some("Pack of textures".into()),
-                    tags: vec!["Skin".into()],
-                    image_sources: vec![safe_img_url.clone(), nsfw_img_url.clone()],
-                    ..eval_target("ws:1006", "[MULTI_IMG] Pack With Mixed Screenshots")
-                },
-            ])
-            .await
-            .unwrap(),
+        (
+            &sub[1].evaluated_image_indices,
+            &sub[1].sensitive_image_indices
+        ),
+        (&vec![0, 1], &vec![1])
     );
 
-    // Text-only item
-    assert!(sub_verdicts[0].flagged);
-    assert!(sub_verdicts[0].text_sensitive);
-    assert!(sub_verdicts[0].title_sensitive);
-    assert!(!sub_verdicts[0].description_sensitive);
-    assert!(!sub_verdicts[0].image_sensitive);
-    assert!(sub_verdicts[0].sensitive_image_indices.is_empty());
-
-    // Multi-image item: ONLY index 1 is sensitive!
-    assert!(sub_verdicts[1].flagged);
-    assert!(!sub_verdicts[1].text_sensitive);
-    assert!(sub_verdicts[1].image_sensitive);
-    assert_eq!(sub_verdicts[1].evaluated_image_indices, vec![0, 1]);
-    assert_eq!(sub_verdicts[1].sensitive_image_indices, vec![1]);
-
-    // 4. SQLite cache hit verification & clear_filter_cache
-    let calls_before_cached = mock_state.predict_calls.load(Ordering::SeqCst);
-    let cached_again = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                description: Some("Pack of textures".into()),
-                tags: vec!["Skin".into()],
-                image_sources: vec![safe_img_url, nsfw_img_url],
-                ..eval_target("ws:1006", "[MULTI_IMG] Pack With Mixed Screenshots")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert_eq!(cached_again[0].sensitive_image_indices, vec![1]);
-    assert_eq!(
-        mock_state.predict_calls.load(Ordering::SeqCst),
-        calls_before_cached
-    );
-
-    assert_eq!(engine.snapshot().unwrap().cached_filter_verdicts.len(), 4);
-    assert_eq!(engine.clear_filter_cache().unwrap().count, 4);
+    let calls_before = predict_calls.load(Ordering::SeqCst);
+    let cached = h
+        .eval_one(
+            eval_target("ws:1006", "[MULTI_IMG] Pack With Mixed Screenshots")
+                .desc("Pack of textures")
+                .tags(&["Skin"])
+                .images(&[&safe_url, &nsfw_url]),
+        )
+        .await;
+    assert_eq!(cached.sensitive_image_indices, vec![1]);
+    assert_eq!(predict_calls.load(Ordering::SeqCst), calls_before);
+    assert_eq!(h.engine.snapshot().unwrap().cached_filter_verdicts.len(), 4);
+    assert_eq!(h.engine.clear_filter_cache().unwrap().count, 4);
 }
 
 #[test]
 fn library_exclusions_and_vpk_fingerprint_invalidation() {
-    let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
-    let vpk_path = loading_dir.join("123456.vpk");
-    create_test_vpk(
-        &vpk_path,
+    let h = FilterHarness::new(false, |_, _| {});
+    h.write_vpk(
+        "123456.vpk",
         "Trusted Survivor Skin",
-        "Mapper",
-        false,
-        None,
         b"v1-original-payload",
     );
 
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
-    );
-
-    let snap1 = engine.scan().unwrap();
-    assert_eq!(snap1.addons.len(), 1);
+    let snap1 = h.engine.scan().unwrap();
     let addon = &snap1.addons[0];
     let hash_v1 = addon.content_hash.clone().expect("installed VPK has hash");
 
-    let snap_with_excl = engine
-        .upsert_filter_exclusion(UpsertFilterExclusionRequest {
-            addon_id: addon.id.clone(),
-            display_level: ExclusionDisplayLevel::BlurImage,
-            bind_fingerprint: Some(true),
-            note: Some("Safe skin verified manually".into()),
-        })
-        .unwrap();
-
-    assert_eq!(snap_with_excl.filter_exclusions.len(), 1);
+    let snap_with_excl = h.upsert_excl(
+        &addon.id,
+        ExclusionDisplayLevel::BlurImage,
+        Some(true),
+        Some("Safe skin verified manually"),
+    );
     let excl = &snap_with_excl.filter_exclusions[0];
     assert_eq!(excl.addon_id, addon.id);
     assert_eq!(excl.display_level, ExclusionDisplayLevel::BlurImage);
-    assert!(excl.bind_fingerprint);
+    assert!(excl.bind_fingerprint && excl.fingerprint_valid);
     assert_eq!(excl.bound_fingerprint.as_deref(), Some(hash_v1.as_str()));
     assert_eq!(excl.current_fingerprint.as_deref(), Some(hash_v1.as_str()));
-    assert!(excl.fingerprint_valid);
 
-    // Replace VPK on disk with modified content (different size & hash) and rescan
-    create_test_vpk(
-        &vpk_path,
+    h.write_vpk(
+        "123456.vpk",
         "Trusted Survivor Skin",
-        "Mapper",
-        false,
-        None,
         b"v2-modified-payload-with-different-bytes",
     );
-
-    let snap_after_modify = engine.scan().unwrap();
-    assert_eq!(snap_after_modify.filter_exclusions.len(), 1);
-    let invalidated = &snap_after_modify.filter_exclusions[0];
+    let invalidated = &h.engine.scan().unwrap().filter_exclusions[0];
     assert_eq!(
         invalidated.bound_fingerprint.as_deref(),
         Some(hash_v1.as_str())
@@ -560,22 +580,23 @@ fn library_exclusions_and_vpk_fingerprint_invalidation() {
         "modifying VPK on disk must invalidate fingerprint-bound exclusion"
     );
 
-    let display_edit = engine
-        .upsert_filter_exclusion(UpsertFilterExclusionRequest {
-            addon_id: invalidated.addon_id.clone(),
-            display_level: ExclusionDisplayLevel::HideText,
-            bind_fingerprint: None,
-            note: invalidated.note.clone(),
-        })
-        .unwrap();
-    let edited = &display_edit.filter_exclusions[0];
+    let edited = &h
+        .upsert_excl(
+            &invalidated.addon_id,
+            ExclusionDisplayLevel::HideText,
+            None,
+            invalidated.note.as_deref(),
+        )
+        .filter_exclusions[0];
     assert_eq!(edited.display_level, ExclusionDisplayLevel::HideText);
-    assert!(edited.bind_fingerprint);
-    assert!(!edited.fingerprint_valid);
+    assert!(edited.bind_fingerprint && !edited.fingerprint_valid);
     assert_eq!(edited.bound_fingerprint, invalidated.bound_fingerprint);
-
-    let snap_deleted = engine.delete_filter_exclusion(&addon.id).unwrap();
-    assert!(snap_deleted.filter_exclusions.is_empty());
+    assert!(h
+        .engine
+        .delete_filter_exclusion(&addon.id)
+        .unwrap()
+        .filter_exclusions
+        .is_empty());
 }
 
 #[tokio::test]
@@ -583,120 +604,63 @@ async fn large_preview_images_are_passed_through_unchanged_to_the_filter() {
     let big: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_pixel(5000, 400, Rgb([30, 60, 90]));
     let mut png = Cursor::new(Vec::new());
     big.write_to(&mut png, image::ImageFormat::Png).unwrap();
-    let original_png = png.into_inner();
-    let expected_b64 = STANDARD.encode(&original_png);
+    let expected_b64 = STANDARD.encode(png.into_inner());
     let big_data_url = format!("data:image/png;base64,{expected_b64}");
 
     let seen_payloads = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen_ref = seen_payloads.clone();
-    let base_url = start_router(Router::new().route(
+    let base_url = start_predict_server(
         "/predict",
-        post(move |Json(req): Json<RawFilterPredictRequest>| {
+        move |Json(req): Json<RawFilterPredictRequest>| {
             let seen_ref = seen_ref.clone();
             async move {
                 seen_ref.lock().unwrap().extend(req.images_base64);
                 Json(json!({ "prob": 0.02, "gore_prob": 0.01, "nsfw_prob": 0.02 }))
             }
-        }),
-    ))
+        },
+    )
     .await;
 
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
-        true,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &base_url),
-            ..Default::default()
-        },
-    );
-
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                image_sources: vec![big_data_url],
-                ..eval_target("ws:9002", "Huge Screenshot Map")
-            }])
-            .await
-            .unwrap(),
-    );
-
-    assert_eq!(verdicts.len(), 1);
-    assert!(verdicts[0].complete, "large image must not be dropped");
-    assert_eq!(verdicts[0].evaluated_image_indices, vec![0]);
+    let h = FilterHarness::bridge(&base_url, true, false, |_| {});
+    let v = h
+        .eval_one(eval_target("ws:9002", "Huge Screenshot Map").images(&[&big_data_url]))
+        .await;
+    assert!(v.complete && v.evaluated_image_indices == vec![0]);
     let seen = seen_payloads.lock().unwrap().clone();
-    assert!(!seen.is_empty());
-    assert!(
-        seen.iter().all(|b64| b64 == &expected_b64),
-        "filter must receive original image bytes without resizing"
-    );
+    assert!(!seen.is_empty() && seen.iter().all(|b64| b64 == &expected_b64));
 }
 
 #[tokio::test]
 async fn direct_flag_disabled_returns_model_safe() {
-    let base_url = start_router(Router::new().route(
-        "/api/v1/filter/predict",
-        post(|Json(_req): Json<FilterPredictRequest>| async move {
-            Json(FilterProbabilities {
-                prob: 0.96,
-                gore_prob: 0.02,
-                nsfw_prob: 0.96,
-                text_prob: Some(0.96),
-                title_prob: Some(0.96),
-                ..Default::default()
-            })
-        }),
-    ))
+    let base_url = start_predict_server("/api/v1/filter/predict", |_| async {
+        Json(text_probs(0.96))
+    })
     .await;
-
-    let dir = tempdir().unwrap();
-    // enable_direct_flag = false -> must return ModelSafe even at prob=0.96
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &base_url),
-            enable_direct_flag: false,
-            flag_threshold: 0.72,
-            ..Default::default()
-        },
-    );
-
-    let direct_off = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![eval_target("ws:2001", "[DIRECT_OFF] High Score Mod")])
-            .await
-            .unwrap(),
-    );
-    assert!(!direct_off[0].flagged);
-    assert_eq!(
-        direct_off[0].decision_source,
-        FilterDecisionSource::ModelSafe
-    );
+    let h = FilterHarness::bridge(&base_url, false, false, |c| {
+        c.enable_direct_flag = false;
+        c.flag_threshold = 0.72;
+    });
+    let v = h
+        .eval_one(eval_target("ws:2001", "[DIRECT_OFF] High Score Mod"))
+        .await;
+    assert!(!v.flagged && v.decision_source == FilterDecisionSource::ModelSafe);
 }
 
 #[tokio::test]
 async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts() {
-    let nsfw_jpeg = make_tiny_jpeg(240, 20, 180);
-    let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
-    let img_available = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (nsfw_jpeg, nsfw_b64, _) = make_tiny_jpeg(240, 20, 180);
+    let img_available = Arc::new(AtomicBool::new(false));
     let predict_calls = Arc::new(AtomicUsize::new(0));
-
-    let img_flag_route = img_available.clone();
-    let predict_calls_route = predict_calls.clone();
-    let nsfw_b64_route = nsfw_b64.clone();
+    let (img_flag, calls_srv) = (img_available.clone(), predict_calls.clone());
 
     let base_url = start_router(
         Router::new()
             .route(
                 "/predict",
-                post(move |Json(req): Json<FilterPredictRequest>| {
-                    let predict_calls_route = predict_calls_route.clone();
-                    let nsfw_b64_route = nsfw_b64_route.clone();
+                post(move |Json(req): Json<RawFilterPredictRequest>| {
+                    let (calls, nsfw_b64) = (calls_srv.clone(), nsfw_b64.clone());
                     async move {
-                        predict_calls_route.fetch_add(1, Ordering::SeqCst);
+                        calls.fetch_add(1, Ordering::SeqCst);
                         let title = req.title.unwrap_or_default();
                         if title.contains("[SERVER_BOOM]") {
                             return (
@@ -705,8 +669,8 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
                             )
                                 .into_response();
                         }
-                        let has_nsfw_img = req.images_base64.iter().any(|b| b == &nsfw_b64_route);
-                        let p = if has_nsfw_img || title.contains("[FLAG_ME]") {
+                        let has_nsfw = req.images_base64.iter().any(|b| b == &nsfw_b64);
+                        let p = if has_nsfw || title.contains("[FLAG_ME]") {
                             0.91
                         } else {
                             0.04
@@ -724,8 +688,8 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
                                 nsfw_prob: p,
                                 text_prob: Some(text_p),
                                 title_prob: Some(text_p),
-                                image_prob: has_nsfw_img.then_some(0.91),
-                                per_image_probs: if has_nsfw_img { vec![0.91] } else { vec![] },
+                                image_prob: has_nsfw.then_some(0.91),
+                                per_image_probs: if has_nsfw { vec![0.91] } else { vec![] },
                                 ..Default::default()
                             }),
                         )
@@ -736,8 +700,7 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
             .route(
                 "/flaky-nsfw.jpg",
                 get(move || {
-                    let ready = img_flag_route.load(Ordering::SeqCst);
-                    let bytes = nsfw_jpeg.clone();
+                    let (ready, bytes) = (img_flag.load(Ordering::SeqCst), nsfw_jpeg.clone());
                     async move {
                         if !ready {
                             (StatusCode::SERVICE_UNAVAILABLE, Vec::<u8>::new()).into_response()
@@ -750,44 +713,34 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     )
     .await;
 
-    let dir = tempdir().unwrap();
-    let events = Arc::new(RecordedEvents::default());
-    let engine = make_filter_engine_with_events(
-        dir.path(),
-        true,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            ..Default::default()
-        },
-        events.clone(),
-    );
-    engine.set_allow_loopback_image_urls_for_testing(true);
-
-    // 1. Batch with duplicate (target_key, content_sig) + 1 failing item + 1 valid flagged item
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), true, true, |_| {});
     let dup_target = eval_target("addon:workshop:3001", "Clean Map");
-    let batch_res = engine
-        .evaluate_filter_items(vec![
+    let batch_res = h
+        .eval(vec![
             dup_target.clone(),
             dup_target.clone(),
             eval_target("addon:workshop:3002", "[SERVER_BOOM] Broken Item"),
             eval_target("addon:workshop:3003", "[FLAG_ME] Adult Mod"),
         ])
-        .await
-        .unwrap();
+        .await;
 
-    // 4 items returned in input order: 3001 (Completed), 3001 (Completed), 3002 (Failed), 3003 (Completed)
-    assert_eq!(batch_res.items.len(), 4);
-    assert_eq!(batch_res.items[0].target_key, "addon:workshop:3001");
-    assert_eq!(batch_res.items[1].target_key, "addon:workshop:3001");
-    assert_eq!(batch_res.items[2].target_key, "addon:workshop:3002");
-    assert_eq!(batch_res.items[3].target_key, "addon:workshop:3003");
+    let keys: Vec<_> = batch_res
+        .items
+        .iter()
+        .map(|i| i.target_key.as_str())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "addon:workshop:3001",
+            "addon:workshop:3001",
+            "addon:workshop:3002",
+            "addon:workshop:3003",
+        ]
+    );
     assert!(matches!(
         &batch_res.items[0].outcome,
-        FilterTargetOutcome::Completed {
-            verdict,
-            complete: true
-        } if !verdict.flagged && verdict.complete
+        FilterTargetOutcome::Completed { verdict, complete: true } if !verdict.flagged && verdict.complete
     ));
     assert!(matches!(
         &batch_res.items[2].outcome,
@@ -795,32 +748,28 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     ));
     assert!(matches!(
         &batch_res.items[3].outcome,
-        FilterTargetOutcome::Completed {
-            verdict,
-            complete: true
-        } if verdict.flagged && verdict.complete
+        FilterTargetOutcome::Completed { verdict, complete: true } if verdict.flagged && verdict.complete
     ));
-    // Dedup ensured only 3 backend /predict calls (3001 once, 3002 once, 3003 once), NOT 4!
     assert_eq!(predict_calls.load(Ordering::SeqCst), 3);
 
-    // Verify FilterVerdictsUpdated events stream per completed card with canonical policy_signature matching snapshot
-    let snap = engine.snapshot().unwrap();
+    let snap = h.engine.snapshot().unwrap();
     assert_eq!(snap.filter_policy_signature, batch_res.policy_signature);
-    let drained = events.drain();
-    let streamed_keys: Vec<String> = drained
-        .iter()
+    let streamed_keys: Vec<String> = h
+        .events
+        .drain()
+        .into_iter()
         .filter_map(|ev| match ev {
             CoreEvent::FilterVerdictsUpdated {
                 verdicts,
                 policy_signature: Some(sig),
                 cache_generation,
-            } if sig == &snap.filter_policy_signature
-                && *cache_generation == snap.filter_cache_generation =>
+            } if sig == snap.filter_policy_signature
+                && cache_generation == snap.filter_cache_generation =>
             {
                 Some(
                     verdicts
-                        .iter()
-                        .map(|v| v.target_key.clone())
+                        .into_iter()
+                        .map(|v| v.target_key)
                         .collect::<Vec<_>>(),
                 )
             }
@@ -829,252 +778,145 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
         .flatten()
         .collect();
     assert_eq!(streamed_keys.len(), 2);
-    assert!(streamed_keys.contains(&"addon:workshop:3001".to_string()));
-    assert!(streamed_keys.contains(&"addon:workshop:3003".to_string()));
-    assert!(!streamed_keys.contains(&"addon:workshop:3002".to_string()));
-
-    // Verify snapshot.cached_filter_verdicts is populated immediately at startup / snapshot()!
+    assert!(
+        streamed_keys.contains(&"addon:workshop:3001".to_string())
+            && streamed_keys.contains(&"addon:workshop:3003".to_string())
+    );
     assert_eq!(snap.cached_filter_verdicts.len(), 2);
 
-    // 2. Fail-open cache poisoning guard: transient image 503 must return `complete: false`, NOT emit final event, and NOT cache `!flagged`!
     let flaky_url = format!("{base_url}/flaky-nsfw.jpg");
-    let first_try = engine
-        .evaluate_filter_items(vec![FilterEvaluationTarget {
-            image_sources: vec![flaky_url.clone()],
-            ..eval_target("ws:3099", "Innocent Title With NSFW Preview")
-        }])
-        .await
-        .unwrap();
-    assert_eq!(first_try.items.len(), 1);
-    match &first_try.items[0].outcome {
-        FilterTargetOutcome::Completed { verdict, complete } => {
-            assert!(
-                !verdict.flagged,
-                "when preview returns 503, text-only score is safe"
-            );
-            assert!(
-                !complete,
-                "incomplete safe verdict must report complete == false"
-            );
-            assert!(!verdict.complete);
-        }
-        other => panic!("expected Completed(complete=false), got {other:?}"),
-    }
-    let incomplete_events = events.drain();
-    assert!(
-        !incomplete_events
-            .iter()
-            .any(|ev| matches!(ev, CoreEvent::FilterVerdictsUpdated { .. })),
-        "incomplete safe evaluation must NOT emit final FilterVerdictsUpdated"
-    );
+    let first_try = h
+        .eval(vec![eval_target(
+            "ws:3099",
+            "Innocent Title With NSFW Preview",
+        )
+        .images(&[&flaky_url])])
+        .await;
+    let (verdict, complete) = expect_completed(&first_try.items[0].outcome);
+    assert!(!verdict.flagged && !complete && !verdict.complete);
+    assert!(!h
+        .events
+        .drain()
+        .iter()
+        .any(|ev| matches!(ev, CoreEvent::FilterVerdictsUpdated { .. })));
 
-    // Now the image server recovers (200 OK). Re-evaluating with `bypass_cache: false` MUST NOT hit a poisoned safe cache!
     img_available.store(true, Ordering::SeqCst);
-    let second_try = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                image_sources: vec![flaky_url],
-                ..eval_target("ws:3099", "Innocent Title With NSFW Preview")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(
-        second_try[0].flagged && second_try[0].complete,
-        "transient image failure must not poison filter_verdicts with false-safe!"
-    );
+    let second_try = h
+        .eval_one(eval_target("ws:3099", "Innocent Title With NSFW Preview").images(&[&flaky_url]))
+        .await;
+    assert!(second_try.flagged && second_try.complete);
 
-    // 3. Stale policy_sig pruning: changing threshold via save_config prunes old policy rows immediately
-    let mut updated_cfg = engine.config();
-    updated_cfg.filter.flag_threshold = 0.65;
-    engine.save_config_nonblocking(updated_cfg).await.unwrap();
-    let _ = engine
-        .evaluate_filter_items(vec![dup_target])
-        .await
-        .unwrap();
-    // Total rows across entire `filter_verdicts` table must only belong to the new policy_sig (1 row)!
-    assert_eq!(engine.clear_filter_cache().unwrap().count, 1);
+    h.update_filter(|c| c.flag_threshold = 0.65).await;
+    let _ = h.eval(vec![dup_target]).await;
+    assert_eq!(h.engine.clear_filter_cache().unwrap().count, 1);
 }
 
 #[test]
 fn local_non_workshop_vpk_in_place_edit_migrates_unbound_and_bound_exclusions() {
-    let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
-    let unbound_vpk = loading_dir.join("custom_survivor_alpha.vpk");
-    let bound_vpk = loading_dir.join("custom_survivor_beta.vpk");
-
-    create_test_vpk(
-        &unbound_vpk,
+    let h = FilterHarness::new(false, |_, _| {});
+    h.write_vpk(
+        "custom_survivor_alpha.vpk",
         "Local Alpha Skin",
-        "LocalAuthor",
-        false,
-        None,
         b"alpha-v1-bytes",
     );
-    create_test_vpk(
-        &bound_vpk,
+    h.write_vpk(
+        "custom_survivor_beta.vpk",
         "Local Beta Skin",
-        "LocalAuthor",
-        false,
-        None,
         b"beta-v1-bytes",
     );
 
-    let engine = make_engine(
-        dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            ..Default::default()
-        },
-        Arc::new(MockSteamBridge::new(false)),
+    let find_by_name = |snap: &DashboardSnapshot, name: &str| {
+        snap.addons
+            .iter()
+            .find(|a| {
+                a.install_state == InstallState::Installed
+                    && a.current_file_name.as_deref() == Some(name)
+            })
+            .unwrap()
+            .clone()
+    };
+    let snap1 = h.engine.scan().unwrap();
+    let (alpha_v1, beta_v1) = (
+        find_by_name(&snap1, "custom_survivor_alpha.vpk"),
+        find_by_name(&snap1, "custom_survivor_beta.vpk"),
     );
-
-    let snap1 = engine.scan().unwrap();
-    assert_eq!(snap1.addons.len(), 2);
-
-    let alpha_v1 = snap1
-        .addons
-        .iter()
-        .find(|a| a.current_file_name.as_deref() == Some("custom_survivor_alpha.vpk"))
-        .unwrap()
-        .clone();
-    let beta_v1 = snap1
-        .addons
-        .iter()
-        .find(|a| a.current_file_name.as_deref() == Some("custom_survivor_beta.vpk"))
-        .unwrap()
-        .clone();
-    assert!(alpha_v1.workshop_id.is_none());
-    assert!(alpha_v1.id.as_str().starts_with("hash:"));
-    assert!(beta_v1.workshop_id.is_none());
-    assert!(beta_v1.id.as_str().starts_with("hash:"));
+    assert!(alpha_v1.workshop_id.is_none() && alpha_v1.id.as_str().starts_with("hash:"));
+    assert!(beta_v1.workshop_id.is_none() && beta_v1.id.as_str().starts_with("hash:"));
     let beta_hash_v1 = beta_v1.content_hash.clone().unwrap();
 
-    // Unbound exclusion on alpha_v1
-    engine
-        .upsert_filter_exclusion(UpsertFilterExclusionRequest {
-            addon_id: alpha_v1.id.clone(),
-            display_level: ExclusionDisplayLevel::HideImage,
-            bind_fingerprint: Some(false),
-            note: Some("Unbound local exclusion".into()),
-        })
-        .unwrap();
+    h.upsert_excl(
+        &alpha_v1.id,
+        ExclusionDisplayLevel::HideImage,
+        Some(false),
+        Some("Unbound local exclusion"),
+    );
+    h.upsert_excl(
+        &beta_v1.id,
+        ExclusionDisplayLevel::BlurImage,
+        Some(true),
+        Some("Bound local exclusion"),
+    );
 
-    // Fingerprint-bound exclusion on beta_v1
-    engine
-        .upsert_filter_exclusion(UpsertFilterExclusionRequest {
-            addon_id: beta_v1.id.clone(),
-            display_level: ExclusionDisplayLevel::BlurImage,
-            bind_fingerprint: Some(true),
-            note: Some("Bound local exclusion".into()),
-        })
-        .unwrap();
-
-    // Modify both local VPKs in-place on disk with new payload hashes
-    create_test_vpk(
-        &unbound_vpk,
+    h.write_vpk(
+        "custom_survivor_alpha.vpk",
         "Local Alpha Skin",
-        "LocalAuthor",
-        false,
-        None,
         b"alpha-v2-modified-payload",
     );
-    create_test_vpk(
-        &bound_vpk,
+    h.write_vpk(
+        "custom_survivor_beta.vpk",
         "Local Beta Skin",
-        "LocalAuthor",
-        false,
-        None,
         b"beta-v2-modified-payload",
     );
 
-    let snap2 = engine.scan().unwrap();
-    let alpha_v2 = snap2
-        .addons
-        .iter()
-        .find(|a| {
-            a.install_state == l4a_protocol::InstallState::Installed
-                && a.current_file_name.as_deref() == Some("custom_survivor_alpha.vpk")
-        })
-        .unwrap();
-    let beta_v2 = snap2
-        .addons
-        .iter()
-        .find(|a| {
-            a.install_state == l4a_protocol::InstallState::Installed
-                && a.current_file_name.as_deref() == Some("custom_survivor_beta.vpk")
-        })
-        .unwrap();
+    let snap2 = h.engine.scan().unwrap();
+    let (alpha_v2, beta_v2) = (
+        find_by_name(&snap2, "custom_survivor_alpha.vpk"),
+        find_by_name(&snap2, "custom_survivor_beta.vpk"),
+    );
     assert_ne!(alpha_v1.id, alpha_v2.id);
     assert_ne!(beta_v1.id, beta_v2.id);
-
     assert_eq!(snap2.filter_exclusions.len(), 2);
 
-    // Unbound exclusion migrated to alpha_v2 and stays valid!
     let excl_alpha = snap2
         .filter_exclusions
         .iter()
         .find(|e| e.addon_id == alpha_v2.id)
-        .expect("unbound exclusion must migrate to new hash AddonId");
-    assert!(!excl_alpha.bind_fingerprint);
-    assert!(excl_alpha.fingerprint_valid);
+        .unwrap();
+    assert!(!excl_alpha.bind_fingerprint && excl_alpha.fingerprint_valid);
 
-    // Bound exclusion migrated to beta_v2, preserving bound_fingerprint = beta_hash_v1 and marking fingerprint_valid = false!
     let excl_beta = snap2
         .filter_exclusions
         .iter()
         .find(|e| e.addon_id == beta_v2.id)
-        .expect(
-            "bound exclusion must migrate to new hash AddonId instead of stranding on dead row",
-        );
-    assert!(excl_beta.bind_fingerprint);
+        .unwrap();
+    assert!(excl_beta.bind_fingerprint && !excl_beta.fingerprint_valid);
     assert_eq!(
         excl_beta.bound_fingerprint.as_deref(),
         Some(beta_hash_v1.as_str())
     );
     assert_eq!(excl_beta.current_fingerprint, beta_v2.content_hash);
-    assert!(!excl_beta.fingerprint_valid);
 }
 
 #[tokio::test]
 async fn ssrf_loopback_blocked_by_default_and_max_images_clamped_on_toml_load() {
-    // 1. Verify settings.toml clamps maxImages and ignores removed legacy preset/localParams fields
     let dir = tempdir().unwrap();
     let settings_path = dir.path().join("settings.toml");
-    std::fs::write(
-        &settings_path,
-        r#"
-loadingDir = ""
-workshopDir = ""
-
-[filter]
-enabled = true
-localCommand = "python l4filter.py --stdio"
-maxImages = 99
-preset = "strict"
-"#,
-    )
-    .unwrap();
+    std::fs::write(&settings_path, "loadingDir = \"\"\nworkshopDir = \"\"\n[filter]\nenabled = true\nlocalCommand = \"python l4filter.py --stdio\"\nmaxImages = 99\npreset = \"strict\"\n").unwrap();
     let loaded = l4a_core::load_config(&settings_path).unwrap();
-    assert!(loaded.filter.enabled);
-    assert_eq!(loaded.filter.max_images, 8);
+    assert!(loaded.filter.enabled && loaded.filter.max_images == 8);
 
-    // 2. Verify loopback image URLs are NOT fetched in production mode (default allow_loopback = false)
     let loopback_img_hits = Arc::new(AtomicUsize::new(0));
     let hits_ref = loopback_img_hits.clone();
-    let jpeg = make_tiny_jpeg(250, 10, 10);
+    let (jpeg, _, _) = make_tiny_jpeg(250, 10, 10);
 
     let base_url = start_router(
         Router::new()
             .route(
                 "/secret-internal.jpg",
                 get(move || {
-                    let hits_ref = hits_ref.clone();
-                    let bytes = jpeg.clone();
+                    let (hits, bytes) = (hits_ref.clone(), jpeg.clone());
                     async move {
-                        hits_ref.fetch_add(1, Ordering::SeqCst);
+                        hits.fetch_add(1, Ordering::SeqCst);
                         jpeg_response(bytes)
                     }
                 }),
@@ -1082,10 +924,7 @@ preset = "strict"
             .route(
                 "/predict",
                 post(|Json(req): Json<RawFilterPredictRequest>| async move {
-                    assert!(
-                        req.images_base64.is_empty() && req.image_base64.is_none(),
-                        "blocked SSRF URL must never be forwarded or uploaded"
-                    );
+                    assert!(req.images_base64.is_empty() && req.image_base64.is_none());
                     Json(FilterProbabilities {
                         prob: 0.05,
                         gore_prob: 0.01,
@@ -1097,62 +936,39 @@ preset = "strict"
     )
     .await;
 
-    let engine = make_filter_engine(
-        dir.path(),
-        true,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            ..Default::default()
-        },
-    );
-    // Intentionally do NOT call set_allow_loopback_image_urls_for_testing(true)!
-    let _ = engine
-        .evaluate_filter_items(vec![FilterEvaluationTarget {
-            image_sources: vec![
-                format!("{base_url}/secret-internal.jpg"),
-                "http://169.254.169.254/latest/meta-data/".into(),
-                "https://evil.example.com/track.jpg".into(),
-            ],
-            bypass_cache: true,
-            ..eval_target("ws:8888", "SSRF Probe Addon")
-        }])
-        .await
-        .unwrap();
-
-    assert_eq!(
-        loopback_img_hits.load(Ordering::SeqCst),
-        0,
-        "production mode must never fetch loopback image URLs without explicit testing flag"
-    );
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), true, false, |_| {});
+    let _ = h
+        .eval(vec![eval_target("ws:8888", "SSRF Probe Addon")
+            .images(&[
+                &format!("{base_url}/secret-internal.jpg"),
+                "http://169.254.169.254/latest/meta-data/",
+                "https://evil.example.com/track.jpg",
+            ])
+            .bypass()])
+        .await;
+    assert_eq!(loopback_img_hits.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
-    let safe_jpeg = make_tiny_jpeg(10, 200, 10);
-    let nsfw_jpeg = make_tiny_jpeg(245, 12, 195);
-    let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
-    let safe_data_url = format!("data:image/jpeg;base64,{}", STANDARD.encode(&safe_jpeg));
-    let nsfw_data_url = format!("data:image/jpeg;base64,{nsfw_b64}");
-
-    // 1. CustomEndpoint mode against a strict stock Left4Filters `/predict` mock that REJECTS
-    //    `imagesBase64` / `imageBase64` with HTTP 400 and requires `images_base64`!
+    let (_, _, safe_data_url) = make_tiny_jpeg(10, 200, 10);
+    let (_, nsfw_b64, nsfw_data_url) = make_tiny_jpeg(245, 12, 195);
     let strict_nsfw_b64 = nsfw_b64.clone();
     let saw_snake_images = Arc::new(AtomicUsize::new(0));
     let saw_ref = saw_snake_images.clone();
+
     let base_url = start_router(Router::new().route(
         "/predict",
         post(move |Json(raw): Json<Value>| {
-            let strict_nsfw_b64 = strict_nsfw_b64.clone();
-            let saw_ref = saw_ref.clone();
+            let (strict_nsfw_b64, saw_ref) = (strict_nsfw_b64.clone(), saw_ref.clone());
             async move {
-                if raw.get("imagesBase64").is_some()
-                    || raw.get("imageBase64").is_some()
-                    || raw.get("imageUrls").is_some()
+                if ["imagesBase64", "imageBase64", "imageUrls"]
+                    .iter()
+                    .any(|k| raw.get(*k).is_some())
                 {
                     return (
                         StatusCode::BAD_REQUEST,
-                        Json(json!({"error": "camelCase image keys rejected by raw /predict"})),
+                        Json(json!({"error": "camelCase keys rejected"})),
                     )
                         .into_response();
                 }
@@ -1164,18 +980,18 @@ async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
                 if !imgs.is_empty() {
                     saw_ref.fetch_add(1, Ordering::SeqCst);
                 }
-                let is_nsfw = imgs
+                let p = if imgs
                     .iter()
                     .filter_map(Value::as_str)
-                    .any(|s| s == strict_nsfw_b64);
-                let p = if is_nsfw { 0.91 } else { 0.02 };
+                    .any(|s| s == strict_nsfw_b64)
+                {
+                    0.91
+                } else {
+                    0.02
+                };
                 (
                     StatusCode::OK,
-                    Json(json!({
-                        "prob": p,
-                        "gore_prob": 0.01,
-                        "nsfw_prob": p,
-                    })),
+                    Json(json!({ "prob": p, "gore_prob": 0.01, "nsfw_prob": p })),
                 )
                     .into_response()
             }
@@ -1183,45 +999,31 @@ async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
     ))
     .await;
 
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &base_url),
-            subdivide_modalities: true,
-            modality_threshold: 0.30,
-            ..Default::default()
-        },
+    let h = FilterHarness::bridge(&base_url, false, false, |c| {
+        c.subdivide_modalities = true;
+        c.modality_threshold = 0.30;
+    });
+    let custom = h
+        .eval_one(
+            eval_target("ws:9100", "Clean Title")
+                .desc("Clean desc")
+                .tags(&["Skin"])
+                .images(&[&safe_data_url, &nsfw_data_url])
+                .rev("rev-custom"),
+        )
+        .await;
+    assert!(
+        custom.flagged
+            && custom.evaluated_image_indices == vec![0, 1]
+            && custom.sensitive_image_indices == vec![1]
     );
-
-    let custom_verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                description: Some("Clean desc".into()),
-                tags: vec!["Skin".into()],
-                image_sources: vec![safe_data_url.clone(), nsfw_data_url.clone()],
-                revision_hint: Some("rev-custom".into()),
-                ..eval_target("ws:9100", "Clean Title")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(custom_verdicts[0].flagged);
-    assert_eq!(custom_verdicts[0].evaluated_image_indices, vec![0, 1]);
-    assert_eq!(custom_verdicts[0].sensitive_image_indices, vec![1]);
-    // Joint + 2 per-image unimodal calls all carried `images_base64`
     assert!(saw_snake_images.load(Ordering::SeqCst) >= 3);
 
-    // 2. Local mode: spawn a strict Python JSONL stdio worker that errors if `imagesBase64` /
-    //    `imageBase64` is sent, requires `images_base64`, and verifies slot 1 identification.
-    let worker_cmd = write_stdio_worker(
-        dir.path(),
+    let worker_cmd = write_py_worker(
+        h.path(),
         "strict_snake_stdio.py",
-        "MockSnakeModel",
-        "1.0.0",
-        "CPUExecutionProvider",
+        ("MockSnakeModel", "1.0.0", "CPUExecutionProvider"),
+        "",
         &format!(
             r#"        if "imagesBase64" in req or "imageBase64" in req:
             print(json.dumps({{"id": req_id, "error": "camelCase image field rejected"}}), flush=True)
@@ -1230,134 +1032,90 @@ async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
         p = 0.93 if "{nsfw_b64}" in imgs else 0.02
         print(json.dumps({{"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}}), flush=True)"#
         ),
+        None,
     );
-
-    let mut local_cfg = engine.config();
-    local_cfg.filter.local_command = worker_cmd;
-    local_cfg.filter.max_images = 4;
-    engine.save_config_nonblocking(local_cfg).await.unwrap();
-
-    engine.start_local_filter_service().await.unwrap();
-    let local_verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                description: Some("Clean local desc".into()),
-                tags: vec!["Skin".into()],
-                image_sources: vec![safe_data_url, nsfw_data_url],
-                revision_hint: Some("rev-local".into()),
-                ..eval_target("ws:9101", "Clean Local Addon")
-            }])
-            .await
-            .unwrap(),
+    h.update_filter(|c| {
+        c.local_command = worker_cmd;
+        c.max_images = 4;
+    })
+    .await;
+    h.engine.start_local_filter_service().await.unwrap();
+    let local = h
+        .eval_one(
+            eval_target("ws:9101", "Clean Local Addon")
+                .desc("Clean local desc")
+                .tags(&["Skin"])
+                .images(&[&safe_data_url, &nsfw_data_url])
+                .rev("rev-local"),
+        )
+        .await;
+    assert!(
+        local.flagged
+            && local.evaluated_image_indices == vec![0, 1]
+            && local.sensitive_image_indices == vec![1]
     );
-    assert!(local_verdicts[0].flagged);
-    assert_eq!(local_verdicts[0].evaluated_image_indices, vec![0, 1]);
-    assert_eq!(local_verdicts[0].sensitive_image_indices, vec![1]);
-
-    engine.shutdown().await;
+    h.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn in_place_addon_vpk_rescan_invalidates_snapshot_cached_filter_verdict() {
-    let base_url = start_router(Router::new().route(
+    let base_url = start_predict_server(
         "/predict",
-        post(|Json(req): Json<RawFilterPredictRequest>| async move {
-            let title = req.title.unwrap_or_default();
-            let p = if title.contains("Explicit V2") {
-                0.94
-            } else {
-                0.03
-            };
-            Json(FilterProbabilities {
-                prob: p,
-                gore_prob: 0.01,
-                nsfw_prob: p,
-                text_prob: Some(p),
-                title_prob: Some(p),
-                ..Default::default()
-            })
-        }),
-    ))
+        |Json(req): Json<RawFilterPredictRequest>| async move {
+            Json(text_probs(
+                if req.title.as_deref().unwrap_or("").contains("Explicit V2") {
+                    0.94
+                } else {
+                    0.03
+                },
+            ))
+        },
+    )
     .await;
 
-    let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let vpk_path = loading_dir.join("777888.vpk");
-    create_test_vpk(
-        &vpk_path,
-        "Safe V1 Survivor",
-        "Mapper",
-        false,
-        None,
-        b"v1-safe-bytes",
-    );
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), false, false, |_| {});
+    h.write_vpk("777888.vpk", "Safe V1 Survivor", b"v1-safe-bytes");
 
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            ..Default::default()
-        },
-    );
+    let snap1 = h.engine.scan().unwrap();
+    assert_eq!(snap1.addons[0].id.as_str(), "ws:777888");
 
-    let snap1 = engine.scan().unwrap();
-    assert_eq!(snap1.addons.len(), 1);
-    let addon_v1 = &snap1.addons[0];
-    assert_eq!(addon_v1.id.as_str(), "ws:777888");
-
-    let target_v1 = l4a_core::filter::build_addon_filter_target(addon_v1);
+    let target_v1 = l4a_core::filter::build_addon_filter_target(&snap1.addons[0]);
     let expected_rev_v1 = target_v1.revision_hint.clone();
-    let batch1 = engine.evaluate_filter_items(vec![target_v1]).await.unwrap();
-    let verdicts1 = unwrap_verdicts(batch1);
-    assert!(!verdicts1[0].flagged);
-    assert_eq!(verdicts1[0].revision_hint, expected_rev_v1);
-
-    let snap_cached = engine.snapshot().unwrap();
-    assert_eq!(snap_cached.cached_filter_verdicts.len(), 1);
+    let v1 = h.eval_one(target_v1).await;
+    assert!(!v1.flagged && v1.revision_hint == expected_rev_v1);
     assert_eq!(
-        snap_cached.cached_filter_verdicts[0].revision_hint,
+        h.engine.snapshot().unwrap().cached_filter_verdicts[0].revision_hint,
         expected_rev_v1
     );
 
-    // Modify 777888.vpk in-place on disk (same AddonId `ws:777888`, new content/title)
-    create_test_vpk(
-        &vpk_path,
+    h.write_vpk(
+        "777888.vpk",
         "Explicit V2 Survivor",
-        "Mapper",
-        false,
-        None,
         b"v2-modified-nsfw-bytes-longer",
     );
-    let snap2 = engine.scan().unwrap();
-    assert_eq!(snap2.addons.len(), 1);
-    assert_eq!(snap2.addons[0].id.as_str(), "ws:777888");
-    assert!(
-        snap2.cached_filter_verdicts.is_empty(),
-        "in-place VPK update must immediately drop stale cached verdict from snapshot"
-    );
+    let snap2 = h.engine.scan().unwrap();
+    assert!(snap2.cached_filter_verdicts.is_empty());
 
-    let target_v2 = l4a_core::filter::build_addon_filter_target(&snap2.addons[0]);
-    let verdicts2 = unwrap_verdicts(engine.evaluate_filter_items(vec![target_v2]).await.unwrap());
-    assert!(verdicts2[0].flagged);
-    assert_eq!(engine.snapshot().unwrap().cached_filter_verdicts.len(), 1);
+    let v2 = h
+        .eval_one(l4a_core::filter::build_addon_filter_target(
+            &snap2.addons[0],
+        ))
+        .await;
+    assert!(v2.flagged);
+    assert_eq!(h.engine.snapshot().unwrap().cached_filter_verdicts.len(), 1);
 }
 
 #[tokio::test]
 async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes() {
-    let safe_jpeg = make_tiny_jpeg(20, 210, 30);
-    let nsfw_jpeg = make_tiny_jpeg(250, 15, 200);
-    let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
-    let nsfw_b64_pred = nsfw_b64.clone();
+    let (safe_jpeg, _, _) = make_tiny_jpeg(20, 210, 30);
+    let (nsfw_jpeg, nsfw_b64, _) = make_tiny_jpeg(250, 15, 200);
 
     let base_url = start_router(
         Router::new()
             .route(
                 "/predict",
                 post(move |Json(req): Json<RawFilterPredictRequest>| {
-                    let nsfw_b64_pred = nsfw_b64_pred.clone();
+                    let nsfw_b64 = nsfw_b64.clone();
                     async move {
                         if req.title.as_deref().unwrap_or("").contains("[HARD_FAIL]") {
                             return (
@@ -1366,12 +1124,12 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
                             )
                                 .into_response();
                         }
-                        let per_img: Vec<f32> = req
+                        let per: Vec<f32> = req
                             .images_base64
                             .iter()
-                            .map(|b| if b == &nsfw_b64_pred { 0.94 } else { 0.02 })
+                            .map(|b| if b == &nsfw_b64 { 0.94 } else { 0.02 })
                             .collect();
-                        let max_img = per_img.iter().copied().fold(0.0_f32, f32::max);
+                        let max_img = per.iter().copied().fold(0.0_f32, f32::max);
                         (
                             StatusCode::OK,
                             Json(FilterProbabilities {
@@ -1380,8 +1138,8 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
                                 nsfw_prob: max_img.max(0.02),
                                 text_prob: Some(0.02),
                                 title_prob: Some(0.02),
-                                image_prob: (!per_img.is_empty()).then_some(max_img),
-                                per_image_probs: per_img,
+                                image_prob: (!per.is_empty()).then_some(max_img),
+                                per_image_probs: per,
                                 ..Default::default()
                             }),
                         )
@@ -1391,122 +1149,90 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
             )
             .route(
                 "/img/missing_0.jpg",
-                get(|| async { (StatusCode::NOT_FOUND, Vec::<u8>::new()).into_response() }),
+                get(|| async { (StatusCode::NOT_FOUND, Vec::<u8>::new()) }),
             )
             .route(
                 "/img/safe_1.jpg",
-                get(move || {
-                    let bytes = safe_jpeg.clone();
-                    async move { jpeg_response(bytes) }
-                }),
+                get(move || async move { jpeg_response(safe_jpeg.clone()) }),
             )
             .route(
                 "/img/nsfw_2.jpg",
-                get(move || {
-                    let bytes = nsfw_jpeg.clone();
-                    async move { jpeg_response(bytes) }
-                }),
+                get(move || async move { jpeg_response(nsfw_jpeg.clone()) }),
             ),
     )
     .await;
 
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            subdivide_modalities: true,
-            modality_threshold: 0.30,
-            ..Default::default()
-        },
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), false, true, |c| {
+        c.subdivide_modalities = true;
+        c.modality_threshold = 0.30;
+    });
+    let (u0, u1, u2) = (
+        format!("{base_url}/img/missing_0.jpg"),
+        format!("{base_url}/img/safe_1.jpg"),
+        format!("{base_url}/img/nsfw_2.jpg"),
     );
-    engine.set_allow_loopback_image_urls_for_testing(true);
 
-    let url_0_404 = format!("{base_url}/img/missing_0.jpg");
-    let url_1_safe = format!("{base_url}/img/safe_1.jpg");
-    let url_2_nsfw = format!("{base_url}/img/nsfw_2.jpg");
-
-    let batch = engine
-        .evaluate_filter_items(vec![
-            // Item A: slot 0 404s, slot 1 safe, slot 2 NSFW -> evaluated=[1, 2], sensitive=[2], complete=true
-            FilterEvaluationTarget {
-                image_sources: vec![url_0_404.clone(), url_1_safe.clone(), url_2_nsfw],
-                revision_hint: Some("r1".into()),
-                ..eval_target("ws:slot-flagged", "Gallery With Missing Cover")
-            },
-            // Item B: slot 0 404s, slot 1 safe -> unflagged with load error -> complete=false!
-            FilterEvaluationTarget {
-                image_sources: vec![url_0_404, url_1_safe],
-                revision_hint: Some("r1".into()),
-                ..eval_target(
-                    "ws:slot-incomplete-safe",
-                    "Safe Item With Missing Gallery Slot",
-                )
-            },
-            // Item C: backend 502 -> FilterTargetOutcome::Failed
-            FilterEvaluationTarget {
-                revision_hint: Some("r1".into()),
-                ..eval_target("ws:slot-failed", "[HARD_FAIL] Broken Upstream")
-            },
+    let batch = h
+        .eval(vec![
+            eval_target("ws:slot-flagged", "Gallery With Missing Cover")
+                .images(&[&u0, &u1, &u2])
+                .rev("r1"),
+            eval_target(
+                "ws:slot-incomplete-safe",
+                "Safe Item With Missing Gallery Slot",
+            )
+            .images(&[&u0, &u1])
+            .rev("r1"),
+            eval_target("ws:slot-failed", "[HARD_FAIL] Broken Upstream").rev("r1"),
         ])
-        .await
-        .unwrap();
+        .await;
 
-    assert_eq!(batch.items.len(), 3);
-
-    match &batch.items[0].outcome {
-        FilterTargetOutcome::Completed { verdict, complete } => {
-            assert!(verdict.flagged);
-            assert!(!*complete && !verdict.complete);
-            assert_eq!(verdict.evaluated_image_indices, vec![1, 2]);
-            assert_eq!(verdict.sensitive_image_indices, vec![2]);
-        }
-        other => panic!("expected Completed for item 0, got {other:?}"),
-    }
-
-    match &batch.items[1].outcome {
-        FilterTargetOutcome::Completed { verdict, complete } => {
-            assert!(!verdict.flagged);
-            assert!(!*complete && !verdict.complete);
-            assert_eq!(verdict.evaluated_image_indices, vec![1]);
-            assert!(verdict.sensitive_image_indices.is_empty());
-        }
-        other => panic!("expected Completed(complete=false) for item 1, got {other:?}"),
-    }
-
+    let (v0, c0) = expect_completed(&batch.items[0].outcome);
+    assert!(
+        v0.flagged
+            && !c0
+            && !v0.complete
+            && v0.evaluated_image_indices == vec![1, 2]
+            && v0.sensitive_image_indices == vec![2]
+    );
+    let (v1, c1) = expect_completed(&batch.items[1].outcome);
+    assert!(
+        !v1.flagged
+            && !c1
+            && !v1.complete
+            && v1.evaluated_image_indices == vec![1]
+            && v1.sensitive_image_indices.is_empty()
+    );
     assert!(matches!(
         &batch.items[2].outcome,
         FilterTargetOutcome::Failed { error } if error.contains("502")
     ));
-
-    assert!(engine.snapshot().unwrap().cached_filter_verdicts.is_empty());
+    assert!(h
+        .engine
+        .snapshot()
+        .unwrap()
+        .cached_filter_verdicts
+        .is_empty());
 }
 
 #[tokio::test]
 async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
-    let safe_jpeg = make_tiny_jpeg(25, 200, 25);
-    let nsfw_jpeg = make_tiny_jpeg(245, 25, 210);
-    let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
-    let nsfw_data_url = format!("data:image/jpeg;base64,{nsfw_b64}");
+    let (safe_jpeg, _, _) = make_tiny_jpeg(25, 200, 25);
+    let (_, nsfw_b64, nsfw_data_url) = make_tiny_jpeg(245, 25, 210);
 
-    let nsfw_b64_pred = nsfw_b64.clone();
     let base_url = start_router(
         Router::new()
             .route(
                 "/api/v1/filter/predict",
-                post(move |Json(req): Json<FilterPredictRequest>| {
-                    let nsfw_b64_pred = nsfw_b64_pred.clone();
+                post(move |Json(raw): Json<Value>| {
+                    let nsfw_b64 = nsfw_b64.clone();
                     async move {
-                        assert!(
-                            req.image_urls.is_empty(),
-                            "mixed remote + inline sources must send all images in slot order via images_base64"
-                        );
-                        let per_img: Vec<f32> = req
+                        assert!(raw.get("imageUrls").is_none() && raw.get("image_urls").is_none());
+                        let req: RawFilterPredictRequest = serde_json::from_value(raw).unwrap();
+                        let per: Vec<f32> = req
                             .images_base64
                             .iter()
-                            .map(|b| if b == &nsfw_b64_pred { 0.93 } else { 0.02 })
+                            .map(|b| if b == &nsfw_b64 { 0.93 } else { 0.02 })
                             .collect();
                         Json(FilterProbabilities {
                             prob: 0.93,
@@ -1515,7 +1241,7 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
                             text_prob: Some(0.02),
                             title_prob: Some(0.02),
                             image_prob: Some(0.93),
-                            per_image_probs: per_img,
+                            per_image_probs: per,
                             ..Default::default()
                         })
                     }
@@ -1523,585 +1249,298 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
             )
             .route(
                 "/remote-safe-slot0.jpg",
-                get(move || {
-                    let bytes = safe_jpeg.clone();
-                    async move { jpeg_response(bytes) }
-                }),
+                get(move || async move { jpeg_response(safe_jpeg.clone()) }),
             ),
     )
     .await;
 
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &base_url),
-            subdivide_modalities: true,
-            modality_threshold: 0.30,
-            ..Default::default()
-        },
-    );
-    engine.set_allow_loopback_image_urls_for_testing(true);
-
-    // Slot 0 is a remote URL (safe), Slot 1 is a data URL (NSFW).
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                image_sources: vec![format!("{base_url}/remote-safe-slot0.jpg"), nsfw_data_url],
-                ..eval_target("ws:mixed-gallery-slots", "Mixed Gallery Item")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert_eq!(verdicts[0].evaluated_image_indices, vec![0, 1]);
-    assert_eq!(
-        verdicts[0].sensitive_image_indices,
-        vec![1],
-        "slot 1 (inline NSFW) must not shift ahead of slot 0 (remote safe)"
-    );
+    let h = FilterHarness::bridge(&base_url, false, true, |c| {
+        c.subdivide_modalities = true;
+        c.modality_threshold = 0.30;
+    });
+    let v = h
+        .eval_one(
+            eval_target("ws:mixed-gallery-slots", "Mixed Gallery Item")
+                .images(&[&format!("{base_url}/remote-safe-slot0.jpg"), &nsfw_data_url]),
+        )
+        .await;
+    assert_eq!(v.evaluated_image_indices, vec![0, 1]);
+    assert_eq!(v.sensitive_image_indices, vec![1]);
 }
 
 #[tokio::test]
 async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache() {
-    let slow_entered = Arc::new(tokio::sync::Notify::new());
-    let slow_release = Arc::new(tokio::sync::Notify::new());
-
-    let entered_route = slow_entered.clone();
-    let release_route = slow_release.clone();
-
-    let base_url = start_router(Router::new().route(
-        "/predict",
-        post(move |Json(req): Json<RawFilterPredictRequest>| {
-            let entered_route = entered_route.clone();
-            let release_route = release_route.clone();
-            async move {
-                let title = req.title.unwrap_or_default();
-                if title.contains("[SLOW_OLD_POLICY]") {
-                    entered_route.notify_one();
-                    release_route.notified().await;
-                }
-                Json(FilterProbabilities {
-                    prob: 0.80,
-                    gore_prob: 0.01,
-                    nsfw_prob: 0.80,
-                    text_prob: Some(0.80),
-                    title_prob: Some(0.80),
-                    ..Default::default()
-                })
-            }
-        }),
-    ))
-    .await;
-
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            flag_threshold: 0.72,
-            ..Default::default()
-        },
-    );
-
-    let engine_slow = engine.clone();
-    let slow_task = tokio::spawn(async move {
-        engine_slow
-            .evaluate_filter_items(vec![eval_target(
-                "ws:slow-old",
-                "[SLOW_OLD_POLICY] In-Flight Item",
-            )])
-            .await
-            .unwrap()
+    let (base_url, slow_entered, slow_release) =
+        start_gated_predict_server("/predict", "[SLOW_OLD_POLICY]", 0.80).await;
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), false, false, |c| {
+        c.flag_threshold = 0.72
     });
 
+    let slow_task = h.spawn_eval(vec![eval_target(
+        "ws:slow-old",
+        "[SLOW_OLD_POLICY] In-Flight Item",
+    )]);
     slow_entered.notified().await;
+    h.update_filter(|c| c.flag_threshold = 0.55).await;
+    let fast_task = h.spawn_eval(vec![eval_target("ws:fast-new", "Active Policy Item")]);
+    tokio::time::sleep(Duration::from_millis(200)).await;
 
-    // Switch active policy while `ws:slow-old` is in flight, and populate active policy's cache!
-    let mut next_cfg = engine.config();
-    next_cfg.filter.flag_threshold = 0.55;
-    engine.save_config_nonblocking(next_cfg).await.unwrap();
-
-    // The single stdio worker is busy with the old-policy item, so the active-policy item queues
-    // behind it and completes right after the old evaluation finishes late.
-    let engine_fast = engine.clone();
-    let fast_task = tokio::spawn(async move {
-        engine_fast
-            .evaluate_filter_items(vec![eval_target("ws:fast-new", "Active Policy Item")])
-            .await
-            .unwrap()
-    });
-    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-
-    // Now allow the old-policy evaluation to finish late
     slow_release.notify_one();
-    let slow_batch = slow_task.await.unwrap();
-    let fast_batch = fast_task.await.unwrap();
+    let (slow_batch, fast_batch) = (slow_task.await.unwrap(), fast_task.await.unwrap());
     let active_sig = fast_batch.policy_signature.clone();
     assert_ne!(slow_batch.policy_signature, active_sig);
 
-    // Active policy's cached verdict MUST remain intact, and old-policy verdict MUST NOT be persisted!
-    let snap = engine.snapshot().unwrap();
+    let snap = h.engine.snapshot().unwrap();
     assert_eq!(snap.filter_policy_signature, active_sig);
     assert_eq!(snap.cached_filter_verdicts.len(), 1);
     assert_eq!(snap.cached_filter_verdicts[0].target_key, "ws:fast-new");
-    let engine_slow = engine.clone();
-    let slow_task = tokio::spawn(async move {
-        engine_slow
-            .evaluate_filter_items(vec![eval_target(
-                "ws:before-clear",
-                "[SLOW_OLD_POLICY] Waiting during cache clear",
-            )])
-            .await
-            .unwrap()
-    });
+
+    let stale_task = h.spawn_eval(vec![eval_target(
+        "ws:before-clear",
+        "[SLOW_OLD_POLICY] Waiting during cache clear",
+    )]);
     slow_entered.notified().await;
-    let cleared = engine.clear_filter_cache().unwrap();
+    let cleared = h.engine.clear_filter_cache().unwrap();
     assert_eq!(cleared.count, 1);
     slow_release.notify_one();
-    let stale = slow_task.await.unwrap();
+    let stale = stale_task.await.unwrap();
     assert_eq!(stale.policy_signature, active_sig);
     assert!(stale.cache_generation < cleared.cache_generation);
     assert!(matches!(
         stale.items[0].outcome,
         FilterTargetOutcome::Failed { .. }
     ));
-    assert!(engine.snapshot().unwrap().cached_filter_verdicts.is_empty());
+    assert!(h
+        .engine
+        .snapshot()
+        .unwrap()
+        .cached_filter_verdicts
+        .is_empty());
 }
 
 #[tokio::test]
 async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are_bounded() {
-    let in_flight = Arc::new(AtomicUsize::new(0));
-    let peak_in_flight = Arc::new(AtomicUsize::new(0));
+    let (in_flight, peak_in_flight) =
+        (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (in_flight_ref, peak_ref) = (in_flight.clone(), peak_in_flight.clone());
 
-    let in_flight_ref = in_flight.clone();
-    let peak_ref = peak_in_flight.clone();
-
-    let base_url = start_router(Router::new().route(
-        "/predict",
-        post(move |Json(_req): Json<RawFilterPredictRequest>| {
-            let in_flight_ref = in_flight_ref.clone();
-            let peak_ref = peak_ref.clone();
-            async move {
-                let cur = in_flight_ref.fetch_add(1, Ordering::SeqCst) + 1;
-                peak_ref.fetch_max(cur, Ordering::SeqCst);
-                tokio::time::sleep(std::time::Duration::from_millis(35)).await;
-                in_flight_ref.fetch_sub(1, Ordering::SeqCst);
-                Json(FilterProbabilities {
-                    prob: 0.04,
-                    gore_prob: 0.01,
-                    nsfw_prob: 0.03,
-                    text_prob: Some(0.04),
-                    title_prob: Some(0.04),
-                    ..Default::default()
-                })
-            }
-        }),
-    ))
+    let base_url = start_predict_server("/predict", move |_| {
+        let (in_flight, peak) = (in_flight_ref.clone(), peak_ref.clone());
+        async move {
+            let cur = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            peak.fetch_max(cur, Ordering::SeqCst);
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            in_flight.fetch_sub(1, Ordering::SeqCst);
+            Json(text_probs(0.04))
+        }
+    })
     .await;
 
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            ..Default::default()
-        },
-    );
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), false, false, |_| {});
+    let unicode_batch = h
+        .eval(vec![eval_target(
+            "ws:unicode-malformed",
+            "Unicode Malformed Data URL Test",
+        )
+        .images(&["data:中文;base64,AAA", "data:image/中文;base64,AAA", "中文"])
+        .bypass()])
+        .await;
+    let (verdict, complete) = expect_completed(&unicode_batch.items[0].outcome);
+    assert!(!verdict.flagged && !complete && !verdict.complete);
 
-    // 1. Malformed multibyte UTF-8 `data:` image inputs must never panic
-    let unicode_batch = engine
-        .evaluate_filter_items(vec![FilterEvaluationTarget {
-            image_sources: vec![
-                "data:中文;base64,AAA".into(),
-                "data:image/中文;base64,AAA".into(),
-                "中文".into(),
-            ],
-            bypass_cache: true,
-            ..eval_target("ws:unicode-malformed", "Unicode Malformed Data URL Test")
-        }])
-        .await
-        .unwrap();
-    assert_eq!(unicode_batch.items.len(), 1);
-    match &unicode_batch.items[0].outcome {
-        FilterTargetOutcome::Completed { verdict, complete } => {
-            assert!(!verdict.flagged);
-            assert!(!*complete && !verdict.complete);
-        }
-        other => panic!("expected Completed(complete=false), got {other:?}"),
+    let handles: Vec<_> = (0..3)
+        .map(|b| {
+            h.spawn_eval(
+                (0..4)
+                    .map(|i| {
+                        eval_target(
+                            &format!("ws:conc-{b}-{i}"),
+                            &format!("Concurrent Item {b}-{i}"),
+                        )
+                    })
+                    .collect(),
+            )
+        })
+        .collect();
+    for handle in handles {
+        assert_eq!(handle.await.unwrap().items.len(), 4);
     }
-
-    // 2. Spawn 3 concurrent IPC batches of 4 uncached items (12 items total) and verify global
-    //    `filter_eval_semaphore` bounds concurrent backend evaluations to <= 4!
-    let mut handles = Vec::new();
-    for batch_idx in 0..3 {
-        let eng = engine.clone();
-        handles.push(tokio::spawn(async move {
-            let targets: Vec<FilterEvaluationTarget> = (0..4)
-                .map(|i| {
-                    eval_target(
-                        &format!("ws:conc-{batch_idx}-{i}"),
-                        &format!("Concurrent Item {batch_idx}-{i}"),
-                    )
-                })
-                .collect();
-            eng.evaluate_filter_items(targets).await.unwrap()
-        }));
-    }
-    for h in handles {
-        let res = h.await.unwrap();
-        assert_eq!(res.items.len(), 4);
-    }
-    let observed_peak = peak_in_flight.load(Ordering::SeqCst);
-    assert!(
-        observed_peak <= 4,
-        "expected global filter_eval_semaphore to bound concurrent /predict calls to <= 4, got {observed_peak}"
-    );
+    assert!(peak_in_flight.load(Ordering::SeqCst) <= 4);
 }
 
 #[tokio::test]
 async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error_cooldown() {
-    let dir = tempdir().unwrap();
-    let loading = dir.path().join("addons");
-    std::fs::create_dir_all(&loading).unwrap();
-
-    let vpk_path = loading.join("safe_campaign.vpk");
-    create_test_vpk(
-        &vpk_path,
-        "Safe Campaign",
-        "Mapper",
-        false,
-        None,
-        b"safe-campaign-payload",
-    );
-
     let predict_calls = Arc::new(AtomicUsize::new(0));
-    let predict_calls_srv = predict_calls.clone();
-    let base_url = start_router(Router::new().route(
-        "/predict",
-        post(move || {
-            let calls = predict_calls_srv.clone();
-            async move {
-                calls.fetch_add(1, Ordering::SeqCst);
-                Json(json!({
-                    "prob": 0.12,
-                    "gore_prob": 0.05,
-                    "nsfw_prob": 0.10
-                }))
-            }
-        }),
-    ))
+    let calls_srv = predict_calls.clone();
+    let base_url = start_predict_server("/predict", move |_| {
+        let calls = calls_srv.clone();
+        async move {
+            calls.fetch_add(1, Ordering::SeqCst);
+            Json(json!({ "prob": 0.12, "gore_prob": 0.05, "nsfw_prob": 0.10 }))
+        }
+    })
     .await;
 
-    let engine = make_filter_engine(
-        dir.path(),
-        false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-            ..Default::default()
-        },
+    let h = FilterHarness::bridge(&format!("{base_url}/predict"), false, false, |_| {});
+    h.write_vpk(
+        "safe_campaign.vpk",
+        "Safe Campaign",
+        b"safe-campaign-payload",
     );
-    let snap = engine.scan().unwrap();
-    let addon = snap.addons.first().expect("scanned addon").clone();
+    let addon = h.engine.scan().unwrap().addons.into_iter().next().unwrap();
 
-    // 1. A `ws:` target carrying both `addon_id` and a `https://` URL in `revision_hint` (4+ colons)
-    //    must NOT be misclassified as a stale local addon and must hit cache on repeat evaluation.
     let ws_target = FilterEvaluationTarget {
-        addon_id: Some(addon.id.clone()),
-        workshop_id: Some(l4a_protocol::WorkshopId(123456)),
-        description: Some("Clean description".into()),
-        tags: vec!["Campaign".into()],
-        revision_hint: Some(
-            "1763900000:Workshop Mirror Item:imgs=1:https://images.steamusercontent.com/ugc/1/a.jpg"
-                .into(),
-        ),
+        addon_id: Some(addon.id),
+        workshop_id: Some(WorkshopId(123456)),
         ..eval_target("ws:123456", "Workshop Mirror Item")
+            .desc("Clean description")
+            .tags(&["Campaign"])
+            .rev("1763900000:Workshop Mirror Item:imgs=1:https://images.steamusercontent.com/ugc/1/a.jpg")
     };
-    let first = engine
-        .evaluate_filter_items(vec![ws_target.clone()])
-        .await
-        .unwrap();
-    assert_eq!(first.items.len(), 1);
+    assert_eq!(h.eval(vec![ws_target.clone()]).await.items.len(), 1);
+    assert_eq!(h.eval(vec![ws_target]).await.items.len(), 1);
     assert_eq!(predict_calls.load(Ordering::SeqCst), 1);
 
-    let second = engine.evaluate_filter_items(vec![ws_target]).await.unwrap();
-    assert_eq!(second.items.len(), 1);
-    assert_eq!(
-        predict_calls.load(Ordering::SeqCst),
-        1,
-        "ws: target with addon_id and URL revision_hint must hit SQLite cache"
-    );
-
-    // 2. When auto-start fails after emitting `Starting`, `service_state` must transition to `Error`
-    //    (never stuck in `Starting`) and enforce the 3s restart cooldown on immediate retries.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let failing_cmd = dir.path().join("failing_filter.sh");
+        let failing_cmd = h.path().join("failing_filter.sh");
         std::fs::write(&failing_cmd, "#!/usr/bin/env sh\necho 'boom' >&2\nexit 1\n").unwrap();
         std::fs::set_permissions(&failing_cmd, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-        let mut local_cfg = engine.config();
-        local_cfg.filter.local_command = format!("\"{}\"", failing_cmd.display());
-        local_cfg.filter.auto_start_local_service = true;
-        engine.save_config_nonblocking(local_cfg).await.unwrap();
+        h.update_filter(|c| {
+            c.local_command = format!("\"{}\"", failing_cmd.display());
+            c.auto_start_local_service = true;
+        })
+        .await;
 
-        let local_target = FilterEvaluationTarget {
-            bypass_cache: true,
-            ..eval_target("ws:auto-start-fail", "Auto Start Failure Probe")
-        };
-        let batch1 = engine
-            .evaluate_filter_items(vec![local_target.clone()])
-            .await
-            .unwrap();
-        match &batch1.items[0].outcome {
-            FilterTargetOutcome::Failed { error } => {
-                assert!(
-                    error.contains("boom"),
-                    "expected failing worker stderr 'boom', got: {error}"
-                );
-            }
-            other => panic!("expected Failed outcome on broken worker boot, got {other:?}"),
-        }
-        let status = engine.get_local_filter_status().await.unwrap();
+        let local_target = eval_target("ws:auto-start-fail", "Auto Start Failure Probe").bypass();
+        assert!(matches!(
+            &h.eval(vec![local_target.clone()]).await.items[0].outcome,
+            FilterTargetOutcome::Failed { error } if error.contains("boom")
+        ));
         assert_eq!(
-            status.service_state,
-            LocalFilterServiceState::Error,
-            "failed auto-start must transition service_state out of Starting into Error"
+            h.status().await.service_state,
+            LocalFilterServiceState::Error
         );
-
-        let batch2 = engine
-            .evaluate_filter_items(vec![local_target])
-            .await
-            .unwrap();
-        match &batch2.items[0].outcome {
-            FilterTargetOutcome::Failed { error } => {
-                assert!(
-                    error.contains("冷却"),
-                    "immediate retry after startup failure must hit 3s cooldown, got: {error}"
-                );
-            }
-            other => panic!("expected cooldown Failed outcome, got {other:?}"),
-        }
+        assert!(matches!(
+            &h.eval(vec![local_target]).await.items[0].outcome,
+            FilterTargetOutcome::Failed { error } if error.contains("冷却")
+        ));
     }
 }
 
 #[tokio::test]
 async fn image_disabled_does_not_fabricate_zero_image_scores() {
     let image_only_probes = Arc::new(AtomicUsize::new(0));
-    let image_only_probes_srv = image_only_probes.clone();
+    let probes_srv = image_only_probes.clone();
 
     let base_url = start_router(Router::new().route(
         "/api/v1/filter/predict",
         post(move |Json(body): Json<Value>| {
-            let image_only_probes_srv = image_only_probes_srv.clone();
+            let probes = probes_srv.clone();
             async move {
-                let has_title = body
+                if !body
                     .get("title")
                     .and_then(|v| v.as_str())
-                    .is_some_and(|s| !s.trim().is_empty());
-                if !has_title {
-                    image_only_probes_srv.fetch_add(1, Ordering::SeqCst);
-                    return Json(json!({
-                        "prob": 0.0,
-                        "goreProb": 0.0,
-                        "nsfwProb": 0.0
-                    }));
+                    .is_some_and(|s| !s.trim().is_empty())
+                {
+                    probes.fetch_add(1, Ordering::SeqCst);
+                    return Json(json!({ "prob": 0.0, "goreProb": 0.0, "nsfwProb": 0.0 }));
                 }
-                // Simulates an endpoint with `enable_image = false`:
-                // returns textProb/titleProb, omits imageProb/perImageProbs.
                 Json(json!({
-                    "prob": 0.91,
-                    "goreProb": 0.10,
-                    "nsfwProb": 0.91,
-                    "textProb": 0.91,
-                    "titleProb": 0.91
+                    "prob": 0.91, "goreProb": 0.10, "nsfwProb": 0.91,
+                    "textProb": 0.91, "titleProb": 0.91
                 }))
             }
         }),
     ))
     .await;
 
-    let dir = tempdir().unwrap();
-    let engine = make_filter_engine(
-        dir.path(),
+    let h = FilterHarness::bridge(
+        &format!("{base_url}/api/v1/filter/predict"),
         false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(
-                dir.path(),
-                &format!("{base_url}/api/v1/filter/predict"),
-            ),
-            enable_direct_flag: true,
-            flag_threshold: 0.72,
-            subdivide_modalities: true,
-            modality_threshold: 0.30,
-            ..Default::default()
+        false,
+        |c| {
+            c.enable_direct_flag = true;
+            c.flag_threshold = 0.72;
+            c.subdivide_modalities = true;
+            c.modality_threshold = 0.30;
         },
     );
 
     let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                image_sources: vec![png_data_url.into()],
-                bypass_cache: true,
-                ..eval_target("ws:custom-img-disabled", "Sensitive Custom Endpoint Title")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert_eq!(verdicts.len(), 1);
-    let verdict = &verdicts[0];
-    assert_eq!(
-        image_only_probes.load(Ordering::SeqCst),
-        0,
-        "must not run image-only probes when server returned textProb without imageProb"
-    );
-    assert!(verdict.flagged);
-    assert_eq!(
-        verdict.decision_source,
-        FilterDecisionSource::ModelDirectFlag
-    );
+    let verdict = h
+        .eval_one(
+            eval_target("ws:custom-img-disabled", "Sensitive Custom Endpoint Title")
+                .images(&[png_data_url])
+                .bypass(),
+        )
+        .await;
+    assert_eq!(image_only_probes.load(Ordering::SeqCst), 0);
+    assert!(verdict.flagged && verdict.decision_source == FilterDecisionSource::ModelDirectFlag);
     assert!(
         verdict.probabilities.image_prob.is_none()
-            && verdict.probabilities.per_image_probs.is_empty(),
-        "image probabilities must remain absent rather than fabricated 0.0"
+            && verdict.probabilities.per_image_probs.is_empty()
     );
-    assert!(verdict.text_sensitive);
-    assert!(!verdict.image_sensitive);
-    assert!(verdict.evaluated_image_indices.is_empty());
+    assert!(
+        verdict.text_sensitive
+            && !verdict.image_sensitive
+            && verdict.evaluated_image_indices.is_empty()
+    );
 }
 
 #[tokio::test]
 async fn streaming_evaluation_emits_cached_cards_without_waiting_for_slow_cards() {
-    let slow_started = Arc::new(tokio::sync::Notify::new());
-    let slow_release = Arc::new(tokio::sync::Notify::new());
-    let slow_started_srv = slow_started.clone();
-    let slow_release_srv = slow_release.clone();
-
-    let base_url = start_router(Router::new().route(
-        "/api/v1/filter/predict",
-        post(move |Json(req): Json<FilterPredictRequest>| {
-            let started = slow_started_srv.clone();
-            let release = slow_release_srv.clone();
-            async move {
-                let title = req.title.unwrap_or_default();
-                if title.contains("[SLOW_BLOCKER]") {
-                    started.notify_one();
-                    release.notified().await;
-                }
-                let p = if title.contains("[FLAG]") { 0.91 } else { 0.04 };
-                Json(FilterProbabilities {
-                    prob: p,
-                    gore_prob: 0.01,
-                    nsfw_prob: p,
-                    text_prob: Some(p),
-                    title_prob: Some(p),
-                    ..Default::default()
-                })
-            }
-        }),
-    ))
-    .await;
-
-    let dir = tempdir().unwrap();
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let engine = make_filter_engine_with_events(
-        dir.path(),
+    let (base_url, slow_started, slow_release) =
+        start_gated_predict_server("/api/v1/filter/predict", "[SLOW_BLOCKER]", 0.04).await;
+    let mut h = FilterHarness::bridge(
+        &format!("{base_url}/api/v1/filter/predict"),
         false,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: http_bridge_command(
-                dir.path(),
-                &format!("{base_url}/api/v1/filter/predict"),
-            ),
-            ..Default::default()
-        },
-        Arc::new(ChannelEventSink { tx }),
+        false,
+        |_| {},
     );
+    let cached_target = eval_target("ws:cached-0", "Cached Fast Card").rev("rev-1");
+    let _ = h.eval_one(cached_target.clone()).await;
+    let _ = h.drain_verdict_keys();
 
-    let make_target = |key: &str, title: &str| FilterEvaluationTarget {
-        revision_hint: Some("rev-1".into()),
-        ..eval_target(key, title)
-    };
-
-    // Prime one cached verdict so the mixed batch contains both a cache hit and uncached items.
-    let cached_target = make_target("ws:cached-0", "Cached Fast Card");
-    let _ = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![cached_target.clone()])
-            .await
-            .unwrap(),
-    );
-    while rx.try_recv().is_ok() {}
-
-    // The single local stdio worker serves one prediction at a time, so only the cached card can
-    // stream while the slow blocker occupies the worker.
-    let batch_targets = vec![
-        make_target("ws:slow-0", "[SLOW_BLOCKER] Slow Card"),
+    let batch_handle = h.spawn_eval(vec![
+        eval_target("ws:slow-0", "[SLOW_BLOCKER] Slow Card").rev("rev-1"),
         cached_target,
-    ];
+    ]);
+    tokio::time::timeout(Duration::from_secs(5), slow_started.notified())
+        .await
+        .unwrap();
 
-    let engine_for_batch = engine.clone();
-    let batch_handle = tokio::spawn(async move {
-        engine_for_batch
-            .evaluate_filter_items(batch_targets)
+    let mut arrived_before_slow = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while arrived_before_slow.is_empty() {
+        let ev = tokio::time::timeout_at(deadline, h.rx.recv())
             .await
             .unwrap()
-    });
-
-    // Wait until the slow blocker has entered the server handler.
-    tokio::time::timeout(std::time::Duration::from_secs(5), slow_started.notified())
-        .await
-        .expect("slow card should start evaluating");
-
-    // Collect the cached card BEFORE releasing the slow card!
-    let mut arrived_before_slow: Vec<String> = Vec::new();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while arrived_before_slow.is_empty() {
-        let ev = tokio::time::timeout_at(deadline, rx.recv())
-            .await
-            .expect("cached card must emit before slow card completes")
-            .expect("event channel should stay open");
+            .unwrap();
         if let CoreEvent::FilterVerdictsUpdated { verdicts, .. } = ev {
-            for verdict in verdicts {
-                arrived_before_slow.push(verdict.target_key);
-            }
+            arrived_before_slow.extend(verdicts.into_iter().map(|v| v.target_key));
         }
     }
-
     assert!(
-        !batch_handle.is_finished(),
-        "batch future must still be running while slow card is blocked"
-    );
-    assert!(
-        !arrived_before_slow.contains(&"ws:slow-0".to_string()),
-        "slow card has not been released yet"
-    );
-    assert!(
-        arrived_before_slow.contains(&"ws:cached-0".to_string()),
-        "expected ws:cached-0 to stream before slow card finishes; got {arrived_before_slow:?}"
+        !batch_handle.is_finished()
+            && !arrived_before_slow.contains(&"ws:slow-0".to_string())
+            && arrived_before_slow.contains(&"ws:cached-0".to_string())
     );
 
-    // Release slow card and verify batch response preserves exact original input order.
     slow_release.notify_one();
-    let response = batch_handle.await.unwrap();
-    let returned_keys: Vec<&str> = response
+    let keys: Vec<_> = batch_handle
+        .await
+        .unwrap()
         .items
         .iter()
-        .map(|item| item.target_key.as_str())
+        .map(|i| i.target_key.clone())
         .collect();
-    assert_eq!(returned_keys, vec!["ws:slow-0", "ws:cached-0"]);
+    assert_eq!(keys, vec!["ws:slow-0", "ws:cached-0"]);
 
-    let slow_event = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while let Some(ev) = rx.recv().await {
+    let slow_event = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(ev) = h.rx.recv().await {
             if let CoreEvent::FilterVerdictsUpdated { verdicts, .. } = ev {
                 if verdicts.iter().any(|v| v.target_key == "ws:slow-0") {
                     return true;
@@ -2111,409 +1550,244 @@ async fn streaming_evaluation_emits_cached_cards_without_waiting_for_slow_cards(
         false
     })
     .await
-    .expect("slow card should emit once released");
+    .unwrap();
     assert!(slow_event);
 }
 
 #[tokio::test]
 async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_invalidation() {
-    use tokio::sync::Notify;
-
-    let gate_started = Arc::new(Notify::new());
-    let gate_release = Arc::new(Notify::new());
-    let started_for_route = gate_started.clone();
-    let release_for_route = gate_release.clone();
-
-    let base_url = start_router(Router::new().route(
-        "/api/v1/filter/predict",
-        post(move |Json(req): Json<RawFilterPredictRequest>| {
-            let started = started_for_route.clone();
-            let release = release_for_route.clone();
-            async move {
-                let title = req.title.unwrap_or_default();
-                if title.contains("[HOLD]") {
-                    started.notify_one();
-                    release.notified().await;
-                }
-                Json(FilterProbabilities {
-                    prob: 0.04,
-                    gore_prob: 0.01,
-                    nsfw_prob: 0.01,
-                    text_prob: Some(0.04),
-                    title_prob: Some(0.04),
-                    ..Default::default()
-                })
-            }
-        }),
-    ))
-    .await;
-
-    let dir = tempdir().unwrap();
-    let loading = dir.path().join("addons");
-    std::fs::create_dir_all(&loading).unwrap();
-    let vpk_path = loading.join("919191.vpk");
-    create_test_vpk(
-        &vpk_path,
-        "[HOLD] Local Mutable Addon V1",
-        "Mapper",
+    let (base_url, gate_started, gate_release) =
+        start_gated_predict_server("/api/v1/filter/predict", "[HOLD]", 0.04).await;
+    let mut h = FilterHarness::bridge(
+        &format!("{base_url}/api/v1/filter/predict"),
         false,
-        None,
-        b"v1-bytes",
-    );
-
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let engine = make_filter_engine_with_events(
-        dir.path(),
         false,
-        ClientFilterConfig {
-            enabled: true,
-            apply_to_library: true,
-            apply_to_workshop: true,
-            local_command: http_bridge_command(
-                dir.path(),
-                &format!("{base_url}/api/v1/filter/predict"),
-            ),
-            ..Default::default()
+        |c| {
+            c.apply_to_library = true;
+            c.apply_to_workshop = true;
         },
-        Arc::new(ChannelEventSink { tx }),
     );
+    h.write_vpk("919191.vpk", "[HOLD] Local Mutable Addon V1", b"v1-bytes");
+    let target_v1 =
+        l4a_core::filter::build_addon_filter_target(&h.engine.scan().unwrap().addons[0]);
 
-    let drain_verdict_keys = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>| {
-        let mut keys = Vec::new();
-        while let Ok(ev) = rx.try_recv() {
-            if let CoreEvent::FilterVerdictsUpdated { verdicts, .. } = ev {
-                keys.extend(verdicts.into_iter().map(|v| v.target_key));
+    for (automatic, target, case_id) in [
+        (
+            false,
+            eval_target("ws:clear-victim", "[HOLD] Clear Victim").rev("rev-clear"),
+            0,
+        ),
+        (true, target_v1.clone(), 1),
+        (true, target_v1, 2),
+    ] {
+        if case_id == 2 {
+            h.update_filter(|c| c.apply_to_library = true).await;
+        }
+        let _ = h.drain_verdict_keys();
+        let eng = h.engine.clone();
+        let handle = tokio::spawn(async move {
+            if automatic {
+                eng.evaluate_automatic_filter_items(vec![target])
+                    .await
+                    .unwrap()
+            } else {
+                eng.evaluate_filter_items(vec![target]).await.unwrap()
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(5), gate_started.notified())
+            .await
+            .unwrap();
+        match case_id {
+            0 => {
+                let _ = h.engine.clear_filter_cache().unwrap();
+            }
+            1 => h.update_filter(|c| c.apply_to_library = false).await,
+            _ => {
+                h.write_vpk(
+                    "919191.vpk",
+                    "Local Mutable Addon V2 Changed On Disk",
+                    b"v2-modified-bytes",
+                );
+                let _ = h.engine.scan().unwrap();
             }
         }
-        keys
-    };
-
-    // Case 1: Mid-batch clear_filter_cache() suppresses remaining SQLite writes & FilterVerdictsUpdated events.
-    let engine_clear = engine.clone();
-    let clear_handle = tokio::spawn(async move {
-        engine_clear
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                revision_hint: Some("rev-clear".into()),
-                ..eval_target("ws:clear-victim", "[HOLD] Clear Victim")
-            }])
-            .await
+        let _ = h.drain_verdict_keys();
+        gate_release.notify_one();
+        let _ = handle.await.unwrap();
+        assert!(h.drain_verdict_keys().is_empty());
+        assert!(h
+            .engine
+            .snapshot()
             .unwrap()
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), gate_started.notified())
-        .await
-        .expect("case 1 request should reach server");
-    let _ = engine.clear_filter_cache().unwrap();
-    let _ = drain_verdict_keys(&mut rx);
-    gate_release.notify_one();
-    let _ = clear_handle.await.unwrap();
-
-    assert!(
-        drain_verdict_keys(&mut rx).is_empty(),
-        "mid-batch clear_filter_cache must suppress streamed FilterVerdictsUpdated"
-    );
-    assert_eq!(
-        engine.clear_filter_cache().unwrap().count,
-        0,
-        "mid-batch clear_filter_cache must suppress SQLite verdict persistence"
-    );
-
-    // Case 2: Mid-batch automatic scope disable (apply_to_library = false) suppresses writes & events.
-    let snap_v1 = engine.scan().unwrap();
-    let addon_v1 = snap_v1.addons[0].clone();
-    let target_v1 = l4a_core::filter::build_addon_filter_target(&addon_v1);
-    let _ = drain_verdict_keys(&mut rx);
-
-    let engine_disable = engine.clone();
-    let target_for_disable = target_v1.clone();
-    let disable_handle = tokio::spawn(async move {
-        engine_disable
-            .evaluate_automatic_filter_items(vec![target_for_disable])
-            .await
-            .unwrap()
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), gate_started.notified())
-        .await
-        .expect("case 2 request should reach server");
-    let mut disabled_cfg = engine.config();
-    disabled_cfg.filter.apply_to_library = false;
-    engine.save_config_nonblocking(disabled_cfg).await.unwrap();
-    let _ = drain_verdict_keys(&mut rx);
-    gate_release.notify_one();
-    let _ = disable_handle.await.unwrap();
-
-    assert!(
-        drain_verdict_keys(&mut rx).is_empty(),
-        "mid-batch apply_to_library=false must suppress streamed FilterVerdictsUpdated"
-    );
-    assert!(
-        engine.snapshot().unwrap().cached_filter_verdicts.is_empty(),
-        "mid-batch apply_to_library=false must suppress SQLite verdict persistence"
-    );
-
-    // Re-enable apply_to_library for Case 3.
-    let mut reenabled_cfg = engine.config();
-    reenabled_cfg.filter.apply_to_library = true;
-    engine.save_config_nonblocking(reenabled_cfg).await.unwrap();
-    let _ = drain_verdict_keys(&mut rx);
-
-    // Case 3: Mid-batch local addon disk modification + scan() suppresses stale verdict write & event.
-    let engine_disk = engine.clone();
-    let target_for_disk = target_v1;
-    let disk_handle = tokio::spawn(async move {
-        engine_disk
-            .evaluate_automatic_filter_items(vec![target_for_disk])
-            .await
-            .unwrap()
-    });
-    tokio::time::timeout(std::time::Duration::from_secs(5), gate_started.notified())
-        .await
-        .expect("case 3 request should reach server");
-    create_test_vpk(
-        &vpk_path,
-        "Local Mutable Addon V2 Changed On Disk",
-        "Mapper",
-        false,
-        None,
-        b"v2-modified-bytes",
-    );
-    let _ = engine.scan().unwrap();
-    let _ = drain_verdict_keys(&mut rx);
-    gate_release.notify_one();
-    let _ = disk_handle.await.unwrap();
-
-    assert!(
-        drain_verdict_keys(&mut rx).is_empty(),
-        "mid-batch local addon disk modification must suppress stale streamed FilterVerdictsUpdated"
-    );
-    assert!(
-        engine.snapshot().unwrap().cached_filter_verdicts.is_empty(),
-        "mid-batch local addon disk modification must suppress stale SQLite verdict persistence"
-    );
+            .cached_filter_verdicts
+            .is_empty());
+    }
 }
 
 #[tokio::test]
 async fn local_stdio_worker_ping_lifecycle_and_config_switch() {
     let dir = tempdir().unwrap();
-
-    let cmd_a = write_stdio_worker(
+    let cmd_a = write_py_worker(
         dir.path(),
         "mock_l4f_a.py",
-        "MockL4F-A",
-        "1.1.0",
-        "CPUExecutionProvider",
-        r#"        title = (req.get("title") or "").lower()
-        p = 0.91 if "nsfw" in title else 0.04
+        ("MockL4F-A", "1.1.0", "CPUExecutionProvider"),
+        "",
+        r#"        p = 0.91 if "nsfw" in (req.get("title") or "").lower() else 0.04
         print(json.dumps({"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}), flush=True)"#,
+        None,
     );
-    let cmd_b = write_stdio_worker(
+    let cmd_b = write_py_worker(
         dir.path(),
         "mock_l4f_b.py",
-        "MockL4F-B",
-        "2.0.0",
-        "CUDAExecutionProvider",
+        ("MockL4F-B", "2.0.0", "CUDAExecutionProvider"),
+        "",
         r#"        print(json.dumps({"id": req_id, "prob": 0.03, "gore_prob": 0.01, "nsfw_prob": 0.02}), flush=True)"#,
+        None,
     );
 
-    let engine = make_filter_engine(
-        dir.path(),
-        true,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: cmd_a.clone(),
-            local_working_dir: Some(dir.path().to_string_lossy().into_owned()),
-            ..Default::default()
-        },
-    );
+    let h = FilterHarness::new(true, |d, c| {
+        c.enabled = true;
+        c.local_command = cmd_a.clone();
+        c.local_working_dir = Some(d.to_string_lossy().into_owned());
+    });
 
-    // 1. Ephemeral Ping on unsaved draft command B succeeds without starting the saved worker.
-    let ping_b = engine
-        .test_local_filter_command(
-            cmd_b.clone(),
-            Some(dir.path().to_string_lossy().into_owned()),
-        )
+    let ping_b = h
+        .engine
+        .test_local_filter_command(cmd_b.clone(), Some(h.path().to_string_lossy().into_owned()))
         .await
         .unwrap();
-    assert_eq!(ping_b.model_name.as_deref(), Some("MockL4F-B"));
-    assert_eq!(ping_b.model_version.as_deref(), Some("2.0.0"));
     assert_eq!(
-        ping_b.vision_provider.as_deref(),
-        Some("CUDAExecutionProvider")
+        (
+            ping_b.model_name.as_deref(),
+            ping_b.model_version.as_deref(),
+            ping_b.vision_provider.as_deref()
+        ),
+        (
+            Some("MockL4F-B"),
+            Some("2.0.0"),
+            Some("CUDAExecutionProvider")
+        )
     );
     assert_eq!(
-        engine
-            .get_local_filter_status()
-            .await
-            .unwrap()
-            .service_state,
+        h.status().await.service_state,
         LocalFilterServiceState::Stopped
     );
 
-    // 2. Start configured worker A and evaluate a flagged item (verifies unimodal follow-up too).
-    let started = engine.start_local_filter_service().await.unwrap();
-    assert_eq!(started.service_state, LocalFilterServiceState::Running);
-    assert_eq!(started.model_name.as_deref(), Some("MockL4F-A"));
+    let started = h.engine.start_local_filter_service().await.unwrap();
+    assert_eq!(
+        (started.service_state, started.model_name.as_deref()),
+        (LocalFilterServiceState::Running, Some("MockL4F-A"))
+    );
     let pid_a = started.running_pid.expect("pid for worker A");
 
-    let target = FilterEvaluationTarget {
-        description: Some("Clean description".into()),
-        revision_hint: Some("r1".into()),
-        ..eval_target("ws:stdio-1", "NSFW Skin Pack")
-    };
-    let v1 = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![target.clone()])
-            .await
-            .unwrap(),
-    );
-    assert!(v1[0].flagged);
-    assert!(v1[0].title_sensitive);
-    assert!(!v1[0].description_sensitive);
+    let target = eval_target("ws:stdio-1", "NSFW Skin Pack")
+        .desc("Clean description")
+        .rev("r1");
+    let v1 = h.eval_one(target.clone()).await;
+    assert!(v1.flagged && v1.title_sensitive && !v1.description_sensitive);
 
-    // 3. Updating local_command stops worker A automatically; next eval spawns worker B.
-    let mut updated = engine.config();
-    updated.filter.local_command = cmd_b;
-    engine.save_config_nonblocking(updated).await.unwrap();
+    h.update_filter(|c| c.local_command = cmd_b).await;
     assert_eq!(
-        engine
-            .get_local_filter_status()
-            .await
-            .unwrap()
-            .service_state,
+        h.status().await.service_state,
         LocalFilterServiceState::Stopped
     );
 
-    let v2 = unwrap_verdicts(engine.evaluate_filter_items(vec![target]).await.unwrap());
-    assert!(!v2[0].flagged);
-    let after_switch = engine.get_local_filter_status().await.unwrap();
-    assert_eq!(after_switch.service_state, LocalFilterServiceState::Running);
-    assert_eq!(after_switch.model_name.as_deref(), Some("MockL4F-B"));
+    let v2 = h.eval_one(target).await;
+    assert!(!v2.flagged);
+    let after_switch = h.status().await;
+    assert_eq!(
+        (
+            after_switch.service_state,
+            after_switch.model_name.as_deref()
+        ),
+        (LocalFilterServiceState::Running, Some("MockL4F-B"))
+    );
     assert_ne!(after_switch.running_pid, Some(pid_a));
 
-    let stopped = engine.stop_local_filter_service().await.unwrap();
-    assert_eq!(stopped.service_state, LocalFilterServiceState::Stopped);
-    assert_eq!(stopped.running_pid, None);
-
-    engine.shutdown().await;
+    let stopped = h.engine.stop_local_filter_service().await.unwrap();
+    assert_eq!(
+        (stopped.service_state, stopped.running_pid),
+        (LocalFilterServiceState::Stopped, None)
+    );
+    h.engine.shutdown().await;
 }
 
 #[tokio::test]
 async fn local_stdio_worker_crash_auto_recovery_and_noise_isolation() {
     let py = python_executable();
-    let dir = tempdir().unwrap();
-    let crash_marker = dir.path().join("crashed_once.marker");
-    let worker_py = dir.path().join("flaky_l4f.py");
-    std::fs::write(
-        &worker_py,
-        format!(
-            r#"import json, os, sys
-MARKER = {marker:?}
-print("non-json startup warning from third-party runtime", flush=True)
-print(json.dumps({{"event": "ready", "model": "FlakyMock", "version": "1.0.0", "vision_provider": "CPUExecutionProvider"}}), flush=True)
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    req_id = req.get("id")
-    op = req.get("op", "predict")
-    if op == "shutdown":
-        print(json.dumps({{"id": req_id, "status": "shutting_down"}}), flush=True)
-        break
-    if op == "predict":
-        if not os.path.exists(MARKER):
-            with open(MARKER, "w") as f:
-                f.write("1")
-            sys.stderr.write("simulated sudden crash\n")
-            sys.stderr.flush()
+    let h = FilterHarness::new(true, |d, c| {
+        let crash_marker = d.join("crashed_once.marker");
+        c.enabled = true;
+        c.local_command = write_py_worker(
+            d,
+            "flaky_l4f.py",
+            ("FlakyMock", "1.0.0", "CPUExecutionProvider"),
+            &format!(
+                "import os\nMARKER = {:?}\nprint(\"non-json startup warning from third-party runtime\", flush=True)",
+                crash_marker.to_string_lossy()
+            ),
+            r#"        if not os.path.exists(MARKER):
+            with open(MARKER, "w") as f: f.write("1")
+            sys.stderr.write("simulated sudden crash\n"); sys.stderr.flush()
             os._exit(1)
         print("stray warning line before json response", flush=True)
-        print(json.dumps({{"id": req_id, "prob": 0.88, "gore_prob": 0.02, "nsfw_prob": 0.88}}), flush=True)
-"#,
-            marker = crash_marker.to_string_lossy(),
-        ),
-    )
-    .unwrap();
+        print(json.dumps({"id": req_id, "prob": 0.88, "gore_prob": 0.02, "nsfw_prob": 0.88}), flush=True)"#,
+            None,
+        );
+        c.auto_start_local_service = true;
+        c.subdivide_modalities = false;
+    });
+    let worker_cmd = h.engine.config().filter.local_command;
 
-    let engine = make_filter_engine(
-        dir.path(),
-        true,
-        ClientFilterConfig {
-            enabled: true,
-            local_command: format!("\"{py}\" \"{}\"", worker_py.display()),
-            auto_start_local_service: true,
-            subdivide_modalities: false,
-            ..Default::default()
-        },
-    );
+    let first_pid = h
+        .engine
+        .start_local_filter_service()
+        .await
+        .unwrap()
+        .running_pid
+        .unwrap();
+    let v = h
+        .eval_one(
+            eval_target("ws:crash-recover", "Crash Recovery Target")
+                .rev("r1")
+                .bypass(),
+        )
+        .await;
+    assert!(v.flagged && (v.probabilities.prob - 0.88).abs() < 1e-4);
 
-    let first_status = engine.start_local_filter_service().await.unwrap();
-    let first_pid = first_status.running_pid.expect("initial pid");
-
-    // First predict crashes worker once, then auto-recovery respawns a fresh worker and succeeds.
-    let verdicts = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                revision_hint: Some("r1".into()),
-                bypass_cache: true,
-                ..eval_target("ws:crash-recover", "Crash Recovery Target")
-            }])
-            .await
-            .unwrap(),
-    );
-    assert!(verdicts[0].flagged);
-    assert!((verdicts[0].probabilities.prob - 0.88).abs() < 1e-4);
-
-    let recovered = engine.get_local_filter_status().await.unwrap();
+    let recovered = h.status().await;
     assert_eq!(recovered.service_state, LocalFilterServiceState::Running);
     assert_ne!(recovered.running_pid, Some(first_pid));
 
-    // Saving a new valid command immediately after a broken command fails must clear error state
-    // and bypass the 3s crash cooldown so evaluation succeeds right away.
-    let mut broken_cfg = engine.snapshot().unwrap().config;
-    broken_cfg.filter.local_command = format!("\"{py}\" -c \"import sys; sys.exit(1)\"");
-    engine.save_config_nonblocking(broken_cfg).await.unwrap();
-    let failed_batch = engine
-        .evaluate_filter_items(vec![FilterEvaluationTarget {
-            revision_hint: Some("r1".into()),
-            bypass_cache: true,
-            ..eval_target("ws:broken-cmd", "Broken Command Target")
-        }])
-        .await
-        .unwrap();
+    h.update_filter(|c| c.local_command = format!("\"{py}\" -c \"import sys; sys.exit(1)\""))
+        .await;
     assert!(matches!(
-        failed_batch.items[0].outcome,
+        h.eval(vec![eval_target("ws:broken-cmd", "Broken Command Target")
+            .rev("r1")
+            .bypass()])
+            .await
+            .items[0]
+            .outcome,
         FilterTargetOutcome::Failed { .. }
     ));
     assert_eq!(
-        engine
-            .get_local_filter_status()
-            .await
-            .unwrap()
-            .service_state,
+        h.status().await.service_state,
         LocalFilterServiceState::Error
     );
 
-    let mut fixed_cfg = engine.snapshot().unwrap().config;
-    fixed_cfg.filter.local_command = format!("\"{py}\" \"{}\"", worker_py.display());
-    engine.save_config_nonblocking(fixed_cfg).await.unwrap();
-    let cleared_status = engine.get_local_filter_status().await.unwrap();
-    assert_eq!(
-        cleared_status.service_state,
-        LocalFilterServiceState::Stopped
+    h.update_filter(|c| c.local_command = worker_cmd).await;
+    let cleared = h.status().await;
+    assert!(
+        cleared.service_state == LocalFilterServiceState::Stopped && cleared.last_error.is_none()
     );
-    assert!(cleared_status.last_error.is_none());
-
-    let immediate = unwrap_verdicts(
-        engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                revision_hint: Some("r2".into()),
-                bypass_cache: true,
-                ..eval_target("ws:fixed-cmd-immediate", "Immediate After Fix")
-            }])
-            .await
-            .unwrap(),
+    assert!(
+        h.eval_one(
+            eval_target("ws:fixed-cmd-immediate", "Immediate After Fix")
+                .rev("r2")
+                .bypass(),
+        )
+        .await
+        .flagged
     );
-    assert!(immediate[0].flagged);
-
-    engine.shutdown().await;
+    h.engine.shutdown().await;
 }

@@ -23,16 +23,9 @@ export function KvGrid({ items, className = '', style }: KvGridProps) {
   return (
     <div className={`l4a-kv-grid ${className}`.trim()} style={style}>
       {items.map((item) => (
-        <div
-          key={item.key}
-          className="l4a-kv-item"
-          style={item.fullWidth ? { gridColumn: '1 / -1' } : undefined}
-        >
+        <div key={item.key} className="l4a-kv-item" style={item.fullWidth ? { gridColumn: '1 / -1' } : undefined}>
           <span className="l4a-kv-label">{item.label}</span>
-          <span
-            className={`l4a-kv-value${item.mono ? ' md-mono' : ''}${item.selectable ? ' selectable' : ''}`}
-            style={item.valueStyle}
-          >
+          <span className={`l4a-kv-value${item.mono ? ' md-mono' : ''}${item.selectable ? ' selectable' : ''}`} style={item.valueStyle}>
             {item.value}
           </span>
         </div>
@@ -50,21 +43,9 @@ export interface CalloutProps {
   children: ReactNode;
 }
 
-export function Callout({
-  tone,
-  icon,
-  role,
-  className = '',
-  style,
-  children,
-}: CalloutProps) {
+export function Callout({ tone, icon, role, className = '', style, children }: CalloutProps) {
   return (
-    <div
-      className={`l4a-callout ${className}`.trim()}
-      data-tone={tone}
-      role={role}
-      style={style}
-    >
+    <div className={`l4a-callout ${className}`.trim()} data-tone={tone} role={role} style={style}>
       {icon}
       {children}
     </div>
@@ -85,66 +66,34 @@ export interface PaginationBarProps {
 }
 
 export function PaginationBar({
-  page,
-  totalPages,
-  label,
-  summary,
-  disabled = false,
-  prevLabel,
-  nextLabel,
-  className = '',
-  style,
-  onPageChange,
+  page, totalPages, label, summary, disabled = false, prevLabel, nextLabel, className = '', style, onPageChange,
 }: PaginationBarProps) {
   const resolvedPrev = usePrimitiveLabel('common.previous', prevLabel);
   const resolvedNext = usePrimitiveLabel('common.next', nextLabel);
 
-  const prevButton = (
-    <IconButton
-      variant="outlined"
-      label={resolvedPrev}
-      disabled={disabled || page <= 1}
-      onClick={() => onPageChange(Math.max(1, page - 1))}
-    >
-      <ChevronLeft size={18} />
-    </IconButton>
-  );
-
-  const nextButton = (
-    <IconButton
-      variant="outlined"
-      label={resolvedNext}
-      disabled={disabled || page >= totalPages}
-      onClick={() => onPageChange(Math.min(totalPages, page + 1))}
-    >
-      <ChevronRight size={18} />
-    </IconButton>
+  const controls = (
+    <>
+      <IconButton variant="outlined" label={resolvedPrev} disabled={disabled || page <= 1} onClick={() => onPageChange(Math.max(1, page - 1))}>
+        <ChevronLeft size={18} />
+      </IconButton>
+      <span className="md-label-large">{label}</span>
+      <IconButton variant="outlined" label={resolvedNext} disabled={disabled || page >= totalPages} onClick={() => onPageChange(Math.min(totalPages, page + 1))}>
+        <ChevronRight size={18} />
+      </IconButton>
+    </>
   );
 
   if (summary !== undefined) {
     return (
-      <div
-        className={`l4a-row-wrap ${className}`.trim()}
-        style={{ justifyContent: 'space-between', ...style }}
-      >
+      <div className={`l4a-row-wrap ${className}`.trim()} style={{ justifyContent: 'space-between', ...style }}>
         {summary}
-        <div className="l4a-row-wrap" style={{ gap: 12 }}>
-          {prevButton}
-          <span className="md-label-large">{label}</span>
-          {nextButton}
-        </div>
+        <div className="l4a-row-wrap" style={{ gap: 12 }}>{controls}</div>
       </div>
     );
   }
-
   return (
-    <div
-      className={`l4a-row-wrap ${className}`.trim()}
-      style={{ justifyContent: 'center', marginTop: 20, gap: 12, ...style }}
-    >
-      {prevButton}
-      <span className="md-label-large">{label}</span>
-      {nextButton}
+    <div className={`l4a-row-wrap ${className}`.trim()} style={{ justifyContent: 'center', marginTop: 20, gap: 12, ...style }}>
+      {controls}
     </div>
   );
 }

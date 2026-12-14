@@ -1,24 +1,50 @@
 mod common;
 
 use axum::http::{header, StatusCode};
-use common::{get_json, json_request, raw_request, request_json, sample_item};
+use common::{
+    admin_hdr, found_obs, get_json, get_status, item_with, json_request, raw_request, request_json,
+    sample_item, search::insert_query_items, status_of,
+};
 use l4a_protocol::{
     AdminLoginResponse, AdminSessionInfo, CatalogOverviewResponse, CatalogSyncStatus,
-    SearchResponse, SteamAuthFlowState, SteamAuthFlowStatus, SteamAuthMode, WorkshopFetchOutcome,
-    WorkshopId,
+    SearchResponse, SteamAuthFlowState, SteamAuthFlowStatus, SteamAuthMode, WorkshopId,
 };
 use l4a_server::{
     build_router,
     config::{CatalogConfig, CatalogConfigStore},
     db::ServerRepo,
     upstream::{
-        MockWorkshopUpstream, WorkshopQueryPage, MATCHING_FILE_TYPE_ITEMS,
-        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+        MockWorkshopUpstream, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+        QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
     },
     ServerState,
 };
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
+
+async fn login_cookie(
+    app: &axum::Router,
+    username: &str,
+    password: &str,
+    expect_secure: bool,
+) -> (AdminLoginResponse, String) {
+    let (status, headers, bytes) = raw_request(
+        app,
+        "POST",
+        "/api/v1/admin/auth/login",
+        vec![],
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let set_cookie = headers.get(header::SET_COOKIE).unwrap().to_str().unwrap();
+    assert!(set_cookie.contains("HttpOnly"));
+    assert_eq!(set_cookie.contains("; Secure"), expect_secure);
+    (
+        serde_json::from_slice(&bytes).unwrap(),
+        set_cookie.split(';').next().unwrap().to_string(),
+    )
+}
 
 #[tokio::test]
 async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_work() {
@@ -26,11 +52,8 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     let config_path = dir.path().join("catalog.toml");
     let db_path = dir.path().join("catalog.db");
 
-    // 1. First run auto-generates catalog.toml with strong random admin password
     let (mut cfg, created) = CatalogConfig::load_or_init(&config_path).unwrap();
-    assert!(created);
-    assert!(config_path.is_file());
-    assert!(cfg.admin.password.starts_with("cat_"));
+    assert!(created && config_path.is_file() && cfg.admin.password.starts_with("cat_"));
     cfg.server.db_path = db_path;
     cfg.save_to(&config_path).unwrap();
 
@@ -39,52 +62,39 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     let initial_password = reloaded.admin.password.clone();
 
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    upstream.insert_query_page(
+    insert_query_items(
+        &upstream,
         QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
-        MATCHING_FILE_TYPE_ITEMS,
         "*",
-        WorkshopQueryPage {
-            total: 2,
-            next_cursor: None,
-            outcomes: vec![
-                WorkshopFetchOutcome::Found {
-                    item: sample_item(
-                        7001,
-                        "Updated Map A",
-                        5500,
-                        Some("https://cdn.steamusercontent.com/ugc/7001.vpk"),
-                    ),
-                }
-                .into(),
-                WorkshopFetchOutcome::Found {
-                    item: sample_item(
-                        7002,
-                        "Updated Map B",
-                        5400,
-                        Some("https://cdn.steamusercontent.com/ugc/7002.vpk"),
-                    ),
-                }
-                .into(),
-            ],
-        },
+        None,
+        2,
+        vec![
+            found_obs(sample_item(
+                7001,
+                "Updated Map A",
+                5500,
+                Some("https://cdn.steamusercontent.com/ugc/7001.vpk"),
+            )),
+            found_obs(sample_item(
+                7002,
+                "Updated Map B",
+                5400,
+                Some("https://cdn.steamusercontent.com/ugc/7002.vpk"),
+            )),
+        ],
     );
-    upstream.insert_query_page(
+    insert_query_items(
+        &upstream,
         QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
-        MATCHING_FILE_TYPE_ITEMS,
         "*",
-        WorkshopQueryPage {
-            total: 2,
-            next_cursor: Some("cursor_page_2".into()),
-            outcomes: vec![WorkshopFetchOutcome::Found {
-                item: sample_item(
-                    7003,
-                    "Backfill Item",
-                    4000,
-                    Some("https://cdn.steamusercontent.com/ugc/7003.vpk"),
-                ),
-            }
-            .into()],
-        },
+        Some("cursor_page_2"),
+        2,
+        vec![found_obs(sample_item(
+            7003,
+            "Backfill Item",
+            4000,
+            Some("https://cdn.steamusercontent.com/ugc/7003.vpk"),
+        ))],
     );
 
     let store = Arc::new(CatalogConfigStore::new(Some(config_path.clone()), reloaded));
@@ -92,69 +102,47 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     let state = ServerState::with_components(store.clone(), repo, upstream);
     let app = build_router(state.clone());
 
-    // 2. Admin UI HTML and empty-password 503 security check
     let (status, _, html) = raw_request(&app, "GET", "/admin/", vec![], None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(String::from_utf8_lossy(&html).contains("Left4Addons Catalog Console"));
 
     let empty_app = build_router(ServerState::in_memory("").unwrap());
-    let (status, _) = json_request(&empty_app, "GET", "/api/v1/admin/stats", vec![], None).await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        get_status(&empty_app, "/api/v1/admin/stats").await,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 
-    // 3. Login via /api/v1/admin/auth/login sets HttpOnly cookie and authenticates subsequent Cookie requests
-    let (status, login_headers, login_bytes) = raw_request(
-        &app,
-        "POST",
-        "/api/v1/admin/auth/login",
-        vec![],
-        Some(json!({ "username": "admin", "password": initial_password })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let login_resp: AdminLoginResponse = serde_json::from_slice(&login_bytes).unwrap();
-    let set_cookie = login_headers
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap();
-    assert!(set_cookie.contains("HttpOnly"));
-    assert!(set_cookie.contains("; Secure"));
-    let cookie_pair = set_cookie.split(';').next().unwrap();
-
+    let (login_resp, cookie_pair) = login_cookie(&app, "admin", &initial_password, true).await;
     let me: AdminSessionInfo = request_json(
         &app,
         "GET",
         "/api/v1/admin/auth/me",
-        vec![("Cookie", cookie_pair)],
+        vec![("Cookie", &cookie_pair)],
         None,
     )
     .await;
-    assert!(me.authenticated);
-    assert_eq!(me.username.as_deref(), Some("admin"));
+    assert!(me.authenticated && me.username.as_deref() == Some("admin"));
 
     let csrf_token = me.csrf_token.as_deref().unwrap();
-    let cookie_write = vec![("Cookie", cookie_pair), ("X-L4A-CSRF", csrf_token)];
+    let cookie_write = vec![("Cookie", cookie_pair.as_str()), ("X-L4A-CSRF", csrf_token)];
     for headers in [
-        vec![("Cookie", cookie_pair)],
-        vec![("Cookie", cookie_pair), ("X-L4A-CSRF", "wrong-token")],
+        vec![("Cookie", cookie_pair.as_str())],
+        vec![
+            ("Cookie", cookie_pair.as_str()),
+            ("X-L4A-CSRF", "wrong-token"),
+        ],
     ] {
-        let (status, _) =
-            json_request(&app, "POST", "/api/v1/admin/sync/trigger", headers, None).await;
-        assert_eq!(status, StatusCode::FORBIDDEN);
+        assert_eq!(
+            status_of(&app, "POST", "/api/v1/admin/sync/trigger", headers, None).await,
+            StatusCode::FORBIDDEN
+        );
     }
 
-    // 4. Update sync config & trigger incremental + backfill sync
     let bearer = format!("Bearer {}", login_resp.token);
     let mut sync_patch = json!({
-        "enableReadThrough": true,
-        "itemTtlSecs": 600,
-        "listingRecheckTtlSecs": 3600,
-        "enableIncrementalSync": true,
-        "incrementalIntervalSecs": 120,
-        "incrementalPagesPerTick": 2,
-        "enableBackfill": true,
-        "backfillIntervalSecs": 10,
-        "backfillBatchSize": 25
+        "enableReadThrough": true, "itemTtlSecs": 600, "listingRecheckTtlSecs": 3600,
+        "enableIncrementalSync": true, "incrementalIntervalSecs": 120, "incrementalPagesPerTick": 2,
+        "enableBackfill": true, "backfillIntervalSecs": 10, "backfillBatchSize": 25
     });
     let updated: CatalogSyncStatus = request_json(
         &app,
@@ -179,8 +167,13 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         Some(sync_patch),
     )
     .await;
-    assert_eq!(updated.config.incremental_interval_secs, 150);
-    assert_eq!(updated.config.listing_recheck_ttl_secs, 3_600);
+    assert_eq!(
+        (
+            updated.config.incremental_interval_secs,
+            updated.config.listing_recheck_ttl_secs
+        ),
+        (150, 3_600)
+    );
 
     let sync_status: CatalogSyncStatus = request_json(
         &app,
@@ -190,28 +183,32 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         None,
     )
     .await;
-    assert_eq!(sync_status.last_incremental_upserted, 2);
-    assert_eq!(sync_status.high_water_time_updated, Some(5500));
-
-    let bf_count = state.sync.run_backfill_step_once().await.unwrap();
-    assert_eq!(bf_count, 1);
+    assert_eq!(
+        (
+            sync_status.last_incremental_upserted,
+            sync_status.high_water_time_updated
+        ),
+        (2, Some(5500))
+    );
+    assert_eq!(state.sync.run_backfill_step_once().await.unwrap(), 1);
 
     let overview: CatalogOverviewResponse = request_json(
         &app,
         "GET",
         "/api/v1/admin/overview",
-        vec![("Cookie", cookie_pair)],
+        vec![("Cookie", &cookie_pair)],
         None,
     )
     .await;
-    assert_eq!(overview.stats.total_items, 3);
     assert_eq!(
-        overview.sync.backfill_cursor.as_deref(),
-        Some("cursor_page_2")
+        (
+            overview.stats.total_items,
+            overview.sync.backfill_cursor.as_deref(),
+            overview.sync.backfill_synced_total
+        ),
+        (3, Some("cursor_page_2"), 1)
     );
-    assert_eq!(overview.sync.backfill_synced_total, 1);
 
-    // 5. SteamKit CM QR & Credentials + Guard auth flows
     let qr_flow: SteamAuthFlowStatus = request_json(
         &app,
         "POST",
@@ -244,37 +241,34 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     assert_eq!(guard_done.state, SteamAuthFlowState::Succeeded);
     assert_eq!(state.upstream.status().await.mode, SteamAuthMode::Account);
 
-    // 6. Change admin password and verify persistence in catalog.toml on disk
-    let (status, _) = json_request(
-        &app,
-        "POST",
-        "/api/v1/admin/auth/password",
-        cookie_write.clone(),
-        Some(json!({
-            "currentPassword": initial_password,
-            "newPassword": "updated-super-strong-pass"
-        })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status_of(&app, "POST", "/api/v1/admin/auth/password", cookie_write, Some(json!({ "currentPassword": initial_password, "newPassword": "updated-super-strong-pass" }))).await,
+        StatusCode::OK
+    );
 
     let (disk_cfg, _) = CatalogConfig::load_or_init(&config_path).unwrap();
-    assert_eq!(disk_cfg.admin.password, "updated-super-strong-pass");
-    assert_eq!(disk_cfg.sync.item_ttl_secs, 600);
-    assert_eq!(disk_cfg.sync.listing_recheck_ttl_secs, 3_600);
+    assert_eq!(
+        (
+            disk_cfg.admin.password.as_str(),
+            disk_cfg.sync.item_ttl_secs,
+            disk_cfg.sync.listing_recheck_ttl_secs
+        ),
+        ("updated-super-strong-pass", 600, 3_600)
+    );
     assert!(disk_cfg.sync.enable_backfill);
 
-    // Batch > 200 rejected with 400 Bad Request
     let too_many: Vec<String> = (1..=201).map(|i| i.to_string()).collect();
-    let (status, _) = json_request(
-        &app,
-        "POST",
-        "/api/v1/items/batch",
-        vec![],
-        Some(json!({ "ids": too_many })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        status_of(
+            &app,
+            "POST",
+            "/api/v1/items/batch",
+            vec![],
+            Some(json!({ "ids": too_many }))
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
@@ -286,7 +280,7 @@ async fn config_write_failure_preserves_password_settings_and_sessions() {
     let new_password = l4a_server::auth::generate_token();
     let mut config = CatalogConfig::default();
     config.admin.password = old_password.clone();
-    let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
+    let store = Arc::new(CatalogConfigStore::new(Some(path), config));
     let state = ServerState::with_components(
         store.clone(),
         Arc::new(ServerRepo::open_in_memory().unwrap()),
@@ -300,41 +294,48 @@ async fn config_write_failure_preserves_password_settings_and_sessions() {
         .is_err());
     assert_eq!(store.get().sync.incremental_interval_secs, old_interval);
     let other_session = state.auth.login("admin", &old_password).unwrap();
-    let (status, _) = json_request(
-        &app,
-        "POST",
-        "/api/v1/admin/auth/password",
-        vec![("X-Admin-Token", &old_password)],
-        Some(json!({"currentPassword": old_password, "newPassword": new_password})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        status_of(
+            &app,
+            "POST",
+            "/api/v1/admin/auth/password",
+            admin_hdr(&old_password),
+            Some(json!({"currentPassword": old_password, "newPassword": new_password}))
+        )
+        .await,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
     assert_eq!(store.get().admin.password, old_password);
-    assert!(state.auth.login("admin", &old_password).is_ok());
-    assert!(state.auth.login("admin", &new_password).is_err());
-    let (status, _) = json_request(
-        &app,
-        "GET",
-        "/api/v1/admin/stats",
-        vec![("X-Admin-Token", &other_session.token)],
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert!(
+        state.auth.login("admin", &old_password).is_ok()
+            && state.auth.login("admin", &new_password).is_err()
+    );
+    assert_eq!(
+        status_of(
+            &app,
+            "GET",
+            "/api/v1/admin/stats",
+            admin_hdr(&other_session.token),
+            None
+        )
+        .await,
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
 async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_ready() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("bootstrap_ready.db");
-
     let config_path = dir.path().join("catalog.toml");
     let (mut cfg, generated) = CatalogConfig::load_or_init(&config_path).unwrap();
     assert!(generated);
     cfg.admin.allow_insecure_http = true;
-    let initial_username = cfg.admin.username.clone();
-    let initial_password = cfg.admin.password.clone();
-    let session_ttl_hours = cfg.admin.session_ttl_hours;
+    let (initial_username, initial_password, session_ttl_hours) = (
+        cfg.admin.username.clone(),
+        cfg.admin.password.clone(),
+        cfg.admin.session_ttl_hours,
+    );
     let store = Arc::new(CatalogConfigStore::new(Some(config_path), cfg));
     let auth = Arc::new(l4a_server::auth::AdminAuthManager::new(
         initial_username.clone(),
@@ -345,38 +346,21 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     let (app, handle) =
         l4a_server::build_bootstrap_router(store.clone(), auth.clone(), "正在建立全文索引 (1/4)…");
 
-    // 1. `/admin/` static console HTML and `/api/v1/health` respond immediately while DB is migrating.
     let (status, _, html_bytes) = raw_request(&app, "GET", "/admin/", vec![], None).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!html_bytes.is_empty());
 
     let (status, health_bytes) = json_request(&app, "GET", "/api/v1/health", vec![], None).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let health_json: serde_json::Value = serde_json::from_slice(&health_bytes).unwrap();
-    assert_eq!(health_json["status"], "starting");
-    assert_eq!(health_json["phase"], "正在建立全文索引 (1/4)…");
+    let health_json: Value = serde_json::from_slice(&health_bytes).unwrap();
+    assert_eq!(
+        (&health_json["status"], &health_json["phase"]),
+        (&json!("starting"), &json!("正在建立全文索引 (1/4)…"))
+    );
 
-    // 2. Admin can log in during startup migration and observe live migration progress via `/overview`.
-    let (status, login_headers, login_bytes) = raw_request(
-        &app,
-        "POST",
-        "/api/v1/admin/auth/login",
-        vec![],
-        Some(json!({ "username": initial_username, "password": initial_password })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let login_resp: AdminLoginResponse = serde_json::from_slice(&login_bytes).unwrap();
+    let (login_resp, cookie) =
+        login_cookie(&app, &initial_username, &initial_password, false).await;
     assert_eq!(login_resp.username, initial_username);
-    let cookie = login_headers
-        .get(header::SET_COOKIE)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .split(';')
-        .next()
-        .unwrap()
-        .to_string();
 
     let me: AdminSessionInfo = request_json(
         &app,
@@ -389,7 +373,7 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     assert!(me.authenticated);
 
     handle.progress().set("正在预热目录统计缓存…");
-    let (status, overview_starting_bytes) = json_request(
+    let (status, overview_bytes) = json_request(
         &app,
         "GET",
         "/api/v1/admin/overview",
@@ -398,36 +382,33 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     )
     .await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    let starting_json: serde_json::Value =
-        serde_json::from_slice(&overview_starting_bytes).unwrap();
+    let starting_json: Value = serde_json::from_slice(&overview_bytes).unwrap();
     assert_eq!(starting_json["starting"], true);
     assert!(starting_json["error"]
         .as_str()
         .unwrap_or_default()
         .contains("正在预热目录统计缓存…"));
 
-    // 3. Once DB finishes opening and `mark_ready` is called, the existing cookie works seamlessly.
     let repo = Arc::new(
         ServerRepo::open_with_pool_size_and_progress(&db_path, 2, Some(handle.progress())).unwrap(),
     );
     repo.upsert_item(&sample_item(10_101, "Ready Map", 500, None), false, true)
         .unwrap();
     let _ = repo.stats().unwrap();
-    let state = ServerState::with_components_and_auth(
+    handle.mark_ready(ServerState::with_components_and_auth(
         store,
         repo,
         auth,
         Arc::new(MockWorkshopUpstream::new()),
-    );
-    handle.mark_ready(state);
+    ));
 
-    // The explicit index path exercises the asset wildcard even without a frontend build.
     let (status, _, body) = raw_request(&app, "GET", "/admin/index.html", vec![], None).await;
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     assert_eq!(body, html_bytes);
-
-    let (status, _, _) = raw_request(&app, "GET", "/admin/assets/missing.js", vec![], None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        get_status(&app, "/admin/assets/missing.js").await,
+        StatusCode::NOT_FOUND
+    );
 
     let overview: CatalogOverviewResponse = request_json(
         &app,
@@ -438,8 +419,7 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     )
     .await;
     assert_eq!(overview.stats.total_items, 1);
-
-    let health_ready: serde_json::Value = get_json(&app, "/api/v1/health").await;
+    let health_ready: Value = get_json(&app, "/api/v1/health").await;
     assert_eq!(health_ready["items"], 1);
 }
 
@@ -449,25 +429,25 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool() {
     let db_path = dir.path().join("isolated_admin_reader.db");
 
     let mut cfg = CatalogConfig::default();
-    cfg.admin.password = "test-admin-password".into();
+    cfg.admin.password = common::ADMIN_PW.into();
     cfg.server.db_read_pool_size = 1;
     let store = Arc::new(CatalogConfigStore::new(None, cfg));
 
     let repo = Arc::new(ServerRepo::open_with_pool_size(&db_path, 1).unwrap());
     repo.upsert_item(
-        &sample_item(10_201, "Isolated Admin Item", 1_000, None),
+        &item_with(10_201, "Isolated Admin Item", |i| {
+            i.time_updated = Some(1_000)
+        }),
         false,
         true,
     )
     .unwrap();
-    let state = ServerState::with_components(
+    let app = build_router(ServerState::with_components(
         store,
         Arc::clone(&repo),
         Arc::new(MockWorkshopUpstream::new()),
-    );
-    let app = build_router(state.clone());
+    ));
 
-    // Occupy the ONLY public reader slot (`pool_size = 1`).
     let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
     let (release_tx, release_rx) = tokio::sync::oneshot::channel();
     let repo_for_public = Arc::clone(&repo);
@@ -483,17 +463,9 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool() {
     });
     entered_rx.await.unwrap();
 
-    // Even with the public reader pool 100% saturated,
-    // `/api/v1/admin/overview` and `/api/v1/admin/items/search` must respond promptly.
     let overview: CatalogOverviewResponse = tokio::time::timeout(
         std::time::Duration::from_millis(2500),
-        request_json(
-            &app,
-            "GET",
-            "/api/v1/admin/overview",
-            vec![("X-Admin-Token", "test-admin-password")],
-            None,
-        ),
+        common::admin_json(&app, "GET", "/api/v1/admin/overview", None),
     )
     .await
     .expect("admin_overview must not block on public reader pool");
@@ -501,13 +473,7 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool() {
 
     let search_resp: SearchResponse = tokio::time::timeout(
         std::time::Duration::from_millis(2500),
-        request_json(
-            &app,
-            "GET",
-            "/api/v1/admin/items/search?q=Isolated",
-            vec![("X-Admin-Token", "test-admin-password")],
-            None,
-        ),
+        common::admin_json(&app, "GET", "/api/v1/admin/items/search?q=Isolated", None),
     )
     .await
     .expect("admin_search_items must not starve behind public reader pool");

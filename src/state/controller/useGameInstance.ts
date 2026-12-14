@@ -8,24 +8,21 @@ import {
 } from '../../api/ipc';
 import { translateBackendMessage } from '../../utils/format';
 import { formatErr } from './actionHelpers';
-import {
-  normalizeGameInstanceStatus,
-  normalizeHotplugSyncReport,
-} from './gameStatusNormalizer';
+import { normalizeGameInstanceStatus, normalizeHotplugSyncReport } from './gameStatusNormalizer';
 import type { DesktopClient, NotifyFn, TranslateFn } from './types';
 
-export { normalizeGameInstanceStatus, normalizeHotplugSyncReport } from './gameStatusNormalizer';
+function vpkBaseName(path: string): string {
+  return (path.replace(/\\/g, '/').split('/').pop() ?? path).replace(/\.disabled$/i, '').toLowerCase();
+}
 
-export interface UseGameInstanceParams {
+export function useGameInstance({
+  client, tRef, notify,
+}: {
   client: DesktopClient;
   tRef: RefObject<TranslateFn>;
   notify: NotifyFn;
-}
-
-export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams) {
-  const [gameStatus, setGameStatus] = useState<GameInstanceStatus>(() =>
-    createDefaultGameInstanceStatus(),
-  );
+}) {
+  const [gameStatus, setGameStatus] = useState<GameInstanceStatus>(() => createDefaultGameInstanceStatus());
   const [gameBusy, setGameBusy] = useState(false);
   const [lastHotplugReport, setLastHotplugReport] = useState<HotplugSyncReport | null>(null);
   const [hotplugReloadToastOpen, setHotplugReloadToastOpen] = useState(false);
@@ -40,29 +37,22 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const hotplugNotifySeqRef = useRef(0);
   const lastHotplugSnackIdRef = useRef<number | null>(null);
   const pendingOrderReloadRef = useRef<{ pid: number | null } | null>(null);
-  const hotplugNotifyHistoryRef = useRef<
-    Array<{ seq: number; vpkBaseNames: string[]; deferredOrWarned: boolean }>
-  >([]);
+  const hotplugNotifyHistoryRef = useRef<Array<{ seq: number; vpkBaseNames: string[]; deferredOrWarned: boolean }>>([]);
 
   const markPendingHotplugOrderReload = useCallback((pid: number | null = null) => {
     pendingOrderReloadRef.current = { pid };
   }, []);
-
   const clearPendingHotplugOrderReload = useCallback(() => {
     pendingOrderReloadRef.current = null;
     setHotplugReloadToastOpen(false);
   }, []);
-
-  const dismissHotplugReloadToast = useCallback(() => {
-    setHotplugReloadToastOpen(false);
-  }, []);
+  const dismissHotplugReloadToast = useCallback(() => setHotplugReloadToastOpen(false), []);
 
   const enterGameBusy = useCallback(() => {
     busyCountRef.current += 1;
     gameBusyRef.current = true;
     setGameBusy(true);
   }, []);
-
   const leaveGameBusy = useCallback(() => {
     busyCountRef.current = Math.max(0, busyCountRef.current - 1);
     const active = busyCountRef.current > 0;
@@ -73,42 +63,20 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const getHotplugNotifySeq = useCallback(() => hotplugNotifySeqRef.current, []);
   const getLastHotplugSnackId = useCallback(() => lastHotplugSnackIdRef.current, []);
 
-  const hasHotplugNotifiedForAddon = useCallback(
-    (sinceSeq: number, fileNameOrPath?: string | null): boolean => {
-      if (hotplugNotifySeqRef.current === sinceSeq) {
-        return false;
-      }
-      const rawTarget = fileNameOrPath?.trim() ?? '';
-      const targetBase = rawTarget
-        ? (rawTarget.replace(/\\/g, '/').split('/').pop() ?? rawTarget)
-            .replace(/\.disabled$/i, '')
-            .toLowerCase()
-        : '';
-      for (const entry of hotplugNotifyHistoryRef.current) {
-        if (entry.seq <= sinceSeq) continue;
-        if (!targetBase) {
-          return true;
-        }
-        if (entry.vpkBaseNames.includes(targetBase)) {
-          return true;
-        }
-        if (
-          entry.vpkBaseNames.length === 0 &&
-          entry.deferredOrWarned &&
-          gameStatusRef.current.hookAttached
-        ) {
-          return true;
-        }
-      }
-      return false;
-    },
-    [],
-  );
+  const hasHotplugNotifiedForAddon = useCallback((sinceSeq: number, fileNameOrPath?: string | null): boolean => {
+    if (hotplugNotifySeqRef.current === sinceSeq) return false;
+    const rawTarget = fileNameOrPath?.trim() ?? '';
+    const targetBase = rawTarget ? vpkBaseName(rawTarget) : '';
+    for (const entry of hotplugNotifyHistoryRef.current) {
+      if (entry.seq <= sinceSeq) continue;
+      if (!targetBase || entry.vpkBaseNames.includes(targetBase)) return true;
+      if (entry.vpkBaseNames.length === 0 && entry.deferredOrWarned && gameStatusRef.current.hookAttached) return true;
+    }
+    return false;
+  }, []);
 
   const commitGameStatus = useCallback((seq: number, next: GameInstanceStatus) => {
-    if (seq < lastCommittedSeqRef.current) {
-      return;
-    }
+    if (seq < lastCommittedSeqRef.current) return;
     lastCommittedSeqRef.current = seq;
     lastProbeAtRef.current = Date.now();
     gameStatusRef.current = next;
@@ -118,9 +86,7 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       pendingOrderReloadRef.current = null;
       setHotplugReloadToastOpen(false);
     } else {
-      if (next.state !== 'hook_ready') {
-        setHotplugReloadToastOpen(false);
-      }
+      if (next.state !== 'hook_ready') setHotplugReloadToastOpen(false);
       const pending = pendingOrderReloadRef.current;
       if (pending !== null) {
         if (pending.pid !== null && next.pid !== null && pending.pid !== next.pid) {
@@ -134,27 +100,18 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     }
   }, []);
 
-  const bumpStatusSeq = useCallback(() => {
-    statusSeqRef.current += 1;
-    return statusSeqRef.current;
-  }, []);
+  const bumpStatusSeq = useCallback(() => ++statusSeqRef.current, []);
 
   const refreshGameStatus = useCallback(
     async (options?: { silent?: boolean }): Promise<GameInstanceStatus | null> => {
       lastProbeAtRef.current = Date.now();
       const seq = bumpStatusSeq();
       try {
-        const raw = await client.getGameInstanceStatus();
-        const normalized = normalizeGameInstanceStatus(raw);
-        if (normalized) {
-          commitGameStatus(seq, normalized);
-          return normalized;
-        }
+        const normalized = normalizeGameInstanceStatus(await client.getGameInstanceStatus());
+        if (normalized) { commitGameStatus(seq, normalized); return normalized; }
         return null;
       } catch (err) {
-        if (!options?.silent) {
-          notify(formatErr(err, tRef.current), { tone: 'error' });
-        }
+        if (!options?.silent) notify(formatErr(err, tRef.current), { tone: 'error' });
         return null;
       }
     },
@@ -162,16 +119,26 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   );
 
   useEffect(() => {
-    void refreshGameStatus({ silent: true });
-  }, [refreshGameStatus]);
+    let active = true;
+    lastProbeAtRef.current = Date.now();
+    const seq = bumpStatusSeq();
+    void client.getGameInstanceStatus().then(
+      (raw) => {
+        if (!active) return;
+        const normalized = normalizeGameInstanceStatus(raw);
+        if (normalized) commitGameStatus(seq, normalized);
+      },
+      () => {},
+    );
+    return () => {
+      active = false;
+    };
+  }, [bumpStatusSeq, client, commitGameStatus]);
 
   useEffect(() => {
-    if (typeof window === 'undefined' || typeof document === 'undefined') {
-      return;
-    }
+    if (typeof window === 'undefined' || typeof document === 'undefined') return;
     const handleWindowActive = () => {
-      if (document.visibilityState === 'hidden') return;
-      if (gameBusyRef.current || manualSyncInFlightRef.current) return;
+      if (document.visibilityState === 'hidden' || gameBusyRef.current || manualSyncInFlightRef.current) return;
       if (Date.now() - lastProbeAtRef.current < 500) return;
       void refreshGameStatus({ silent: true });
     };
@@ -186,26 +153,19 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   const handleGameInstanceStatusChanged = useCallback(
     (rawStatus: GameInstanceStatus) => {
       const normalized = normalizeGameInstanceStatus(rawStatus);
-      if (!normalized) return;
-      const seq = bumpStatusSeq();
-      commitGameStatus(seq, normalized);
+      if (normalized) commitGameStatus(bumpStatusSeq(), normalized);
     },
     [bumpStatusSeq, commitGameStatus],
   );
 
   const notifyHotplugReport = useCallback(
     (report: HotplugSyncReport): number | null => {
-      const translatedWarnings = report.warnings
-        .map((w) => translateBackendMessage(w, tRef.current))
-        .filter(Boolean);
+      const translatedWarnings = report.warnings.map((w) => translateBackendMessage(w, tRef.current)).filter(Boolean);
       const hasErrorWarning = report.warnings.some((w) => w.includes('errors.'));
       const syncSummary = report.deferredToMainMenu
         ? tRef.current('game.toastHotplugDeferred')
         : report.applied
-          ? tRef.current('game.toastHotplugSynced', {
-              mounted: report.mountedVpks.length,
-              unmounted: report.unmountedVpks.length,
-            })
+          ? tRef.current('game.toastHotplugSynced', { mounted: report.mountedVpks.length, unmounted: report.unmountedVpks.length })
           : '';
       if (translatedWarnings.length > 0) {
         const hasCounts = report.mountedVpks.length > 0 || report.unmountedVpks.length > 0;
@@ -227,49 +187,32 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       const report = normalizeHotplugSyncReport(rawReport);
       if (!report) return;
       setLastHotplugReport(report);
-      if (manualSyncInFlightRef.current) {
-        return;
-      }
+      if (manualSyncInFlightRef.current) return;
       if (report.warnings.length > 0 || report.deferredToMainMenu || report.applied) {
         hotplugNotifySeqRef.current += 1;
-        const vpkBaseNames = [...report.mountedVpks, ...report.unmountedVpks]
-          .map((p) =>
-            (p.replace(/\\/g, '/').split('/').pop() ?? p).replace(/\.disabled$/i, '').toLowerCase(),
-          )
-          .filter(Boolean);
+        const vpkBaseNames = [...report.mountedVpks, ...report.unmountedVpks].map(vpkBaseName).filter(Boolean);
         hotplugNotifyHistoryRef.current.push({
-          seq: hotplugNotifySeqRef.current,
-          vpkBaseNames,
+          seq: hotplugNotifySeqRef.current, vpkBaseNames,
           deferredOrWarned: report.deferredToMainMenu || report.warnings.length > 0,
         });
         if (hotplugNotifyHistoryRef.current.length > 32) {
           hotplugNotifyHistoryRef.current.splice(0, hotplugNotifyHistoryRef.current.length - 32);
         }
         const snackId = notifyHotplugReport(report);
-        if (snackId !== null) {
-          lastHotplugSnackIdRef.current = snackId;
-        }
+        if (snackId !== null) lastHotplugSnackIdRef.current = snackId;
       }
     },
     [notifyHotplugReport],
   );
 
   const runGameCommand = useCallback(
-    async (
-      invoke: () => Promise<unknown>,
-      onSuccess: (normalized: GameInstanceStatus) => void,
-    ): Promise<GameInstanceStatus | null> => {
+    async (invoke: () => Promise<unknown>, onSuccess: (normalized: GameInstanceStatus) => void): Promise<GameInstanceStatus | null> => {
       if (gameBusyRef.current) return null;
       enterGameBusy();
       const seq = bumpStatusSeq();
       try {
-        const raw = await invoke();
-        const normalized = normalizeGameInstanceStatus(raw);
-        if (normalized) {
-          commitGameStatus(seq, normalized);
-          onSuccess(normalized);
-          return normalized;
-        }
+        const normalized = normalizeGameInstanceStatus(await invoke());
+        if (normalized) { commitGameStatus(seq, normalized); onSuccess(normalized); return normalized; }
         return null;
       } catch (err) {
         notify(formatErr(err, tRef.current), { tone: 'error' });
@@ -281,48 +224,31 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
     [bumpStatusSeq, commitGameStatus, enterGameBusy, leaveGameBusy, notify, tRef],
   );
 
+  const notifyErrorOr = useCallback(
+    (normalized: GameInstanceStatus, okMsg: string) => {
+      if (normalized.state === 'error' && normalized.lastError) notify(translateBackendMessage(normalized.lastError, tRef.current), { tone: 'error' });
+      else notify(okMsg);
+    },
+    [notify, tRef],
+  );
+
   const launchGame = useCallback(
     (request: LaunchGameRequest = {}) =>
-      runGameCommand(
-        () => client.launchGame(request),
-        (normalized) => {
-          if (normalized.state === 'error' && normalized.lastError) {
-            notify(translateBackendMessage(normalized.lastError, tRef.current), { tone: 'error' });
-          } else {
-            notify(
-              normalized.hookAttached
-                ? tRef.current('game.toastLaunchedReady')
-                : tRef.current('game.toastLaunched'),
-            );
-          }
-        },
-      ),
-    [client, notify, runGameCommand, tRef],
+      runGameCommand(() => client.launchGame(request), (n) => notifyErrorOr(n, tRef.current(n.hookAttached ? 'game.toastLaunchedReady' : 'game.toastLaunched'))),
+    [client, notifyErrorOr, runGameCommand, tRef],
   );
 
   const attachGameHook = useCallback(
     () =>
-      runGameCommand(
-        () => client.attachGameHook(),
-        (normalized) => {
-          if (normalized.state === 'error' && normalized.lastError) {
-            notify(translateBackendMessage(normalized.lastError, tRef.current), { tone: 'error' });
-          } else if (normalized.hookAttached) {
-            notify(tRef.current('game.toastHookAttached', { count: normalized.mountedVpkCount }));
-          }
-        },
-      ),
+      runGameCommand(() => client.attachGameHook(), (n) => {
+        if (n.state === 'error' && n.lastError) notify(translateBackendMessage(n.lastError, tRef.current), { tone: 'error' });
+        else if (n.hookAttached) notify(tRef.current('game.toastHookAttached', { count: n.mountedVpkCount }));
+      }),
     [client, notify, runGameCommand, tRef],
   );
 
   const detachGameHook = useCallback(
-    () =>
-      runGameCommand(
-        () => client.detachGameHook(),
-        () => {
-          notify(tRef.current('game.toastHookDetached'));
-        },
-      ),
+    () => runGameCommand(() => client.detachGameHook(), () => notify(tRef.current('game.toastHookDetached'))),
     [client, notify, runGameCommand, tRef],
   );
 
@@ -334,13 +260,8 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
       enterGameBusy();
       manualSyncInFlightRef.current = true;
       try {
-        const raw = await client.syncGameHotplug(forceFullReload);
-        const report = normalizeHotplugSyncReport(raw);
-        if (report) {
-          setLastHotplugReport(report);
-          notifyHotplugReport(report);
-          return report;
-        }
+        const report = normalizeHotplugSyncReport(await client.syncGameHotplug(forceFullReload));
+        if (report) { setLastHotplugReport(report); notifyHotplugReport(report); return report; }
         return null;
       } catch (err) {
         notify(formatErr(err, tRef.current), { tone: 'error' });
@@ -354,23 +275,10 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   );
 
   return {
-    gameStatus,
-    gameStatusRef,
-    gameBusy,
-    lastHotplugReport,
-    hotplugReloadToastOpen,
-    markPendingHotplugOrderReload,
-    clearPendingHotplugOrderReload,
-    dismissHotplugReloadToast,
-    getHotplugNotifySeq,
-    getLastHotplugSnackId,
-    hasHotplugNotifiedForAddon,
-    refreshGameStatus,
-    launchGame,
-    attachGameHook,
-    detachGameHook,
-    syncGameHotplug,
-    handleGameInstanceStatusChanged,
-    handleAddonHotplugApplied,
+    gameStatus, gameStatusRef, gameBusy, lastHotplugReport, hotplugReloadToastOpen,
+    markPendingHotplugOrderReload, clearPendingHotplugOrderReload, dismissHotplugReloadToast,
+    getHotplugNotifySeq, getLastHotplugSnackId, hasHotplugNotifiedForAddon,
+    refreshGameStatus, launchGame, attachGameHook, detachGameHook, syncGameHotplug,
+    handleGameInstanceStatusChanged, handleAddonHotplugApplied,
   };
 }

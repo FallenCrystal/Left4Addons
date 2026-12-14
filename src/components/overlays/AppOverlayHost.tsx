@@ -4,25 +4,19 @@ import type { AddonFolder, AddonSummary, BundleRecord } from '../../api/ipc';
 import type { AppController } from '../../state/useAppController';
 import type { AppOverlaysState } from '../../state/useAppOverlays';
 import { summarizeBatchReport } from '../../utils/format';
-import {
-  findRuleEnforcingFolderId,
-  getFolderPathString,
-  type FolderBadgeInfo,
-} from '../views/organize/treeHelpers';
+import { findRuleEnforcingFolderId, getFolderPathString, type FolderBadgeInfo } from '../views/organize/treeHelpers';
 import { AddonDetailSheet } from './AddonDetailSheet';
 import { BatchReportDialog } from './BatchReportDialog';
 import { DeleteDialog } from './DeleteDialog';
+import { ManualBundleDialog, TrackCollectionDialog } from './organize/BundleAndCollectionDialogs';
 import {
   DeleteFolderDialog,
-  ExternalLinkDialog,
   FolderDialog,
   ManageFolderMembersDialog,
-  ManualBundleDialog,
   MoveToFolderDialog,
-  ProfileDialog,
-  TrackCollectionDialog,
-  WorkshopToggleDialog,
-} from './OrganizeDialogs';
+} from './organize/FolderDialogs';
+import { ProfileDialog } from './organize/ProfileDialog';
+import { ExternalLinkDialog, WorkshopToggleDialog } from './organize/PromptDialogs';
 import { BatchRenameDialog, SingleRenameDialog } from './RenameDialog';
 import { TaskCenterSheet } from './TaskCenterSheet';
 
@@ -63,24 +57,25 @@ export function AppOverlayHost({
 }: AppOverlayHostProps) {
   const namePreference = ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title';
   const useIdiomaticWeaponNames = ctrl.snapshot?.config.useIdiomaticWeaponNames ?? true;
-
-  const activeDetailAddon = overlays.detailAddonId
-    ? (addonsById.get(overlays.detailAddonId) ?? null)
-    : null;
+  const activeDetailAddon = overlays.detailAddonId ? (addonsById.get(overlays.detailAddonId) ?? null) : null;
 
   const activeDetailFolderBadge = useMemo<FolderBadgeInfo | null>(() => {
     if (!activeDetailAddon) return null;
     const fid = cohesiveAddonFolder.get(activeDetailAddon.id);
     const found = fid ? folders.find((f) => f.id === fid) : null;
-    if (!found) return null;
-    return {
-      id: found.id,
-      name: found.name,
-      color: found.color,
-      mode: found.mode,
-      pathLabel: getFolderPathString(found.id, folders) ?? found.name,
-    };
+    return found
+      ? {
+          id: found.id,
+          name: found.name,
+          color: found.color,
+          mode: found.mode,
+          pathLabel: getFolderPathString(found.id, folders) ?? found.name,
+        }
+      : null;
   }, [activeDetailAddon, cohesiveAddonFolder, folders]);
+
+  const closeFolderDialog = () =>
+    overlays.setFolderDialogState({ open: false, initial: null, defaultParentId: null });
 
   return (
     <>
@@ -146,9 +141,7 @@ export function AppOverlayHost({
         onClose={() => overlays.setSingleRenameAddon(null)}
         onConfirm={async (addonId, fileName) => {
           const report = await ctrl.applyRenames([[addonId, fileName]]);
-          if (report && !summarizeBatchReport(report).hasIssue) {
-            overlays.setSingleRenameAddon(null);
-          }
+          if (report && !summarizeBatchReport(report).hasIssue) overlays.setSingleRenameAddon(null);
         }}
       />
 
@@ -164,16 +157,10 @@ export function AppOverlayHost({
           onClose={() => overlays.setBatchRenameIds(null)}
           onConfirm={async (rules, renames) => {
             if (ctrl.snapshot && !dequal(rules, ctrl.snapshot.config.renameRules)) {
-              const saved = await ctrl.saveConfig(
-                { ...ctrl.snapshot.config, renameRules: rules },
-                false,
-              );
-              if (!saved) return;
+              if (!(await ctrl.saveConfig({ ...ctrl.snapshot.config, renameRules: rules }, false))) return;
             }
             const report = await ctrl.applyRenames(renames);
-            if (report && !summarizeBatchReport(report).hasIssue) {
-              overlays.setBatchRenameIds(null);
-            }
+            if (report && !summarizeBatchReport(report).hasIssue) overlays.setBatchRenameIds(null);
           }}
         />
       )}
@@ -186,26 +173,22 @@ export function AppOverlayHost({
         onClose={() => overlays.setDeleteTargets([])}
         onConfirm={async (ids, deleteDiskFile, purgeKnownRecord) => {
           const report = await ctrl.deleteAddons(ids, deleteDiskFile, purgeKnownRecord);
-          if (report) {
-            const failedIds = new Set(
-              report.items
-                .filter((i) => i.status === 'failed' || i.status === 'not_attempted')
-                .map((i) => i.addonId),
-            );
-            if (
-              overlays.detailAddonId &&
-              ids.includes(overlays.detailAddonId) &&
-              purgeKnownRecord &&
-              !failedIds.has(overlays.detailAddonId)
-            ) {
-              overlays.setDetailAddonId(null);
-            }
-            if (!summarizeBatchReport(report).hasIssue) {
-              overlays.setDeleteTargets([]);
-            } else {
-              overlays.setDeleteTargets((prev) => prev.filter((item) => failedIds.has(item.id)));
-            }
+          if (!report) return;
+          const failedIds = new Set(
+            report.items
+              .filter((i) => i.status === 'failed' || i.status === 'not_attempted')
+              .map((i) => i.addonId),
+          );
+          if (
+            overlays.detailAddonId &&
+            ids.includes(overlays.detailAddonId) &&
+            purgeKnownRecord &&
+            !failedIds.has(overlays.detailAddonId)
+          ) {
+            overlays.setDetailAddonId(null);
           }
+          if (!summarizeBatchReport(report).hasIssue) overlays.setDeleteTargets([]);
+          else overlays.setDeleteTargets((prev) => prev.filter((item) => failedIds.has(item.id)));
         }}
       />
 
@@ -228,14 +211,9 @@ export function AppOverlayHost({
         bundles={bundles}
         namePreference={namePreference}
         busy={ctrl.busy}
-        onClose={() =>
-          overlays.setFolderDialogState({ open: false, initial: null, defaultParentId: null })
-        }
+        onClose={closeFolderDialog}
         onSave={async (request, initialAddonIds) => {
-          const saved = await ctrl.saveFolder(request, initialAddonIds);
-          if (saved) {
-            overlays.setFolderDialogState({ open: false, initial: null, defaultParentId: null });
-          }
+          if (await ctrl.saveFolder(request, initialAddonIds)) closeFolderDialog();
         }}
       />
 
@@ -243,8 +221,7 @@ export function AppOverlayHost({
         key={`folder-members:${overlays.manageMembersFolder?.id ?? 'closed'}`}
         folder={
           overlays.manageMembersFolder
-            ? (folders.find((f) => f.id === overlays.manageMembersFolder!.id) ??
-              overlays.manageMembersFolder)
+            ? (folders.find((f) => f.id === overlays.manageMembersFolder!.id) ?? overlays.manageMembersFolder)
             : null
         }
         folders={folders}
@@ -254,27 +231,21 @@ export function AppOverlayHost({
         busy={ctrl.busy}
         onClose={() => overlays.setManageMembersFolder(null)}
         onSave={async (folderId, addonIds) => {
-          const updated = await ctrl.setFolderAddons(folderId, addonIds);
-          if (updated) overlays.setManageMembersFolder(null);
+          if (await ctrl.setFolderAddons(folderId, addonIds)) overlays.setManageMembersFolder(null);
         }}
       />
 
       <DeleteFolderDialog
         key={`delete-folder:${overlays.deleteFolderTarget?.id ?? 'closed'}`}
         folder={overlays.deleteFolderTarget}
-        hasSubfolders={
-          overlays.deleteFolderTarget
-            ? folders.some((f) => f.parentId === overlays.deleteFolderTarget!.id)
-            : false
-        }
-        hasAddons={Boolean(
-          overlays.deleteFolderTarget && overlays.deleteFolderTarget.addonIds.length > 0,
+        hasSubfolders={Boolean(
+          overlays.deleteFolderTarget && folders.some((f) => f.parentId === overlays.deleteFolderTarget!.id),
         )}
+        hasAddons={Boolean(overlays.deleteFolderTarget && overlays.deleteFolderTarget.addonIds.length > 0)}
         busy={ctrl.busy}
         onClose={() => overlays.setDeleteFolderTarget(null)}
         onConfirm={async (folderId, policy) => {
-          const ok = await ctrl.deleteFolder(folderId, policy);
-          if (ok) overlays.setDeleteFolderTarget(null);
+          if (await ctrl.deleteFolder(folderId, policy)) overlays.setDeleteFolderTarget(null);
         }}
       />
 
@@ -287,8 +258,7 @@ export function AppOverlayHost({
         busy={ctrl.busy}
         onClose={() => overlays.setBundleDialogIds(null)}
         onCreate={async (name, memberIds) => {
-          const ok = await ctrl.createManualBundle(name, memberIds);
-          if (ok) overlays.setBundleDialogIds(null);
+          if (await ctrl.createManualBundle(name, memberIds)) overlays.setBundleDialogIds(null);
         }}
       />
 
@@ -298,8 +268,7 @@ export function AppOverlayHost({
         busy={ctrl.busy}
         onClose={() => overlays.setTrackDialogOpen(false)}
         onTrack={async (collectionId, autoSync) => {
-          const record = await ctrl.trackCollection(collectionId, autoSync);
-          if (record) overlays.setTrackDialogOpen(false);
+          if (await ctrl.trackCollection(collectionId, autoSync)) overlays.setTrackDialogOpen(false);
         }}
       />
 
@@ -314,8 +283,7 @@ export function AppOverlayHost({
         busy={ctrl.busy}
         onClose={() => overlays.setProfileDialogState({ open: false, initial: null })}
         onSave={async (profile) => {
-          const ok = await ctrl.saveProfile(profile);
-          if (ok) overlays.setProfileDialogState({ open: false, initial: null });
+          if (await ctrl.saveProfile(profile)) overlays.setProfileDialogState({ open: false, initial: null });
         }}
       />
 
@@ -328,16 +296,10 @@ export function AppOverlayHost({
         onClose={() => overlays.setMoveToFolderIds([])}
         onCreateNewFolder={(ids) => {
           overlays.setMoveToFolderIds([]);
-          overlays.setFolderDialogState({
-            open: true,
-            initial: null,
-            defaultParentId: null,
-            preselectedAddonIds: ids,
-          });
+          overlays.setFolderDialogState({ open: true, initial: null, defaultParentId: null, preselectedAddonIds: ids });
         }}
         onMove={async (ids, targetFolderId) => {
-          const ok = await ctrl.moveAddonsToFolder(ids, targetFolderId);
-          if (ok) overlays.setMoveToFolderIds([]);
+          if (await ctrl.moveAddonsToFolder(ids, targetFolderId)) overlays.setMoveToFolderIds([]);
         }}
       />
 
@@ -352,11 +314,8 @@ export function AppOverlayHost({
           const moveEntry = moved?.items.find((i) => i.addonId === addon.id);
           if (moveEntry && (moveEntry.status === 'applied' || moveEntry.status === 'unchanged')) {
             const ruleFolderId = findRuleEnforcingFolderId(addon.id, folders, cohesiveAddonFolder);
-            if (ruleFolderId) {
-              await ctrl.toggleAddonsInFolder(ruleFolderId, [addon.id], enabled);
-            } else {
-              await ctrl.toggleAddons([addon.id], enabled, false);
-            }
+            if (ruleFolderId) await ctrl.toggleAddonsInFolder(ruleFolderId, [addon.id], enabled);
+            else await ctrl.toggleAddons([addon.id], enabled, false);
           }
         }}
         onToggleDirectly={async (addon, enabled) => {

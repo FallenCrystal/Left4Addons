@@ -6,12 +6,12 @@ import { computeFilterPolicySignature } from '../../utils/contentFilter';
 import { formatErr } from './actionHelpers';
 import type { DesktopClient, NotifyFn, TranslateFn } from './types';
 
-export function samePolicy(a: AppConfig, b: AppConfig): boolean {
+function samePolicy(a: AppConfig, b: AppConfig): boolean {
   if (dequal(a.filter, b.filter)) return true;
   return computeFilterPolicySignature(a.filter) === computeFilterPolicySignature(b.filter);
 }
 
-export interface UseSnapshotStoreParams {
+interface UseSnapshotStoreParams {
   client: DesktopClient;
   isTauri: boolean;
   tRef: RefObject<TranslateFn>;

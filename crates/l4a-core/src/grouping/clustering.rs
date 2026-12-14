@@ -177,34 +177,7 @@ pub(super) fn identical_title_group_corroborated(members: &[&BundleCandidate]) -
     let same_tagline = same_non_empty_field(|m| m.tagline_key.as_deref());
     let same_url = same_non_empty_field(|m| m.url_key.as_deref());
 
-    let shared_file_prefix = {
-        let stems: Vec<String> = members
-            .iter()
-            .filter_map(|m| m.file_stem.as_deref())
-            .map(normalize_comparison_text)
-            .filter(|s| root_key_len_valid(s))
-            .collect();
-        if stems.len() >= 2 {
-            let mut prefix_chars: Vec<char> = stems[0].chars().collect();
-            for other in &stems[1..] {
-                let common = prefix_chars
-                    .iter()
-                    .zip(other.chars())
-                    .take_while(|(ca, cb)| **ca == *cb)
-                    .count();
-                prefix_chars.truncate(common);
-            }
-            let raw_prefix: String = prefix_chars.into_iter().collect();
-            let clean_prefix = raw_prefix
-                .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '_' | '-'))
-                .trim();
-            !is_generic_file_stem(clean_prefix)
-                && (clean_prefix.chars().count() >= 4
-                    || clean_prefix.chars().filter(|c| !c.is_ascii()).count() >= 2)
-        } else {
-            false
-        }
-    };
+    let shared_file_prefix = has_shared_file_prefix(members);
 
     // 本地分包常见结构：至少一个包带地图 (.bsp/mission)，其余同作者同名包为纯材质/模型资源包 (maps 为空) 或互补章节地图
     let complementary_map_split = has_shared_author && has_complementary_map_split(members);
@@ -219,6 +192,34 @@ pub(super) fn identical_title_group_corroborated(members: &[&BundleCandidate]) -
     same_desc || same_tagline || same_url || shared_file_prefix
 }
 
+fn has_shared_file_prefix(members: &[&BundleCandidate]) -> bool {
+    let stems: Vec<String> = members
+        .iter()
+        .filter_map(|m| m.file_stem.as_deref())
+        .map(normalize_comparison_text)
+        .filter(|s| root_key_len_valid(s))
+        .collect();
+    if stems.len() < 2 {
+        return false;
+    }
+    let mut prefix_chars: Vec<char> = stems[0].chars().collect();
+    for other in &stems[1..] {
+        let common = prefix_chars
+            .iter()
+            .zip(other.chars())
+            .take_while(|(ca, cb)| **ca == *cb)
+            .count();
+        prefix_chars.truncate(common);
+    }
+    let raw_prefix: String = prefix_chars.into_iter().collect();
+    let clean_prefix = raw_prefix
+        .trim_end_matches(|c: char| c.is_ascii_digit() || matches!(c, ' ' | '_' | '-'))
+        .trim();
+    !is_generic_file_stem(clean_prefix)
+        && (clean_prefix.chars().count() >= 4
+            || clean_prefix.chars().filter(|c| !c.is_ascii()).count() >= 2)
+}
+
 pub(super) fn sort_bundle_candidates(members: &mut [&BundleCandidate]) {
     members.sort_by(|a, b| {
         a.sort_rank()
@@ -227,20 +228,28 @@ pub(super) fn sort_bundle_candidates(members: &mut [&BundleCandidate]) {
     });
 }
 
+fn find_by_campaign_priority<'a, T>(
+    members: &[&'a BundleCandidate],
+    pick: impl Fn(&'a BundleCandidate) -> Option<T>,
+) -> Option<T> {
+    [true, false].into_iter().find_map(|prefer_campaign| {
+        members
+            .iter()
+            .filter(|m| !prefer_campaign || m.has_campaign_signal)
+            .find_map(|m| pick(m))
+    })
+}
+
 /// 统一生成纯净的战役整合包标题，绝不混入裸文件名或 `[workshop_id]` / `Part 1` 尾巴。
 pub(super) fn derive_bundle_name(members: &[&BundleCandidate]) -> String {
     // 1. 优先从元数据分包解析出的干净词根中选取（且优先带战役/地图信号的成员）
-    for prefer_campaign in [true, false] {
-        for m in members {
-            if prefer_campaign && !m.has_campaign_signal {
-                continue;
-            }
-            if let Some(ref p) = m.metadata_part {
-                if p.root_display.chars().count() >= 2 {
-                    return p.root_display.clone();
-                }
-            }
-        }
+    if let Some(name) = find_by_campaign_priority(members, |m| {
+        m.metadata_part
+            .as_ref()
+            .filter(|p| p.root_display.chars().count() >= 2)
+            .map(|p| p.root_display.clone())
+    }) {
+        return name;
     }
 
     // 2. 若成员间存在共享的干净元数据词根（如 `Chernobyl: Chapter One` + `Chernobyl Assets Pack` -> `Chernobyl` 或主包干净标题）
@@ -273,23 +282,19 @@ pub(super) fn derive_bundle_name(members: &[&BundleCandidate]) -> String {
     }
 
     // 3. 退回到带地图/战役信号的主包元数据标题（去除尾部分包字样与多余符号，绝不用文件名）
-    for prefer_campaign in [true, false] {
-        for m in members {
-            if prefer_campaign && !m.has_campaign_signal {
-                continue;
-            }
-            if let Some(raw) = m
-                .clean_addon_title
-                .as_deref()
-                .or(m.clean_workshop_title.as_deref())
-            {
-                let cleaned = clean_root_title(&strip_trailing_version(raw));
-                if !cleaned.is_empty() {
-                    return cleaned;
-                }
-                return raw.trim().to_string();
-            }
-        }
+    if let Some(name) = find_by_campaign_priority(members, |m| {
+        let raw = m
+            .clean_addon_title
+            .as_deref()
+            .or(m.clean_workshop_title.as_deref())?;
+        let cleaned = clean_root_title(&strip_trailing_version(raw));
+        Some(if cleaned.is_empty() {
+            raw.trim().to_string()
+        } else {
+            cleaned
+        })
+    }) {
+        return name;
     }
 
     // 4. 仅当整包内所有成员均无任何元数据标题时，才使用清洗后的文件名公共词根

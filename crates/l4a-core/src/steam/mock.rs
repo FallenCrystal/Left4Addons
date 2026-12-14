@@ -58,6 +58,14 @@ impl MockSteamBridge {
     pub fn set_subscribed(&self, items: Vec<SubscribedItemInfo>) {
         self.state.write().unwrap().subscribed = items;
     }
+
+    fn read_available(&self) -> Result<std::sync::RwLockReadGuard<'_, MockState>, BridgeError> {
+        let guard = self.state.read().unwrap();
+        if !guard.available {
+            return Err(BridgeError::Unavailable("mock unavailable".into()));
+        }
+        Ok(guard)
+    }
 }
 
 #[async_trait]
@@ -77,10 +85,7 @@ impl SteamBridge for MockSteamBridge {
         &self,
         ids: &[WorkshopId],
     ) -> Result<Vec<WorkshopFetchOutcome>, BridgeError> {
-        let guard = self.state.read().unwrap();
-        if !guard.available {
-            return Err(BridgeError::Unavailable("mock unavailable".into()));
-        }
+        let guard = self.read_available()?;
         Ok(ids
             .iter()
             .filter_map(|id| guard.outcomes.get(id).cloned())
@@ -91,11 +96,7 @@ impl SteamBridge for MockSteamBridge {
         &self,
         collection_id: WorkshopId,
     ) -> Result<WorkshopCollectionRecord, BridgeError> {
-        let guard = self.state.read().unwrap();
-        if !guard.available {
-            return Err(BridgeError::Unavailable("mock unavailable".into()));
-        }
-        guard
+        self.read_available()?
             .collections
             .get(&collection_id)
             .cloned()
@@ -103,26 +104,16 @@ impl SteamBridge for MockSteamBridge {
     }
 
     async fn subscribed_items(&self) -> Result<Vec<SubscribedItemInfo>, BridgeError> {
-        let guard = self.state.read().unwrap();
-        if !guard.available {
-            return Err(BridgeError::Unavailable("mock unavailable".into()));
-        }
-        Ok(guard.subscribed.clone())
+        Ok(self.read_available()?.subscribed.clone())
     }
 
     async fn request_download(&self, _id: WorkshopId) -> Result<(), BridgeError> {
-        let guard = self.state.read().unwrap();
-        if !guard.available {
-            return Err(BridgeError::Unavailable("mock unavailable".into()));
-        }
+        drop(self.read_available()?);
         Ok(())
     }
 
     async fn download_status(&self, _id: WorkshopId) -> Result<BridgeDownloadStatus, BridgeError> {
-        let guard = self.state.read().unwrap();
-        if !guard.available {
-            return Err(BridgeError::Unavailable("mock unavailable".into()));
-        }
+        drop(self.read_available()?);
         Ok(BridgeDownloadStatus::default())
     }
 

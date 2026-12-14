@@ -22,6 +22,31 @@ impl CatalogSyncCoordinator {
             .await
     }
 
+    fn needs_refresh(
+        &self,
+        wid: WorkshopId,
+        cached: Option<&StoredItemMeta>,
+        force_refresh: bool,
+        sync_cfg: &crate::config::SyncSection,
+    ) -> bool {
+        if cached.is_some_and(|m| m.is_admin_override) {
+            return false;
+        }
+        if force_refresh {
+            return true;
+        }
+        if !sync_cfg.enable_read_through {
+            return false;
+        }
+        match cached {
+            Some(meta) => is_stale(meta.last_verified_at, sync_cfg.item_ttl_secs),
+            None => self
+                .repo
+                .negative_status(wid, sync_cfg.item_ttl_secs)
+                .is_none(),
+        }
+    }
+
     pub(super) async fn resolve_single_until(
         self: &Arc<Self>,
         wid: WorkshopId,
@@ -31,21 +56,7 @@ impl CatalogSyncCoordinator {
         let sync_cfg = self.config_store.get().sync;
         let cached = self.db_call(move |r| r.get_item(wid)).await?;
 
-        let should_fetch = if cached.as_ref().is_some_and(|m| m.is_admin_override) {
-            false
-        } else if force_refresh {
-            true
-        } else if !sync_cfg.enable_read_through {
-            false
-        } else if let Some(ref meta) = cached {
-            is_stale(meta.last_verified_at, sync_cfg.item_ttl_secs)
-        } else {
-            self.repo
-                .negative_status(wid, sync_cfg.item_ttl_secs)
-                .is_none()
-        };
-
-        if should_fetch {
+        if self.needs_refresh(wid, cached.as_ref(), force_refresh, &sync_cfg) {
             let refresh = self.singleflight_refresh(&[wid], deadline).await;
             let current = self.db_call(move |r| r.get_item(wid)).await?;
             if let Err(err) = refresh {
@@ -91,26 +102,11 @@ impl CatalogSyncCoordinator {
             .map(|m| (m.record.workshop_id, m))
             .collect();
 
-        let mut to_refresh = Vec::new();
-        if force_refresh || sync_cfg.enable_read_through {
-            for wid in ids {
-                if let Some(meta) = cached_map.get(wid) {
-                    if !meta.is_admin_override
-                        && (force_refresh
-                            || is_stale(meta.last_verified_at, sync_cfg.item_ttl_secs))
-                    {
-                        to_refresh.push(*wid);
-                    }
-                } else if force_refresh
-                    || self
-                        .repo
-                        .negative_status(*wid, sync_cfg.item_ttl_secs)
-                        .is_none()
-                {
-                    to_refresh.push(*wid);
-                }
-            }
-        }
+        let to_refresh: Vec<WorkshopId> = ids
+            .iter()
+            .copied()
+            .filter(|wid| self.needs_refresh(*wid, cached_map.get(wid), force_refresh, &sync_cfg))
+            .collect();
 
         if !to_refresh.is_empty() {
             if let Err(err) = self.singleflight_refresh(&to_refresh, deadline).await {

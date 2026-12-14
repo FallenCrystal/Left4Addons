@@ -1,13 +1,45 @@
-import { Check, Copy } from 'lucide-react';
 import { formatBytes, formatTimestamp, type AdminItemDetailResponse } from '../../api';
 import { Button, KvGrid } from '../../../src/components/m3/primitives';
 import { collectWorkshopImageUrls } from '../../../src/shared/format';
+import { CopyButton, StatusPill } from '../shared/ui';
 
 export interface ItemMetadataSectionProps {
   detail: AdminItemDetailResponse;
   copiedFileUrl: boolean;
   onCopyFileUrl: (fileUrl: string) => void;
   onSelectWorkshopId: (nextId: string) => void;
+}
+
+function RelatedWorkshopList({
+  label,
+  items,
+  onSelect,
+}: {
+  label: string;
+  items: { id: string; title?: string }[];
+  onSelect: (id: string) => void;
+}) {
+  if (items.length === 0) return null;
+  return (
+    <div>
+      <div className="md-label-medium cat-muted" style={{ marginBottom: 6 }}>
+        {label} ({items.length})
+      </div>
+      <div className="l4a-row-wrap" style={{ gap: 6 }}>
+        {items.map((entry) => (
+          <Button
+            key={entry.id}
+            variant="outlined"
+            size="sm"
+            className="md-mono"
+            onClick={() => onSelect(entry.id)}
+          >
+            {entry.title ? `#${entry.id} ${entry.title}` : `#${entry.id}`}
+          </Button>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 export function ItemMetadataSection({
@@ -66,14 +98,12 @@ export function ItemMetadataSection({
             <code className="cat-code-block md-mono selectable" style={{ flex: 1 }}>
               {item.fileUrl}
             </code>
-            <Button
-              variant="outlined"
-              size="sm"
-              icon={copiedFileUrl ? <Check size={12} /> : <Copy size={12} />}
+            <CopyButton
+              copied={copiedFileUrl}
+              label="复制"
+              iconSize={12}
               onClick={() => onCopyFileUrl(item.fileUrl!)}
-            >
-              复制
-            </Button>
+            />
           </div>
         ) : (
           <span className="md-body-small cat-muted">
@@ -85,54 +115,24 @@ export function ItemMetadataSection({
       {item.tags.length > 0 && (
         <div className="l4a-row-wrap" style={{ gap: 6 }}>
           {item.tags.map((t) => (
-            <span key={t} className="md-pill" data-tone="surface">
+            <StatusPill key={t} tone="surface">
               {t}
-            </span>
+            </StatusPill>
           ))}
         </div>
       )}
 
-      {item.dependencies.length > 0 && (
-        <div>
-          <div className="md-label-medium cat-muted" style={{ marginBottom: 6 }}>
-            前置依赖 ({item.dependencies.length})
-          </div>
-          <div className="l4a-row-wrap" style={{ gap: 6 }}>
-            {item.dependencies.map((dep) => (
-              <Button
-                key={dep.workshopId}
-                variant="outlined"
-                size="sm"
-                className="md-mono"
-                onClick={() => onSelectWorkshopId(dep.workshopId)}
-              >
-                #{dep.workshopId} {dep.title ?? ''}
-              </Button>
-            ))}
-          </div>
-        </div>
-      )}
+      <RelatedWorkshopList
+        label="前置依赖"
+        items={item.dependencies.map((d) => ({ id: d.workshopId, title: d.title }))}
+        onSelect={onSelectWorkshopId}
+      />
 
-      {item.collectionChildren.length > 0 && (
-        <div>
-          <div className="md-label-medium cat-muted" style={{ marginBottom: 6 }}>
-            合集子条目 ({item.collectionChildren.length})
-          </div>
-          <div className="l4a-row-wrap" style={{ gap: 6 }}>
-            {item.collectionChildren.map((cid) => (
-              <Button
-                key={cid}
-                variant="outlined"
-                size="sm"
-                className="md-mono"
-                onClick={() => onSelectWorkshopId(cid)}
-              >
-                #{cid}
-              </Button>
-            ))}
-          </div>
-        </div>
-      )}
+      <RelatedWorkshopList
+        label="合集子条目"
+        items={item.collectionChildren.map((id) => ({ id }))}
+        onSelect={onSelectWorkshopId}
+      />
     </>
   );
 }

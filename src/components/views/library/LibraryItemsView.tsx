@@ -1,5 +1,4 @@
-import { AddonGridCard } from './AddonGridCard';
-import { BundleGridCard } from './BundleGridCard';
+import { LibraryAddonItem, LibraryBundleItem } from './LibraryItemShared';
 import type { LibraryFolderBadgeInfo, LibraryItemsViewProps } from './useLibraryItemState';
 
 export type { LibraryFolderBadgeInfo };
@@ -8,26 +7,30 @@ export interface LibraryGridProps extends LibraryItemsViewProps {
   showBatchBar: boolean;
 }
 
-export function LibraryGrid(props: LibraryGridProps) {
-  const { displayItems, getFolderBadge, getPriorityRank } = props;
+function LibraryItemsLayout(props: LibraryItemsViewProps & { layout: 'grid' | 'list'; showBatchBar?: boolean }) {
+  const { layout, displayItems, getFolderBadge, getPriorityRank } = props;
   return (
-    <div className="l4a-grid">
+    <div className={layout === 'grid' ? 'l4a-grid' : 'l4a-list'}>
       {displayItems.map((entry) => {
         const folderBadge = getFolderBadge?.(entry) ?? null;
         const priorityRank = getPriorityRank?.(entry) ?? null;
         return entry.kind === 'bundle' ? (
-          <BundleGridCard
+          <LibraryBundleItem
             key={`bundle:${entry.bundle.id}`}
+            layout={layout}
             entry={entry}
             ctx={props}
+            showBatchBar={props.showBatchBar}
             folderBadge={folderBadge}
             priorityRank={priorityRank}
           />
         ) : (
-          <AddonGridCard
+          <LibraryAddonItem
             key={entry.addon.id}
+            layout={layout}
             addon={entry.addon}
             ctx={props}
+            showBatchBar={props.showBatchBar}
             folderBadge={folderBadge}
             priorityRank={priorityRank}
           />
@@ -35,4 +38,12 @@ export function LibraryGrid(props: LibraryGridProps) {
       })}
     </div>
   );
+}
+
+export function LibraryGrid(props: LibraryGridProps) {
+  return <LibraryItemsLayout {...props} layout="grid" />;
+}
+
+export function LibraryList(props: LibraryItemsViewProps) {
+  return <LibraryItemsLayout {...props} layout="list" />;
 }

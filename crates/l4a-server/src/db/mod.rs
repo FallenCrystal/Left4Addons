@@ -26,6 +26,12 @@ macro_rules! visibility_verified_epoch_sql {
     };
 }
 
+macro_rules! item_bucket_columns {
+    () => {
+        "status, file_type, is_admin_override, catalog_indexed, is_listed"
+    };
+}
+
 macro_rules! private_metadata_dirty_sql {
     () => {
         "title IS NOT 'Workshop #' || workshop_id
@@ -121,6 +127,23 @@ impl ServerRepo {
         Self::open_with_pool_size_and_progress(path, reader_pool_size, None)
     }
 
+    fn new_base(writer: Connection, pool_size: usize) -> Self {
+        Self {
+            writer: Mutex::new(writer),
+            data_version_probe_lock: Mutex::new(()),
+            counts_compute_lock: Mutex::new(()),
+            readers: None,
+            admin_reader: None,
+            read_gate: Arc::new(Semaphore::new(pool_size)),
+            admin_read_gate: Arc::new(Semaphore::new(1)),
+            write_gate: Arc::new(Semaphore::new(1)),
+            negative_cache: RwLock::new(HashMap::new()),
+            search_restriction_generation: AtomicU64::new(0),
+            write_seq: AtomicU64::new(0),
+            cached_counts: RwLock::new(None),
+        }
+    }
+
     pub fn open_with_pool_size_and_progress(
         path: &Path,
         reader_pool_size: usize,
@@ -135,32 +158,15 @@ impl ServerRepo {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let writer = open_configured_conn(path, true)?;
-        let mut repo = Self {
-            writer: Mutex::new(writer),
-            data_version_probe_lock: Mutex::new(()),
-            counts_compute_lock: Mutex::new(()),
-            readers: None,
-            admin_reader: None,
-            read_gate: Arc::new(Semaphore::new(pool_size)),
-            admin_read_gate: Arc::new(Semaphore::new(1)),
-            write_gate: Arc::new(Semaphore::new(1)),
-            negative_cache: RwLock::new(HashMap::new()),
-            search_restriction_generation: AtomicU64::new(0),
-            write_seq: AtomicU64::new(0),
-            cached_counts: RwLock::new(None),
-        };
+        let mut repo = Self::new_base(open_configured_conn(path, true)?, pool_size);
         repo.migrate_with_progress(progress)?;
 
         let mut reader_conns = Vec::with_capacity(pool_size);
         for _ in 0..pool_size {
-            let reader = open_configured_conn(path, false)?;
-            reader_conns.push(reader);
+            reader_conns.push(open_configured_conn(path, false)?);
         }
-        let admin_conn = open_configured_conn(path, false)?;
         repo.readers = Some(ReaderPool::new(reader_conns));
-        repo.admin_reader = Some(Mutex::new(admin_conn));
-
+        repo.admin_reader = Some(Mutex::new(open_configured_conn(path, false)?));
         Ok(repo)
     }
 
@@ -171,20 +177,7 @@ impl ServerRepo {
         conn.pragma_update(None, "temp_store", "MEMORY")?;
         conn.pragma_update(None, "cache_size", WRITER_CACHE_KIB)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE_CAPACITY);
-        let repo = Self {
-            writer: Mutex::new(conn),
-            data_version_probe_lock: Mutex::new(()),
-            counts_compute_lock: Mutex::new(()),
-            readers: None,
-            admin_reader: None,
-            read_gate: Arc::new(Semaphore::new(1)),
-            admin_read_gate: Arc::new(Semaphore::new(1)),
-            write_gate: Arc::new(Semaphore::new(1)),
-            negative_cache: RwLock::new(HashMap::new()),
-            search_restriction_generation: AtomicU64::new(0),
-            write_seq: AtomicU64::new(0),
-            cached_counts: RwLock::new(None),
-        };
+        let repo = Self::new_base(conn, 1);
         repo.migrate_with_progress(None)?;
         Ok(repo)
     }
@@ -202,22 +195,34 @@ impl ServerRepo {
         self.write_seq.load(Ordering::Acquire)
     }
 
+    async fn run_gated_blocking<T: Send + 'static>(
+        self: &Arc<Self>,
+        gate: &Arc<Semaphore>,
+        closed_msg: &'static str,
+        admin_scope: bool,
+        op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
+    ) -> anyhow::Result<T> {
+        let permit = Arc::clone(gate)
+            .acquire_owned()
+            .await
+            .map_err(|_| anyhow::anyhow!(closed_msg))?;
+        let repo = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let _scope = admin_scope.then(AdminReadScopeGuard::enter);
+            op(&repo)
+        })
+        .await?
+    }
+
     /// Acquires an async reader permit BEFORE entering `spawn_blocking` so slow disk I/O
     /// can never burst hundreds of OS threads waiting on `ReaderPool::checkout`.
     pub async fn read_async<T: Send + 'static>(
         self: &Arc<Self>,
         op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let permit = Arc::clone(&self.read_gate)
-            .acquire_owned()
+        self.run_gated_blocking(&self.read_gate, "数据库读取门控已关闭", false, op)
             .await
-            .map_err(|_| anyhow::anyhow!("数据库读取门控已关闭"))?;
-        let repo = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            op(&repo)
-        })
-        .await?
     }
 
     /// Runs an administrative read on the dedicated `admin_reader` connection so public search
@@ -229,17 +234,13 @@ impl ServerRepo {
         if self.admin_reader.is_none() {
             return self.read_async(op).await;
         }
-        let permit = Arc::clone(&self.admin_read_gate)
-            .acquire_owned()
-            .await
-            .map_err(|_| anyhow::anyhow!("管理员数据库读取门控已关闭"))?;
-        let repo = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let _scope = AdminReadScopeGuard::enter();
-            op(&repo)
-        })
-        .await?
+        self.run_gated_blocking(
+            &self.admin_read_gate,
+            "管理员数据库读取门控已关闭",
+            true,
+            op,
+        )
+        .await
     }
 
     pub(crate) async fn run_cancellable_read<T: Send + 'static>(
@@ -307,16 +308,8 @@ impl ServerRepo {
         self: &Arc<Self>,
         op: impl FnOnce(&ServerRepo) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let permit = Arc::clone(&self.write_gate)
-            .acquire_owned()
+        self.run_gated_blocking(&self.write_gate, "数据库写入门控已关闭", false, op)
             .await
-            .map_err(|_| anyhow::anyhow!("数据库写入门控已关闭"))?;
-        let repo = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            op(&repo)
-        })
-        .await?
     }
 
     fn lock_writer(&self) -> anyhow::Result<WriterGuard<'_>> {
@@ -489,9 +482,9 @@ impl ServerRepo {
         Ok(result)
     }
 
-    /// Internal write transaction helper that preserves `cached_counts` via explicit `CountsDelta`.
-    pub(in crate::db) fn with_write_tx<T>(
+    fn with_delta_write_tx<T>(
         &self,
+        clear_negative: Option<WorkshopId>,
         f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
         self.with_immediate_tx(
@@ -499,8 +492,21 @@ impl ServerRepo {
                 let mut delta = CountsDelta::default();
                 Ok((f(tx, &mut delta)?, delta))
             },
-            Self::apply_counts_delta,
+            move |repo, delta| {
+                repo.apply_counts_delta(delta);
+                if let Some(wid) = clear_negative {
+                    repo.clear_negative_marker(wid);
+                }
+            },
         )
+    }
+
+    /// Internal write transaction helper that preserves `cached_counts` via explicit `CountsDelta`.
+    pub(in crate::db) fn with_write_tx<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
+    ) -> anyhow::Result<T> {
+        self.with_delta_write_tx(None, f)
     }
 
     pub(in crate::db) fn with_item_write_tx<T>(
@@ -508,16 +514,7 @@ impl ServerRepo {
         wid: WorkshopId,
         f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        self.with_immediate_tx(
-            |tx| {
-                let mut delta = CountsDelta::default();
-                Ok((f(tx, &mut delta)?, delta))
-            },
-            |repo, delta| {
-                repo.apply_counts_delta(delta);
-                repo.clear_negative_marker(wid);
-            },
-        )
+        self.with_delta_write_tx(Some(wid), f)
     }
 
     pub fn with_transaction<T>(

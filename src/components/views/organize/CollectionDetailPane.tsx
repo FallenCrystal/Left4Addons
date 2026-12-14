@@ -56,19 +56,19 @@ export function CollectionDetailPane({
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
 
-  const visibleWids = useMemo(() => {
-    if (!collection) return [];
-    return collection.memberWorkshopIds.filter((wid) => {
-      const local = addonsByWorkshopId.get(wid);
-      return !local || !resolveLibraryAddonCardFilter(local, filterCtx).hiddenCard;
-    });
-  }, [collection, addonsByWorkshopId, filterCtx]);
+  const visibleWids = useMemo(
+    () =>
+      collection
+        ? collection.memberWorkshopIds.filter((wid) => {
+            const local = addonsByWorkshopId.get(wid);
+            return !local || !resolveLibraryAddonCardFilter(local, filterCtx).hiddenCard;
+          })
+        : [],
+    [collection, addonsByWorkshopId, filterCtx],
+  );
 
   const visibleLocalAddons = useMemo(
-    () =>
-      visibleWids
-        .map((wid) => addonsByWorkshopId.get(wid))
-        .filter((a): a is AddonSummary => Boolean(a)),
+    () => visibleWids.map((wid) => addonsByWorkshopId.get(wid)).filter((a): a is AddonSummary => Boolean(a)),
     [visibleWids, addonsByWorkshopId],
   );
   usePrioritizeFilterKeys(visibleLocalAddons, 'organize-collection-pane', { urgent: true });
@@ -82,7 +82,7 @@ export function CollectionDetailPane({
     return <EmptyState icon={<Bookmark size={26} />} title={t('common.empty')} />;
   }
 
-  const isUnavailable = (wid: string): boolean => {
+  const isUnavailable = (wid: string) => {
     if (removedSet.has(wid)) return true;
     const local = addonsByWorkshopId.get(wid);
     return Boolean(local && isRemoteUnavailable(local));
@@ -90,13 +90,10 @@ export function CollectionDetailPane({
 
   const hiddenCount = collection.memberWorkshopIds.length - visibleWids.length;
   const total = visibleWids.length;
-  const missing = visibleWids.filter(
-    (wid) => addonsByWorkshopId.get(wid)?.installState !== 'installed',
-  );
+  const missing = visibleWids.filter((wid) => addonsByWorkshopId.get(wid)?.installState !== 'installed');
   const downloadableMissing = missing.filter((wid) => !isUnavailable(wid));
   const missingIdle = downloadableMissing.filter((wid) => !liveDownloads?.[wid]);
   const installed = total - missing.length;
-  const percent = total > 0 ? Math.round((installed / total) * 100) : 0;
 
   return (
     <div className="l4a-organize-detail-pane">
@@ -136,10 +133,7 @@ export function CollectionDetailPane({
             )}
             <HiddenMemberCountPill count={hiddenCount} />
             {collection.lastSyncedAt && (
-              <span
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
+              <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {t('organize.lastSynced')} {formatTimestamp(collection.lastSyncedAt)}
               </span>
             )}
@@ -147,7 +141,7 @@ export function CollectionDetailPane({
         }
         extra={
           <div style={{ marginTop: 8, maxWidth: 420 }}>
-            <LinearProgress value={percent} label={collection.title} />
+            <LinearProgress value={total > 0 ? Math.round((installed / total) * 100) : 0} label={collection.title} />
           </div>
         }
         actions={
@@ -170,9 +164,10 @@ export function CollectionDetailPane({
                 onClick={() => {
                   for (const wid of missingIdle) {
                     const found = addonsByWorkshopId.get(wid);
-                    const safeTitle =
-                      found && !isAddonTitleRedacted(found, filterCtx) ? found.title : undefined;
-                    onDownloadWorkshopItem(wid, safeTitle);
+                    onDownloadWorkshopItem(
+                      wid,
+                      found && !isAddonTitleRedacted(found, filterCtx) ? found.title : undefined,
+                    );
                   }
                 }}
               >
@@ -182,12 +177,7 @@ export function CollectionDetailPane({
             <IconButton
               size="sm"
               label={t('organize.filterInLibrary')}
-              onClick={() =>
-                onOpenFilterInLibrary({
-                  label: collection.title,
-                  workshopIds: visibleWids,
-                })
-              }
+              onClick={() => onOpenFilterInLibrary({ label: collection.title, workshopIds: visibleWids })}
             >
               <ExternalLink size={15} />
             </IconButton>
@@ -245,26 +235,19 @@ export function CollectionDetailPane({
             }
 
             return (
-              <div
-                key={wid}
-                className="l4a-list-row l4a-list-row-dense"
-                style={{ cursor: 'default' }}
-              >
+              <div key={wid} className="l4a-list-row l4a-list-row-dense" style={{ cursor: 'default' }}>
                 <div className="l4a-picker-thumb">
                   <AddonCover compact title={`#${wid}`} />
                 </div>
                 <div className="l4a-list-main">
                   <span className="md-title-small l4a-truncate">#{wid}</span>
-                  <span
-                    className="md-body-small md-mono"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
+                  <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                     #{wid}
                   </span>
                 </div>
                 <div className="l4a-list-trailing">
                   <span className="md-pill" data-tone={unavailable ? 'error' : 'surface'}>
-                    {unavailable ? t('organize.memberRemoved') : t('organize.memberMissing')}
+                    {t(unavailable ? 'organize.memberRemoved' : 'organize.memberMissing')}
                   </span>
                   {!unavailable && (
                     <Button
@@ -274,11 +257,7 @@ export function CollectionDetailPane({
                       icon={<Download size={13} />}
                       onClick={() => onDownloadWorkshopItem(wid)}
                     >
-                      {dl
-                        ? dl.cancelling
-                          ? t('common.cancelling')
-                          : `${dl.percent}%`
-                        : t('common.download')}
+                      {dl ? (dl.cancelling ? t('common.cancelling') : `${dl.percent}%`) : t('common.download')}
                     </Button>
                   )}
                 </div>

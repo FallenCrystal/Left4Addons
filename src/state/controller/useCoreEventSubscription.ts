@@ -17,7 +17,7 @@ export type MissingDepsDetectedEvent = Extract<
   { type: 'missing_dependencies_detected' }
 >;
 
-export interface UseCoreEventSubscriptionParams {
+interface UseCoreEventSubscriptionParams {
   client: DesktopClient;
   tRef: RefObject<TranslateFn>;
   onOpenReconcileRef: RefObject<(() => void) | undefined>;

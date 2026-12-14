@@ -5,8 +5,8 @@ use super::addonlist::{
 use super::hotplug_tx::DeferredLiveHotplug;
 use super::paths_and_locks::EnginePathAliasResolver;
 use super::{
-    apply_hotplug_and_update, collect_reload_hints, plan_hotplug_mounts, HotplugApplySpec,
-    ADDONLIST_SYNC_FAILED, HOTPLUG_SYNC_QUEUED,
+    active_mounted_vpks, apply_hotplug_and_update, collect_reload_hints, plan_hotplug_mounts,
+    HotplugApplySpec, ADDONLIST_SYNC_FAILED, HOTPLUG_SYNC_QUEUED,
 };
 use crate::engine::L4aEngine;
 use crate::error::CoreError;
@@ -499,11 +499,7 @@ impl L4aEngine {
             // safely read/written (in-game "0" flags would be unknown and Main Menu
             // `update_addon_paths` would read a stale/unreadable file).
         } else if let Some((pid, snap)) = active_session {
-            let active_mounted = if snap.is_connected {
-                head_mounted_vpks(&snap.mounted_vpks)
-            } else {
-                snap.mounted_vpks.as_slice()
-            };
+            let active_mounted = active_mounted_vpks(&snap);
             let reordered_vpks =
                 compute_reordered_vpks(active_mounted, &desired_vpks, &cfg, &snap.mod_dir);
 

@@ -3,8 +3,8 @@ import { Check } from 'lucide-react';
 import type { AppConfig } from '../../../api/ipc';
 import { THEME_SEEDS, type ThemeMode, type ThemePreference } from '../../../utils/theme';
 import { ContentTagChips } from '../../m3/ContentTagChips';
-import { SegmentedButton, Switch } from '../../m3/primitives';
-import { SettingRow } from './SettingPrimitives';
+import { SegmentedButton } from '../../m3/primitives';
+import { SettingRow, SettingSwitchRow } from './SettingPrimitives';
 
 const WEAPON_NAMING_PREVIEW_TAGS = [
   'weapon:pump_shotgun',
@@ -41,11 +41,10 @@ export function AppearanceSettingsSection({
             ariaLabel={t('settings.themeMode')}
             value={themePref.mode}
             onChange={(mode) => onChangeTheme({ ...themePref, mode })}
-            options={[
-              { value: 'system', label: t('settings.theme.system') },
-              { value: 'light', label: t('settings.theme.light') },
-              { value: 'dark', label: t('settings.theme.dark') },
-            ]}
+            options={(['system', 'light', 'dark'] as const).map((value) => ({
+              value,
+              label: t(`settings.theme.${value}`),
+            }))}
           />
         </SettingRow>
         <div className="l4a-divider" />
@@ -85,39 +84,28 @@ export function AppearanceSettingsSection({
           <SegmentedButton<'workshop_title' | 'addon_title' | 'file_name'>
             ariaLabel={t('settings.addonNamePreference')}
             value={effectiveConfig.addonNamePreference ?? 'workshop_title'}
-            onChange={(v) => onUpdateDraft((d) => ({ ...d, addonNamePreference: v }))}
-            options={[
-              { value: 'workshop_title', label: t('settings.namePref.workshop_title') },
-              { value: 'addon_title', label: t('settings.namePref.addon_title') },
-              { value: 'file_name', label: t('settings.namePref.file_name') },
-            ]}
+            onChange={(addonNamePreference) => onUpdateDraft((d) => ({ ...d, addonNamePreference }))}
+            options={(['workshop_title', 'addon_title', 'file_name'] as const).map((value) => ({
+              value,
+              label: t(`settings.namePref.${value}`),
+            }))}
           />
         </SettingRow>
         <div className="l4a-divider" />
-        <SettingRow label={t('settings.collapseCampaignBundles')}>
-          <Switch
-            checked={effectiveConfig.collapseCampaignBundles ?? true}
-            label={t('settings.collapseCampaignBundles')}
-            onChange={(v) =>
-              onUpdateDraft((d) => ({ ...d, collapseCampaignBundles: v }))
-            }
-          />
-        </SettingRow>
+        <SettingSwitchRow
+          label={t('settings.collapseCampaignBundles')}
+          checked={effectiveConfig.collapseCampaignBundles ?? true}
+          onChange={(collapseCampaignBundles) => onUpdateDraft((d) => ({ ...d, collapseCampaignBundles }))}
+        />
         <div className="l4a-divider" />
         <div className="l4a-setting-stack">
-          <SettingRow
+          <SettingSwitchRow
             label={t('settings.useIdiomaticWeaponNames')}
             hint={t('settings.useIdiomaticWeaponNamesHint')}
             alignTop
-          >
-            <Switch
-              checked={effectiveConfig.useIdiomaticWeaponNames ?? true}
-              label={t('settings.useIdiomaticWeaponNames')}
-              onChange={(v) =>
-                onUpdateDraft((d) => ({ ...d, useIdiomaticWeaponNames: v }))
-              }
-            />
-          </SettingRow>
+            checked={effectiveConfig.useIdiomaticWeaponNames ?? true}
+            onChange={(useIdiomaticWeaponNames) => onUpdateDraft((d) => ({ ...d, useIdiomaticWeaponNames }))}
+          />
           <ContentTagChips
             tags={WEAPON_NAMING_PREVIEW_TAGS}
             useIdiomaticWeaponNames={effectiveConfig.useIdiomaticWeaponNames ?? true}

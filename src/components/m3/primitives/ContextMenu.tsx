@@ -36,16 +36,10 @@ export interface ContextMenuProps {
 function normalizeEntries(entries: ContextMenuEntry[]): ContextMenuEntry[] {
   const out: ContextMenuEntry[] = [];
   for (const entry of entries) {
-    if (entry.type === 'divider') {
-      if (out.length === 0 || out[out.length - 1].type === 'divider') continue;
-      out.push(entry);
-    } else {
-      out.push(entry);
-    }
+    if (entry.type === 'divider' && (out.length === 0 || out[out.length - 1].type === 'divider')) continue;
+    out.push(entry);
   }
-  while (out.length > 0 && out[out.length - 1].type === 'divider') {
-    out.pop();
-  }
+  while (out.length > 0 && out[out.length - 1].type === 'divider') out.pop();
   return out;
 }
 
@@ -54,11 +48,9 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
   const menuRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const closedBySelectRef = useRef(false);
-  const [coords, setCoords] = useState<{ left: number; top: number }>({ left: -9999, top: -9999 });
+  const [coords, setCoords] = useState({ left: -9999, top: -9999 });
 
-  useLayoutEffect(() => {
-    onCloseRef.current = onClose;
-  }, [onClose]);
+  useLayoutEffect(() => { onCloseRef.current = onClose; }, [onClose]);
 
   const entries = useMemo(() => (menu ? normalizeEntries(menu.entries) : []), [menu]);
   const isOpen = Boolean(menu && entries.length > 0);
@@ -66,8 +58,6 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
   useLayoutEffect(() => {
     if (!menu || entries.length === 0 || !menuRef.current) return;
     let cancelled = false;
-    const vh = window.innerHeight || 768;
-
     void computeFloatingPosition({
       reference: createPointVirtualElement(menu.x, menu.y),
       floating: menuRef.current,
@@ -75,54 +65,27 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
       fallbackPlacements: ['bottom-end', 'top-start', 'top-end'],
       offsetPx: 0,
       padding: 8,
-      maxHeightCap: Math.max(120, vh - 16),
-    }).then((pos) => {
-      if (cancelled) return;
-      setCoords({ left: pos.x, top: pos.y });
-    });
-
-    return () => {
-      cancelled = true;
-    };
+      maxHeightCap: Math.max(120, (window.innerHeight || 768) - 16),
+    }).then((pos) => { if (!cancelled) setCoords({ left: pos.x, top: pos.y }); });
+    return () => { cancelled = true; };
   }, [menu, entries.length]);
 
-  useEffect(() => {
-    if (isOpen) {
-      menuRef.current?.focus({ preventScroll: true });
-    }
-  }, [isOpen, menu]);
+  useEffect(() => { if (isOpen) menuRef.current?.focus({ preventScroll: true }); }, [isOpen, menu]);
 
   // Registered before focus restoration so cleanup pops overlayStack first.
   useDismissableLayer({
-    open: isOpen,
-    label: 'context-menu',
-    insideRefs: [menuRef],
-    scrollContainerRef: menuRef,
-    dismissOnWindowBlur: true,
+    open: isOpen, label: 'context-menu', insideRefs: [menuRef], scrollContainerRef: menuRef, dismissOnWindowBlur: true,
     onDismiss: () => onCloseRef.current(),
     onKeyDown: (e) => {
-      const root = menuRef.current;
-      if (!root) return;
-      const items = Array.from(
-        root.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)'),
-      );
+      const items = Array.from(menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not(:disabled)') ?? []);
       if (items.length === 0) return;
       const activeIdx = items.indexOf(document.activeElement as HTMLButtonElement);
-      if (e.key === 'ArrowDown') {
-        e.preventDefault();
-        const next = activeIdx < 0 ? 0 : (activeIdx + 1) % items.length;
-        items[next].focus();
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault();
-        const prev = activeIdx <= 0 ? items.length - 1 : activeIdx - 1;
-        items[prev].focus();
-      } else if (e.key === 'Home') {
-        e.preventDefault();
-        items[0].focus();
-      } else if (e.key === 'End') {
-        e.preventDefault();
-        items[items.length - 1].focus();
-      }
+      const targetIdx =
+        e.key === 'ArrowDown' ? (activeIdx < 0 ? 0 : (activeIdx + 1) % items.length) :
+        e.key === 'ArrowUp' ? (activeIdx <= 0 ? items.length - 1 : activeIdx - 1) :
+        e.key === 'Home' ? 0 :
+        e.key === 'End' ? items.length - 1 : null;
+      if (targetIdx !== null) { e.preventDefault(); items[targetIdx].focus(); }
     },
   });
 
@@ -130,60 +93,33 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
     if (!isOpen) return;
     closedBySelectRef.current = false;
     const menuEl = menuRef.current;
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     menuEl?.focus({ preventScroll: true });
-
     return () => {
       const active = document.activeElement;
-      const focusLeftBehind =
-        !active || active === document.body || Boolean(menuEl?.contains(active));
-      if (
-        !closedBySelectRef.current &&
-        focusLeftBehind &&
-        overlayStack.length === 0 &&
-        previouslyFocused?.isConnected
-      ) {
+      const focusLeftBehind = !active || active === document.body || Boolean(menuEl?.contains(active));
+      if (!closedBySelectRef.current && focusLeftBehind && overlayStack.length === 0 && previouslyFocused?.isConnected) {
         previouslyFocused.focus({ preventScroll: true });
       }
     };
   }, [isOpen]);
 
-  if (!menu || entries.length === 0 || typeof document === 'undefined') {
-    return null;
-  }
+  if (!menu || entries.length === 0 || typeof document === 'undefined') return null;
 
   return createPortal(
     <div
-      ref={menuRef}
-      tabIndex={-1}
-      role="menu"
-      aria-label={menuLabel}
-      className="md-context-menu"
-      style={{
-        left: `${coords.left}px`,
-        top: `${coords.top}px`,
-      }}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        e.stopPropagation();
-      }}
+      ref={menuRef} tabIndex={-1} role="menu" aria-label={menuLabel} className="md-context-menu"
+      style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
+      onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); }}
     >
-      {menu.header && (
-        <div className="md-context-menu-header l4a-truncate">{menu.header}</div>
-      )}
-      {entries.map((entry) => {
-        if (entry.type === 'divider') {
-          return <div key={entry.id} role="separator" className="md-context-menu-divider" />;
-        }
-        return (
+      {menu.header && <div className="md-context-menu-header l4a-truncate">{menu.header}</div>}
+      {entries.map((entry) =>
+        entry.type === 'divider' ? (
+          <div key={entry.id} role="separator" className="md-context-menu-divider" />
+        ) : (
           <button
-            key={entry.id}
-            type="button"
-            role="menuitem"
-            className="md-context-menu-item"
-            data-tone={entry.tone ?? 'default'}
-            disabled={entry.disabled}
+            key={entry.id} type="button" role="menuitem" className="md-context-menu-item"
+            data-tone={entry.tone ?? 'default'} disabled={entry.disabled}
             onClick={(e) => {
               e.stopPropagation();
               closedBySelectRef.current = true;
@@ -191,15 +127,11 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
               entry.onSelect();
             }}
           >
-            {entry.icon && (
-              <span className="md-context-menu-icon" aria-hidden="true">
-                {entry.icon}
-              </span>
-            )}
+            {entry.icon && <span className="md-context-menu-icon" aria-hidden="true">{entry.icon}</span>}
             <span className="md-context-menu-label l4a-truncate">{entry.label}</span>
           </button>
-        );
-      })}
+        ),
+      )}
     </div>,
     document.body,
   );

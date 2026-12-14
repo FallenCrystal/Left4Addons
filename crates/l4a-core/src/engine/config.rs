@@ -1,10 +1,9 @@
 use super::filter::sanitize_filter_config;
 use super::workshop::build_resolver_from_config;
-use super::L4aEngine;
+use super::{run_blocking, L4aEngine};
 use crate::config::save_config;
 use crate::error::CoreError;
 use l4a_protocol::{AppConfig, CoreEvent};
-use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -129,9 +128,7 @@ impl L4aEngine {
     ) -> Result<AppConfig, CoreError> {
         let engine = Arc::clone(self);
         let (saved, filter_worker_changed) =
-            tokio::task::spawn_blocking(move || engine.apply_saved_config(next))
-                .await
-                .map_err(|err| CoreError::Io(io::Error::other(err)))??;
+            run_blocking(move || engine.apply_saved_config(next)).await?;
         if filter_worker_changed {
             let keep_running = saved.filter.enabled;
             self.local_filter

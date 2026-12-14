@@ -20,15 +20,16 @@ impl ServerRepo {
         let observed_at = observed_at.to_rfc3339();
         let before = prev.count_bucket();
         let after = tx
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "UPDATE workshop_items
                  SET status = ?2, file_url = NULL, source = ?3,
                      fetched_at = ?4, removed_at = COALESCE(removed_at, ?4),
                      last_verified_at = ?4, visibility_verified_at = ?4,
                      visibility_verified_epoch = NULL
                  WHERE workshop_id = ?1
-                 RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
-            )?
+                 RETURNING ",
+                item_bucket_columns!(),
+            ))?
             .query_row(
                 params![
                     wid_i64,

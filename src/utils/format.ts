@@ -45,8 +45,7 @@ function normalizePositiveU64(digits: string): string | null {
   if (!/^\d+$/.test(digits)) return null;
   try {
     const val = BigInt(digits);
-    if (val <= 0n || val > MAX_U64) return null;
-    return val.toString();
+    return val > 0n && val <= MAX_U64 ? val.toString() : null;
   } catch {
     return null;
   }
@@ -57,9 +56,7 @@ export function extractWorkshopLinkId(raw: string): string | null {
   if (!trimmed || /[\\\s\p{Cc}]/u.test(trimmed)) return null;
 
   const steamProtoMatch = trimmed.match(/^steam:\/\/url\/CommunityFilePage\/(\d+)\/?$/i);
-  if (steamProtoMatch) {
-    return normalizePositiveU64(steamProtoMatch[1]);
-  }
+  if (steamProtoMatch) return normalizePositiveU64(steamProtoMatch[1]);
 
   let candidate: string;
   if (/^https?:\/\//i.test(trimmed)) {
@@ -74,42 +71,32 @@ export function extractWorkshopLinkId(raw: string): string | null {
     const parsed = new URL(candidate);
     if (parsed.username || parsed.password || parsed.port) return null;
     const host = parsed.hostname.toLowerCase();
-    if (host !== 'steamcommunity.com' && host !== 'www.steamcommunity.com') {
-      return null;
-    }
+    if (host !== 'steamcommunity.com' && host !== 'www.steamcommunity.com') return null;
     const path = parsed.pathname.replace(/\/$/, '').toLowerCase();
-    if (path !== '/sharedfiles/filedetails' && path !== '/workshop/filedetails') {
-      return null;
-    }
+    if (path !== '/sharedfiles/filedetails' && path !== '/workshop/filedetails') return null;
     const id = Array.from(parsed.searchParams).find(([key]) => key.toLowerCase() === 'id')?.[1];
-    if (id !== undefined) {
-      return normalizePositiveU64(id);
-    }
+    return id !== undefined ? normalizePositiveU64(id) : null;
   } catch {
     return null;
   }
-  return null;
 }
 
 export function extractWorkshopIdInput(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
-
-  const numericCandidate = trimmed.startsWith('#') ? trimmed.slice(1) : trimmed;
-  const direct = normalizePositiveU64(numericCandidate);
-  if (direct) return direct;
-
-  return extractWorkshopLinkId(trimmed);
+  return (
+    normalizePositiveU64(trimmed.startsWith('#') ? trimmed.slice(1) : trimmed) ??
+    extractWorkshopLinkId(trimmed)
+  );
 }
 
 export function getFileBaseName(path?: string | null): string {
   if (!path) return '—';
-  const normalized = path.replace(/\\/g, '/');
-  const parts = normalized.split('/');
+  const parts = path.replace(/\\/g, '/').split('/');
   return parts[parts.length - 1] || path;
 }
 
-export interface BatchSummaryCounts {
+interface BatchSummaryCounts {
   applied: number;
   unchanged: number;
   failed: number;
@@ -122,14 +109,12 @@ export function summarizeBatchReport(report: AddonBatchReport): BatchSummaryCoun
   let unchanged = 0;
   let failed = 0;
   let notAttempted = 0;
-
   for (const item of report.items) {
     if (item.status === 'applied') applied += 1;
     else if (item.status === 'unchanged') unchanged += 1;
     else if (item.status === 'failed') failed += 1;
     else notAttempted += 1;
   }
-
   return {
     applied,
     unchanged,
@@ -143,7 +128,16 @@ export function buildSteamProtocolUrl(workshopId: string): string {
   return `steam://url/CommunityFilePage/${workshopId}`;
 }
 
-export type BackendTranslateFn = (key: string, options?: Record<string, unknown>) => string;
+type BackendTranslateFn = (key: string, options?: Record<string, unknown>) => string;
+
+function tryTranslate(
+  t: BackendTranslateFn,
+  key: string,
+  options?: Record<string, unknown>,
+): string | null {
+  const translated = t(key, options);
+  return translated && translated !== key ? translated : null;
+}
 
 export function translateBackendMessage(raw: string, t: BackendTranslateFn): string {
   const trimmed = raw.trim();
@@ -153,28 +147,21 @@ export function translateBackendMessage(raw: string, t: BackendTranslateFn): str
     const colonIdx = rest.indexOf(':');
     if (colonIdx > 0) {
       const key = rest.slice(0, colonIdx);
-      const jsonPart = rest.slice(colonIdx + 1);
+      let options: Record<string, unknown> | undefined;
       try {
-        const parsed: unknown = JSON.parse(jsonPart);
-        const options =
-          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
-            ? (parsed as Record<string, unknown>)
-            : undefined;
-        const translated = t(key, options);
-        return translated && translated !== key ? translated : trimmed;
+        const parsed: unknown = JSON.parse(rest.slice(colonIdx + 1));
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          options = parsed as Record<string, unknown>;
+        }
       } catch {
-        const translated = t(key);
-        return translated && translated !== key ? translated : trimmed;
+        // Ignore invalid JSON payload and fall back to key-only translation.
       }
+      return tryTranslate(t, key, options) ?? trimmed;
     }
-    const translated = t(rest);
-    return translated && translated !== rest ? translated : trimmed;
+    return tryTranslate(t, rest) ?? trimmed;
   }
   if (/^(?:game|toast|dialogs|settings|filter|priority)\.[A-Za-z0-9_.]+$/.test(trimmed)) {
-    const translated = t(trimmed);
-    if (translated && translated !== trimmed) {
-      return translated;
-    }
+    return tryTranslate(t, trimmed) ?? raw;
   }
   return raw;
 }

@@ -85,6 +85,21 @@ impl FolderContext {
         })
     }
 
+    pub(super) fn require_folder(&self, id: &FolderId) -> Result<&AddonFolder, CoreError> {
+        self.folders_by_id
+            .get(id)
+            .ok_or_else(|| CoreError::NotFound(format!("文件夹不存在: {id}")))
+    }
+
+    pub(super) fn direct_loading_ids(&self, folder: &AddonFolder) -> Vec<AddonId> {
+        folder
+            .addon_ids
+            .iter()
+            .filter(|id| self.is_in_dir(id, AddonDirType::Loading))
+            .cloned()
+            .collect()
+    }
+
     pub(super) fn is_in_dir(&self, id: &AddonId, dir: AddonDirType) -> bool {
         self.addons_by_id
             .get(id)
@@ -136,6 +151,17 @@ impl FolderContext {
             .collect()
     }
 
+    pub(super) fn enabled_subtree_ids_in_dir(
+        &self,
+        root_id: &FolderId,
+        dir: AddonDirType,
+    ) -> Vec<AddonId> {
+        self.subtree_ids_in_dir(root_id, dir)
+            .into_iter()
+            .filter(|id| self.is_enabled(id))
+            .collect()
+    }
+
     fn bundles_within(&self, pool: &HashSet<AddonId>) -> HashMap<AddonId, Vec<AddonId>> {
         let mut by_member = HashMap::new();
         for b in self
@@ -176,12 +202,7 @@ impl FolderContext {
         let Some(folder) = self.folders_by_id.get(folder_id) else {
             return Vec::new();
         };
-        let direct_loading: Vec<AddonId> = folder
-            .addon_ids
-            .iter()
-            .filter(|id| self.is_in_dir(id, AddonDirType::Loading))
-            .cloned()
-            .collect();
+        let direct_loading = self.direct_loading_ids(folder);
         let pool: HashSet<AddonId> = direct_loading.iter().cloned().collect();
         let bundle_for_member = self.bundles_within(&pool);
 

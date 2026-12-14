@@ -75,50 +75,7 @@ pub(crate) fn scan_and_commit<T>(
         .filter_map(|addon| addon.current_path.as_deref().map(|path| (path, addon)))
         .collect();
 
-    let mut disk_entries: Vec<(PathBuf, AddonDirType, String, bool, u64, i64)> = Vec::new();
-    for (dir, dir_type) in [
-        (loading_dir, AddonDirType::Loading),
-        (workshop_dir, AddonDirType::Workshop),
-    ] {
-        if dir.as_os_str().is_empty() || !dir.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let ft = entry.file_type()?;
-            if !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let Some(raw_name) = path.file_name().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            let lower = raw_name.to_ascii_lowercase();
-            let (enabled, clean_vpk_name) = if lower.ends_with(".vpk") {
-                (true, raw_name.to_string())
-            } else if lower.ends_with(".vpk.disabled") {
-                let stripped = &raw_name[..raw_name.len() - ".disabled".len()];
-                (false, stripped.to_string())
-            } else {
-                continue;
-            };
-
-            let meta = entry.metadata()?;
-            let file_size = meta.len();
-            let modified_at = modified_at(&meta);
-
-            disk_entries.push((
-                path,
-                dir_type,
-                clean_vpk_name,
-                enabled,
-                file_size,
-                modified_at,
-            ));
-        }
-    }
-
-    disk_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let disk_entries = collect_disk_vpk_entries(loading_dir, workshop_dir)?;
     let mut physical_rows = Vec::with_capacity(disk_entries.len());
     let mut real_addons_by_id: HashMap<AddonId, AddonSummary> = HashMap::new();
     let mut dummy_workshop_ids: HashSet<WorkshopId> = HashSet::new();
@@ -137,8 +94,10 @@ pub(crate) fn scan_and_commit<T>(
                     && p.record.dir_type == dir_type
             });
 
+        let cached_addon = prev
+            .and_then(|p| p.addon_id.as_ref())
+            .and_then(|aid| existing_addons.get(aid));
         let cached_reusable = unchanged.then(|| prev.unwrap()).filter(|p| {
-            let cached_addon = p.addon_id.as_ref().and_then(|aid| existing_addons.get(aid));
             let need_reparse = matches!(p.record.role, FileRole::RealAddon)
                 && (cached_addon.is_none()
                     || cached_addon.is_some_and(|a| {
@@ -170,11 +129,15 @@ pub(crate) fn scan_and_commit<T>(
                 )?
             };
 
-        if matches!(role, FileRole::DummyV1 | FileRole::DummyV2) {
-            if let Some(wid) = workshop_id.or_else(|| extract_workshop_id_from_filename(&vpk_name))
-            {
-                dummy_workshop_ids.insert(wid);
+        if role != FileRole::RealAddon {
+            if matches!(role, FileRole::DummyV1 | FileRole::DummyV2) {
+                if let Some(wid) =
+                    workshop_id.or_else(|| extract_workshop_id_from_filename(&vpk_name))
+                {
+                    dummy_workshop_ids.insert(wid);
+                }
             }
+            let is_dummy = matches!(role, FileRole::DummyV1 | FileRole::DummyV2);
             physical_rows.push(PhysicalFileRow {
                 record: PhysicalFileRecord {
                     path: path_str,
@@ -184,9 +147,9 @@ pub(crate) fn scan_and_commit<T>(
                     role,
                     workshop_id: workshop_id
                         .or_else(|| extract_workshop_id_from_filename(&raw_name_fallback(&path))),
-                    content_hash,
-                    dummy_original_hash,
-                    dummy_original_time_updated: dummy_original_ts,
+                    content_hash: is_dummy.then_some(content_hash).flatten(),
+                    dummy_original_hash: is_dummy.then_some(dummy_original_hash).flatten(),
+                    dummy_original_time_updated: is_dummy.then_some(dummy_original_ts).flatten(),
                     file_size,
                     modified_at,
                 },
@@ -195,39 +158,13 @@ pub(crate) fn scan_and_commit<T>(
             continue;
         }
 
-        if role == FileRole::Corrupted {
-            physical_rows.push(PhysicalFileRow {
-                record: PhysicalFileRecord {
-                    path: path_str,
-                    dir_type,
-                    file_name: vpk_name,
-                    enabled,
-                    role: FileRole::Corrupted,
-                    workshop_id: workshop_id
-                        .or_else(|| extract_workshop_id_from_filename(&raw_name_fallback(&path))),
-                    content_hash: None,
-                    dummy_original_hash: None,
-                    dummy_original_time_updated: None,
-                    file_size,
-                    modified_at,
-                },
-                addon_id: None,
-            });
-            continue;
-        }
-
-        let resolved_addon = if let Some(cached) = meta_opt
-            .is_none()
-            .then(|| {
-                prev.and_then(|p| p.addon_id.as_ref())
-                    .and_then(|aid| existing_addons.get(aid))
-                    .filter(|cached| {
-                        cached.current_path.as_deref() == Some(path_str.as_str())
-                            && cached.content_hash == content_hash
-                    })
-                    .cloned()
+        let resolved_addon = if let Some(cached) = cached_addon
+            .filter(|c| {
+                meta_opt.is_none()
+                    && c.current_path.as_deref() == Some(path_str.as_str())
+                    && c.content_hash == content_hash
             })
-            .flatten()
+            .cloned()
         {
             let mut next = cached;
             next.install_state = InstallState::Installed;
@@ -383,6 +320,54 @@ pub(crate) fn scan_and_commit<T>(
         },
         value,
     ))
+}
+
+#[allow(clippy::type_complexity)]
+fn collect_disk_vpk_entries(
+    loading_dir: &Path,
+    workshop_dir: &Path,
+) -> Result<Vec<(PathBuf, AddonDirType, String, bool, u64, i64)>, CoreError> {
+    let mut disk_entries = Vec::new();
+    for (dir, dir_type) in [
+        (loading_dir, AddonDirType::Loading),
+        (workshop_dir, AddonDirType::Workshop),
+    ] {
+        if dir.as_os_str().is_empty() || !dir.is_dir() {
+            continue;
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            if !entry.file_type()?.is_file() {
+                continue;
+            }
+            let path = entry.path();
+            let Some(raw_name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let lower = raw_name.to_ascii_lowercase();
+            let (enabled, clean_vpk_name) = if lower.ends_with(".vpk") {
+                (true, raw_name.to_string())
+            } else if lower.ends_with(".vpk.disabled") {
+                (
+                    false,
+                    raw_name[..raw_name.len() - ".disabled".len()].to_string(),
+                )
+            } else {
+                continue;
+            };
+            let meta = entry.metadata()?;
+            disk_entries.push((
+                path,
+                dir_type,
+                clean_vpk_name,
+                enabled,
+                meta.len(),
+                modified_at(&meta),
+            ));
+        }
+    }
+    disk_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    Ok(disk_entries)
 }
 
 pub(crate) fn modified_at(metadata: &fs::Metadata) -> i64 {
@@ -649,28 +634,26 @@ pub fn extract_workshop_id_from_filename(vpk_name: &str) -> Option<WorkshopId> {
     None
 }
 
+fn parse_leading_wid(s: &str) -> Option<WorkshopId> {
+    let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty())
+        .then(|| WorkshopId::from_str(&digits).ok())
+        .flatten()
+}
+
 pub fn extract_workshop_id_from_url(url_str: &str) -> Option<WorkshopId> {
     let trimmed = url_str.trim();
     if let Ok(parsed) = url::Url::parse(trimmed) {
-        for (k, v) in parsed.query_pairs() {
-            if k.eq_ignore_ascii_case("id") {
-                let digits: String = v.chars().take_while(|c| c.is_ascii_digit()).collect();
-                if !digits.is_empty() {
-                    return WorkshopId::from_str(&digits).ok();
-                }
-            }
-        }
-        return None;
+        return parsed.query_pairs().find_map(|(k, v)| {
+            k.eq_ignore_ascii_case("id")
+                .then(|| parse_leading_wid(&v))
+                .flatten()
+        });
     }
 
-    for marker in ["?id=", "&id="] {
-        if let Some(idx) = trimmed.find(marker) {
-            let rest = &trimmed[idx + marker.len()..];
-            let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !digits.is_empty() {
-                return WorkshopId::from_str(&digits).ok();
-            }
-        }
-    }
-    None
+    ["?id=", "&id="].into_iter().find_map(|marker| {
+        trimmed
+            .find(marker)
+            .and_then(|idx| parse_leading_wid(&trimmed[idx + marker.len()..]))
+    })
 }

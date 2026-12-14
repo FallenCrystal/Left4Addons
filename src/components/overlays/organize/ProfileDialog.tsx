@@ -45,23 +45,16 @@ export function ProfileDialog({
   const filterCtx = useContentFilterContext();
   const { allLoadingAddons, allLoadingIds, visibleLoadingIds } = useMemo(() => {
     const all = addons.filter((a) => a.installState === 'installed' && a.primaryDir === 'loading');
-    const visible = new Set<string>();
-    for (const a of all) {
-      if (!resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) visible.add(a.id);
-    }
-    return {
-      allLoadingAddons: all,
-      allLoadingIds: new Set(all.map((a) => a.id)),
-      visibleLoadingIds: visible,
-    };
+    const visible = new Set(
+      all.filter((a) => !resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard).map((a) => a.id),
+    );
+    return { allLoadingAddons: all, allLoadingIds: new Set(all.map((a) => a.id)), visibleLoadingIds: visible };
   }, [addons, filterCtx]);
 
   const [name, setName] = useState(() => initial?.name ?? '');
   const [note, setNote] = useState(() => initial?.description ?? '');
   const selection = useSelectionSet(() =>
-    initial
-      ? initial.enabledAddonIds
-      : allLoadingAddons.filter((a) => a.enabled).map((a) => a.id),
+    initial ? initial.enabledAddonIds : allLoadingAddons.filter((a) => a.enabled).map((a) => a.id),
   );
   const { selectedIds, setSelectedIds, toggleManyIds } = selection;
 
@@ -74,17 +67,15 @@ export function ProfileDialog({
     if (!open || folders.length === 0) return [];
     const addonsById = new Map(addons.map((a) => [a.id, a]));
     const { cohesiveAddonFolder } = buildCohesiveFolderLookup(folders, bundles ?? [], addonsById);
-    const flat = buildFlatFolderOptions(folders);
-    return flat
+    return buildFlatFolderOptions(folders)
       .map((opt) => {
         const descendants = collectDescendantFolderIds(opt.id, folders);
-        const ids: string[] = [];
-        for (const a of allLoadingAddons) {
-          const fid = cohesiveAddonFolder.get(a.id);
-          if (fid && descendants.has(fid) && visibleLoadingIds.has(a.id)) {
-            ids.push(a.id);
-          }
-        }
+        const ids = allLoadingAddons
+          .filter((a) => {
+            const fid = cohesiveAddonFolder.get(a.id);
+            return fid && descendants.has(fid) && visibleLoadingIds.has(a.id);
+          })
+          .map((a) => a.id);
         return { id: opt.id, label: opt.pathLabel, ids };
       })
       .filter((entry) => entry.ids.length > 0);
@@ -105,7 +96,7 @@ export function ProfileDialog({
     <Dialog
       open={open}
       wide
-      title={initial ? t('common.edit') : t('organize.newProfile')}
+      title={t(initial ? 'common.edit' : 'organize.newProfile')}
       onClose={busy ? () => {} : onClose}
       actions={
         <DialogFooter
@@ -137,24 +128,19 @@ export function ProfileDialog({
           variant="tonal"
           size="sm"
           icon={<Sparkles size={14} />}
-          onClick={() =>
-            setSelectedIds(new Set(allLoadingAddons.filter((a) => a.enabled).map((a) => a.id)))
-          }
+          onClick={() => setSelectedIds(new Set(allLoadingAddons.filter((a) => a.enabled).map((a) => a.id)))}
         >
           {t('organize.captureEnabled')}
         </Button>
-        {folderLoadingChips.map((chip) => {
-          const allSelected = chip.ids.every((id) => selectedIds.has(id));
-          return (
-            <FilterChip
-              key={chip.id}
-              label={chip.label}
-              count={chip.ids.length}
-              selected={allSelected}
-              onClick={() => toggleManyIds(chip.ids)}
-            />
-          );
-        })}
+        {folderLoadingChips.map((chip) => (
+          <FilterChip
+            key={chip.id}
+            label={chip.label}
+            count={chip.ids.length}
+            selected={chip.ids.every((id) => selectedIds.has(id))}
+            onClick={() => toggleManyIds(chip.ids)}
+          />
+        ))}
       </div>
       <AddonPicker
         addons={allLoadingAddons}

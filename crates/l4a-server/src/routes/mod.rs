@@ -112,6 +112,25 @@ impl RouteState {
             .map(Json)
             .map_err(internal_err)
     }
+
+    pub(super) async fn run_audited<T, F>(
+        &self,
+        actor: String,
+        action: &'static str,
+        fut: F,
+    ) -> Result<T, ApiError>
+    where
+        T: Send + 'static,
+        F: Future<Output = Result<(T, String), ApiError>> + Send + 'static,
+    {
+        let state = self.clone();
+        spawn_detached(async move {
+            let (result, reason) = fut.await?;
+            state.audit(actor, action, reason).await;
+            Ok(result)
+        })
+        .await
+    }
 }
 
 #[derive(Debug)]
@@ -145,6 +164,10 @@ pub(super) type ApiResult<T> = Result<Json<T>, ApiError>;
 
 pub(super) fn err_resp(status: StatusCode, message: impl Into<String>) -> ApiError {
     ApiError::new(status, message)
+}
+
+pub(super) fn not_found(message: impl Into<String>) -> ApiError {
+    err_resp(StatusCode::NOT_FOUND, message)
 }
 
 pub(super) fn bad_request(err: impl std::fmt::Display) -> ApiError {

@@ -215,27 +215,17 @@ pub(super) fn authorize(origin: &str, uri: Uri) -> Response {
     }
 
     let mut url = Url::parse(&request.redirect_uri).expect("validated redirect URI");
-    match request.response_type.as_deref() {
-        Some("code") => {
-            let code = secret();
-            url.query_pairs_mut()
-                .append_pair("code", &code)
-                .append_pair("iss", origin);
-        }
-        Some(_) => {
-            url.query_pairs_mut()
-                .append_pair("error", "unsupported_response_type")
-                .append_pair("iss", origin);
-        }
-        None => {
-            url.query_pairs_mut()
-                .append_pair("error", "invalid_request")
-                .append_pair("iss", origin);
-        }
-    }
+    let (param, value) = match request.response_type.as_deref() {
+        Some("code") => ("code", secret()),
+        Some(_) => ("error", "unsupported_response_type".into()),
+        None => ("error", "invalid_request".into()),
+    };
+    let mut pairs = url.query_pairs_mut();
+    pairs.append_pair(param, &value).append_pair("iss", origin);
     if let Some(state) = request.state.as_deref() {
-        url.query_pairs_mut().append_pair("state", state);
+        pairs.append_pair("state", state);
     }
+    drop(pairs);
 
     (
         StatusCode::SEE_OTHER,
@@ -252,24 +242,18 @@ pub(super) struct TokenRequest {
     grant_type: String,
 }
 
+fn oauth_error(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+}
+
 pub(super) fn exchange(form: Result<Form<TokenRequest>, FormRejection>) -> Response {
     let Ok(Form(request)) = form else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "invalid_request" })),
-        )
-            .into_response();
+        return oauth_error("invalid_request");
     };
     let include_refresh = match request.grant_type.as_str() {
         "authorization_code" | "refresh_token" => true,
         "client_credentials" => false,
-        _ => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({ "error": "unsupported_grant_type" })),
-            )
-                .into_response();
-        }
+        _ => return oauth_error("unsupported_grant_type"),
     };
     let mut body = json!({
         "access_token": secret(),
@@ -291,6 +275,20 @@ pub(super) fn exchange(form: Result<Form<TokenRequest>, FormRejection>) -> Respo
 mod tests {
     use super::*;
 
+    fn redirect_params(resp: &Response) -> std::collections::HashMap<String, String> {
+        let loc = resp.headers()[header::LOCATION].to_str().unwrap();
+        Url::parse(loc)
+            .unwrap()
+            .query_pairs()
+            .into_owned()
+            .collect()
+    }
+
+    async fn response_json(resp: Response) -> Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+
     #[test]
     fn authorize_short_circuits_immediately_without_consent_page() {
         let origin = "https://catalog.example.test:8443";
@@ -302,9 +300,7 @@ mod tests {
         );
         assert_eq!(resp.status(), StatusCode::SEE_OTHER);
         assert_eq!(resp.headers()[header::REFERRER_POLICY], "no-referrer");
-        let loc = resp.headers()[header::LOCATION].to_str().unwrap();
-        let parsed = Url::parse(loc).unwrap();
-        let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        let params = redirect_params(&resp);
         assert_eq!(params["foo"], "bar");
         assert!(!params["code"].is_empty());
         assert_eq!(params["iss"], origin);
@@ -317,8 +313,7 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(missing_rt.status(), StatusCode::SEE_OTHER);
-        let parsed = Url::parse(missing_rt.headers()[header::LOCATION].to_str().unwrap()).unwrap();
-        let params: std::collections::HashMap<_, _> = parsed.query_pairs().into_owned().collect();
+        let params = redirect_params(&missing_rt);
         assert_eq!(params["error"], "invalid_request");
         assert_eq!(params["iss"], origin);
         assert_eq!(params["state"], "s1");
@@ -349,8 +344,7 @@ mod tests {
             token_endpoint_auth_method: Some(" none ".into()),
         })));
         assert_eq!(reg.status(), StatusCode::CREATED);
-        let bytes = axum::body::to_bytes(reg.into_body(), 8192).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = response_json(reg).await;
         assert!(body["client_id"].as_str().unwrap().starts_with("dcr_"));
         assert_eq!(body["client_name"], "Gemini");
         assert_eq!(body["token_endpoint_auth_method"], "none");
@@ -364,10 +358,7 @@ mod tests {
             token_endpoint_auth_method: Some("client_secret_post".into()),
         })));
         assert_eq!(confidential.status(), StatusCode::CREATED);
-        let bytes = axum::body::to_bytes(confidential.into_body(), 8192)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = response_json(confidential).await;
         assert_eq!(body["token_endpoint_auth_method"], "client_secret_post");
         assert!(!body["client_secret"].as_str().unwrap().is_empty());
         assert_eq!(body["client_secret_expires_at"], 0);
@@ -377,8 +368,7 @@ mod tests {
         })));
         assert_eq!(tok.status(), StatusCode::OK);
         assert_eq!(tok.headers()[header::PRAGMA], "no-cache");
-        let bytes = axum::body::to_bytes(tok.into_body(), 8192).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = response_json(tok).await;
         assert_eq!(body["token_type"], "Bearer");
         assert!(body["access_token"].as_str().is_some());
         assert!(body["refresh_token"].as_str().is_some());
@@ -387,8 +377,7 @@ mod tests {
             grant_type: "client_credentials".into(),
         })));
         assert_eq!(cc.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(cc.into_body(), 8192).await.unwrap();
-        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        let body = response_json(cc).await;
         assert!(body["access_token"].as_str().is_some());
         assert!(body.get("refresh_token").is_none());
 

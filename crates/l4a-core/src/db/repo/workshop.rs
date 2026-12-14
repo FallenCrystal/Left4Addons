@@ -1,7 +1,5 @@
-use super::group_rows_by_parent;
 use super::metadata::{local_cover_for_db, normalize_valid_remote_cover_url, serialize_enum};
-use super::LocalDb;
-use super::RowExt;
+use super::{group_rows_by_parent, query_all, to_json_array, LocalDb, RowExt};
 use crate::error::CoreError;
 use chrono::Utc;
 use l4a_protocol::{
@@ -138,8 +136,8 @@ impl LocalDb {
                 item.file_size.map(|v| v as i64),
                 item.time_created,
                 item.time_updated,
-                serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into()),
-                serde_json::to_string(&item.collection_children).unwrap_or_else(|_| "[]".into()),
+                to_json_array(&item.tags),
+                to_json_array(&item.collection_children),
                 serialize_enum(&item.source),
                 item.fetched_at.to_rfc3339(),
                 removed_at,
@@ -227,21 +225,13 @@ impl LocalDb {
             )
             .optional()?;
         if let Some(record) = &mut item {
-            let mut dep_stmt = conn.prepare_cached(
-                "SELECT dep_workshop_id, dep_title, required
-                 FROM workshop_dependencies
-                 WHERE parent_workshop_id = ?1 AND status = 'active'
-                 ORDER BY dep_workshop_id ASC",
+            record.dependencies = query_all(
+                &conn,
+                "SELECT dep_workshop_id, dep_title, required FROM workshop_dependencies
+                 WHERE parent_workshop_id = ?1 AND status = 'active' ORDER BY dep_workshop_id ASC",
+                params![wid.as_u64() as i64],
+                |r| map_dep_row(r, 0),
             )?;
-            record.dependencies = dep_stmt
-                .query_map(params![wid.as_u64() as i64], |r| {
-                    Ok(WorkshopDependency {
-                        workshop_id: r.get_wid(0)?,
-                        title: r.get(1)?,
-                        required: r.get_bool(2)?,
-                    })
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
         }
         Ok(item)
     }
@@ -283,40 +273,28 @@ impl LocalDb {
         &self,
     ) -> Result<Vec<(WorkshopId, WorkshopId)>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        query_all(
+            &conn,
             "SELECT parent_workshop_id, dep_workshop_id FROM workshop_dependencies WHERE status = 'active'",
-        )?;
-        let out = stmt
-            .query_map([], |r| Ok((r.get_wid(0)?, r.get_wid(1)?)))?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(out)
+            [],
+            |r| Ok((r.get_wid(0)?, r.get_wid(1)?)),
+        )
     }
 
     pub(super) fn load_snapshots_map(
         conn: &Connection,
     ) -> Result<HashMap<WorkshopId, WorkshopItemRecord>, CoreError> {
-        let mut map: HashMap<WorkshopId, WorkshopItemRecord> = conn
-            .prepare(SNAPSHOT_SELECT_SQL)?
-            .query_map([], |r| {
+        let mut map: HashMap<WorkshopId, WorkshopItemRecord> =
+            query_all(conn, SNAPSHOT_SELECT_SQL, [], |r| {
                 let item = map_snapshot_row(r)?;
                 Ok((item.workshop_id, item))
-            })?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+            })?;
 
         let deps_by_parent = group_rows_by_parent(
             conn,
             "SELECT parent_workshop_id, dep_workshop_id, dep_title, required FROM workshop_dependencies WHERE status = 'active'",
             [],
-            |r| {
-                Ok((
-                    r.get_wid(0)?,
-                    WorkshopDependency {
-                        workshop_id: r.get_wid(1)?,
-                        title: r.get(2)?,
-                        required: r.get_bool(3)?,
-                    },
-                ))
-            },
+            |r| Ok((r.get_wid(0)?, map_dep_row(r, 1)?)),
         )?;
         for (parent, deps) in deps_by_parent {
             if let Some(item) = map.get_mut(&parent) {
@@ -325,6 +303,14 @@ impl LocalDb {
         }
         Ok(map)
     }
+}
+
+fn map_dep_row(r: &Row<'_>, offset: usize) -> rusqlite::Result<WorkshopDependency> {
+    Ok(WorkshopDependency {
+        workshop_id: r.get_wid(offset)?,
+        title: r.get(offset + 1)?,
+        required: r.get_bool(offset + 2)?,
+    })
 }
 
 fn map_resolved_dep_row(r: &Row<'_>) -> rusqlite::Result<(WorkshopId, WorkshopDependency)> {
@@ -365,9 +351,9 @@ fn map_snapshot_row(r: &Row<'_>) -> rusqlite::Result<WorkshopItemRecord> {
         file_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
         time_created: r.get(10)?,
         time_updated: r.get(11)?,
-        tags: r.get_json(12, Vec::new)?,
+        tags: r.get_json_or_default(12)?,
         dependencies: Vec::new(),
-        collection_children: r.get_json(13, Vec::new)?,
+        collection_children: r.get_json_or_default(13)?,
         subscriptions: None,
         favorites: None,
         source: r.get_enum(14, MetadataSource::SteamWebApi)?,

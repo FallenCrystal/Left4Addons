@@ -6,24 +6,20 @@ pub const HOOK_PROTOCOL_VERSION: u32 = 9;
 /// 进程内 32 位 DLL 暴露给远程安全脱钩兜底的导出符号名（`extern "system" fn(*mut c_void) -> u32`）。
 pub const HOOK_UNHOOK_EXPORT_NAME: &str = "L4AGameHookUnhook";
 
-pub fn hook_pipe_name(pid: u32) -> String {
-    format!(r"\\.\pipe\Left4AddonsHook_{pid}")
+macro_rules! hook_name_fn {
+    ($($fn_name:ident => $fmt:literal);+ $(;)?) => {
+        $(pub fn $fn_name(pid: u32) -> String {
+            format!($fmt, pid)
+        })+
+    };
 }
 
-pub fn hook_instance_mutex_name(pid: u32) -> String {
-    format!(r"Local\L4AGameHookInstance_{pid}")
-}
-
-pub fn hook_ready_event_name(pid: u32) -> String {
-    format!(r"Local\L4AGameHookReady_{pid}")
-}
-
-pub fn hook_failed_event_name(pid: u32) -> String {
-    format!(r"Local\L4AGameHookFailed_{pid}")
-}
-
-pub fn hook_unhook_event_name(pid: u32) -> String {
-    format!(r"Local\L4AGameHookUnhook_{pid}")
+hook_name_fn! {
+    hook_pipe_name => r"\\.\pipe\Left4AddonsHook_{}";
+    hook_instance_mutex_name => r"Local\L4AGameHookInstance_{}";
+    hook_ready_event_name => r"Local\L4AGameHookReady_{}";
+    hook_failed_event_name => r"Local\L4AGameHookFailed_{}";
+    hook_unhook_event_name => r"Local\L4AGameHookUnhook_{}";
 }
 
 /// 判断路径是否为游戏官方基础分卷包（如 `left4dead2\pak01_dir.vpk`、`update\pak01_dir.vpk`、`left4dead2_dlc1\pak01_dir.vpk`），
@@ -227,31 +223,31 @@ pub fn strip_win_dir_prefix<'a>(norm_path: &'a str, norm_prefix: &str) -> Option
     (!rest.is_empty()).then_some(rest)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum GameInstanceState {
-    #[default]
-    Stopped,
-    Launching,
-    WaitingForEngine,
-    RunningSecured,
-    ElevationRequired,
-    RunningInsecureUnattached,
-    ConnectingHook,
-    HookReady,
-    Error,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum GameInstanceState {
+        #[default]
+        Stopped,
+        Launching,
+        WaitingForEngine,
+        RunningSecured,
+        ElevationRequired,
+        RunningInsecureUnattached,
+        ConnectingHook,
+        HookReady,
+        Error,
+    }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum GameSessionPhase {
-    #[default]
-    Unknown,
-    MainMenu,
-    LoadingMap,
-    InGame,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum GameSessionPhase {
+        #[default]
+        Unknown,
+        MainMenu,
+        LoadingMap,
+        InGame,
+    }
 }
 
 impl GameSessionPhase {
@@ -567,32 +563,34 @@ mod tests {
 
     #[test]
     fn insecure_launch_flag_checks_exact_token_boundaries() {
-        assert!(has_insecure_launch_flag(
-            r#""G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2.exe" -steam -insecure -novid"#
-        ));
-        assert!(has_insecure_launch_flag("left4dead2.exe -INSECURE"));
-        assert!(has_insecure_launch_flag("-insecure"));
-        assert!(!has_insecure_launch_flag(
-            r#""D:\Games\Left 4 Dead 2 -insecure\left4dead2.exe" -steam -novid"#
-        ));
-        assert!(!has_insecure_launch_flag(
-            "left4dead2.exe -insecure_custom -novid"
-        ));
-        assert!(!has_insecure_launch_flag("left4dead2.exe -steam -console"));
-        // Trailing backslash inside quoted directory argument MUST NOT invert quote parity:
-        assert!(has_insecure_launch_flag(
-            r#""G:\SteamLibrary\Left 4 Dead 2\left4dead2.exe" -game "G:\SteamLibrary\Left 4 Dead 2\left4dead2\" -insecure -novid"#
-        ));
-        assert!(!has_insecure_launch_flag(
-            r#""G:\SteamLibrary\Left 4 Dead 2\left4dead2.exe" -steam -game "G:\SteamLibrary\Left 4 Dead 2\left4dead2\" +hostname "my -insecure server""#
-        ));
-        assert!(!has_insecure_launch_flag(
-            r#"left4dead2.exe -steam +sv_search_key "-insecure""#
-        ));
-        // Mid-token quotes do not enter quote mode in `tier0!CCommandLine::ParseCommandLine`:
-        assert!(has_insecure_launch_flag(
-            r#"left4dead2.exe +foo"bar -insecure"#
-        ));
+        for (cmd, expected) in [
+            (
+                r#""G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2.exe" -steam -insecure -novid"#,
+                true,
+            ),
+            ("left4dead2.exe -INSECURE", true),
+            ("-insecure", true),
+            (
+                r#""D:\Games\Left 4 Dead 2 -insecure\left4dead2.exe" -steam -novid"#,
+                false,
+            ),
+            ("left4dead2.exe -insecure_custom -novid", false),
+            ("left4dead2.exe -steam -console", false),
+            // Trailing backslash inside quoted directory argument MUST NOT invert quote parity:
+            (
+                r#""G:\SteamLibrary\Left 4 Dead 2\left4dead2.exe" -game "G:\SteamLibrary\Left 4 Dead 2\left4dead2\" -insecure -novid"#,
+                true,
+            ),
+            (
+                r#""G:\SteamLibrary\Left 4 Dead 2\left4dead2.exe" -steam -game "G:\SteamLibrary\Left 4 Dead 2\left4dead2\" +hostname "my -insecure server""#,
+                false,
+            ),
+            (r#"left4dead2.exe -steam +sv_search_key "-insecure""#, false),
+            // Mid-token quotes do not enter quote mode in `tier0!CCommandLine::ParseCommandLine`:
+            (r#"left4dead2.exe +foo"bar -insecure"#, true),
+        ] {
+            assert_eq!(has_insecure_launch_flag(cmd), expected, "cmd: {cmd}");
+        }
     }
 
     #[test]

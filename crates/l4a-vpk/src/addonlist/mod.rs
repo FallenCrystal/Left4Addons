@@ -16,6 +16,19 @@ pub struct AddonListFile {
     pub entries: Vec<(String, bool)>,
 }
 
+fn normalize_addonlist_keys(items: &[String]) -> Vec<String> {
+    items
+        .iter()
+        .map(|p| normalize_addonlist_key(p))
+        .filter(|p| !p.is_empty())
+        .collect()
+}
+
+fn contains_key_ci(keys: &[String], target: &str) -> bool {
+    let target_lower = target.to_lowercase();
+    keys.iter().any(|k| k.to_lowercase() == target_lower)
+}
+
 impl AddonListFile {
     pub fn parse(content: &str) -> Self {
         let content = content.strip_prefix('\u{feff}').unwrap_or(content);
@@ -42,11 +55,7 @@ impl AddonListFile {
                     idx += 1;
                 }
                 KvListToken::Atom(raw_key) => {
-                    if depth == 0 {
-                        idx += 1;
-                        continue;
-                    }
-                    if depth > 1 {
+                    if depth != 1 {
                         idx += 1;
                         continue;
                     }
@@ -71,9 +80,7 @@ impl AddonListFile {
                             }
                             idx += 2;
                         }
-                        _ => {
-                            idx += 1;
-                        }
+                        _ => idx += 1,
                     }
                 }
             }
@@ -106,38 +113,26 @@ impl AddonListFile {
         on_disk_relative_vpks: &[String],
         activated_relative_vpks: &[String],
     ) {
-        let normalized_on_disk: Vec<String> = on_disk_relative_vpks
-            .iter()
-            .map(|p| normalize_addonlist_key(p))
-            .filter(|p| !p.is_empty())
-            .collect();
-        let normalized_activated: Vec<String> = activated_relative_vpks
-            .iter()
-            .map(|p| normalize_addonlist_key(p))
-            .filter(|p| !p.is_empty())
-            .collect();
+        let normalized_on_disk = normalize_addonlist_keys(on_disk_relative_vpks);
+        let normalized_activated = normalize_addonlist_keys(activated_relative_vpks);
 
         self.entries.retain(|(existing_key, _)| {
             !existing_key.to_lowercase().ends_with(".vpk")
-                || normalized_on_disk
-                    .iter()
-                    .any(|disk| disk.to_lowercase() == existing_key.to_lowercase())
+                || contains_key_ci(&normalized_on_disk, existing_key)
         });
 
         for (existing_key, enabled) in &mut self.entries {
-            if normalized_activated
-                .iter()
-                .any(|act| act.to_lowercase() == existing_key.to_lowercase())
-            {
+            if contains_key_ci(&normalized_activated, existing_key) {
                 *enabled = true;
             }
         }
 
         for disk_vpk in normalized_on_disk {
+            let disk_lower = disk_vpk.to_lowercase();
             if !self
                 .entries
                 .iter()
-                .any(|(existing, _)| existing.to_lowercase() == disk_vpk.to_lowercase())
+                .any(|(existing, _)| existing.to_lowercase() == disk_lower)
             {
                 self.entries.push((disk_vpk, true));
             }
@@ -194,9 +189,7 @@ impl AddonListFile {
 
         let total = prioritized.len() + other_vpks.len() + unpacked_dirs.len() + dummy_vpks.len();
         let mut reordered = Vec::with_capacity(total);
-        for (_, key, enabled) in prioritized {
-            reordered.push((key, enabled));
-        }
+        reordered.extend(prioritized.into_iter().map(|(_, k, e)| (k, e)));
         reordered.extend(other_vpks);
         reordered.extend(unpacked_dirs);
         reordered.extend(dummy_vpks);
@@ -238,6 +231,13 @@ pub(super) fn tokenize_addonlist_kv(content: &str) -> Vec<KvListToken> {
     let mut in_unquoted = false;
     let mut chars = content.chars().peekable();
 
+    let flush_unquoted = |tokens: &mut Vec<KvListToken>, current: &mut String, flag: &mut bool| {
+        if *flag {
+            tokens.push(KvListToken::Atom(std::mem::take(current)));
+            *flag = false;
+        }
+    };
+
     while let Some(ch) = chars.next() {
         if in_quotes {
             if ch == '"' {
@@ -252,10 +252,7 @@ pub(super) fn tokenize_addonlist_kv(content: &str) -> Vec<KvListToken> {
         }
 
         if ch == '/' && chars.peek() == Some(&'/') {
-            if in_unquoted {
-                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
-                in_unquoted = false;
-            }
+            flush_unquoted(&mut tokens, &mut current, &mut in_unquoted);
             for c in chars.by_ref() {
                 if c == '\n' {
                     break;
@@ -264,32 +261,26 @@ pub(super) fn tokenize_addonlist_kv(content: &str) -> Vec<KvListToken> {
             continue;
         }
 
-        if ch == '"' {
-            if in_unquoted {
-                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
-                in_unquoted = false;
+        match ch {
+            '"' => {
+                flush_unquoted(&mut tokens, &mut current, &mut in_unquoted);
+                in_quotes = true;
             }
-            in_quotes = true;
-        } else if ch == '{' {
-            if in_unquoted {
-                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
-                in_unquoted = false;
+            '{' => {
+                flush_unquoted(&mut tokens, &mut current, &mut in_unquoted);
+                tokens.push(KvListToken::OpenBrace);
             }
-            tokens.push(KvListToken::OpenBrace);
-        } else if ch == '}' {
-            if in_unquoted {
-                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
-                in_unquoted = false;
+            '}' => {
+                flush_unquoted(&mut tokens, &mut current, &mut in_unquoted);
+                tokens.push(KvListToken::CloseBrace);
             }
-            tokens.push(KvListToken::CloseBrace);
-        } else if ch.is_whitespace() {
-            if in_unquoted {
-                tokens.push(KvListToken::Atom(std::mem::take(&mut current)));
-                in_unquoted = false;
+            _ if ch.is_whitespace() => {
+                flush_unquoted(&mut tokens, &mut current, &mut in_unquoted);
             }
-        } else {
-            current.push(ch);
-            in_unquoted = true;
+            _ => {
+                current.push(ch);
+                in_unquoted = true;
+            }
         }
     }
 

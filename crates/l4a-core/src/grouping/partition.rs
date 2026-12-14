@@ -159,6 +159,17 @@ fn wildcard_collides_with_bucket(
     false
 }
 
+fn bucket_accepts<'a>(
+    bucket: &[&'a BundleCandidate],
+    extra: &[&'a BundleCandidate],
+    prefer_file: bool,
+) -> bool {
+    let mut combined = Vec::with_capacity(bucket.len() + extra.len());
+    combined.extend_from_slice(bucket);
+    combined.extend_from_slice(extra);
+    cluster_internally_valid(&combined, prefer_file)
+}
+
 fn wildcard_proposals_conflict(
     w1: &BundleCandidate,
     w2: &BundleCandidate,
@@ -166,14 +177,9 @@ fn wildcard_proposals_conflict(
     prefer_file: bool,
     check_zero_rank: bool,
 ) -> bool {
-    if !cluster_internally_valid(&[w1, w2], prefer_file) {
-        return true;
-    }
-    let mut combined = Vec::with_capacity(bucket.len() + 2);
-    combined.extend_from_slice(bucket);
-    combined.push(w1);
-    combined.push(w2);
-    if !cluster_internally_valid(&combined, prefer_file) {
+    if !cluster_internally_valid(&[w1, w2], prefer_file)
+        || !bucket_accepts(bucket, &[w1, w2], prefer_file)
+    {
         return true;
     }
     if check_zero_rank {
@@ -201,25 +207,13 @@ fn wildcard_bucket_score(
     bucket: &[&BundleCandidate],
     prefer_file: bool,
 ) -> WildcardScore {
-    let same_steam = w.steam_creator_id.as_deref().is_some_and(|sid| {
+    let shares = |extract: fn(&BundleCandidate) -> Option<&str>| {
+        extract(w).is_some_and(|v| bucket.iter().any(|ex| extract(ex) == Some(v)))
+    };
+    let same_release = w.effective_release_key(prefer_file).is_some_and(|rel| {
         bucket
             .iter()
-            .any(|ex| ex.steam_creator_id.as_deref() == Some(sid))
-    });
-    let same_author_name = w.author_name_key.as_deref().is_some_and(|na| {
-        bucket
-            .iter()
-            .any(|ex| ex.author_name_key.as_deref() == Some(na))
-    });
-    let same_release = w.effective_release_key(prefer_file).is_some_and(|release| {
-        bucket
-            .iter()
-            .any(|ex| ex.effective_release_key(prefer_file) == Some(release))
-    });
-    let same_version = w.version_key.as_deref().is_some_and(|ver| {
-        bucket
-            .iter()
-            .any(|ex| ex.version_key.as_deref() == Some(ver))
+            .any(|ex| ex.effective_release_key(prefer_file) == Some(rel))
     });
     let w_rank = effective_part_or_map_rank(w, prefer_file);
     let no_role_rank_collision = !bucket
@@ -228,10 +222,10 @@ fn wildcard_bucket_score(
     let complementary_maps =
         w.has_campaign_signal || bucket.iter().any(|ex| ex.has_campaign_signal);
     (
-        same_steam,
-        same_author_name,
+        shares(|c| c.steam_creator_id.as_deref()),
+        shares(|c| c.author_name_key.as_deref()),
         same_release,
-        same_version,
+        shares(|c| c.version_key.as_deref()),
         no_role_rank_collision,
         complementary_maps,
     )
@@ -283,10 +277,7 @@ fn assign_wildcards<'a>(
             .iter()
             .enumerate()
             .filter(|(_, bucket)| {
-                let mut probe = Vec::with_capacity(bucket.len() + 1);
-                probe.extend_from_slice(bucket);
-                probe.push(w);
-                cluster_internally_valid(&probe, prefer_file)
+                bucket_accepts(bucket, &[w], prefer_file)
                     && !wildcard_collides_with_bucket(w, bucket, prefer_file, check_zero_rank)
             })
             .map(|(idx, bucket)| (idx, wildcard_bucket_score(w, bucket, prefer_file)))

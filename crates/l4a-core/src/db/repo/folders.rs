@@ -1,8 +1,6 @@
 use super::bundles::expand_bundle_siblings;
-use super::group_rows_by_parent;
 use super::metadata::serialize_enum;
-use super::LocalDb;
-use super::RowExt;
+use super::{group_rows_by_parent, query_all, to_json_array, LocalDb, RowExt};
 use crate::error::CoreError;
 use l4a_protocol::{
     AddonDirType, AddonFolder, AddonId, BundleRecord, FolderDeletePolicy, FolderId, FolderMode,
@@ -30,7 +28,7 @@ fn map_folder_row(r: &Row<'_>) -> rusqlite::Result<(AddonFolder, Vec<AddonId>)> 
             sort_order: r.get(6)?,
             addon_ids: Vec::new(),
         },
-        r.get_json(7, Vec::new)?,
+        r.get_json_or_default(7)?,
     ))
 }
 
@@ -53,14 +51,14 @@ impl LocalDb {
         only_id: Option<&FolderId>,
     ) -> Result<Vec<(AddonFolder, Vec<AddonId>)>, CoreError> {
         let filter_id = only_id.map(FolderId::as_str);
-        let mut folders = conn
-            .prepare(
-                "SELECT id, parent_id, name, mode, color, note, sort_order, last_enabled_json
-                 FROM org_folders WHERE (?1 IS NULL OR id = ?1)
-                 ORDER BY COALESCE(parent_id, '') ASC, sort_order ASC, name COLLATE NOCASE ASC, id ASC",
-            )?
-            .query_map(params![filter_id], map_folder_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut folders: Vec<(AddonFolder, Vec<AddonId>)> = query_all(
+            conn,
+            "SELECT id, parent_id, name, mode, color, note, sort_order, last_enabled_json
+             FROM org_folders WHERE (?1 IS NULL OR id = ?1)
+             ORDER BY COALESCE(parent_id, '') ASC, sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+            params![filter_id],
+            map_folder_row,
+        )?;
         if folders.is_empty() {
             return Ok(folders);
         }
@@ -83,9 +81,11 @@ impl LocalDb {
     pub(crate) fn load_folder_toggle_data(&self) -> Result<FolderToggleSnapshot, CoreError> {
         let conn = self.lock_conn()?;
         let folders = Self::query_folders_tx(&conn, None)?;
-        let addons = conn
-            .prepare("SELECT id, install_state, primary_dir, enabled FROM addons")?
-            .query_map([], |r| {
+        let addons: HashMap<AddonId, AddonToggleState> = query_all(
+            &conn,
+            "SELECT id, install_state, primary_dir, enabled FROM addons",
+            [],
+            |r| {
                 Ok((
                     AddonId(r.get(0)?),
                     (
@@ -94,8 +94,8 @@ impl LocalDb {
                         r.get_bool(3)?,
                     ),
                 ))
-            })?
-            .collect::<Result<HashMap<_, _>, _>>()?;
+            },
+        )?;
         Ok((folders, addons, Self::list_bundles_tx(&conn)?))
     }
 
@@ -320,10 +320,12 @@ impl LocalDb {
 
             match policy {
                 FolderDeletePolicy::PromoteChildren => {
-                    let child_ids: Vec<String> = tx
-                        .prepare("SELECT id FROM org_folders WHERE parent_id = ?1 ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC")?
-                        .query_map(params![folder_id.as_str()], |r| r.get(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
+                    let child_ids: Vec<String> = query_all(
+                        tx,
+                        "SELECT id FROM org_folders WHERE parent_id = ?1 ORDER BY sort_order ASC, name COLLATE NOCASE ASC, id ASC",
+                        params![folder_id.as_str()],
+                        |r| r.get(0),
+                    )?;
                     let base_folder_order =
                         Self::next_child_folder_sort_order_tx(tx, parent_opt.as_ref())?;
                     for (offset, cid) in child_ids.into_iter().enumerate() {
@@ -339,10 +341,12 @@ impl LocalDb {
 
                     if let Some(ref pid) = parent_opt {
                         let base_order = Self::next_folder_addon_sort_order_tx(tx, pid.as_str())?;
-                        let direct_addons: Vec<AddonId> = tx
-                            .prepare("SELECT addon_id FROM org_folder_addons WHERE folder_id = ?1 ORDER BY sort_order ASC, addon_id ASC")?
-                            .query_map(params![folder_id.as_str()], |r| Ok(AddonId(r.get(0)?)))?
-                            .collect::<Result<Vec<_>, _>>()?;
+                        let direct_addons: Vec<AddonId> = query_all(
+                            tx,
+                            "SELECT addon_id FROM org_folder_addons WHERE folder_id = ?1 ORDER BY sort_order ASC, addon_id ASC",
+                            params![folder_id.as_str()],
+                            |r| Ok(AddonId(r.get(0)?)),
+                        )?;
                         Self::upsert_folder_addons_tx(tx, pid.as_str(), &direct_addons, base_order)?;
                     }
                     tx.execute("DELETE FROM org_folders WHERE id = ?1", params![folder_id.as_str()])?;
@@ -464,10 +468,12 @@ impl LocalDb {
     ) -> Result<AddonFolder, CoreError> {
         self.write(|tx| {
             Self::assert_folder_exists_tx(tx, folder_id)?;
-            let prev_in_folder: HashSet<AddonId> = tx
-                .prepare("SELECT addon_id FROM org_folder_addons WHERE folder_id = ?1")?
-                .query_map(params![folder_id.as_str()], |r| Ok(AddonId(r.get(0)?)))?
-                .collect::<Result<HashSet<_>, _>>()?;
+            let prev_in_folder: HashSet<AddonId> = query_all(
+                tx,
+                "SELECT addon_id FROM org_folder_addons WHERE folder_id = ?1",
+                params![folder_id.as_str()],
+                |r| Ok(AddonId(r.get(0)?)),
+            )?;
             let req_set: HashSet<&AddonId> = addon_ids.iter().collect();
 
             let mut by_member = HashMap::new();
@@ -504,10 +510,9 @@ impl LocalDb {
         folder_id: &FolderId,
         addon_ids: &[AddonId],
     ) -> Result<(), CoreError> {
-        let json = serde_json::to_string(addon_ids).unwrap_or_else(|_| "[]".into());
         self.lock_conn()?.execute(
             "UPDATE org_folders SET last_enabled_json = ?2 WHERE id = ?1",
-            params![folder_id.as_str(), json],
+            params![folder_id.as_str(), to_json_array(addon_ids)],
         )?;
         Ok(())
     }

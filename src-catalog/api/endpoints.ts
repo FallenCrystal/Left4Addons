@@ -25,35 +25,31 @@ import type {
   WorkshopItemRecord,
 } from './types';
 
+const ADMIN = '/api/v1/admin';
+const itemUrl = (workshopId: string, suffix = '') =>
+  `${ADMIN}/items/${encodeURIComponent(workshopId)}${suffix}`;
+
 export async function getAdminSession(): Promise<AdminSessionInfo> {
-  const session = await requestJson<AdminSessionInfo>('/api/v1/admin/auth/me');
+  const session = await requestJson<AdminSessionInfo>(`${ADMIN}/auth/me`);
   setCsrfToken(session.csrfToken ?? null);
   return session;
 }
 
 export async function loginAdmin(username: string, password: string): Promise<AdminLoginResponse> {
-  const res = await postJson<AdminLoginResponse>('/api/v1/admin/auth/login', {
-    username,
-    password,
-  });
+  const res = await postJson<AdminLoginResponse>(`${ADMIN}/auth/login`, { username, password });
   setSessionToken(res.token);
   return res;
 }
 
 export async function logoutAdmin(): Promise<void> {
-  await postJson<{ ok: boolean }>('/api/v1/admin/auth/logout');
+  await postJson<{ ok: boolean }>(`${ADMIN}/auth/logout`);
   setSessionToken(null);
 }
 
-export async function changeAdminPassword(
-  currentPassword: string,
-  newPassword: string,
-): Promise<void> {
-  await postJson<{ ok: boolean }>('/api/v1/admin/auth/password', {
-    currentPassword,
-    newPassword,
-  });
-}
+export const changeAdminPassword = (currentPassword: string, newPassword: string): Promise<void> =>
+  postJson<{ ok: boolean }>(`${ADMIN}/auth/password`, { currentPassword, newPassword }).then(
+    () => undefined,
+  );
 
 export async function getOverview(): Promise<CatalogOverviewResponse> {
   const controller = new AbortController();
@@ -61,7 +57,7 @@ export async function getOverview(): Promise<CatalogOverviewResponse> {
     controller.abort(new Error('刷新总览超时，请重试'));
   }, 20_000);
   try {
-    return await requestJson<CatalogOverviewResponse>('/api/v1/admin/overview', {
+    return await requestJson<CatalogOverviewResponse>(`${ADMIN}/overview`, {
       signal: controller.signal,
     });
   } finally {
@@ -69,71 +65,26 @@ export async function getOverview(): Promise<CatalogOverviewResponse> {
   }
 }
 
-export async function getSteamStatus(): Promise<CatalogSteamStatus> {
-  return requestJson<CatalogSteamStatus>('/api/v1/admin/steam/status');
-}
+export const getSteamStatus = () => requestJson<CatalogSteamStatus>(`${ADMIN}/steam/status`);
+export const reconnectSteam = () => postJson<CatalogSteamStatus>(`${ADMIN}/steam/reconnect`);
+export const startQrAuth = () => postJson<SteamAuthFlowStatus>(`${ADMIN}/steam/auth/qr/start`);
+export const startCredentialsAuth = (accountName: string, password: string) =>
+  postJson<SteamAuthFlowStatus>(`${ADMIN}/steam/auth/credentials`, { accountName, password });
+export const submitSteamGuardCode = (flowId: string, code: string) =>
+  postJson<SteamAuthFlowStatus>(`${ADMIN}/steam/auth/guard`, { flowId, code });
+export const setSteamRefreshToken = (accountName: string, refreshToken: string) =>
+  postJson<CatalogSteamStatus>(`${ADMIN}/steam/auth/token`, { accountName, refreshToken });
+export const switchSteamAnonymous = () =>
+  postJson<CatalogSteamStatus>(`${ADMIN}/steam/auth/anonymous`);
 
-export async function reconnectSteam(): Promise<CatalogSteamStatus> {
-  return postJson<CatalogSteamStatus>('/api/v1/admin/steam/reconnect');
-}
+export const updateSyncConfig = (config: CatalogSyncConfigDto) =>
+  patchJson<CatalogSyncStatus>(`${ADMIN}/config/sync`, config);
+export const triggerIncrementalSync = () => postJson<CatalogSyncStatus>(`${ADMIN}/sync/trigger`);
+export const resetBackfillCursor = () => postJson<CatalogSyncStatus>(`${ADMIN}/sync/reset-cursor`);
+export const fetchUpstreamItems = (ids: string[]) =>
+  postJson<AdminFetchUpstreamResponse>(`${ADMIN}/sync/fetch`, { ids });
 
-export async function startQrAuth(): Promise<SteamAuthFlowStatus> {
-  return postJson<SteamAuthFlowStatus>('/api/v1/admin/steam/auth/qr/start');
-}
-
-export async function startCredentialsAuth(
-  accountName: string,
-  password: string,
-): Promise<SteamAuthFlowStatus> {
-  return postJson<SteamAuthFlowStatus>('/api/v1/admin/steam/auth/credentials', {
-    accountName,
-    password,
-  });
-}
-
-export async function submitSteamGuardCode(
-  flowId: string,
-  code: string,
-): Promise<SteamAuthFlowStatus> {
-  return postJson<SteamAuthFlowStatus>('/api/v1/admin/steam/auth/guard', {
-    flowId,
-    code,
-  });
-}
-
-export async function setSteamRefreshToken(
-  accountName: string,
-  refreshToken: string,
-): Promise<CatalogSteamStatus> {
-  return postJson<CatalogSteamStatus>('/api/v1/admin/steam/auth/token', {
-    accountName,
-    refreshToken,
-  });
-}
-
-export async function switchSteamAnonymous(): Promise<CatalogSteamStatus> {
-  return postJson<CatalogSteamStatus>('/api/v1/admin/steam/auth/anonymous');
-}
-
-export async function updateSyncConfig(
-  config: CatalogSyncConfigDto,
-): Promise<CatalogSyncStatus> {
-  return patchJson<CatalogSyncStatus>('/api/v1/admin/config/sync', config);
-}
-
-export async function triggerIncrementalSync(): Promise<CatalogSyncStatus> {
-  return postJson<CatalogSyncStatus>('/api/v1/admin/sync/trigger');
-}
-
-export async function resetBackfillCursor(): Promise<CatalogSyncStatus> {
-  return postJson<CatalogSyncStatus>('/api/v1/admin/sync/reset-cursor');
-}
-
-export async function fetchUpstreamItems(ids: string[]): Promise<AdminFetchUpstreamResponse> {
-  return postJson<AdminFetchUpstreamResponse>('/api/v1/admin/sync/fetch', { ids });
-}
-
-export async function searchCatalogItems(filter: CatalogSearchFilter): Promise<SearchResponse> {
+export function searchCatalogItems(filter: CatalogSearchFilter): Promise<SearchResponse> {
   const params = new URLSearchParams();
   if (filter.q?.trim()) params.set('q', filter.q.trim());
   if (filter.tag?.trim()) params.set('tag', filter.tag.trim());
@@ -141,50 +92,22 @@ export async function searchCatalogItems(filter: CatalogSearchFilter): Promise<S
   if (filter.sort) params.set('sort', filter.sort);
   params.set('page', String(filter.page ?? 1));
   params.set('pageSize', String(filter.pageSize ?? 25));
-  return requestJson<SearchResponse>(`/api/v1/admin/items/search?${params.toString()}`);
+  return requestJson<SearchResponse>(`${ADMIN}/items/search?${params.toString()}`);
 }
 
-export async function getAdminItemDetail(workshopId: string): Promise<AdminItemDetailResponse> {
-  return requestJson<AdminItemDetailResponse>(
-    `/api/v1/admin/items/${encodeURIComponent(workshopId)}`,
-  );
-}
+export const getAdminItemDetail = (workshopId: string) =>
+  requestJson<AdminItemDetailResponse>(itemUrl(workshopId));
+export const refreshAdminItem = (workshopId: string) =>
+  postJson<AdminItemDetailResponse>(itemUrl(workshopId, '/refresh'));
+export const overrideCatalogItem = (workshopId: string, payload: AdminItemOverrideRequest) =>
+  postJson<WorkshopItemRecord>(itemUrl(workshopId, '/override'), payload);
+export const clearItemOverride = (workshopId: string) =>
+  deleteJson<AdminItemDetailResponse>(itemUrl(workshopId, '/override'));
 
-export async function refreshAdminItem(workshopId: string): Promise<AdminItemDetailResponse> {
-  return postJson<AdminItemDetailResponse>(
-    `/api/v1/admin/items/${encodeURIComponent(workshopId)}/refresh`,
-  );
-}
-
-export async function overrideCatalogItem(
-  workshopId: string,
-  payload: AdminItemOverrideRequest,
-): Promise<WorkshopItemRecord> {
-  return postJson<WorkshopItemRecord>(
-    `/api/v1/admin/items/${encodeURIComponent(workshopId)}/override`,
-    payload,
-  );
-}
-
-export async function clearItemOverride(workshopId: string): Promise<AdminItemDetailResponse> {
-  return deleteJson<AdminItemDetailResponse>(
-    `/api/v1/admin/items/${encodeURIComponent(workshopId)}/override`,
-  );
-}
-
-export async function getAuditLogs(limit = 200): Promise<AuditLogEntry[]> {
-  return requestJson<AuditLogEntry[]>(`/api/v1/admin/audit?limit=${limit}`);
-}
-
-export async function getMcpStatus(): Promise<CatalogMcpStatus> {
-  return requestJson<CatalogMcpStatus>('/api/v1/admin/mcp/status');
-}
-
-export async function updateMcpConfig(
-  config: CatalogMcpConfigDto,
-  revision: string,
-): Promise<CatalogMcpStatus> {
-  return patchJson<CatalogMcpStatus>('/api/v1/admin/config/mcp', config, {
+export const getAuditLogs = (limit = 200) =>
+  requestJson<AuditLogEntry[]>(`${ADMIN}/audit?limit=${limit}`);
+export const getMcpStatus = () => requestJson<CatalogMcpStatus>(`${ADMIN}/mcp/status`);
+export const updateMcpConfig = (config: CatalogMcpConfigDto, revision: string) =>
+  patchJson<CatalogMcpStatus>(`${ADMIN}/config/mcp`, config, {
     headers: { 'If-Match': revision },
   });
-}

@@ -63,18 +63,12 @@ export function FolderDialog({
   const [mode, setMode] = useState<FolderMode>(() => initial?.mode ?? 'normal');
   const [randomRootColor] = useState(() => pickRandomFolderColor(folders));
   const [colorTouched, setColorTouched] = useState(() => Boolean(initial));
-  const [color, setColor] = useState(() => {
-    if (initial) return initial.color ?? '';
-    const inherited = defaultParentId
-      ? folders.find((f) => f.id === defaultParentId)?.color
-      : undefined;
-    return inherited || randomRootColor;
-  });
+  const inheritedColor = (pid: string | null | undefined) =>
+    (pid ? folders.find((f) => f.id === pid)?.color : undefined) || randomRootColor;
+  const [color, setColor] = useState(() => (initial ? (initial.color ?? '') : inheritedColor(defaultParentId)));
   const [note, setNote] = useState(() => initial?.note ?? '');
   const showMemberPicker = !initial && preselectedAddonIds !== undefined;
-  const selection = useSelectionSet(() =>
-    expandBundleAddonIds(preselectedAddonIds ?? [], bundles ?? []),
-  );
+  const selection = useSelectionSet(() => expandBundleAddonIds(preselectedAddonIds ?? [], bundles ?? []));
   const { folderIdByAddonId, folderPathByFolderId } = useFolderLookupMaps(
     folders,
     bundles,
@@ -84,26 +78,17 @@ export function FolderDialog({
 
   const handleParentChange = (nextParentId: string) => {
     setParentId(nextParentId);
-    if (!initial && !colorTouched) {
-      const inherited = nextParentId
-        ? folders.find((f) => f.id === nextParentId)?.color
-        : undefined;
-      setColor(inherited || randomRootColor);
-    }
+    if (!initial && !colorTouched) setColor(inheritedColor(nextParentId));
   };
 
-  const excludedParents = useMemo(
-    () => (open && initial ? collectDescendantFolderIds(initial.id, folders) : undefined),
-    [open, initial, folders],
-  );
   const parentOptions = useMemo(() => {
     if (!open) return [];
-    const flat = buildFlatFolderOptions(folders, excludedParents);
+    const excluded = initial ? collectDescendantFolderIds(initial.id, folders) : undefined;
     return [
       { value: '', label: t('organize.rootLevel') },
-      ...flat.map((opt) => ({ value: opt.id, label: opt.label })),
+      ...buildFlatFolderOptions(folders, excluded).map((opt) => ({ value: opt.id, label: opt.label })),
     ];
-  }, [open, folders, excludedParents, t]);
+  }, [open, folders, initial, t]);
 
   const effectiveParentId = parentOptions.some((o) => o.value === parentId) ? parentId : '';
   const canSubmit = !busy && Boolean(name.trim());
@@ -127,7 +112,7 @@ export function FolderDialog({
     <Dialog
       open={open}
       wide={showMemberPicker}
-      title={initial ? t('organize.editFolder') : t('organize.newFolder')}
+      title={t(initial ? 'organize.editFolder' : 'organize.newFolder')}
       onClose={busy ? () => {} : onClose}
       actions={
         <DialogFooter
@@ -239,7 +224,6 @@ export function ManageFolderMembersDialog({
   }, [folder, folderIdByAddonId]);
 
   const selection = useSelectionSet(() => initialIds);
-
   if (!folder) return null;
 
   return (
@@ -321,9 +305,7 @@ export function MoveToFolderDialog({
     const tree = buildFolderTree(folders, addons, addonsById, bundles, false, hiddenIds);
     return {
       options: flat,
-      visibleCountById: new Map(
-        folders.map((f) => [f.id, tree.byId.get(f.id)?.directAddonIds.length ?? 0]),
-      ),
+      visibleCountById: new Map(folders.map((f) => [f.id, tree.byId.get(f.id)?.directAddonIds.length ?? 0])),
       cohesiveAddonFolder: tree.cohesiveAddonFolder,
     };
   }, [addonIds.length, folders, addons, bundles, filterCtx]);
@@ -337,12 +319,7 @@ export function MoveToFolderDialog({
       onClose={busy ? () => {} : onClose}
       actions={
         <>
-          <Button
-            variant="text"
-            disabled={busy}
-            icon={<FolderPlus size={14} />}
-            onClick={() => onCreateNewFolder(addonIds)}
-          >
+          <Button variant="text" disabled={busy} icon={<FolderPlus size={14} />} onClick={() => onCreateNewFolder(addonIds)}>
             {t('organize.newFolder')}
           </Button>
           <Button variant="text" disabled={busy} onClick={onClose}>
@@ -352,29 +329,15 @@ export function MoveToFolderDialog({
       }
     >
       <div className="l4a-picker-list">
-        <button
-          type="button"
-          disabled={busy}
-          className="l4a-picker-row"
-          onClick={() => void onMove(addonIds, null)}
-        >
-          <Inbox
-            size={15}
-            style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
-          />
+        <button type="button" disabled={busy} className="l4a-picker-row" onClick={() => void onMove(addonIds, null)}>
+          <Inbox size={15} style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }} />
           <span className="md-body-medium l4a-truncate" style={{ flex: 1 }}>
             {t('organize.moveToUnorganized')}
           </span>
         </button>
 
         {options.length === 0 ? (
-          <div
-            style={{
-              padding: 20,
-              textAlign: 'center',
-              color: 'var(--md-sys-color-on-surface-variant)',
-            }}
-          >
+          <div style={{ padding: 20, textAlign: 'center', color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('organize.noFoldersHint')}
           </div>
         ) : (
@@ -428,9 +391,7 @@ export function DeleteFolderDialog({
 }) {
   const { t } = useTranslation();
   const [policy, setPolicy] = useState<FolderDeletePolicy>('promote_children');
-
   if (!folder) return null;
-  const showPolicyOptions = hasSubfolders || (hasAddons && Boolean(folder.parentId));
 
   return (
     <Dialog
@@ -449,29 +410,18 @@ export function DeleteFolderDialog({
         />
       }
     >
-      <p
-        className="md-body-medium"
-        style={{ margin: 0, color: 'var(--md-sys-color-on-surface-variant)' }}
-      >
+      <p className="md-body-medium" style={{ margin: 0, color: 'var(--md-sys-color-on-surface-variant)' }}>
         {t('organize.deleteFolderSafeHint')}
       </p>
 
-      {showPolicyOptions && (
+      {(hasSubfolders || (hasAddons && Boolean(folder.parentId))) && (
         <OptionCardGroup
           singleColumn
           value={policy}
           onChange={setPolicy}
           options={[
-            {
-              value: 'promote_children',
-              label: t('organize.deletePolicyPromote'),
-              description: t('organize.deletePolicyPromoteDesc'),
-            },
-            {
-              value: 'ungroup_subtree',
-              label: t('organize.deletePolicyUngroup'),
-              description: t('organize.deletePolicyUngroupDesc'),
-            },
+            { value: 'promote_children', label: t('organize.deletePolicyPromote'), description: t('organize.deletePolicyPromoteDesc') },
+            { value: 'ungroup_subtree', label: t('organize.deletePolicyUngroup'), description: t('organize.deletePolicyUngroupDesc') },
           ]}
         />
       )}

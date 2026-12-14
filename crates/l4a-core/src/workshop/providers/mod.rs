@@ -103,3 +103,28 @@ where
         .await
         .map_err(|e| WorkshopError::Parse(e.to_string()))
 }
+
+pub(super) async fn send_post<T: DeserializeOwned>(
+    mirror: &MirrorRouter,
+    url: &str,
+    timeout: Duration,
+    op_name: &'static str,
+    mut attach: impl FnMut(RequestBuilder) -> RequestBuilder,
+) -> Result<T, WorkshopError> {
+    send_json(
+        mirror,
+        Method::POST,
+        url,
+        timeout,
+        op_name,
+        false,
+        |req, _, method| {
+            if *method == Method::POST {
+                attach(req)
+            } else {
+                req
+            }
+        },
+    )
+    .await
+}

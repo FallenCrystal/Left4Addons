@@ -19,11 +19,7 @@ import {
   didCommittedLoadOrderChange,
   resolveEffectiveLoadOrder,
 } from './priorityHelpers';
-import {
-  buildFolderTree,
-  collectAncestorIds,
-  type OrganizeSelection,
-} from './treeHelpers';
+import { buildFolderTree, collectAncestorIds, type OrganizeSelection } from './treeHelpers';
 
 export interface UseOrganizeStateParams {
   addons: AddonSummary[];
@@ -55,9 +51,7 @@ export function useOrganizeState({
   onSelectionChange,
 }: UseOrganizeStateParams) {
   const filterCtx = useContentFilterContext();
-  const [selection, setSelection] = useState<OrganizeSelection>(
-    () => initialSelection ?? { kind: 'all' },
-  );
+  const [selection, setSelection] = useState<OrganizeSelection>(() => initialSelection ?? { kind: 'all' });
   const [query, setQuery] = useState('');
   const [inspectedBundleId, setInspectedBundleId] = useState<string | null>(null);
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() =>
@@ -70,9 +64,7 @@ export function useOrganizeState({
       setSelection(initialSelection);
       if (initialSelection.kind === 'folder') {
         const ancestors = collectAncestorIds(folders, initialSelection.id);
-        if (ancestors.size > 0) {
-          setExpandedIds((prev) => new Set([...prev, ...ancestors]));
-        }
+        if (ancestors.size > 0) setExpandedIds((prev) => new Set([...prev, ...ancestors]));
       }
     }
     setQuery('');
@@ -96,27 +88,20 @@ export function useOrganizeState({
     trackedLoadPriority.customOrderActive !== currentCustomOrderActive ||
     !areOrdersEqual(trackedLoadPriority.orderedAddonIds, currentOrderedAddonIds)
   ) {
-    if (
-      priorityDraftOverride !== null &&
-      didCommittedLoadOrderChange(trackedLoadPriority, {
-        customOrderActive: currentCustomOrderActive,
-        orderedAddonIds: currentOrderedAddonIds,
-      })
-    ) {
-      setPriorityDraftOverride(null);
-    }
-    setTrackedLoadPriority({
+    const nextPriority = {
       customOrderActive: currentCustomOrderActive,
       orderedAddonIds: currentOrderedAddonIds,
-    });
+    };
+    if (priorityDraftOverride !== null && didCommittedLoadOrderChange(trackedLoadPriority, nextPriority)) {
+      setPriorityDraftOverride(null);
+    }
+    setTrackedLoadPriority(nextPriority);
   }
 
   const addonsById = useMemo(() => new Map(addons.map((a) => [a.id, a])), [addons]);
   const addonsByWorkshopId = useMemo(() => {
     const map = new Map<string, AddonSummary>();
-    for (const a of addons) {
-      if (a.workshopId) map.set(a.workshopId, a);
-    }
+    for (const a of addons) if (a.workshopId) map.set(a.workshopId, a);
     return map;
   }, [addons]);
   const loadingAddons = useMemo(
@@ -124,70 +109,49 @@ export function useOrganizeState({
     [addons],
   );
   const hiddenAddonIds = useMemo(() => {
-    const hidden = new Set<string>();
-    if (!filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) {
-      return hidden;
-    }
-    for (const a of addons) {
-      if (resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) hidden.add(a.id);
-    }
-    return hidden;
+    if (!filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) return new Set<string>();
+    return new Set(
+      addons.filter((a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard).map((a) => a.id),
+    );
   }, [addons, filterCtx]);
 
   const tree = useMemo(
     () => buildFolderTree(folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds),
     [folders, addons, addonsById, bundles, collapseBundles, hiddenAddonIds],
   );
-
-  const effectiveLoadOrder = useMemo(
-    () => resolveEffectiveLoadOrder(addons, loadPriority),
-    [addons, loadPriority],
-  );
-
+  const effectiveLoadOrder = useMemo(() => resolveEffectiveLoadOrder(addons, loadPriority), [addons, loadPriority]);
   const priorityRankMaps = useMemo(
     () => buildPriorityRankMaps(effectiveLoadOrder, addonsById, hiddenAddonIds),
     [effectiveLoadOrder, addonsById, hiddenAddonIds],
   );
-
   const visibleEnabledAddonsCount = useMemo(
-    () =>
-      addons.filter(
-        (a) => a.installState === 'installed' && a.enabled && !hiddenAddonIds.has(a.id),
-      ).length,
+    () => addons.filter((a) => a.installState === 'installed' && a.enabled && !hiddenAddonIds.has(a.id)).length,
     [addons, hiddenAddonIds],
   );
 
-  const handleBoostPriority = useCallback(
-    (targetIds: string[]) => {
+  const applyPriorityTransform = useCallback(
+    (targetIds: string[], transform: typeof boostAddonIdsToTop) => {
       if (!onSaveLoadOrder || targetIds.length === 0) return;
-      const next = boostAddonIdsToTop(effectiveLoadOrder, targetIds);
-      void onSaveLoadOrder(next).then((ok) => {
+      void onSaveLoadOrder(transform(effectiveLoadOrder, targetIds)).then((ok) => {
         if (ok) setPriorityDraftOverride(null);
       });
     },
     [effectiveLoadOrder, onSaveLoadOrder],
   );
 
+  const handleBoostPriority = useCallback(
+    (targetIds: string[]) => applyPriorityTransform(targetIds, boostAddonIdsToTop),
+    [applyPriorityTransform],
+  );
   const handleDemotePriority = useCallback(
-    (targetIds: string[]) => {
-      if (!onSaveLoadOrder || targetIds.length === 0) return;
-      const next = demoteAddonIdsToBottom(effectiveLoadOrder, targetIds);
-      void onSaveLoadOrder(next).then((ok) => {
-        if (ok) setPriorityDraftOverride(null);
-      });
-    },
-    [effectiveLoadOrder, onSaveLoadOrder],
+    (targetIds: string[]) => applyPriorityTransform(targetIds, demoteAddonIdsToBottom),
+    [applyPriorityTransform],
   );
 
   const effectiveSelection = useMemo<OrganizeSelection>(() => {
     if (selection.kind === 'folder' && !tree.byId.has(selection.id)) return { kind: 'all' };
-    if (selection.kind === 'preset' && !profiles.some((p) => p.id === selection.id)) {
-      return { kind: 'all' };
-    }
-    if (
-      selection.kind === 'collection' &&
-      !collections.some((c) => c.collectionId === selection.id)
-    ) {
+    if (selection.kind === 'preset' && !profiles.some((p) => p.id === selection.id)) return { kind: 'all' };
+    if (selection.kind === 'collection' && !collections.some((c) => c.collectionId === selection.id)) {
       return { kind: 'all' };
     }
     return selection;
@@ -205,24 +169,22 @@ export function useOrganizeState({
   if (foldersChanged || selectedFolderId !== revealedSelectionId) {
     const currentParents = new Map(folders.map((f) => [f.id, f.parentId ?? null]));
     const revealIds = new Set<string>();
+    const addAncestors = (fid: string) => {
+      const node = tree.byId.get(fid);
+      if (node) node.path.slice(0, -1).forEach((anc) => revealIds.add(anc.id));
+    };
     if (foldersChanged) {
       for (const f of folders) {
         if (f.parentId && knownFolderParents.get(f.id) !== f.parentId) {
-          const node = tree.byId.get(f.id);
-          for (const anc of node ? node.path.slice(0, -1) : []) revealIds.add(anc.id);
-          if (!node) revealIds.add(f.parentId);
+          addAncestors(f.id);
+          if (!tree.byId.has(f.id)) revealIds.add(f.parentId);
         }
       }
       setKnownFolderParents(currentParents);
     }
     if (selectedFolderId !== revealedSelectionId) {
       setRevealedSelectionId(selectedFolderId);
-      if (selectedFolderId) {
-        const selectedNode = tree.byId.get(selectedFolderId);
-        for (const anc of selectedNode ? selectedNode.path.slice(0, -1) : []) {
-          revealIds.add(anc.id);
-        }
-      }
+      if (selectedFolderId) addAncestors(selectedFolderId);
     }
     setExpandedIds((prev) => {
       let changed = false;
@@ -241,24 +203,6 @@ export function useOrganizeState({
     });
   }
 
-  const toggleExpand = useCallback((folderId: string) => {
-    setExpandedIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(folderId)) next.delete(folderId);
-      else next.add(folderId);
-      return next;
-    });
-  }, []);
-
-  const expandFolder = useCallback((folderId: string) => {
-    setExpandedIds((prev) => {
-      if (prev.has(folderId)) return prev;
-      const next = new Set(prev);
-      next.add(folderId);
-      return next;
-    });
-  }, []);
-
   const handleSelect = useCallback(
     (next: OrganizeSelection) => {
       onSelectionChange?.();
@@ -271,15 +215,6 @@ export function useOrganizeState({
       });
     },
     [onSelectionChange],
-  );
-
-  const handleImportCollection = useCallback(
-    (collectionId: string) => {
-      void onImportCollectionToFolder(collectionId).then((created) => {
-        if (created) handleSelect({ kind: 'folder', id: created.id });
-      });
-    },
-    [handleSelect, onImportCollectionToFolder],
   );
 
   const accessibleBundleEntries = useMemo<BundleViewEntry[]>(
@@ -297,12 +232,15 @@ export function useOrganizeState({
   );
 
   const needle = query.trim().toLowerCase();
-  const visibleBundleEntries = useMemo(() => {
-    if (!needle) return accessibleBundleEntries;
-    return accessibleBundleEntries.filter(({ bundle, allMembers, visibleMembers }) =>
-      matchesBundleSearch(bundle, visibleMembers, needle, filterCtx, allMembers),
-    );
-  }, [accessibleBundleEntries, needle, filterCtx]);
+  const visibleBundleEntries = useMemo(
+    () =>
+      needle
+        ? accessibleBundleEntries.filter(({ bundle, allMembers, visibleMembers }) =>
+            matchesBundleSearch(bundle, visibleMembers, needle, filterCtx, allMembers),
+          )
+        : accessibleBundleEntries,
+    [accessibleBundleEntries, needle, filterCtx],
+  );
 
   const randomFolders = useMemo(
     () =>
@@ -312,9 +250,11 @@ export function useOrganizeState({
         if (!node || node.subtreeLoading.length === 0) return false;
         for (let i = 1; i < node.path.length; i += 1) {
           const parent = node.path[i - 1];
-          if (parent.mode === 'single' || parent.mode === 'single_random') {
-            const childBranch = tree.byId.get(node.path[i].id);
-            if (!childBranch?.hasAnyEnabled) return false;
+          if (
+            (parent.mode === 'single' || parent.mode === 'single_random') &&
+            !tree.byId.get(node.path[i].id)?.hasAnyEnabled
+          ) {
+            return false;
           }
         }
         return true;
@@ -325,18 +265,29 @@ export function useOrganizeState({
   const inspectedBundle = inspectedBundleId
     ? (accessibleBundleEntries.find((e) => e.bundle.id === inspectedBundleId)?.bundle ?? null)
     : null;
-  if (inspectedBundleId && !inspectedBundle) {
-    setInspectedBundleId(null);
-  }
+  if (inspectedBundleId && !inspectedBundle) setInspectedBundleId(null);
 
-  const selectedProfile =
-    effectiveSelection.kind === 'preset'
-      ? (profiles.find((p) => p.id === effectiveSelection.id) ?? null)
-      : null;
-  const selectedCollection =
-    effectiveSelection.kind === 'collection'
-      ? (collections.find((c) => c.collectionId === effectiveSelection.id) ?? null)
-      : null;
+  const toggleExpand = useCallback((folderId: string) => {
+    setExpandedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(folderId)) next.delete(folderId);
+      else next.add(folderId);
+      return next;
+    });
+  }, []);
+
+  const expandFolder = useCallback((folderId: string) => {
+    setExpandedIds((prev) => (prev.has(folderId) ? prev : new Set([...prev, folderId])));
+  }, []);
+
+  const handleImportCollection = useCallback(
+    (collectionId: string) => {
+      void onImportCollectionToFolder(collectionId).then((created) => {
+        if (created) handleSelect({ kind: 'folder', id: created.id });
+      });
+    },
+    [handleSelect, onImportCollectionToFolder],
+  );
 
   return {
     effectiveSelection,
@@ -363,7 +314,13 @@ export function useOrganizeState({
     accessibleBundleEntries,
     visibleBundleEntries,
     randomFolders,
-    selectedProfile,
-    selectedCollection,
+    selectedProfile:
+      effectiveSelection.kind === 'preset'
+        ? (profiles.find((p) => p.id === effectiveSelection.id) ?? null)
+        : null,
+    selectedCollection:
+      effectiveSelection.kind === 'collection'
+        ? (collections.find((c) => c.collectionId === effectiveSelection.id) ?? null)
+        : null,
   };
 }

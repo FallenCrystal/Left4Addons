@@ -3,16 +3,14 @@ use crate::error::CoreError;
 use crate::game::{normalize_lock_vpk_path, DiscoveredGameProcess, StartupLockedSet};
 use crate::ops::addon_path;
 use l4a_protocol::{
-    normalize_win_vpk_path, strip_win_dir_prefix, win_vpk_paths_eq, AddonId, AddonSummary,
-    AppConfig, FileRole, InstallState,
+    normalize_win_vpk_path, strip_win_dir_prefix, AddonId, AddonSummary, AppConfig, FileRole,
+    InstallState,
 };
 use l4a_vpk::{inspect_vpk_mount_scope, is_official_valve_map, vpk_backs_active_custom_map};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-pub(super) fn paths_eq(a: &str, b: &str) -> bool {
-    win_vpk_paths_eq(a, b)
-}
+pub(super) use l4a_protocol::win_vpk_paths_eq as paths_eq;
 
 /// Pre-resolved NTFS junction / symlink equivalence between a configured directory
 /// (`cfg.loading_dir` / `cfg.workshop_dir`) and L4D2's `<mod_dir>\addons`.
@@ -144,12 +142,11 @@ pub(super) fn path_in_list_with_junctions(
     cfg: &AppConfig,
     mod_dir: &str,
 ) -> bool {
-    if path_in_list(list, target) {
-        return true;
-    }
-    let aliases =
-        expand_engine_path_aliases(std::slice::from_ref(&target.to_string()), cfg, mod_dir);
-    aliases.iter().any(|alias| path_in_list(list, alias))
+    path_in_list(list, target)
+        || EnginePathAliasResolver::new(cfg, mod_dir)
+            .expand_one(target)
+            .iter()
+            .any(|alias| path_in_list(list, alias))
 }
 
 pub(super) fn check_active_custom_map_unload_conflict(

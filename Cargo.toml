@@ -80,3 +80,9 @@ l4a-protocol = { path = "crates/l4a-protocol" }
 l4a-logging = { path = "crates/l4a-logging" }
 l4a-vpk = { path = "crates/l4a-vpk" }
 l4a-core = { path = "crates/l4a-core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+

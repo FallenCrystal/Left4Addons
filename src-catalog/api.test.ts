@@ -6,6 +6,7 @@ import {
   parseWorkshopIdsInput,
   updateSyncConfig,
 } from './api';
+import { createOverviewFixture, mockAdminFetch } from './testHelpers';
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -32,56 +33,25 @@ describe('catalog web console helpers', () => {
   });
 
   it('sends CSRF token on admin config PATCH requests', async () => {
+    const sync = createOverviewFixture().sync;
     const calls: Array<{ path: string; method?: string; csrf: string | null }> = [];
-    vi.stubGlobal(
-      'fetch',
-      vi.fn(async (path: string, init?: RequestInit) => {
-        const headers = new Headers(init?.headers);
+    mockAdminFetch({
+      csrfToken: 'csrf-sync',
+      extra: (path, init) => {
         calls.push({
           path,
           method: init?.method,
-          csrf: headers.get('X-L4A-CSRF'),
+          csrf: new Headers(init?.headers).get('X-L4A-CSRF'),
         });
-        if (path.endsWith('/auth/me')) {
-          return Response.json({ authenticated: true, username: 'admin', csrfToken: 'csrf-sync' });
-        }
-        if (path.endsWith('/admin/config/sync')) {
-          return Response.json({
-            config: {
-              enableReadThrough: true,
-              itemTtlSecs: 900,
-              listingRecheckTtlSecs: 86_400,
-              enableIncrementalSync: true,
-              incrementalIntervalSecs: 180,
-              incrementalPagesPerTick: 2,
-              enableBackfill: false,
-              backfillIntervalSecs: 15,
-              backfillBatchSize: 50,
-            },
-            incrementalRunning: false,
-            lastIncrementalUpserted: 0,
-            backfillRunning: false,
-            backfillSyncedTotal: 0,
-          });
-        }
-        throw new Error(`Unexpected request ${path}`);
-      }),
-    );
-
-    await getAdminSession();
-    await updateSyncConfig({
-      enableReadThrough: true,
-      itemTtlSecs: 900,
-      listingRecheckTtlSecs: 86_400,
-      enableIncrementalSync: true,
-      incrementalIntervalSecs: 180,
-      incrementalPagesPerTick: 2,
-      enableBackfill: false,
-      backfillIntervalSecs: 15,
-      backfillBatchSize: 50,
+        if (path.endsWith('/admin/config/sync')) return Response.json(sync);
+        return undefined;
+      },
     });
 
-    expect(calls[1]).toMatchObject({
+    await getAdminSession();
+    await updateSyncConfig(sync.config);
+
+    expect(calls[0]).toMatchObject({
       path: '/api/v1/admin/config/sync',
       method: 'PATCH',
       csrf: 'csrf-sync',

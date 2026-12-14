@@ -1,5 +1,5 @@
 use super::{
-    bad_gateway, err_resp, internal_err, AdminActor, ApiError, ApiResult, RouteState,
+    bad_gateway, err_resp, internal_err, not_found, AdminActor, ApiError, ApiResult, RouteState,
     WorkshopIdPath,
 };
 use crate::search_service::SearchServiceError;
@@ -13,6 +13,7 @@ use axum::{
     response::Response,
     Json,
 };
+use l4a_protocol::WorkshopId;
 use l4a_protocol::{
     AdminItemDetailResponse, AdminItemOverrideRequest, SearchQuery, SearchResponse, SearchSource,
     WorkshopFileType, WorkshopItemRecord, WorkshopItemStatus,
@@ -26,33 +27,37 @@ use std::str::FromStr;
 const MAX_SEARCH_QUERY_CHARS: usize = 512;
 const MAX_SEARCH_TAG_CHARS: usize = 128;
 
-fn empty_as_none_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn empty_as_none_with<'de, D, T, E: std::fmt::Display>(
+    deserializer: D,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
-    T: DeserializeOwned,
 {
     match Option::<String>::deserialize(deserializer)?
         .as_deref()
         .map(str::trim)
     {
         None | Some("") => Ok(None),
-        Some(s) => T::deserialize(s.into_deserializer()).map(Some),
+        Some(s) => parse(s).map(Some).map_err(serde::de::Error::custom),
     }
 }
 
-fn empty_as_none_from_str<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn empty_as_none_enum<'de, D: serde::Deserializer<'de>, T: DeserializeOwned>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    empty_as_none_with(deserializer, |s| {
+        T::deserialize(IntoDeserializer::<serde::de::value::Error>::into_deserializer(s))
+    })
+}
+
+fn empty_as_none_from_str<'de, D: serde::Deserializer<'de>, T: FromStr>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error>
 where
-    D: serde::Deserializer<'de>,
-    T: FromStr,
     T::Err: std::fmt::Display,
 {
-    match Option::<String>::deserialize(deserializer)?
-        .as_deref()
-        .map(str::trim)
-    {
-        None | Some("") => Ok(None),
-        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
-    }
+    empty_as_none_with(deserializer, str::parse)
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,16 +233,24 @@ pub(super) async fn admin_search_items(
     Ok(Json(resp))
 }
 
+async fn load_admin_item_detail(
+    state: &RouteState,
+    wid: WorkshopId,
+    missing_msg: String,
+) -> ApiResult<AdminItemDetailResponse> {
+    state
+        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
+        .await?
+        .map(Json)
+        .ok_or_else(|| not_found(missing_msg))
+}
+
 pub(super) async fn admin_get_item_detail(
     State(state): State<RouteState>,
     _actor: AdminActor,
     WorkshopIdPath(wid): WorkshopIdPath,
 ) -> ApiResult<AdminItemDetailResponse> {
-    let detail = state
-        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
-        .await?
-        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("缓存中不存在条目 {wid}")))?;
-    Ok(Json(detail))
+    load_admin_item_detail(&state, wid, format!("缓存中不存在条目 {wid}")).await
 }
 
 pub(super) async fn admin_refresh_item(
@@ -260,16 +273,7 @@ pub(super) async fn admin_refresh_item(
         .await
         .map_err(bad_gateway)?;
 
-    let detail = state
-        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
-        .await?
-        .ok_or_else(|| {
-            err_resp(
-                StatusCode::NOT_FOUND,
-                format!("上游与本地均不存在条目 {wid}"),
-            )
-        })?;
-    Ok(Json(detail))
+    load_admin_item_detail(&state, wid, format!("上游与本地均不存在条目 {wid}")).await
 }
 
 pub(super) async fn admin_override_item(
@@ -278,10 +282,10 @@ pub(super) async fn admin_override_item(
     WorkshopIdPath(wid): WorkshopIdPath,
     Json(req): Json<AdminItemOverrideRequest>,
 ) -> ApiResult<WorkshopItemRecord> {
-    let updated = state
+    state
         .db_write(move |repo| repo.apply_admin_override(wid, &actor, req))
-        .await?;
-    Ok(Json(updated))
+        .await
+        .map(Json)
 }
 
 pub(super) async fn admin_clear_item_override(
@@ -293,16 +297,12 @@ pub(super) async fn admin_clear_item_override(
         .db_write(move |repo| repo.clear_admin_override(wid, &actor))
         .await?;
     if !existed {
-        return Err(err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")));
+        return Err(not_found(format!("未找到条目 {wid}")));
     }
 
     if state.server.config_store.get().sync.enable_read_through {
         let _ = state.server.sync.admin_refresh_cached(&[wid]).await;
     }
 
-    let detail = state
-        .db_admin_read(move |repo| repo.get_admin_item_detail(wid))
-        .await?
-        .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, format!("未找到条目 {wid}")))?;
-    Ok(Json(detail))
+    load_admin_item_detail(&state, wid, format!("未找到条目 {wid}")).await
 }

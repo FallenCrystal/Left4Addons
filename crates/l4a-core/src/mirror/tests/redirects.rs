@@ -1,17 +1,29 @@
-use super::support::{base_rule, start_keep_alive_server};
+use super::support::{
+    base_rule, empty_router, rule_with, send_get, start_keep_alive_server, test_router,
+};
 use crate::mirror::redirect::PAYLOAD_HEADERS;
 use crate::mirror::{
     MirrorError, MirrorRouter, MirrorRule, RedirectRequestOptions, RedirectSendError,
 };
 use reqwest::header::LOCATION;
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, ResponseBuilderExt, StatusCode};
 use std::collections::HashMap;
 use std::time::Duration;
 
+fn mock_redirect_response(
+    url: url::Url,
+    location: Option<&str>,
+    body: reqwest::Body,
+) -> reqwest::Response {
+    let mut response = http::Response::builder().url(url);
+    if let Some(loc) = location {
+        response = response.status(StatusCode::FOUND).header(LOCATION, loc);
+    }
+    response.body(body).unwrap().into()
+}
+
 #[tokio::test]
 async fn follows_location_without_waiting_for_optional_response_body() {
-    use reqwest::ResponseBuilderExt;
-
     let router = MirrorRouter::empty();
     let redirected = tokio::time::timeout(
         Duration::from_secs(2),
@@ -23,19 +35,17 @@ async fn follows_location_without_waiting_for_optional_response_body() {
             |_| Ok::<(), ()>(()),
             |request, hop| async move {
                 let url = request.build()?.url().clone();
-                let response = http::Response::builder().url(url);
-                let response = if hop == 0 {
-                    let body = reqwest::Body::wrap_stream(futures_util::stream::pending::<
-                        std::io::Result<&'static [u8]>,
-                    >());
-                    response
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, "/item")
-                        .body(body)
+                let (loc, body) = if hop == 0 {
+                    (
+                        Some("/item"),
+                        reqwest::Body::wrap_stream(futures_util::stream::pending::<
+                            std::io::Result<&'static [u8]>,
+                        >()),
+                    )
                 } else {
-                    response.body(reqwest::Body::from("ok"))
+                    (None, reqwest::Body::from("ok"))
                 };
-                Ok(response.unwrap().into())
+                Ok(mock_redirect_response(url, loc, body))
             },
         ),
     )
@@ -63,24 +73,11 @@ async fn follows_utf8_location_paths() {
         }
     })
     .await;
-    let router = MirrorRouter::empty();
-    router.set_no_proxy_for_testing(true);
+    let router = empty_router();
 
-    let redirected = router
-        .send_with_redirects(
-            Method::GET,
-            &format!("{base_url}/start"),
-            RedirectRequestOptions {
-                timeout: Some(Duration::from_secs(5)),
-                ..Default::default()
-            },
-            |req, _, _| req,
-            |_| Ok::<(), ()>(()),
-            |req, _| req.send(),
-        )
+    let redirected = send_get(&router, &format!("{base_url}/start"))
         .await
         .unwrap();
-
     assert_eq!(redirected.response.text().await.unwrap(), "cover");
     assert_eq!(requests.lock().unwrap()[1].path, "/%E5%B0%81%E9%9D%A2.jpg");
 }
@@ -101,16 +98,17 @@ async fn redirect_strips_mirror_payload_headers_when_post_becomes_get() {
         _ => ("200 OK".into(), String::new(), "done".into()),
     })
     .await;
-    let mut rule = base_rule(base_url.strip_prefix("http://").unwrap());
-    rule.rules = Some("catalog.example.test".into());
+    let mut rule = rule_with(
+        "catalog.example.test",
+        base_url.strip_prefix("http://").unwrap(),
+    );
     rule.headers = Some(HashMap::from([
         ("Content-Length".into(), "2".into()),
         ("Content-Type".into(), "application/json".into()),
         ("Content-Encoding".into(), "identity".into()),
         ("X-Mirror".into(), "present".into()),
     ]));
-    let router = MirrorRouter::from_rules(vec![rule]);
-    router.set_no_proxy_for_testing(true);
+    let router = test_router(vec![rule]);
 
     let response = router
         .send_with_redirects(
@@ -120,15 +118,15 @@ async fn redirect_strips_mirror_payload_headers_when_post_becomes_get() {
                 timeout: Some(Duration::from_secs(5)),
                 ..Default::default()
             },
-            |request, _, method| {
+            |req, _, method| {
                 if *method == Method::POST {
-                    request.body("{}")
+                    req.body("{}")
                 } else {
-                    request
+                    req
                 }
             },
             |_| Ok::<(), ()>(()),
-            |request, _| request.send(),
+            |req, _| req.send(),
         )
         .await
         .unwrap();
@@ -184,25 +182,11 @@ async fn redirects_keep_credentials_and_send_a_sanitized_referer_on_the_same_ori
     url.set_username("fixture").unwrap();
     url.set_password(Some("test :@")).unwrap();
     url.set_fragment(Some("not-for-the-server"));
-    let router = MirrorRouter::empty();
-    router.set_no_proxy_for_testing(true);
+    let router = empty_router();
 
-    let result = router
-        .send_with_redirects(
-            Method::GET,
-            url.as_str(),
-            RedirectRequestOptions {
-                timeout: Some(Duration::from_secs(5)),
-                ..Default::default()
-            },
-            |req, _, _| req,
-            |_| Ok::<(), ()>(()),
-            |req, _| req.send(),
-        )
-        .await
-        .unwrap();
-
+    let result = send_get(&router, url.as_str()).await.unwrap();
     assert_eq!(result.response.text().await.unwrap(), "done");
+
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     let authorization = &requests[0].headers["authorization"];
@@ -237,10 +221,7 @@ async fn mirror_can_return_to_source_after_switching_rules() {
     })
     .await;
     let target = mirror_url.strip_prefix("http://").unwrap();
-    let entry_rule = MirrorRule {
-        rules: Some("entry.example.test".into()),
-        ..base_rule(target)
-    };
+    let entry_rule = rule_with("entry.example.test", target);
     let source_rule = MirrorRule {
         rules: Some(source_authority.into()),
         keep_host: true,
@@ -248,8 +229,7 @@ async fn mirror_can_return_to_source_after_switching_rules() {
         headers: Some(HashMap::from([("X-Mirror-Route".into(), "source".into())])),
         ..base_rule(target)
     };
-    let router = MirrorRouter::from_rules(vec![entry_rule, source_rule]);
-    router.set_no_proxy_for_testing(true);
+    let router = test_router(vec![entry_rule, source_rule]);
     let mut matched_mirror = Vec::new();
 
     let redirected = router
@@ -290,17 +270,9 @@ async fn mirror_can_return_to_source_after_switching_rules() {
 
 #[tokio::test]
 async fn mirror_can_return_to_an_earlier_source_in_the_chain() {
-    use reqwest::ResponseBuilderExt;
-
     let router = MirrorRouter::from_rules(vec![
-        MirrorRule {
-            rules: Some("first.example.test".into()),
-            ..base_rule("first.mirror.test")
-        },
-        MirrorRule {
-            rules: Some("second.example.test".into()),
-            ..base_rule("second.mirror.test")
-        },
+        rule_with("first.example.test", "first.mirror.test"),
+        rule_with("second.example.test", "second.mirror.test"),
     ]);
     let steps = [
         (
@@ -324,13 +296,7 @@ async fn mirror_can_return_to_an_earlier_source_in_the_chain() {
                 let url = req.build()?.url().clone();
                 let (expected, location) = steps[hop];
                 assert_eq!(url.as_str(), expected);
-                let mut response = http::Response::builder().url(url);
-                if let Some(location) = location {
-                    response = response
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, location);
-                }
-                Ok(response.body(reqwest::Body::from("")).unwrap().into())
+                Ok(mock_redirect_response(url, location, "".into()))
             },
         )
         .await
@@ -342,13 +308,10 @@ async fn mirror_can_return_to_an_earlier_source_in_the_chain() {
 
 #[tokio::test]
 async fn direct_mirror_fallback_obeys_https_policy_and_stays_direct_on_upgrade() {
-    use reqwest::ResponseBuilderExt;
-
-    let rule = MirrorRule {
-        rules: Some("source.example.test".into()),
-        ..base_rule("mirror.example.test")
-    };
-    let router = MirrorRouter::from_rules(vec![rule]);
+    let router = MirrorRouter::from_rules(vec![rule_with(
+        "source.example.test",
+        "mirror.example.test",
+    )]);
     let source_http = "http://source.example.test/item";
     let source_https = "https://source.example.test/item";
     let steps = [
@@ -373,13 +336,7 @@ async fn direct_mirror_fallback_obeys_https_policy_and_stays_direct_on_upgrade()
                     let (expected_url, location) = steps[hop];
                     assert_eq!(url.as_str(), expected_url);
                     assert!(!https_only || hop == 0);
-                    let mut response = http::Response::builder().url(url);
-                    if let Some(location) = location {
-                        response = response
-                            .status(StatusCode::FOUND)
-                            .header(LOCATION, location);
-                    }
-                    Ok(response.body(reqwest::Body::from("")).unwrap().into())
+                    Ok(mock_redirect_response(url, location, "".into()))
                 },
             )
             .await;
@@ -397,10 +354,7 @@ async fn direct_mirror_fallback_obeys_https_policy_and_stays_direct_on_upgrade()
 
 #[tokio::test]
 async fn https_downgrade_rejects_mirror_headers_and_inline_credentials() {
-    use reqwest::ResponseBuilderExt;
-
-    let mut rule = base_rule("source.example.test");
-    rule.rules = Some("source.example.test".into());
+    let mut rule = rule_with("source.example.test", "source.example.test");
     rule.headers = Some(HashMap::from([(
         "Authorization".into(),
         "Bearer fixture-only".into(),
@@ -431,18 +385,16 @@ async fn https_downgrade_rejects_mirror_headers_and_inline_credentials() {
                 |req, _, _| req,
                 |_| Ok::<(), ()>(()),
                 |req, hop| async move {
-                    let location = match (hop, intermediate) {
+                    let loc = match (hop, intermediate) {
                         (0, Some(intermediate)) => intermediate,
                         (0, None) | (1, Some(_)) => location,
                         _ => panic!("the credentialed HTTP hop should not be requested"),
                     };
-                    let response = http::Response::builder()
-                        .url(req.build()?.url().clone())
-                        .status(StatusCode::FOUND)
-                        .header(LOCATION, location)
-                        .body(reqwest::Body::from(""))
-                        .unwrap();
-                    Ok(response.into())
+                    Ok(mock_redirect_response(
+                        req.build()?.url().clone(),
+                        Some(loc),
+                        "".into(),
+                    ))
                 },
             )
             .await;

@@ -1,7 +1,8 @@
 import { Wifi } from 'lucide-react';
 import { formatTimestamp, type CatalogSteamStatus } from '../../api';
 import { Button, Callout, KvGrid } from '../../../src/components/m3/primitives';
-import { connectionTone } from '../shared/statusTone';
+import { SectionCard, StatusPill } from '../shared/ui';
+import { connectionTone } from '../shared/hooks';
 
 export interface SteamStatusCardProps {
   steam: CatalogSteamStatus;
@@ -10,22 +11,20 @@ export interface SteamStatusCardProps {
 
 export function SteamStatusCard({ steam, onOpenSteamAuth }: SteamStatusCardProps) {
   return (
-    <section className="l4a-section-card">
-      <div className="l4a-row-wrap cat-between">
-        <h3 className="md-title-medium l4a-row-wrap">
-          <Wifi size={16} />
-          <span>SteamKit CM 上游连接</span>
-        </h3>
-        <div className="l4a-row-wrap">
-          <span className="md-pill" data-tone={connectionTone(steam.connectionState)}>
+    <SectionCard
+      title="SteamKit CM 上游连接"
+      icon={<Wifi size={16} />}
+      actions={
+        <>
+          <StatusPill tone={connectionTone(steam.connectionState)}>
             {steam.connectionState}
-          </span>
-          <span className="md-pill" data-tone={steam.mode === 'account' ? 'secondary' : 'surface'}>
+          </StatusPill>
+          <StatusPill tone={steam.mode === 'account' ? 'secondary' : 'surface'}>
             {steam.mode === 'account' ? `账号: ${steam.accountName ?? '已登录'}` : '匿名 CM 会话'}
-          </span>
-        </div>
-      </div>
-
+          </StatusPill>
+        </>
+      }
+    >
       <KvGrid
         items={[
           { key: 'steamId', label: 'SteamID64', value: steam.steamId ?? '—', mono: true },
@@ -56,6 +55,6 @@ export function SteamStatusCard({ steam, onOpenSteamAuth }: SteamStatusCardProps
           配置 Steam 账号 / 扫码登录
         </Button>
       </div>
-    </section>
+    </SectionCard>
   );
 }

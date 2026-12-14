@@ -9,27 +9,9 @@ export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   icon?: ReactNode;
 }
 
-export function Button({
-  variant = 'filled',
-  tone = 'default',
-  size = 'md',
-  icon,
-  children,
-  className = '',
-  type = 'button',
-  title,
-  ...rest
-}: ButtonProps) {
+export function Button({ variant = 'filled', tone = 'default', size = 'md', icon, children, className = '', type = 'button', title, ...rest }: ButtonProps) {
   return (
-    <button
-      type={type}
-      className={`md-btn ${className}`.trim()}
-      data-variant={variant}
-      data-tone={tone}
-      data-size={size}
-      data-tooltip={title}
-      {...rest}
-    >
+    <button type={type} className={`md-btn ${className}`.trim()} data-variant={variant} data-tone={tone} data-size={size} data-tooltip={title} {...rest}>
       {icon}
       {children}
     </button>
@@ -43,28 +25,9 @@ export interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement>
   label: string;
 }
 
-export function IconButton({
-  variant = 'standard',
-  size = 'md',
-  active = false,
-  label,
-  title,
-  className = '',
-  type = 'button',
-  children,
-  ...rest
-}: IconButtonProps) {
+export function IconButton({ variant = 'standard', size = 'md', active = false, label, title, className = '', type = 'button', children, ...rest }: IconButtonProps) {
   return (
-    <button
-      type={type}
-      aria-label={label}
-      data-tooltip={title ?? label}
-      className={`md-icon-btn ${className}`.trim()}
-      data-variant={variant}
-      data-size={size}
-      data-active={active ? 'true' : 'false'}
-      {...rest}
-    >
+    <button type={type} aria-label={label} data-tooltip={title ?? label} className={`md-icon-btn ${className}`.trim()} data-variant={variant} data-size={size} data-active={String(active)} {...rest}>
       {children}
     </button>
   );
@@ -82,43 +45,21 @@ export interface FilterChipProps {
   disabled?: boolean;
 }
 
-export function FilterChip({
-  label,
-  selected = false,
-  count,
-  icon,
-  tone = 'default',
-  onClick,
-  onRemove,
-  removeLabel,
-  disabled = false,
-}: FilterChipProps) {
+export function FilterChip({ label, selected = false, count, icon, tone = 'default', onClick, onRemove, removeLabel, disabled = false }: FilterChipProps) {
   const removePrefix = usePrimitiveLabel('common.remove');
+  const inner = (
+    <>
+      {selected ? <Check size={14} strokeWidth={2.4} /> : icon}
+      <span>{label}</span>
+      {count !== undefined && <span className="md-segmented-count">{count}</span>}
+    </>
+  );
 
   if (onRemove) {
     return (
-      <span
-        className="md-chip md-chip-removable"
-        data-selected={selected ? 'true' : 'false'}
-        data-tone={tone}
-      >
-        <button
-          type="button"
-          className="md-chip-main"
-          disabled={disabled}
-          onClick={onClick}
-        >
-          {selected ? <Check size={14} strokeWidth={2.4} /> : icon}
-          <span>{label}</span>
-          {count !== undefined && <span className="md-segmented-count">{count}</span>}
-        </button>
-        <button
-          type="button"
-          className="md-chip-remove"
-          disabled={disabled}
-          aria-label={removeLabel ?? `${removePrefix} ${label}`}
-          onClick={onRemove}
-        >
+      <span className="md-chip md-chip-removable" data-selected={String(selected)} data-tone={tone}>
+        <button type="button" className="md-chip-main" disabled={disabled} onClick={onClick}>{inner}</button>
+        <button type="button" className="md-chip-remove" disabled={disabled} aria-label={removeLabel ?? `${removePrefix} ${label}`} onClick={onRemove}>
           <X size={13} />
         </button>
       </span>
@@ -126,18 +67,8 @@ export function FilterChip({
   }
 
   return (
-    <button
-      type="button"
-      className="md-chip"
-      aria-pressed={selected}
-      data-selected={selected ? 'true' : 'false'}
-      data-tone={tone}
-      disabled={disabled}
-      onClick={onClick}
-    >
-      {selected ? <Check size={14} strokeWidth={2.4} /> : icon}
-      <span>{label}</span>
-      {count !== undefined && <span className="md-segmented-count">{count}</span>}
+    <button type="button" className="md-chip" aria-pressed={selected} data-selected={String(selected)} data-tone={tone} disabled={disabled} onClick={onClick}>
+      {inner}
     </button>
   );
 }
@@ -157,31 +88,16 @@ export interface SegmentedButtonProps<T extends string> {
   ariaLabel?: string;
 }
 
-export function SegmentedButton<T extends string>({
-  value,
-  options,
-  onChange,
-  ariaLabel,
-}: SegmentedButtonProps<T>) {
+export function SegmentedButton<T extends string>({ value, options, onChange, ariaLabel }: SegmentedButtonProps<T>) {
   return (
     <div className="md-segmented" role="group" aria-label={ariaLabel}>
       {options.map((opt) => {
         const selected = opt.value === value;
         return (
-          <button
-            key={opt.value}
-            type="button"
-            className="md-segmented-item"
-            data-selected={selected ? 'true' : 'false'}
-            aria-pressed={selected}
-            disabled={opt.disabled}
-            onClick={() => onChange(opt.value)}
-          >
+          <button key={opt.value} type="button" className="md-segmented-item" data-selected={String(selected)} aria-pressed={selected} disabled={opt.disabled} onClick={() => onChange(opt.value)}>
             {selected ? <Check size={14} strokeWidth={2.4} /> : opt.icon}
             <span>{opt.label}</span>
-            {opt.count !== undefined && (
-              <span className="md-segmented-count">{opt.count}</span>
-            )}
+            {opt.count !== undefined && <span className="md-segmented-count">{opt.count}</span>}
           </button>
         );
       })}

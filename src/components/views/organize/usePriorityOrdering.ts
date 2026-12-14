@@ -7,24 +7,13 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { useTranslation } from 'react-i18next';
-import type {
-  AddonSummary,
-  BundleRecord,
-  LoadPriorityState,
-} from '../../../api/ipc';
+import type { AddonSummary, BundleRecord, LoadPriorityState } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import { getAddonSearchRedaction } from '../../../utils/contentFilter';
 import { matchesAddonSearch } from '../../../utils/format';
 import type { ContextMenuEntry, ContextMenuState } from '../../m3/primitives';
-import {
-  canCollapseCampaignBundle,
-  getInstalledBundleMembers,
-} from '../library/helpers';
-import {
-  matchesBundleSearch,
-  resolveContextMenuPoint,
-  usePrioritizeFilterKeys,
-} from './helpers';
+import { canCollapseCampaignBundle, getInstalledBundleMembers } from '../library/helpers';
+import { matchesBundleSearch, resolveContextMenuPoint, usePrioritizeFilterKeys } from './helpers';
 import {
   areOrdersEqual,
   buildPriorityDisplayRows,
@@ -38,11 +27,7 @@ import {
   type PriorityDropTarget,
   type PriorityScope,
 } from './priorityHelpers';
-import type {
-  FolderBadgeInfo,
-  FolderTreeIndex,
-  OrganizeSelection,
-} from './treeHelpers';
+import type { FolderBadgeInfo, FolderTreeIndex, OrganizeSelection } from './treeHelpers';
 import {
   buildInspectMenuEntry,
   buildOpenExplorerMenuEntry,
@@ -101,11 +86,9 @@ export function usePriorityOrdering({
 }) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-
   const [scope, setScope] = useState<PriorityScope>('enabled');
   const [editingRankKey, setEditingRankKey] = useState<string | null>(null);
   const [editingRankValue, setEditingRankValue] = useState('');
-
   const listRef = useRef<HTMLDivElement | null>(null);
   const rankJumpCancelledRef = useRef(false);
 
@@ -113,73 +96,48 @@ export function usePriorityOrdering({
     () => resolveEffectiveLoadOrder(addons, loadPriority),
     [addons, loadPriority],
   );
-
   const draftOrder = useMemo(
     () => (draftOverride ? reconcileDraftOrder(draftOverride, committedOrder) : committedOrder),
     [draftOverride, committedOrder],
   );
-
   const isDirty = useMemo(
     () => draftOverride !== null && !areOrdersEqual(draftOrder, committedOrder),
     [draftOverride, draftOrder, committedOrder],
   );
-
   const addonlistDisabledSet = useMemo(
     () => new Set(loadPriority.addonlistDisabledAddonIds),
     [loadPriority.addonlistDisabledAddonIds],
   );
-
   const hasCollapsibleBundles = useMemo(
-    () =>
-      bundles.some((b) =>
-        canCollapseCampaignBundle(getInstalledBundleMembers(b, addonsById)),
-      ),
+    () => bundles.some((b) => canCollapseCampaignBundle(getInstalledBundleMembers(b, addonsById))),
     [bundles, addonsById],
   );
 
-  const { enabledRows, allRows } = useMemo(
-    () => ({
-      enabledRows: buildPriorityDisplayRows({
-        orderedAddonIds: draftOrder,
+  const buildRows = useCallback(
+    (orderedAddonIds: readonly string[], targetScope: PriorityScope) =>
+      buildPriorityDisplayRows({
+        orderedAddonIds,
         addonsById,
         bundles,
         collapseBundles,
-        scope: 'enabled',
+        scope: targetScope,
         hiddenAddonIds,
       }),
-      allRows: buildPriorityDisplayRows({
-        orderedAddonIds: draftOrder,
-        addonsById,
-        bundles,
-        collapseBundles,
-        scope: 'all',
-        hiddenAddonIds,
-      }),
-    }),
-    [draftOrder, addonsById, bundles, collapseBundles, hiddenAddonIds],
+    [addonsById, bundles, collapseBundles, hiddenAddonIds],
   );
 
-  const enabledRowsCount = enabledRows.length;
+  const enabledRows = useMemo(() => buildRows(draftOrder, 'enabled'), [buildRows, draftOrder]);
+  const allRows = useMemo(() => buildRows(draftOrder, 'all'), [buildRows, draftOrder]);
   const allRowsCount = allRows.length;
-  const disabledRowsCount = Math.max(0, allRowsCount - enabledRowsCount);
+  const disabledRowsCount = Math.max(0, allRowsCount - enabledRows.length);
   const allScopeRows = scope === 'enabled' ? enabledRows : allRows;
 
   const committedScopeRows = useMemo(
-    () =>
-      buildPriorityDisplayRows({
-        orderedAddonIds: committedOrder,
-        addonsById,
-        bundles,
-        collapseBundles,
-        scope,
-        hiddenAddonIds,
-      }),
-    [committedOrder, addonsById, bundles, collapseBundles, scope, hiddenAddonIds],
+    () => buildRows(committedOrder, scope),
+    [buildRows, committedOrder, scope],
   );
-
   const rankDeltas = useMemo(
-    () =>
-      isDirty ? computeRowRankDeltas(committedScopeRows, allScopeRows) : new Map<string, number>(),
+    () => (isDirty ? computeRowRankDeltas(committedScopeRows, allScopeRows) : new Map<string, number>()),
     [isDirty, committedScopeRows, allScopeRows],
   );
 
@@ -187,15 +145,11 @@ export function usePriorityOrdering({
   const isSearching = trimmedQuery.length > 0;
 
   const displayedEntries = useMemo<Array<{ row: PriorityDisplayRow; scopeIndex: number }>>(() => {
-    if (!isSearching) {
-      return allScopeRows.map((row, scopeIndex) => ({ row, scopeIndex }));
-    }
+    if (!isSearching) return allScopeRows.map((row, scopeIndex) => ({ row, scopeIndex }));
     const out: Array<{ row: PriorityDisplayRow; scopeIndex: number }> = [];
     allScopeRows.forEach((row, scopeIndex) => {
       if (row.kind === 'addon') {
-        if (
-          matchesAddonSearch(row.addon, trimmedQuery, getAddonSearchRedaction(row.addon, filterCtx))
-        ) {
+        if (matchesAddonSearch(row.addon, trimmedQuery, getAddonSearchRedaction(row.addon, filterCtx))) {
           out.push({ row, scopeIndex });
         }
         return;
@@ -210,52 +164,45 @@ export function usePriorityOrdering({
     return out;
   }, [allScopeRows, addonsById, isSearching, trimmedQuery, filterCtx]);
 
-  const visibleAddonsForFilter = useMemo(() => {
-    const out: AddonSummary[] = [];
-    for (const { row } of displayedEntries) {
-      if (row.kind === 'addon') out.push(row.addon);
-      else out.push(...row.members);
-    }
-    return out;
-  }, [displayedEntries]);
-
+  const visibleAddonsForFilter = useMemo(
+    () => displayedEntries.flatMap(({ row }) => (row.kind === 'addon' ? [row.addon] : row.members)),
+    [displayedEntries],
+  );
   usePrioritizeFilterKeys(visibleAddonsForFilter, 'organize-priority');
 
-  const moveRowToIndex = useCallback(
-    (fromIndex: number, toIndex: number) => {
-      const next = reorderPriorityRow(draftOrder, allScopeRows, fromIndex, toIndex);
+  const applyDraft = useCallback(
+    (next: string[]) => {
       if (!areOrdersEqual(next, draftOrder)) {
         onDraftChange(areOrdersEqual(next, committedOrder) ? null : next);
       }
     },
-    [draftOrder, allScopeRows, committedOrder, onDraftChange],
+    [draftOrder, committedOrder, onDraftChange],
   );
 
-  const handleSortByFolders = useCallback(() => {
-    const next = sortOrderByFolderTree(tree, draftOrder, addonsById);
-    if (!areOrdersEqual(next, draftOrder)) {
-      onDraftChange(areOrdersEqual(next, committedOrder) ? null : next);
-    }
-  }, [tree, draftOrder, addonsById, committedOrder, onDraftChange]);
+  const moveRowToIndex = useCallback(
+    (fromIndex: number, toIndex: number) =>
+      applyDraft(reorderPriorityRow(draftOrder, allScopeRows, fromIndex, toIndex)),
+    [applyDraft, draftOrder, allScopeRows],
+  );
+
+  const handleSortByFolders = useCallback(
+    () => applyDraft(sortOrderByFolderTree(tree, draftOrder, addonsById)),
+    [applyDraft, tree, draftOrder, addonsById],
+  );
 
   const handleSave = useCallback(async () => {
-    const ok = await onSaveOrder(draftOrder);
-    if (ok) {
+    if (await onSaveOrder(draftOrder)) {
       onDraftChange(null);
       setEditingRankKey(null);
     }
   }, [draftOrder, onSaveOrder, onDraftChange]);
 
   const handleReapplySaved = useCallback(async () => {
-    const ok = await onSaveOrder(committedOrder);
-    if (ok) {
-      onDraftChange(null);
-    }
+    if (await onSaveOrder(committedOrder)) onDraftChange(null);
   }, [committedOrder, onSaveOrder, onDraftChange]);
 
   const handleReset = useCallback(async () => {
-    const ok = await onResetOrder();
-    if (ok) {
+    if (await onResetOrder()) {
       onDraftChange(null);
       setEditingRankKey(null);
     }
@@ -278,17 +225,16 @@ export function usePriorityOrdering({
       if (typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
         return null;
       }
-      const fromDisplayIndex = displayedEntries.findIndex((entry) => entry.row.key === source.rowKey);
+      const fromDisplayIndex = displayedEntries.findIndex((e) => e.row.key === source.rowKey);
       if (fromDisplayIndex < 0) return null;
       const fromScopeIndex = displayedEntries[fromDisplayIndex].scopeIndex;
 
-      let rowEl: HTMLElement | null =
+      let rowEl =
         document
           .elementFromPoint(clientX, clientY)
           ?.closest<HTMLElement>('[data-priority-row-index]') ?? null;
 
-      // Resolve inter-row gap hits (e.g. directly over the 6px drop indicator gap) by vertical
-      // proximity within the priority list bounds so dragging never flickers or silently aborts.
+      // Resolve inter-row gap hits by vertical proximity within the list bounds so dragging never flickers.
       if (!rowEl && listRef.current) {
         const listRect = listRef.current.getBoundingClientRect();
         if (
@@ -299,46 +245,32 @@ export function usePriorityOrdering({
           clientY >= listRect.top - 12 &&
           clientY <= listRect.bottom + 12
         ) {
-          let bestEl: HTMLElement | null = null;
           let bestDist = Number.POSITIVE_INFINITY;
-          listRef.current
-            .querySelectorAll<HTMLElement>('[data-priority-row-index]')
-            .forEach((candidate) => {
-              const rect = candidate.getBoundingClientRect();
-              if (rect.height <= 0) return;
-              const dist =
-                clientY < rect.top
-                  ? rect.top - clientY
-                  : clientY > rect.bottom
-                    ? clientY - rect.bottom
-                    : 0;
-              if (dist < bestDist) {
-                bestDist = dist;
-                bestEl = candidate;
-              }
-            });
-          rowEl = bestEl;
+          listRef.current.querySelectorAll<HTMLElement>('[data-priority-row-index]').forEach((el) => {
+            const r = el.getBoundingClientRect();
+            if (r.height <= 0) return;
+            const dist = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
+            if (dist < bestDist) {
+              bestDist = dist;
+              rowEl = el;
+            }
+          });
         }
       }
 
       if (!rowEl) return null;
-      const rawIdx = rowEl.getAttribute('data-priority-row-index');
-      if (rawIdx === null) return null;
-      const hoverScopeIndex = Number.parseInt(rawIdx, 10);
-      if (!Number.isFinite(hoverScopeIndex) || hoverScopeIndex < 0) return null;
-      const hoverDisplayIndex = displayedEntries.findIndex(
-        (entry) => entry.scopeIndex === hoverScopeIndex,
-      );
+      const hoverScopeIndex = Number.parseInt(rowEl.getAttribute('data-priority-row-index') ?? '', 10);
+      const hoverDisplayIndex = Number.isFinite(hoverScopeIndex)
+        ? displayedEntries.findIndex((e) => e.scopeIndex === hoverScopeIndex)
+        : -1;
       if (hoverDisplayIndex < 0) return null;
       const rect = rowEl.getBoundingClientRect();
-      const placement: 'before' | 'after' =
-        clientY < rect.top + rect.height * 0.5 ? 'before' : 'after';
       return computePriorityDropTarget(
         fromDisplayIndex,
         hoverDisplayIndex,
         fromScopeIndex,
         hoverScopeIndex,
-        placement,
+        clientY < rect.top + rect.height * 0.5 ? 'before' : 'after',
       );
     },
     areTargetsEqual: (a, b) =>
@@ -348,8 +280,7 @@ export function usePriorityOrdering({
     onDrop: (source, target) => {
       if (!target || busy) return;
       const fromIndex = allScopeRows.findIndex((r) => r.key === source.rowKey);
-      if (fromIndex < 0) return;
-      moveRowToIndex(fromIndex, target.toIndex);
+      if (fromIndex >= 0) moveRowToIndex(fromIndex, target.toIndex);
     },
   });
 
@@ -369,9 +300,7 @@ export function usePriorityOrdering({
     setEditingRankKey(null);
     if (!Number.isFinite(parsed) || allScopeRows.length < 2) return;
     const clampedTarget = Math.max(0, Math.min(allScopeRows.length - 1, parsed - 1));
-    if (clampedTarget !== scopeIndex) {
-      moveRowToIndex(scopeIndex, clampedTarget);
-    }
+    if (clampedTarget !== scopeIndex) moveRowToIndex(scopeIndex, clampedTarget);
   };
 
   const handleRankInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>, scopeIndex: number) => {
@@ -401,22 +330,15 @@ export function usePriorityOrdering({
   ) => {
     e.preventDefault();
     e.stopPropagation();
-
     const lastIdx = allScopeRows.length - 1;
-    const isFirst = params.scopeIndex <= 0;
-    const isLast = params.scopeIndex >= lastIdx;
-
-    const entries: ContextMenuEntry[] = [];
-    if (!params.blurred) {
-      entries.push(buildInspectMenuEntry(t('common.inspect'), params.onInspect));
-      entries.push({ type: 'divider', id: 'div-inspect' });
-    }
-
-    entries.push(
+    const entries: ContextMenuEntry[] = [
+      ...(!params.blurred
+        ? [buildInspectMenuEntry(t('common.inspect'), params.onInspect), { type: 'divider' as const, id: 'div-inspect' }]
+        : []),
       ...buildPriorityMoveMenuEntries({
         busy,
-        isFirst,
-        isLast,
+        isFirst: params.scopeIndex <= 0,
+        isLast: params.scopeIndex >= lastIdx,
         canMoveUp: params.prevVisibleScopeIndex !== null,
         canMoveDown: params.nextVisibleScopeIndex !== null,
         labels: {
@@ -427,41 +349,29 @@ export function usePriorityOrdering({
         },
         onMoveTop: () => moveRowToIndex(params.scopeIndex, 0),
         onMoveUp: () => {
-          if (params.prevVisibleScopeIndex !== null) {
-            moveRowToIndex(params.scopeIndex, params.prevVisibleScopeIndex);
-          }
+          if (params.prevVisibleScopeIndex !== null) moveRowToIndex(params.scopeIndex, params.prevVisibleScopeIndex);
         },
         onMoveDown: () => {
-          if (params.nextVisibleScopeIndex !== null) {
-            moveRowToIndex(params.scopeIndex, params.nextVisibleScopeIndex);
-          }
+          if (params.nextVisibleScopeIndex !== null) moveRowToIndex(params.scopeIndex, params.nextVisibleScopeIndex);
         },
         onMoveBottom: () => moveRowToIndex(params.scopeIndex, lastIdx),
       }),
-    );
-
-    if (params.folderBadge) {
-      const folderId = params.folderBadge.id;
-      entries.push({ type: 'divider', id: 'div-folder' });
-      entries.push(
-        buildOpenFolderMenuEntry(
-          t('organize.openFolder', { name: params.folderBadge.name }),
-          () => onSelect({ kind: 'folder', id: folderId }),
-        ),
-      );
-    }
-
-    if (!params.blurred && params.filePath) {
-      entries.push({ type: 'divider', id: 'div-file' });
-      entries.push(
-        buildOpenExplorerMenuEntry(
-          t('common.openInExplorer'),
-          params.filePath,
-          onOpenInFileManager,
-        ),
-      );
-    }
-
+      ...(params.folderBadge
+        ? [
+            { type: 'divider' as const, id: 'div-folder' },
+            buildOpenFolderMenuEntry(
+              t('organize.openFolder', { name: params.folderBadge.name }),
+              () => onSelect({ kind: 'folder', id: params.folderBadge!.id }),
+            ),
+          ]
+        : []),
+      ...(!params.blurred && params.filePath
+        ? [
+            { type: 'divider' as const, id: 'div-file' },
+            buildOpenExplorerMenuEntry(t('common.openInExplorer'), params.filePath, onOpenInFileManager),
+          ]
+        : []),
+    ];
     const pt = resolveContextMenuPoint(e);
     onOpenContextMenu({
       x: pt.x,

@@ -1,10 +1,6 @@
 import { useMemo, useState, type MouseEvent as ReactMouseEvent } from 'react';
 import { useTranslation } from 'react-i18next';
-import type {
-  AddonNamePreference,
-  AddonSummary,
-  BundleRecord,
-} from '../../../api/ipc';
+import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import { getAddonSearchRedaction } from '../../../utils/contentFilter';
 import { matchesAddonSearch } from '../../../utils/format';
@@ -15,11 +11,7 @@ import {
   getInstalledBundleMembers,
   type LibrarySort,
 } from '../library/helpers';
-import {
-  resolveContextMenuPoint,
-  usePrioritizeFilterKeys,
-  type ItemControlKind,
-} from './helpers';
+import { resolveContextMenuPoint, usePrioritizeFilterKeys, type ItemControlKind } from './helpers';
 import {
   hasSingleFolderBatchConflict,
   type FolderTreeIndex,
@@ -95,7 +87,6 @@ export function useFolderExplorerState({
 }) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-
   const [flatten, setFlatten] = useState(false);
   const [sortBy, setSortBy] = useState<LibrarySort>('title');
   const [layout, setLayout] = useState<'grid' | 'list'>('list');
@@ -112,39 +103,28 @@ export function useFolderExplorerState({
 
   const currentNode: FolderTreeNode | null =
     selection.kind === 'folder' ? (tree.byId.get(selection.id) ?? null) : null;
-
   const trimmedQuery = query.trim();
   const queryLower = trimmedQuery.toLowerCase();
 
   const visibleSubfolders = useMemo<FolderTreeNode[]>(() => {
     if (selection.kind !== 'folder' || !currentNode) return [];
-    const base = currentNode.children;
-    if (!queryLower) return base;
-    return base.filter((child) => {
-      if (
+    if (!queryLower) return currentNode.children;
+    return currentNode.children.filter(
+      (child) =>
         child.folder.name.toLowerCase().includes(queryLower) ||
-        child.folder.note.toLowerCase().includes(queryLower)
-      ) {
-        return true;
-      }
-      return child.subtreeAddonIds.some((id) => {
-        const a = addonsById.get(id);
-        if (!a || hiddenAddonIds.has(id)) return false;
-        return matchesAddonSearch(a, trimmedQuery, getAddonSearchRedaction(a, filterCtx));
-      });
-    });
-  }, [
-    selection.kind,
-    currentNode,
-    queryLower,
-    trimmedQuery,
-    addonsById,
-    hiddenAddonIds,
-    filterCtx,
-  ]);
+        child.folder.note.toLowerCase().includes(queryLower) ||
+        child.subtreeAddonIds.some((id) => {
+          const a = addonsById.get(id);
+          return (
+            a &&
+            !hiddenAddonIds.has(id) &&
+            matchesAddonSearch(a, trimmedQuery, getAddonSearchRedaction(a, filterCtx))
+          );
+        }),
+    );
+  }, [selection.kind, currentNode, queryLower, trimmedQuery, addonsById, hiddenAddonIds, filterCtx]);
 
   const includeSubtreeItems = flatten || Boolean(trimmedQuery);
-
   const scopedAddonIds = useMemo<string[]>(() => {
     if (selection.kind === 'all') return addons.map((a) => a.id);
     if (selection.kind === 'unorganized') return tree.unorganizedAddonIds;
@@ -160,9 +140,7 @@ export function useFolderExplorerState({
   const hasCollapsibleBundles = useMemo(() => {
     const candidateSet = new Set(currentNode ? currentNode.subtreeAddonIds : scopedAddonIds);
     return bundles.some((b) =>
-      canCollapseCampaignBundle(
-        getInstalledBundleMembers(b, addonsById).filter((m) => candidateSet.has(m.id)),
-      ),
+      canCollapseCampaignBundle(getInstalledBundleMembers(b, addonsById).filter((m) => candidateSet.has(m.id))),
     );
   }, [addonsById, bundles, currentNode, scopedAddonIds]);
 
@@ -204,8 +182,7 @@ export function useFolderExplorerState({
     const ids: string[] = [];
     const seen = new Set<string>();
     for (const item of displayItems) {
-      const members = item.kind === 'bundle' ? item.allMembers : [item.addon];
-      for (const m of members) {
+      for (const m of item.kind === 'bundle' ? item.allMembers : [item.addon]) {
         if (!seen.has(m.id)) {
           seen.add(m.id);
           ids.push(m.id);
@@ -215,14 +192,11 @@ export function useFolderExplorerState({
     return ids;
   }, [displayItems]);
 
-  const visibleIdSet = useMemo(() => new Set(selectableAddonIds), [selectableAddonIds]);
   const validSelectedIds = useMemo(() => {
-    const next = new Set<string>();
-    for (const id of selectedIds) {
-      if (visibleIdSet.has(id)) next.add(id);
-    }
-    return next;
-  }, [selectedIds, visibleIdSet]);
+    const visibleIdSet = new Set(selectableAddonIds);
+    return new Set([...selectedIds].filter((id) => visibleIdSet.has(id)));
+  }, [selectedIds, selectableAddonIds]);
+
   const selectedArray = useMemo(() => Array.from(validSelectedIds), [validSelectedIds]);
   const selectedLoadingIds = useMemo(
     () =>
@@ -262,18 +236,15 @@ export function useFolderExplorerState({
     });
   };
 
-  const toggleItem = (addonIds: string[], next: boolean, singleAddon?: AddonSummary) => {
-    if (singleAddon) onToggleSingle(singleAddon, next);
-    else onBulkToggle(addonIds, next);
-  };
+  const toggleItem = (addonIds: string[], next: boolean, singleAddon?: AddonSummary) =>
+    singleAddon ? onToggleSingle(singleAddon, next) : onBulkToggle(addonIds, next);
 
   const buildAddonDragSource = (
     addonIds: string[],
     primaryLabel: string,
     isBundle?: boolean,
   ): OrganizeDragSource => {
-    const multiBatch =
-      selectedArray.length > 1 && addonIds.some((id) => validSelectedIds.has(id));
+    const multiBatch = selectedArray.length > 1 && addonIds.some((id) => validSelectedIds.has(id));
     const draggedIds = multiBatch ? selectedArray : addonIds;
     return {
       kind: 'addons',
@@ -287,7 +258,6 @@ export function useFolderExplorerState({
   const openItemContextMenu = (e: ReactMouseEvent, params: ItemContextMenuParams) => {
     e.preventDefault();
     e.stopPropagation();
-
     const multiBatch =
       selectedArray.length > 1 && params.addonIds.some((id) => validSelectedIds.has(id));
     const targetIds = multiBatch ? selectedArray : params.addonIds;
@@ -300,45 +270,32 @@ export function useFolderExplorerState({
     if (!multiBatch && !params.blurred) {
       entries.push(buildInspectMenuEntry(t('common.inspect'), params.onInspect));
     }
-
     if (!multiBatch && params.toggleableIds.length > 0) {
       const nextEnabled =
         params.controlKind === 'radio' && params.hasConflict ? true : !params.isEnabled;
       const toggleLabel =
         params.controlKind === 'radio'
-          ? nextEnabled
-            ? t('organize.singleClickToSelect')
-            : t('organize.singleClickToDisable')
+          ? t(nextEnabled ? 'organize.singleClickToSelect' : 'organize.singleClickToDisable')
           : params.controlKind === 'lockstep_linked'
             ? t('organize.lockstepToggle')
-            : nextEnabled
-              ? t('common.enable')
-              : t('common.disable');
+            : t(nextEnabled ? 'common.enable' : 'common.disable');
       entries.push(
-        buildToggleItemMenuEntry(
-          nextEnabled,
-          toggleLabel,
-          busy,
-          () => toggleItem(params.toggleableIds, nextEnabled, params.singleAddon),
+        buildToggleItemMenuEntry(nextEnabled, toggleLabel, busy, () =>
+          toggleItem(params.toggleableIds, nextEnabled, params.singleAddon),
         ),
       );
     }
-
-    if (entries.length > 0) {
-      entries.push({ type: 'divider', id: 'div-move' });
-    }
+    if (entries.length > 0) entries.push({ type: 'divider', id: 'div-move' });
     entries.push(
       ...buildFolderMoveMenuEntries({
         busy,
         moveLabel: t('organize.moveToFolder'),
         removeLabel: t('organize.removeFromFolder'),
         canRemove: canRemoveFromFolder,
-        removeIcon: 'inbox',
         onMove: () => onOpenMoveDialog(targetIds),
         onRemove: () => onMoveAddonsToFolder(targetIds, null),
       }),
     );
-
     if (multiBatch) {
       entries.push(
         buildCreateBundleMenuEntry(t('library.createBundle'), busy, () =>
@@ -346,13 +303,12 @@ export function useFolderExplorerState({
         ),
       );
     }
-
     const installedTargetIds = targetIds.filter(
       (id) => addonsById.get(id)?.installState === 'installed',
     );
     if (installedTargetIds.length > 0 && (onBoostPriority || onDemotePriority)) {
-      entries.push({ type: 'divider', id: 'div-priority' });
       entries.push(
+        { type: 'divider', id: 'div-priority' },
         ...buildPriorityActionMenuEntries({
           busy,
           boostLabel: t('priority.boostToTop'),
@@ -362,15 +318,10 @@ export function useFolderExplorerState({
         }),
       );
     }
-
     if (!multiBatch && !params.blurred && params.filePath) {
-      entries.push({ type: 'divider', id: 'div-file' });
       entries.push(
-        buildOpenExplorerMenuEntry(
-          t('common.openInExplorer'),
-          params.filePath,
-          onOpenInFileManager,
-        ),
+        { type: 'divider', id: 'div-file' },
+        buildOpenExplorerMenuEntry(t('common.openInExplorer'), params.filePath, onOpenInFileManager),
       );
     }
 
@@ -383,36 +334,10 @@ export function useFolderExplorerState({
     });
   };
 
-  const toggleFlatten = () => {
-    if (flatten && !trimmedQuery && currentNode) {
-      const directSet = new Set(currentNode.directAddonIds);
-      setSelectedIds((prev) => {
-        const next = new Set<string>();
-        for (const id of prev) {
-          if (directSet.has(id)) next.add(id);
-        }
-        return next;
-      });
-    }
-    setFlatten((v) => !v);
-  };
-
-  const toggleBatchMode = () => {
-    if (showBatchBar) {
-      setSelectedIds(new Set());
-      setBatchMode(false);
-    } else {
-      setBatchMode(true);
-    }
-  };
-
   const closeBatchBar = () => {
     setSelectedIds(new Set());
     setBatchMode(false);
   };
-
-  const selectAllItems = () => setSelectedIds(new Set(selectableAddonIds));
-  const clearSelection = () => setSelectedIds(new Set());
 
   return {
     currentNode,
@@ -422,17 +347,23 @@ export function useFolderExplorerState({
     hasCollapsibleBundles,
     displayItems,
     flatten,
-    toggleFlatten,
+    toggleFlatten: () => {
+      if (flatten && !trimmedQuery && currentNode) {
+        const directSet = new Set(currentNode.directAddonIds);
+        setSelectedIds((prev) => new Set([...prev].filter((id) => directSet.has(id))));
+      }
+      setFlatten((v) => !v);
+    },
     sortBy,
     setSortBy,
     layout,
     setLayout,
     batchMode,
     showBatchBar,
-    toggleBatchMode,
+    toggleBatchMode: () => (showBatchBar ? closeBatchBar() : setBatchMode(true)),
     closeBatchBar,
-    selectAllItems,
-    clearSelection,
+    selectAllItems: () => setSelectedIds(new Set(selectableAddonIds)),
+    clearSelection: () => setSelectedIds(new Set()),
     validSelectedIds,
     selectedArray,
     selectedLoadingIds,

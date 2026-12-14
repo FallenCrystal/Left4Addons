@@ -3,7 +3,7 @@ use crate::db::{QueryAbortedError, QueryCancelToken};
 use crate::search::MatchRank;
 use crate::search_service::SearchSort;
 use l4a_protocol::{SearchQuery, WorkshopFileType, WorkshopId};
-use rusqlite::{types::Value, Row, Rows};
+use rusqlite::{params_from_iter, types::Value, Connection, Row, Rows};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 
@@ -172,6 +172,19 @@ impl SearchPage {
             total: 0,
             best: BinaryHeap::new(),
         }
+    }
+
+    pub(super) fn query_and_collect(
+        &mut self,
+        conn: &Connection,
+        sql: &str,
+        params: &[Value],
+        cancel: &QueryCancelToken,
+        score: impl Fn(&Row<'_>, WorkshopId) -> rusqlite::Result<Option<MatchRank>>,
+    ) -> anyhow::Result<()> {
+        let mut stmt = conn.prepare_cached(sql)?;
+        let rows = stmt.query(params_from_iter(params.iter()))?;
+        self.collect(rows, cancel, score)
     }
 
     pub(super) fn collect(

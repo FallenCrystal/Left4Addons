@@ -1,5 +1,6 @@
 use super::codec::{
-    lock_unpoisoned, serialize_json_enum, workshop_id_to_i64, write_unpoisoned, RowExt,
+    collect_rows, lock_unpoisoned, query_count, serialize_json_enum, trim_non_empty,
+    workshop_id_to_i64, write_unpoisoned, RowExt,
 };
 use super::counts::{CachedCounts, CountsCacheEntry, CountsDelta, ItemCountBucket};
 use super::ServerRepo;
@@ -25,25 +26,17 @@ impl ServerRepo {
             let next_record = if let Some(cur) = existing {
                 let mut r = cur.record;
                 r.status = req.status;
-                if let Some(title) = req.title.filter(|s| !s.trim().is_empty()) {
+                if let Some(title) = req.title.and_then(trim_non_empty) {
                     r.title = title;
                 }
                 if let Some(desc) = req.description {
                     r.description = Some(desc);
                 }
                 if let Some(url) = req.file_url {
-                    r.file_url = if url.trim().is_empty() {
-                        None
-                    } else {
-                        Some(url.trim().to_string())
-                    };
+                    r.file_url = trim_non_empty(url);
                 }
                 if let Some(preview) = req.preview_url {
-                    r.preview_url = if preview.trim().is_empty() {
-                        None
-                    } else {
-                        Some(preview.trim().to_string())
-                    };
+                    r.preview_url = trim_non_empty(preview);
                 }
                 if let Some(deps) = req.dependencies {
                     r.dependencies = deps;
@@ -54,15 +47,15 @@ impl ServerRepo {
             } else {
                 WorkshopItemRecord {
                     description: req.description,
-                    preview_url: req.preview_url.filter(|s| !s.trim().is_empty()),
-                    file_url: req.file_url.filter(|s| !s.trim().is_empty()),
+                    preview_url: req.preview_url.and_then(trim_non_empty),
+                    file_url: req.file_url.and_then(trim_non_empty),
                     time_updated: Some(now.timestamp()),
                     dependencies: req.dependencies.unwrap_or_default(),
                     ..crate::empty_item_record(
                         wid,
                         req.status,
                         req.title
-                            .filter(|s| !s.trim().is_empty())
+                            .and_then(trim_non_empty)
                             .unwrap_or_else(|| format!("Workshop #{wid}")),
                         MetadataSource::AdminOverride,
                         now,
@@ -120,7 +113,8 @@ impl ServerRepo {
                             epoch: "COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)",
                         ),
                         " WHERE workshop_id = ?1
-                         RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed"
+                         RETURNING ",
+                        item_bucket_columns!(),
                     ),
                     params![wid_i64],
                     |r| ItemCountBucket::from_row(r, 0),
@@ -221,11 +215,7 @@ impl ServerRepo {
                 created_at: r.get_rfc3339(7)?,
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 
     pub fn get_sync_state(&self, key: &str) -> anyhow::Result<Option<String>> {
@@ -290,10 +280,7 @@ impl ServerRepo {
             return Ok(total);
         }
         let conn = self.lock_reader()?;
-        let total = conn
-            .prepare_cached("SELECT COUNT(*) FROM workshop_items")?
-            .query_row([], |row| row.get(0))?;
-        Ok(total)
+        query_count(&conn, "SELECT COUNT(*) FROM workshop_items")
     }
 
     pub fn stats(&self) -> anyhow::Result<CatalogStats> {
@@ -305,10 +292,11 @@ impl ServerRepo {
         wid_i64: i64,
     ) -> anyhow::Result<Option<ItemCountBucket>> {
         Ok(conn
-            .prepare_cached(
-                "SELECT status, file_type, is_admin_override, catalog_indexed, is_listed
-                 FROM workshop_items WHERE workshop_id = ?1",
-            )?
+            .prepare_cached(concat!(
+                "SELECT ",
+                item_bucket_columns!(),
+                " FROM workshop_items WHERE workshop_id = ?1"
+            ))?
             .query_row(params![wid_i64], |r| ItemCountBucket::from_row(r, 0))
             .optional()?)
     }
@@ -349,6 +337,7 @@ impl ServerRepo {
         // Single sequential pass over covering index `idx_workshop_items_counts_v1`
         // `(status, file_type, catalog_indexed, is_listed)` computes all status, collection,
         // and public/active counts without touching any `workshop_items` table pages.
+        let mut bucket_delta = CountsDelta::default();
         {
             let mut stmt = conn.prepare_cached(
                 "SELECT status, file_type, catalog_indexed, is_listed, COUNT(*)
@@ -357,57 +346,31 @@ impl ServerRepo {
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
-                    r.get_enum(0, WorkshopItemStatus::Unknown)?,
-                    r.get_enum(1, WorkshopFileType::Item)?,
-                    r.get_bool(2)?,
-                    r.get_opt_bool(3)?,
-                    r.get::<_, i64>(4)?.max(0) as u64,
+                    ItemCountBucket {
+                        status: r.get_enum(0, WorkshopItemStatus::Unknown)?,
+                        file_type: r.get_enum(1, WorkshopFileType::Item)?,
+                        is_admin_override: false,
+                        catalog_indexed: r.get_bool(2)?,
+                        is_listed: r.get_opt_bool(3)?,
+                    },
+                    r.get::<_, i64>(4)?.max(0),
                 ))
             })?;
             for row in rows {
-                let (status, file_type, catalog_indexed, is_listed, n) = row?;
-                counts.stats.total_items += n;
-                match status {
-                    WorkshopItemStatus::Active => counts.stats.active_items += n,
-                    WorkshopItemStatus::Removed => counts.stats.removed_items += n,
-                    WorkshopItemStatus::PrivateOrUnavailable => counts.stats.private_items += n,
-                    WorkshopItemStatus::Unknown => {}
-                }
-                if file_type == WorkshopFileType::Collection {
-                    counts.stats.collections_count += n;
-                }
-                if catalog_indexed && is_listed == Some(true) {
-                    match file_type {
-                        WorkshopFileType::Item => {
-                            counts.public_items += n;
-                            if status == WorkshopItemStatus::Active {
-                                counts.public_active_items += n;
-                            }
-                        }
-                        WorkshopFileType::Collection => {
-                            counts.public_collections += n;
-                            if status == WorkshopItemStatus::Active {
-                                counts.public_active_collections += n;
-                            }
-                        }
-                    }
-                }
+                let (bucket, n) = row?;
+                bucket_delta.add_bucket(bucket, n);
             }
         }
+        bucket_delta.apply_to(&mut counts);
 
         // Partial covering index `idx_workshop_items_admin_override_v1` scans only overridden rows.
-        counts.stats.overridden_items = conn
-            .prepare_cached("SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1")?
-            .query_row([], |r| r.get::<_, i64>(0))?
-            .max(0) as u64;
-        counts.stats.revisions_count = conn
-            .prepare_cached("SELECT COUNT(*) FROM workshop_item_revisions")?
-            .query_row([], |r| r.get::<_, i64>(0))?
-            .max(0) as u64;
-        counts.stats.audit_logs_count = conn
-            .prepare_cached("SELECT COUNT(*) FROM audit_log")?
-            .query_row([], |r| r.get::<_, i64>(0))?
-            .max(0) as u64;
+        counts.stats.overridden_items = query_count(
+            conn,
+            "SELECT COUNT(*) FROM workshop_items WHERE is_admin_override = 1",
+        )?;
+        counts.stats.revisions_count =
+            query_count(conn, "SELECT COUNT(*) FROM workshop_item_revisions")?;
+        counts.stats.audit_logs_count = query_count(conn, "SELECT COUNT(*) FROM audit_log")?;
 
         Ok(counts)
     }

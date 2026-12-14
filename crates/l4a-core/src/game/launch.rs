@@ -8,25 +8,20 @@ pub(crate) fn collect_managed_vpk_dir_prefixes(
     mod_dir: Option<&str>,
 ) -> Vec<String> {
     let mut prefixes = Vec::new();
-    let mut push_dir = |raw: &str| {
-        let norm = normalize_win_vpk_path(raw);
+    let mut push_unique = |norm: String| {
         if !norm.is_empty()
             && !prefixes
                 .iter()
-                .any(|existing: &String| existing.to_lowercase() == norm.to_lowercase())
+                .any(|existing: &String| existing.eq_ignore_ascii_case(&norm))
         {
             prefixes.push(norm);
         }
+    };
+    let mut push_dir = |raw: &str| {
+        push_unique(normalize_win_vpk_path(raw));
         if !raw.trim().is_empty() {
             if let Ok(canon) = std::fs::canonicalize(raw.trim()) {
-                let canon_norm = normalize_win_vpk_path(&canon.to_string_lossy());
-                if !canon_norm.is_empty()
-                    && !prefixes
-                        .iter()
-                        .any(|existing| existing.to_lowercase() == canon_norm.to_lowercase())
-                {
-                    prefixes.push(canon_norm);
-                }
+                push_unique(normalize_win_vpk_path(&canon.to_string_lossy()));
             }
         }
     };
@@ -96,28 +91,18 @@ pub(crate) fn resolve_hook_dll_source_from_dirs(
     }
 
     // 开发态回退：仅在确认命中 Left4Addons Cargo 工作区根目录时读取编译出的 32 位 DLL，避免越界向上加载
-    for ancestor in exe_dir.ancestors().take(5) {
-        if !is_l4a_workspace_root(ancestor) {
-            continue;
-        }
-        for rel in DEV_GAME_HOOK_REL_PATHS {
-            let candidate = ancestor.join(rel);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    if let Some(cwd) = cwd {
-        for ancestor in cwd.ancestors().take(3) {
+    for (base, depth) in [(Some(exe_dir), 5), (cwd, 3)] {
+        let Some(base) = base else { continue };
+        for ancestor in base.ancestors().take(depth) {
             if !is_l4a_workspace_root(ancestor) {
                 continue;
             }
-            for rel in DEV_GAME_HOOK_REL_PATHS {
-                let candidate = ancestor.join(rel);
-                if candidate.is_file() {
-                    return Some(candidate);
-                }
+            if let Some(found) = DEV_GAME_HOOK_REL_PATHS
+                .iter()
+                .map(|rel| ancestor.join(rel))
+                .find(|candidate| candidate.is_file())
+            {
+                return Some(found);
             }
         }
     }

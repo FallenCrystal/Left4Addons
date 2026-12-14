@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { ArrowUpCircle, BookmarkCheck, BookmarkPlus, Download, Users, X } from 'lucide-react';
 import type { AddonSummary, WorkshopItemRecord } from '../../../api/ipc';
@@ -7,9 +8,8 @@ import {
   formatDiagnosticVerdictBadge,
   formatRedactedAddonLabel,
   getCardSearchRedaction,
-  hasFilterableWorkshopContent,
   isAddonTitleRedacted,
-  resolveCardFilterState,
+  resolveWorkshopCardFilter,
   resolveWorkshopVerdict,
   workshopFilterKey,
   type CardFilterState,
@@ -56,103 +56,80 @@ export function WorkshopPrimaryAction({
 }: WorkshopPrimaryActionProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const { filterConfig, revealedCardIds, failedTargetKeys } = filterCtx;
 
-  const isCollection = item.fileType === 'collection';
-  const unavailable = item.status === 'removed' || item.status === 'private_or_unavailable';
-  const itemKey = workshopFilterKey(item.workshopId);
   const itemCardFilter =
     cardFilter ??
-    resolveCardFilterState({
-      config: filterConfig,
-      scope: 'workshop',
-      verdict: resolveWorkshopVerdict(item, filterCtx),
-      revealed: revealedCardIds.has(itemKey),
-      forceShowHiddenCards: showingFilteredCards,
-      hasTargetFailed: failedTargetKeys.has(itemKey),
-      hasContent: hasFilterableWorkshopContent(item),
-    });
+    resolveWorkshopCardFilter(item, filterCtx, { forceShowHiddenCards: showingFilteredCards });
   const shouldOmitTaskTitle =
     (local ? isAddonTitleRedacted(local, filterCtx) : false) ||
     Boolean(getCardSearchRedaction(itemCardFilter).redactTitle);
   const safeTaskTitle = shouldOmitTaskTitle ? undefined : item.title;
 
-  if (isCollection) {
-    return (
-      <Button
-        variant={isTracked ? 'text' : 'tonal'}
-        size="sm"
-        disabled={isTracked || busy || isTracking}
-        icon={isTracked ? <BookmarkCheck size={14} /> : <BookmarkPlus size={14} />}
-        onClick={(e) => {
-          if (stopProp) e.stopPropagation();
-          onTrackCollection(item.workshopId);
-        }}
-      >
-        {isTracked ? t('workshop.tracked') : t('workshop.directTrack')}
-      </Button>
-    );
-  }
+  let spec: {
+    variant: 'text' | 'tonal' | 'outlined' | 'filled';
+    disabled?: boolean;
+    icon?: ReactNode;
+    label: string;
+    onClick?: () => void;
+  };
 
-  if (dl) {
-    return (
-      <Button
-        variant="outlined"
-        size="sm"
-        disabled={dl.cancelling}
-        icon={<X size={14} />}
-        onClick={(e) => {
-          if (stopProp) e.stopPropagation();
-          onCancelDownload(item.workshopId);
-        }}
-      >
-        {dl.cancelling ? t('common.cancelling') : `${dl.percent}%`}
-      </Button>
-    );
-  }
-
-  if (unavailable) {
-    return (
-      <Button variant="text" size="sm" disabled>
-        {t(`workshop.status.${item.status}`)}
-      </Button>
-    );
-  }
-
-  if (local?.installState === 'installed') {
-    if (local.updateAvailable) {
-      return (
-        <Button
-          variant="filled"
-          size="sm"
-          icon={<ArrowUpCircle size={14} />}
-          onClick={(e) => {
-            if (stopProp) e.stopPropagation();
-            onUpdate(item.workshopId, safeTaskTitle);
-          }}
-        >
-          {t('common.update')}
-        </Button>
-      );
-    }
-    return (
-      <Button variant="text" size="sm" disabled icon={<Download size={14} />}>
-        {t('workshop.status.installed')}
-      </Button>
-    );
+  if (item.fileType === 'collection') {
+    spec = {
+      variant: isTracked ? 'text' : 'tonal',
+      disabled: isTracked || busy || isTracking,
+      icon: isTracked ? <BookmarkCheck size={14} /> : <BookmarkPlus size={14} />,
+      label: isTracked ? t('workshop.tracked') : t('workshop.directTrack'),
+      onClick: () => onTrackCollection(item.workshopId),
+    };
+  } else if (dl) {
+    spec = {
+      variant: 'outlined',
+      disabled: dl.cancelling,
+      icon: <X size={14} />,
+      label: dl.cancelling ? t('common.cancelling') : `${dl.percent}%`,
+      onClick: () => onCancelDownload(item.workshopId),
+    };
+  } else if (item.status === 'removed' || item.status === 'private_or_unavailable') {
+    spec = { variant: 'text', disabled: true, label: t(`workshop.status.${item.status}`) };
+  } else if (local?.installState === 'installed' && local.updateAvailable) {
+    spec = {
+      variant: 'filled',
+      icon: <ArrowUpCircle size={14} />,
+      label: t('common.update'),
+      onClick: () => onUpdate(item.workshopId, safeTaskTitle),
+    };
+  } else if (local?.installState === 'installed') {
+    spec = {
+      variant: 'text',
+      disabled: true,
+      icon: <Download size={14} />,
+      label: t('workshop.status.installed'),
+    };
+  } else {
+    spec = {
+      variant: 'tonal',
+      icon: <Download size={14} />,
+      label: t('common.download'),
+      onClick: () => onDownload(item.workshopId, safeTaskTitle),
+    };
   }
 
   return (
     <Button
-      variant="tonal"
+      variant={spec.variant}
       size="sm"
-      icon={<Download size={14} />}
-      onClick={(e) => {
-        if (stopProp) e.stopPropagation();
-        onDownload(item.workshopId, safeTaskTitle);
-      }}
+      disabled={spec.disabled}
+      icon={spec.icon}
+      onClick={
+        spec.onClick
+          ? (e) => {
+              if (stopProp) e.stopPropagation();
+              spec.onClick?.();
+            }
+          : undefined
+      }
     >
-      {t('common.download')}
+      {spec.label}
     </Button>
   );
 }
@@ -188,18 +165,10 @@ export function WorkshopCard({
 }: WorkshopCardProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const { filterConfig, revealedCardIds, failedTargetKeys, revealCard } = filterCtx;
-
   const cardKey = workshopFilterKey(item.workshopId);
   const verdict = resolveWorkshopVerdict(item, filterCtx);
-  const cardFilter = resolveCardFilterState({
-    config: filterConfig,
-    scope: 'workshop',
-    verdict,
-    revealed: revealedCardIds.has(cardKey),
+  const cardFilter = resolveWorkshopCardFilter(item, filterCtx, {
     forceShowHiddenCards: showingFilteredCards,
-    hasTargetFailed: failedTargetKeys.has(cardKey),
-    hasContent: hasFilterableWorkshopContent(item),
   });
   const displayTitle = cardFilter.redactTitle
     ? formatRedactedAddonLabel(item.workshopId, t, cardFilter.failureDisplay)
@@ -210,7 +179,7 @@ export function WorkshopCard({
       className="md-card"
       clickable
       state={cardFilter}
-      onReveal={() => revealCard(cardKey)}
+      onReveal={() => filterCtx.revealCard(cardKey)}
     >
       <div className="l4a-addon-cover-wrap">
         <div
@@ -273,11 +242,7 @@ export function WorkshopCard({
       )}
 
       <div className="l4a-addon-card-body">
-        <button
-          type="button"
-          className="l4a-card-trigger"
-          onClick={() => onSelect(item)}
-        >
+        <button type="button" className="l4a-card-trigger" onClick={() => onSelect(item)}>
           <div className="l4a-addon-title">{displayTitle}</div>
         </button>
         <div className="l4a-addon-meta">

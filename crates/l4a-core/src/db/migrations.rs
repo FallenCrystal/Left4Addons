@@ -370,7 +370,19 @@ mod tests {
         AddonDirType, AddonId, FileRole, FolderMode, PhysicalFileRecord, WorkshopId,
     };
     use rusqlite::Connection;
+    use std::path::Path;
     use tempfile::tempdir;
+
+    fn exec_sql(db_path: &Path, sql: &str) {
+        Connection::open(db_path)
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    fn wid_addon(id: u64) -> AddonId {
+        AddonId::from_workshop_id(WorkshopId::new(id).unwrap())
+    }
 
     #[test]
     fn migration_v3_imports_legacy_user_groups_into_org_folders_once() {
@@ -378,49 +390,21 @@ mod tests {
         let db_path = dir.path().join("legacy.db");
 
         // Create a pre-v3 schema with legacy user_groups rows
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-                INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
-                INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
-                CREATE TABLE user_groups (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    tags_json TEXT NOT NULL,
-                    color TEXT
-                );
-                CREATE TABLE user_group_addons (
-                    group_id TEXT NOT NULL,
-                    addon_id TEXT NOT NULL,
-                    PRIMARY KEY (group_id, addon_id)
-                );
-                CREATE TABLE bundles (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    kind TEXT NOT NULL,
-                    locked INTEGER NOT NULL DEFAULT 0,
-                    maps_json TEXT NOT NULL DEFAULT '[]',
-                    cover_image TEXT
-                );
-                CREATE TABLE bundle_members (
-                    bundle_id TEXT NOT NULL,
-                    addon_id TEXT NOT NULL,
-                    position INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (bundle_id, addon_id)
-                );
-                INSERT INTO user_groups (id, name, tags_json, color)
-                VALUES ('grp-1', 'Campaigns', '["coop","favorite"]', '#246A4D');
-                INSERT INTO user_group_addons (group_id, addon_id)
-                VALUES ('grp-1', 'ws:100'), ('grp-1', 'ws:200');
-                INSERT INTO bundles (id, name, kind) VALUES ('b-1', 'Two-Part', 'campaign_parts');
-                INSERT INTO bundle_members (bundle_id, addon_id, position)
-                VALUES ('b-1', 'ws:200', 0), ('b-1', 'ws:300', 1);
-                "#,
-            )
-            .unwrap();
-        }
+        exec_sql(
+            &db_path,
+            r#"
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now')), (2, datetime('now'));
+            CREATE TABLE user_groups (id TEXT PRIMARY KEY, name TEXT NOT NULL, tags_json TEXT NOT NULL, color TEXT);
+            CREATE TABLE user_group_addons (group_id TEXT NOT NULL, addon_id TEXT NOT NULL, PRIMARY KEY (group_id, addon_id));
+            CREATE TABLE bundles (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, locked INTEGER NOT NULL DEFAULT 0, maps_json TEXT NOT NULL DEFAULT '[]', cover_image TEXT);
+            CREATE TABLE bundle_members (bundle_id TEXT NOT NULL, addon_id TEXT NOT NULL, position INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (bundle_id, addon_id));
+            INSERT INTO user_groups (id, name, tags_json, color) VALUES ('grp-1', 'Campaigns', '["coop","favorite"]', '#246A4D');
+            INSERT INTO user_group_addons (group_id, addon_id) VALUES ('grp-1', 'ws:100'), ('grp-1', 'ws:200');
+            INSERT INTO bundles (id, name, kind) VALUES ('b-1', 'Two-Part', 'campaign_parts');
+            INSERT INTO bundle_members (bundle_id, addon_id, position) VALUES ('b-1', 'ws:200', 0), ('b-1', 'ws:300', 1);
+            "#,
+        );
 
         // Opening LocalDb runs migration v3 automatically and aligns split bundle members
         let db = LocalDb::open(&db_path).unwrap();
@@ -434,11 +418,7 @@ mod tests {
         assert_eq!(folders[0].note, "coop, favorite");
         assert_eq!(
             folders[0].addon_ids,
-            vec![
-                AddonId::from_workshop_id(WorkshopId::new(100).unwrap()),
-                AddonId::from_workshop_id(WorkshopId::new(200).unwrap()),
-                AddonId::from_workshop_id(WorkshopId::new(300).unwrap()),
-            ]
+            vec![wid_addon(100), wid_addon(200), wid_addon(300)]
         );
     }
 
@@ -446,21 +426,15 @@ mod tests {
     fn migration_v3_to_v4_creates_addon_load_order_and_is_idempotent() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("v3.db");
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                r#"
-                CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
-                INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now'));
-                INSERT INTO schema_migrations (version, applied_at) VALUES (2, datetime('now'));
-                INSERT INTO schema_migrations (version, applied_at) VALUES (3, datetime('now'));
-                "#,
-            )
-            .unwrap();
-        }
+        exec_sql(
+            &db_path,
+            r#"
+            CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+            INSERT INTO schema_migrations (version, applied_at) VALUES (1, datetime('now')), (2, datetime('now')), (3, datetime('now'));
+            "#,
+        );
 
-        let id1 = AddonId::from_workshop_id(WorkshopId::new(1001).unwrap());
-        let id2 = AddonId::from_workshop_id(WorkshopId::new(1002).unwrap());
+        let (id1, id2) = (wid_addon(1001), wid_addon(1002));
         {
             let db = LocalDb::open(&db_path).unwrap();
             assert!(db.list_load_order().unwrap().is_empty());
@@ -505,18 +479,15 @@ mod tests {
             ])
             .unwrap();
         }
-        {
-            let conn = Connection::open(&db_path).unwrap();
-            conn.execute_batch(
-                r#"
-                ALTER TABLE addons DROP COLUMN content_tags_json;
-                INSERT INTO addons (id, title, install_state, updated_at)
-                VALUES ('ws:100', 'Legacy Addon', 'installed', datetime('now'));
-                DELETE FROM schema_migrations WHERE version = 5;
-                "#,
-            )
-            .unwrap();
-        }
+        exec_sql(
+            &db_path,
+            r#"
+            ALTER TABLE addons DROP COLUMN content_tags_json;
+            INSERT INTO addons (id, title, install_state, updated_at)
+            VALUES ('ws:100', 'Legacy Addon', 'installed', datetime('now'));
+            DELETE FROM schema_migrations WHERE version = 5;
+            "#,
+        );
 
         let db = LocalDb::open(&db_path).unwrap();
         let addons = db.list_addons().unwrap();
@@ -525,16 +496,9 @@ mod tests {
 
         let files = db.list_physical_files().unwrap();
         assert_eq!(files.len(), 2);
-        let real = files
-            .iter()
-            .find(|f| f.record.path == "/addons/real.vpk")
-            .unwrap();
-        let dummy = files
-            .iter()
-            .find(|f| f.record.path == "/addons/workshop/100.vpk")
-            .unwrap();
-        assert_eq!(real.record.modified_at, -1);
-        assert_eq!(dummy.record.modified_at, 99);
+        let find_file = |p: &str| files.iter().find(|f| f.record.path == p).unwrap();
+        assert_eq!(find_file("/addons/real.vpk").record.modified_at, -1);
+        assert_eq!(find_file("/addons/workshop/100.vpk").record.modified_at, 99);
 
         // Re-opening after v5 must be idempotent and preserve new timestamps.
         db.replace_physical_files(&[file_row("/addons/real.vpk", FileRole::RealAddon, 777)])

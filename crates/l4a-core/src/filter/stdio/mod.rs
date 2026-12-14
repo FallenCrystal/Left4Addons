@@ -37,6 +37,34 @@ struct CachedStatusState {
     last_error: Option<String>,
 }
 
+impl CachedStatusState {
+    fn set_stopped(&mut self, clear_metadata: bool, clear_error: bool) {
+        self.service_state = LocalFilterServiceState::Stopped;
+        self.running_pid = None;
+        self.stage_message = None;
+        if clear_metadata {
+            self.model_name = None;
+            self.model_version = None;
+            self.vision_provider = None;
+        }
+        if clear_error {
+            self.last_error = None;
+        }
+    }
+
+    fn set_worker_info(&mut self, worker: &RunningStdioWorker, running: bool) {
+        if running {
+            self.service_state = LocalFilterServiceState::Running;
+            self.running_pid = worker.pid;
+            self.stage_message = None;
+        }
+        self.model_name = worker.model_name.clone();
+        self.model_version = worker.model_version.clone();
+        self.vision_provider = worker.vision_provider.clone();
+        self.last_error = None;
+    }
+}
+
 pub struct LocalFilterManager {
     events: Arc<dyn EventSink>,
     worker_lock: tokio::sync::Mutex<Option<RunningStdioWorker>>,
@@ -59,8 +87,7 @@ impl LocalFilterManager {
     }
 
     pub fn set_launch_config(&self, command: &str, working_dir: Option<&str>) {
-        let next = StdioLaunchSpec::from_raw(command, working_dir);
-        *self.desired_launch.write().unwrap() = next;
+        *self.desired_launch.write().unwrap() = StdioLaunchSpec::from_raw(command, working_dir);
     }
 
     pub fn is_configured(&self) -> bool {
@@ -74,23 +101,25 @@ impl LocalFilterManager {
         self.state.lock().unwrap().service_state == LocalFilterServiceState::Running
     }
 
+    fn desired_spec(&self) -> Result<StdioLaunchSpec, CoreError> {
+        self.desired_launch
+            .read()
+            .unwrap()
+            .clone()
+            .ok_or_else(|| CoreError::Config("未配置本地过滤启动命令".into()))
+    }
+
     pub async fn ensure_started(&self) -> Result<(), CoreError> {
         let mut guard = self.worker_lock.lock().await;
         self.reap_exited_worker(&mut guard);
 
-        let desired = self
-            .desired_launch
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| CoreError::Config("未配置本地过滤启动命令".into()))?;
-
+        let desired = self.desired_spec()?;
         if guard.as_ref().is_some_and(|w| w.spec == desired) {
             return Ok(());
         }
         if guard.is_some() {
             self.stop_worker_inner(&mut guard).await;
-            self.lock_and_emit_status();
+            self.emit_status(self.snapshot_current_status());
         }
         self.enforce_auto_restart_cooldown()?;
         self.start_worker_locked(&mut guard, desired).await?;
@@ -127,28 +156,21 @@ impl LocalFilterManager {
             .unwrap()
             .as_ref()
             .is_some_and(|desired| desired == &spec);
-        let should_check_active = matches_desired
-            && self.state.lock().unwrap().service_state == LocalFilterServiceState::Running;
-        if should_check_active {
+        if matches_desired
+            && self.state.lock().unwrap().service_state == LocalFilterServiceState::Running
+        {
             let mut guard = self.worker_lock.lock().await;
             self.reap_exited_worker(&mut guard);
-            if let Some(worker) = guard.as_mut() {
-                if worker.spec == spec {
-                    match send_health(&self.shutdown_token, worker).await {
-                        Ok(health) => {
-                            worker.apply_health(&health);
-                            return Ok(self.apply_worker_health(worker));
-                        }
-                        Err(StdioCallError::WorkerError(err)) => return Err(err),
-                        Err(StdioCallError::Transport(err)) => {
-                            self.stop_worker_inner(&mut guard).await;
-                            self.emit_stage(
-                                LocalFilterServiceState::Error,
-                                None,
-                                Some(err.to_string()),
-                            );
-                            return Err(err);
-                        }
+            if let Some(worker) = guard.as_mut().filter(|w| w.spec == spec) {
+                match send_health(&self.shutdown_token, worker).await {
+                    Ok(health) => {
+                        worker.apply_health(&health);
+                        return Ok(self.update_status(|st| st.set_worker_info(worker, false)));
+                    }
+                    Err(StdioCallError::WorkerError(err)) => return Err(err),
+                    Err(StdioCallError::Transport(err)) => {
+                        self.fail_worker(&mut guard, &err).await;
+                        return Err(err);
                     }
                 }
             }
@@ -193,30 +215,18 @@ impl LocalFilterManager {
         let mut guard = self.worker_lock.lock().await;
         self.reap_exited_worker(&mut guard);
 
-        let desired = self
-            .desired_launch
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| CoreError::Config("未配置本地过滤启动命令".into()))?;
-
+        let desired = self.desired_spec()?;
         if let Some(worker) = guard.as_mut() {
             if worker.spec == desired {
-                match send_health(&self.shutdown_token, worker).await {
-                    Ok(health) => {
-                        worker.apply_health(&health);
-                        let status = self.apply_worker_health(worker);
-                        drop(guard);
-                        self.emit_status(status.clone());
-                        return Ok(status);
-                    }
-                    Err(_) => {
-                        self.stop_worker_inner(&mut guard).await;
-                    }
+                if let Ok(health) = send_health(&self.shutdown_token, worker).await {
+                    worker.apply_health(&health);
+                    let status = self.update_status(|st| st.set_worker_info(worker, false));
+                    drop(guard);
+                    self.emit_status(status.clone());
+                    return Ok(status);
                 }
-            } else {
-                self.stop_worker_inner(&mut guard).await;
             }
+            self.stop_worker_inner(&mut guard).await;
         }
 
         self.start_worker_locked(&mut guard, desired).await?;
@@ -229,11 +239,7 @@ impl LocalFilterManager {
     pub async fn stop_service(&self) -> Result<LocalFilterStatus, CoreError> {
         let mut guard = self.worker_lock.lock().await;
         self.stop_worker_inner(&mut guard).await;
-        let status = self.update_status(|st| {
-            st.service_state = LocalFilterServiceState::Stopped;
-            st.running_pid = None;
-            st.stage_message = None;
-        });
+        let status = self.update_status(|st| st.set_stopped(false, false));
         drop(guard);
         self.emit_status(status.clone());
         Ok(status)
@@ -256,15 +262,7 @@ impl LocalFilterManager {
         if guard.is_some() {
             return;
         }
-        let status = self.update_status(|st| {
-            st.service_state = LocalFilterServiceState::Stopped;
-            st.running_pid = None;
-            st.model_name = None;
-            st.model_version = None;
-            st.vision_provider = None;
-            st.stage_message = None;
-            st.last_error = None;
-        });
+        let status = self.update_status(|st| st.set_stopped(true, true));
         drop(guard);
         self.emit_status(status);
     }
@@ -276,10 +274,7 @@ impl LocalFilterManager {
         {
             self.stop_worker_inner(&mut guard).await;
         }
-        let mut st = self.state.lock().unwrap();
-        st.service_state = LocalFilterServiceState::Stopped;
-        st.running_pid = None;
-        st.stage_message = None;
+        self.state.lock().unwrap().set_stopped(false, false);
     }
 
     pub async fn predict_local(
@@ -311,8 +306,7 @@ impl LocalFilterManager {
                 image_base64: None,
                 images_base64: sub_imgs,
             };
-            let probs = self.predict_raw(&req, auto_start).await?;
-            parts.push((count, probs));
+            parts.push((count, self.predict_raw(&req, auto_start).await?));
         }
 
         Ok(merge_raw_max(parts))
@@ -327,16 +321,10 @@ impl LocalFilterManager {
         let mut guard = self.worker_lock.lock().await;
         self.reap_exited_worker(&mut guard);
 
-        let desired = self
-            .desired_launch
-            .read()
-            .unwrap()
-            .clone()
-            .ok_or_else(|| CoreError::Config("未配置本地过滤启动命令".into()))?;
-
+        let desired = self.desired_spec()?;
         if guard.as_ref().is_some_and(|w| w.spec != desired) {
             self.stop_worker_inner(&mut guard).await;
-            self.lock_and_emit_status();
+            self.emit_status(self.snapshot_current_status());
         }
 
         if guard.is_none() {
@@ -348,41 +336,27 @@ impl LocalFilterManager {
             self.enforce_auto_restart_cooldown()?;
             self.start_worker_locked(&mut guard, desired.clone())
                 .await?;
-            self.lock_and_emit_status();
+            self.emit_status(self.snapshot_current_status());
         }
 
-        let first_attempt = {
-            let worker = guard.as_mut().unwrap();
-            send_predict(&self.shutdown_token, worker, req).await
-        };
-
-        let mut probs = match first_attempt {
+        let mut probs = match send_predict(&self.shutdown_token, guard.as_mut().unwrap(), req).await
+        {
             Ok(probs) => probs,
             Err(StdioCallError::WorkerError(err)) => return Err(err),
             Err(StdioCallError::Transport(err)) => {
                 if self.shutdown_token.is_cancelled() {
                     return Err(err);
                 }
-                self.stop_worker_inner(&mut guard).await;
-                self.emit_stage(LocalFilterServiceState::Error, None, Some(err.to_string()));
-                if !auto_start {
-                    return Err(err);
-                }
-                if self.enforce_auto_restart_cooldown().is_err() {
+                self.fail_worker(&mut guard, &err).await;
+                if !auto_start || self.enforce_auto_restart_cooldown().is_err() {
                     return Err(err);
                 }
                 self.start_worker_locked(&mut guard, desired).await?;
-                self.lock_and_emit_status();
-                let worker = guard.as_mut().unwrap();
-                match send_predict(&self.shutdown_token, worker, req).await {
+                self.emit_status(self.snapshot_current_status());
+                match send_predict(&self.shutdown_token, guard.as_mut().unwrap(), req).await {
                     Ok(probs) => probs,
                     Err(StdioCallError::Transport(retry_err)) => {
-                        self.stop_worker_inner(&mut guard).await;
-                        self.emit_stage(
-                            LocalFilterServiceState::Error,
-                            None,
-                            Some(retry_err.to_string()),
-                        );
+                        self.fail_worker(&mut guard, &retry_err).await;
                         return Err(retry_err);
                     }
                     Err(StdioCallError::WorkerError(retry_err)) => return Err(retry_err),
@@ -395,8 +369,7 @@ impl LocalFilterManager {
     }
 
     fn enforce_auto_restart_cooldown(&self) -> Result<(), CoreError> {
-        let recovering = self.state.lock().unwrap().service_state == LocalFilterServiceState::Error;
-        if recovering {
+        if self.state.lock().unwrap().service_state == LocalFilterServiceState::Error {
             let mut last = self.last_auto_restart_at.lock().unwrap();
             if last.is_some_and(|t| t.elapsed() < AUTO_RESTART_COOLDOWN) {
                 return Err(CoreError::Network(
@@ -413,13 +386,9 @@ impl LocalFilterManager {
         guard: &mut Option<RunningStdioWorker>,
         spec: StdioLaunchSpec,
     ) -> Result<(), CoreError> {
-        let (program, args, cwd) = match spec.resolve() {
-            Ok(resolved) => resolved,
-            Err(err) => {
-                self.emit_stage(LocalFilterServiceState::Error, None, Some(err.to_string()));
-                return Err(err);
-            }
-        };
+        let (program, args, cwd) = spec.resolve().inspect_err(|err| {
+            self.emit_stage(LocalFilterServiceState::Error, None, Some(err.to_string()));
+        })?;
 
         self.emit_stage(
             LocalFilterServiceState::Starting,
@@ -438,14 +407,7 @@ impl LocalFilterManager {
         .await
         {
             Ok(worker) => {
-                let mut st = self.state.lock().unwrap();
-                st.service_state = LocalFilterServiceState::Running;
-                st.running_pid = worker.pid;
-                st.model_name = worker.model_name.clone();
-                st.model_version = worker.model_version.clone();
-                st.vision_provider = worker.vision_provider.clone();
-                st.stage_message = None;
-                st.last_error = None;
+                self.state.lock().unwrap().set_worker_info(&worker, true);
                 *guard = Some(worker);
                 Ok(())
             }
@@ -458,44 +420,40 @@ impl LocalFilterManager {
     }
 
     fn reap_exited_worker(&self, guard: &mut Option<RunningStdioWorker>) {
-        let exited = if let Some(ref mut w) = *guard {
-            match w.child.try_wait() {
-                Ok(Some(status)) => {
-                    let tail = w.stderr_tail.lock().unwrap().trim().to_string();
-                    Some(if tail.is_empty() {
-                        format!("本地过滤进程已退出 ({status})")
-                    } else {
-                        format!("本地过滤进程异常退出 ({status}): {tail}")
-                    })
-                }
-                Ok(None) => None,
-                Err(err) => Some(format!("检测本地过滤进程状态失败: {err}")),
+        let exited = guard.as_mut().and_then(|w| match w.child.try_wait() {
+            Ok(Some(status)) => {
+                let tail = w.stderr_tail.lock().unwrap().trim().to_string();
+                Some(if tail.is_empty() {
+                    format!("本地过滤进程已退出 ({status})")
+                } else {
+                    format!("本地过滤进程异常退出 ({status}): {tail}")
+                })
             }
-        } else {
-            None
-        };
+            Ok(None) => None,
+            Err(err) => Some(format!("检测本地过滤进程状态失败: {err}")),
+        });
 
         if let Some(err_msg) = exited {
             *guard = None;
-            self.update_and_emit_status(|st| {
+            let status = self.update_status(|st| {
                 st.service_state = LocalFilterServiceState::Error;
                 st.running_pid = None;
                 st.stage_message = None;
                 st.last_error = Some(err_msg);
             });
+            self.emit_status(status);
         }
+    }
+
+    async fn fail_worker(&self, guard: &mut Option<RunningStdioWorker>, err: &CoreError) {
+        self.stop_worker_inner(guard).await;
+        self.emit_stage(LocalFilterServiceState::Error, None, Some(err.to_string()));
     }
 
     async fn stop_worker_inner(&self, guard: &mut Option<RunningStdioWorker>) {
         if let Some(mut worker) = guard.take() {
             shutdown_worker_process(&mut worker).await;
-            let mut st = self.state.lock().unwrap();
-            st.service_state = LocalFilterServiceState::Stopped;
-            st.running_pid = None;
-            st.model_name = None;
-            st.model_version = None;
-            st.vision_provider = None;
-            st.stage_message = None;
+            self.state.lock().unwrap().set_stopped(true, false);
         }
     }
 
@@ -519,7 +477,7 @@ impl LocalFilterManager {
                 "Local filter stdio worker stage changed"
             );
         }
-        self.update_and_emit_status(|st| {
+        let status = self.update_status(|st| {
             st.service_state = service_state;
             if !matches!(service_state, LocalFilterServiceState::Running) {
                 st.running_pid = None;
@@ -529,26 +487,14 @@ impl LocalFilterManager {
                 st.last_error = last_error;
             }
         });
-    }
-
-    fn apply_worker_health(&self, worker: &RunningStdioWorker) -> LocalFilterStatus {
-        self.update_status(|st| {
-            st.model_name = worker.model_name.clone();
-            st.model_version = worker.model_version.clone();
-            st.vision_provider = worker.vision_provider.clone();
-            st.last_error = None;
-        })
+        self.emit_status(status);
     }
 
     fn snapshot_current_status(&self) -> LocalFilterStatus {
-        let st = self.state.lock().unwrap();
-        self.snapshot_from_state(&st)
+        self.snapshot_from_state(&self.state.lock().unwrap())
     }
 
-    fn update_status<F>(&self, f: F) -> LocalFilterStatus
-    where
-        F: FnOnce(&mut CachedStatusState),
-    {
+    fn update_status<F: FnOnce(&mut CachedStatusState)>(&self, f: F) -> LocalFilterStatus {
         let mut st = self.state.lock().unwrap();
         f(&mut st);
         self.snapshot_from_state(&st)
@@ -557,19 +503,6 @@ impl LocalFilterManager {
     fn emit_status(&self, status: LocalFilterStatus) {
         self.events
             .emit(CoreEvent::LocalFilterStatusChanged { status });
-    }
-
-    fn lock_and_emit_status(&self) {
-        self.emit_status(self.snapshot_current_status());
-    }
-
-    fn update_and_emit_status<F>(&self, f: F) -> LocalFilterStatus
-    where
-        F: FnOnce(&mut CachedStatusState),
-    {
-        let status = self.update_status(f);
-        self.emit_status(status.clone());
-        status
     }
 
     fn snapshot_from_state(&self, st: &CachedStatusState) -> LocalFilterStatus {

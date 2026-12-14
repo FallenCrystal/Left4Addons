@@ -13,8 +13,7 @@ import { Button, EmptyState } from '../m3/primitives';
 import { BundleDetailSheet } from './library/BundleDetailSheet';
 import type { ExternalAddonFilter, LibraryScope, LibrarySort } from './library/helpers';
 import { LibraryBatchBar } from './library/LibraryBatchBar';
-import { LibraryGrid } from './library/LibraryGrid';
-import { LibraryList } from './library/LibraryList';
+import { LibraryGrid, LibraryList } from './library/LibraryItemsView';
 import { LibraryToolbar } from './library/LibraryToolbar';
 import { useLibraryViewState } from './library/useLibraryViewState';
 

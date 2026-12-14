@@ -1,5 +1,5 @@
 export type ThemeMode = 'system' | 'light' | 'dark';
-export type ThemeSeed = 'sage' | 'ocean' | 'terracotta' | 'violet';
+type ThemeSeed = 'sage' | 'ocean' | 'terracotta' | 'violet';
 
 export interface ThemePreference {
   mode: ThemeMode;
@@ -13,6 +13,8 @@ export interface ThemePreferenceOptions {
 }
 
 const DEFAULT_STORAGE_KEY = 'l4a.v2.theme';
+const VALID_MODES = new Set<ThemeMode>(['system', 'light', 'dark']);
+const VALID_SEEDS = new Set<ThemeSeed>(['sage', 'ocean', 'terracotta', 'violet']);
 
 export const THEME_SEEDS: { id: ThemeSeed; swatch: string }[] = [
   { id: 'sage', swatch: '#2D6A4F' },
@@ -21,14 +23,8 @@ export const THEME_SEEDS: { id: ThemeSeed; swatch: string }[] = [
   { id: 'violet', swatch: '#6750A4' },
 ];
 
-function normalizeSeed(raw: unknown, fallback: ThemeSeed): ThemeSeed {
-  return raw === 'sage' || raw === 'ocean' || raw === 'terracotta' || raw === 'violet'
-    ? raw
-    : fallback;
-}
-
-function normalizeMode(raw: unknown, fallback: ThemeMode): ThemeMode {
-  return raw === 'light' || raw === 'dark' || raw === 'system' ? raw : fallback;
+function normalizeValue<T extends string>(raw: unknown, valid: ReadonlySet<T>, fallback: T): T {
+  return typeof raw === 'string' && valid.has(raw as T) ? (raw as T) : fallback;
 }
 
 export function loadThemePreference(options?: ThemePreferenceOptions): ThemePreference {
@@ -41,13 +37,13 @@ export function loadThemePreference(options?: ThemePreferenceOptions): ThemePref
   try {
     const raw = window.localStorage.getItem(storageKey);
     if (!raw) return { mode: defaultMode, seed: defaultSeed };
-    if (raw === 'light' || raw === 'dark' || raw === 'system') {
-      return { mode: raw, seed: defaultSeed };
+    if (VALID_MODES.has(raw as ThemeMode)) {
+      return { mode: raw as ThemeMode, seed: defaultSeed };
     }
     const parsed = JSON.parse(raw) as Partial<ThemePreference>;
     return {
-      mode: normalizeMode(parsed.mode, defaultMode),
-      seed: normalizeSeed(parsed.seed, defaultSeed),
+      mode: normalizeValue(parsed.mode, VALID_MODES, defaultMode),
+      seed: normalizeValue(parsed.seed, VALID_SEEDS, defaultSeed),
     };
   } catch {
     return { mode: defaultMode, seed: defaultSeed };

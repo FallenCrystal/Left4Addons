@@ -29,23 +29,11 @@ export interface SelectProps<T extends string> {
 }
 
 export function Select<T extends string>({
-  value,
-  options,
-  onChange,
-  label,
-  ariaLabel,
-  icon,
-  variant = 'outlined',
-  active = false,
-  align = 'end',
-  disabled = false,
-  className = '',
-  id,
+  value, options, onChange, label, ariaLabel, icon,
+  variant = 'outlined', active = false, align = 'end', disabled = false, className = '', id,
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
-  if (disabled && open) {
-    setOpen(false);
-  }
+  if (disabled && open) setOpen(false);
   const isOpen = open && !disabled;
   const selectedIndex = options.findIndex((opt) => opt.value === value);
   const [activeIndex, setActiveIndex] = useState<number>(() => Math.max(0, selectedIndex));
@@ -56,7 +44,6 @@ export function Select<T extends string>({
   const labelRef = useRef<HTMLLabelElement>(null);
   const listboxId = useId();
   const triggerId = id ?? `${listboxId}-trigger`;
-  const effectiveAriaLabel = ariaLabel ?? label;
 
   useLayoutEffect(() => {
     if (!isOpen || !triggerRef.current || !menuRef.current) return;
@@ -67,56 +54,35 @@ export function Select<T extends string>({
     const margin = 8;
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
-
-    const minFloor = align === 'start' ? 192 : 168;
-    const maxAllowedWidth = Math.max(
-      120,
-      Math.min(Math.max(280, Math.ceil(triggerRect.width)), vw - margin * 2),
-    );
-    const minWidth = Math.min(Math.max(triggerRect.width, minFloor), maxAllowedWidth);
+    const maxAllowedWidth = Math.max(120, Math.min(Math.max(280, Math.ceil(triggerRect.width)), vw - margin * 2));
+    const minWidth = Math.min(Math.max(triggerRect.width, align === 'start' ? 192 : 168), maxAllowedWidth);
     menuEl.style.minWidth = `${minWidth}px`;
     menuEl.style.maxWidth = `${maxAllowedWidth}px`;
-
-    const preferredPlacement = align === 'start' ? 'bottom-start' : 'bottom-end';
-    const flippedPlacement = align === 'start' ? 'top-start' : 'top-end';
 
     void computeFloatingPosition({
       reference: triggerEl,
       floating: menuEl,
-      placement: preferredPlacement,
-      fallbackPlacements: [flippedPlacement],
+      placement: align === 'start' ? 'bottom-start' : 'bottom-end',
+      fallbackPlacements: [align === 'start' ? 'top-start' : 'top-end'],
       offsetPx: 4,
       padding: margin,
       maxHeightCap: vh <= 600 ? 232 : 280,
       minHeightFloor: 96,
     }).then((pos) => {
       if (cancelled) return;
-      const openAbove = pos.placement.startsWith('top');
       setMenuStyle({
-        left: pos.x,
-        top: pos.y,
-        minWidth,
-        maxWidth: maxAllowedWidth,
-        maxHeight: pos.maxHeight,
-        transformOrigin: `${openAbove ? 'bottom' : 'top'} ${align === 'start' ? 'left' : 'right'}`,
+        left: pos.x, top: pos.y, minWidth, maxWidth: maxAllowedWidth, maxHeight: pos.maxHeight,
+        transformOrigin: `${pos.placement.startsWith('top') ? 'bottom' : 'top'} ${align === 'start' ? 'left' : 'right'}`,
       });
     });
-
-    return () => {
-      cancelled = true;
-    };
+    return () => { cancelled = true; };
   }, [isOpen, align, options]);
 
   useDismissableLayer({
-    open: isOpen,
-    label: 'select',
-    insideRefs: [rootRef, menuRef, labelRef],
-    scrollContainerRef: menuRef,
+    open: isOpen, label: 'select', insideRefs: [rootRef, menuRef, labelRef], scrollContainerRef: menuRef,
     onDismiss: (reason) => {
       setOpen(false);
-      if (reason === 'escape') {
-        triggerRef.current?.focus();
-      }
+      if (reason === 'escape') triggerRef.current?.focus();
     },
   });
 
@@ -131,41 +97,28 @@ export function Select<T extends string>({
   };
 
   const initialActiveIndex = () =>
-    selectedIndex >= 0 && !options[selectedIndex]?.disabled
-      ? selectedIndex
-      : Math.max(0, findNextEnabledIndex(-1, 1));
+    selectedIndex >= 0 && !options[selectedIndex]?.disabled ? selectedIndex : Math.max(0, findNextEnabledIndex(-1, 1));
 
   const handleTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
     if (disabled || options.length === 0) return;
-
     if (!isOpen) {
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ') {
+      if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(e.key)) {
         e.preventDefault();
         setActiveIndex(initialActiveIndex());
         setOpen(true);
       }
       return;
     }
-
-    if (e.key === 'ArrowDown') {
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
-      setActiveIndex((curr) => findNextEnabledIndex(curr, 1));
-    } else if (e.key === 'ArrowUp') {
+      setActiveIndex((curr) => findNextEnabledIndex(curr, e.key === 'ArrowDown' ? 1 : -1));
+    } else if (e.key === 'Home' || e.key === 'End') {
       e.preventDefault();
-      setActiveIndex((curr) => findNextEnabledIndex(curr, -1));
-    } else if (e.key === 'Home') {
-      e.preventDefault();
-      setActiveIndex(findNextEnabledIndex(options.length - 1, 1));
-    } else if (e.key === 'End') {
-      e.preventDefault();
-      setActiveIndex(findNextEnabledIndex(0, -1));
+      setActiveIndex(findNextEnabledIndex(e.key === 'Home' ? options.length - 1 : 0, e.key === 'Home' ? 1 : -1));
     } else if (e.key === 'Enter' || e.key === ' ') {
       e.preventDefault();
       const target = options[activeIndex];
-      if (target && !target.disabled) {
-        onChange(target.value);
-        setOpen(false);
-      }
+      if (target && !target.disabled) { onChange(target.value); setOpen(false); }
     }
   };
 
@@ -174,41 +127,23 @@ export function Select<T extends string>({
 
   useEffect(() => {
     if (!isOpen || activeIndex < 0) return;
-    const el = document.getElementById(`${listboxId}-opt-${activeIndex}`);
-    el?.scrollIntoView?.({ block: 'nearest' });
+    document.getElementById(`${listboxId}-opt-${activeIndex}`)?.scrollIntoView?.({ block: 'nearest' });
   }, [isOpen, activeIndex, listboxId]);
 
   const menuNode = isOpen ? (
     <div
-      ref={menuRef}
-      id={listboxId}
-      role="listbox"
-      aria-label={effectiveAriaLabel}
-      className="md-select-menu"
-      style={menuStyle}
-      onMouseDown={(e) => {
-        if (e.target !== e.currentTarget) {
-          e.preventDefault();
-        }
-      }}
+      ref={menuRef} id={listboxId} role="listbox" aria-label={ariaLabel ?? label}
+      className="md-select-menu" style={menuStyle}
+      onMouseDown={(e) => { if (e.target !== e.currentTarget) e.preventDefault(); }}
     >
       {options.map((opt, idx) => {
         const isSelected = opt.value === value;
         return (
           <button
-            key={opt.value}
-            id={`${listboxId}-opt-${idx}`}
-            type="button"
-            role="option"
-            tabIndex={-1}
-            aria-selected={isSelected}
-            disabled={opt.disabled}
-            className="md-select-option"
-            data-selected={isSelected ? 'true' : 'false'}
-            data-highlighted={idx === activeIndex ? 'true' : 'false'}
-            onMouseEnter={() => {
-              if (!opt.disabled) setActiveIndex(idx);
-            }}
+            key={opt.value} id={`${listboxId}-opt-${idx}`} type="button" role="option" tabIndex={-1}
+            aria-selected={isSelected} disabled={opt.disabled} className="md-select-option"
+            data-selected={String(isSelected)} data-highlighted={String(idx === activeIndex)}
+            onMouseEnter={() => { if (!opt.disabled) setActiveIndex(idx); }}
             onClick={() => {
               if (disabled || opt.disabled) return;
               onChange(opt.value);
@@ -220,9 +155,7 @@ export function Select<T extends string>({
               {isSelected ? <Check size={15} strokeWidth={2.5} /> : opt.icon}
             </span>
             <span className="md-select-option-label">{opt.label}</span>
-            {opt.count !== undefined && (
-              <span className="md-select-option-count">{opt.count}</span>
-            )}
+            {opt.count !== undefined && <span className="md-select-option-count">{opt.count}</span>}
           </button>
         );
       })}
@@ -231,63 +164,37 @@ export function Select<T extends string>({
 
   const selectNode = (
     <div
-      ref={rootRef}
-      className={`md-select ${className}`.trim()}
-      data-open={isOpen ? 'true' : 'false'}
-      data-variant={variant}
-      data-active={active ? 'true' : 'false'}
-      data-align={align}
+      ref={rootRef} className={`md-select ${className}`.trim()}
+      data-open={String(isOpen)} data-variant={variant} data-active={String(active)} data-align={align}
     >
       <button
-        ref={triggerRef}
-        id={label || id ? triggerId : undefined}
-        type="button"
-        role="combobox"
-        aria-label={ariaLabel}
-        aria-haspopup="listbox"
-        aria-expanded={isOpen}
-        aria-controls={listboxId}
-        aria-activedescendant={
-          isOpen && activeOption ? `${listboxId}-opt-${activeIndex}` : undefined
-        }
+        ref={triggerRef} id={label || id ? triggerId : undefined} type="button" role="combobox"
+        aria-label={ariaLabel} aria-haspopup="listbox" aria-expanded={isOpen} aria-controls={listboxId}
+        aria-activedescendant={isOpen && activeOption ? `${listboxId}-opt-${activeIndex}` : undefined}
         data-tooltip={variant === 'filter' && active && selectedOption ? selectedOption.label : undefined}
-        disabled={disabled}
-        className="md-select-trigger"
+        disabled={disabled} className="md-select-trigger"
         onClick={() => {
           if (disabled) return;
-          if (!isOpen) {
-            setActiveIndex(initialActiveIndex());
-          }
+          if (!isOpen) setActiveIndex(initialActiveIndex());
           setOpen(!isOpen);
         }}
         onKeyDown={handleTriggerKeyDown}
       >
-        {variant === 'filter' && active ? (
-          <Check size={14} strokeWidth={2.4} aria-hidden="true" />
-        ) : (
-          icon
-        )}
+        {variant === 'filter' && active ? <Check size={14} strokeWidth={2.4} aria-hidden="true" /> : icon}
         <span className="md-select-value">{selectedOption?.label ?? value}</span>
         {variant === 'filter' && active && selectedOption?.count !== undefined && (
           <span className="md-segmented-count">{selectedOption.count}</span>
         )}
         <ChevronDown size={15} className="md-select-caret" aria-hidden="true" />
       </button>
-
       {menuNode && typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode}
     </div>
   );
 
-  if (label) {
-    return (
-      <div className="md-field">
-        <label ref={labelRef} className="md-field-label" htmlFor={triggerId}>
-          {label}
-        </label>
-        {selectNode}
-      </div>
-    );
-  }
-
-  return selectNode;
+  return label ? (
+    <div className="md-field">
+      <label ref={labelRef} className="md-field-label" htmlFor={triggerId}>{label}</label>
+      {selectNode}
+    </div>
+  ) : selectNode;
 }

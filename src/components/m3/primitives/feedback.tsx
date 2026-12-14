@@ -13,18 +13,11 @@ const themeTokenListeners = new Set<() => void>();
 let themeTokenObserver: MutationObserver | null = null;
 
 function subscribeThemeTokens(listener: () => void): () => void {
-  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
-    return () => {};
-  }
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') return () => {};
   themeTokenListeners.add(listener);
   if (!themeTokenObserver) {
-    themeTokenObserver = new MutationObserver(() => {
-      themeTokenListeners.forEach((fn) => fn());
-    });
-    themeTokenObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ['data-theme', 'data-seed', 'class', 'style'],
-    });
+    themeTokenObserver = new MutationObserver(() => { themeTokenListeners.forEach((fn) => fn()); });
+    themeTokenObserver.observe(document.documentElement, { attributes: true, attributeFilter: ['data-theme', 'data-seed', 'class', 'style'] });
   }
   return () => {
     themeTokenListeners.delete(listener);
@@ -37,105 +30,45 @@ function subscribeThemeTokens(listener: () => void): () => void {
 
 function readLoadingColor(contained: boolean): string {
   const fallback = contained ? '#002114' : '#246a4d';
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return fallback;
-  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') return fallback;
   // Canvas 2D fillStyle does not reliably resolve `currentColor` from inherited stylesheet vars in Chromium/WebView2.
   const token = contained ? '--md-sys-color-on-primary-container' : '--md-sys-color-primary';
-  const resolved = window.getComputedStyle(document.documentElement).getPropertyValue(token).trim();
-  return resolved || fallback;
+  return window.getComputedStyle(document.documentElement).getPropertyValue(token).trim() || fallback;
 }
 
-export function LoadingIndicator({
-  size = 'md',
-  contained = false,
-  label,
-}: {
-  size?: 'sm' | 'md' | 'lg';
-  contained?: boolean;
-  label?: string;
-}) {
-  const color = useSyncExternalStore(
-    subscribeThemeTokens,
-    () => readLoadingColor(contained),
-    () => (contained ? '#002114' : '#246a4d'),
-  );
-  const paused =
-    typeof window !== 'undefined' &&
-    typeof window.matchMedia === 'function' &&
-    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
+export function LoadingIndicator({ size = 'md', contained = false, label }: { size?: 'sm' | 'md' | 'lg'; contained?: boolean; label?: string }) {
+  const color = useSyncExternalStore(subscribeThemeTokens, () => readLoadingColor(contained), () => (contained ? '#002114' : '#246a4d'));
+  const paused = typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   return (
-    <span
-      className="md-loading-indicator"
-      role="progressbar"
-      aria-label={label}
-      data-size={size}
-      data-contained={contained ? 'true' : 'false'}
-    >
+    <span className="md-loading-indicator" role="progressbar" aria-label={label} data-size={size} data-contained={String(contained)}>
       <M3LoadingIndicator
         size={LOADING_SIZE_PX[size]}
         sizeRatio={contained ? LOADING_SIZE_RATIO.contained : LOADING_SIZE_RATIO.default}
-        color={color}
-        paused={paused}
-        aria-hidden="true"
-        aria-label={undefined}
+        color={color} paused={paused} aria-hidden="true" aria-label={undefined}
       />
     </span>
   );
 }
 
-export function LinearProgress({
-  value,
-  indeterminate = false,
-  label,
-}: {
-  value?: number;
-  indeterminate?: boolean;
-  label?: string;
-}) {
+export function LinearProgress({ value, indeterminate = false, label }: { value?: number; indeterminate?: boolean; label?: string }) {
   const clamped = Math.max(0, Math.min(100, value ?? 0));
   return (
     <div
-      className="md-progress"
-      role="progressbar"
-      aria-label={label}
-      aria-valuenow={indeterminate ? undefined : clamped}
-      aria-valuemin={0}
-      aria-valuemax={100}
-      data-indeterminate={indeterminate ? 'true' : 'false'}
+      className="md-progress" role="progressbar" aria-label={label}
+      aria-valuenow={indeterminate ? undefined : clamped} aria-valuemin={0} aria-valuemax={100}
+      data-indeterminate={String(indeterminate)}
     >
-      <div
-        className="md-progress-bar"
-        style={indeterminate ? undefined : { width: `${clamped}%` }}
-      />
+      <div className="md-progress-bar" style={indeterminate ? undefined : { width: `${clamped}%` }} />
     </div>
   );
 }
 
-export function EmptyState({
-  icon,
-  title,
-  description,
-  action,
-}: {
-  icon: ReactNode;
-  title: string;
-  description?: string;
-  action?: ReactNode;
-}) {
+export function EmptyState({ icon, title, description, action }: { icon: ReactNode; title: string; description?: string; action?: ReactNode }) {
   return (
     <div className="md-empty">
       <div className="md-empty-icon">{icon}</div>
       <div className="md-title-medium">{title}</div>
-      {description && (
-        <div
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)', maxWidth: 460 }}
-        >
-          {description}
-        </div>
-      )}
+      {description && <div className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)', maxWidth: 460 }}>{description}</div>}
       {action}
     </div>
   );
@@ -149,45 +82,23 @@ export interface SnackbarData {
   onAction?: () => void;
 }
 
-export function Snackbar({
-  item,
-  onClose,
-  dismissLabel,
-}: {
-  item: SnackbarData | null;
-  onClose: () => void;
-  dismissLabel?: string;
-}) {
+export function Snackbar({ item, onClose, dismissLabel }: { item: SnackbarData | null; onClose: () => void; dismissLabel?: string }) {
   const resolvedDismissLabel = usePrimitiveLabel('common.dismiss', dismissLabel);
   const [displayed, setDisplayed] = useState<SnackbarData | null>(item);
-
-  if (item && item.id !== displayed?.id) {
-    setDisplayed(item);
-  }
+  if (item && item.id !== displayed?.id) setDisplayed(item);
 
   useEffect(() => {
     if (item || !displayed) return;
-    const timer = window.setTimeout(() => {
-      setDisplayed(null);
-    }, 200);
+    const timer = window.setTimeout(() => setDisplayed(null), 200);
     return () => window.clearTimeout(timer);
   }, [item, displayed]);
 
   const active = item ?? displayed;
   if (!active) return null;
-
   const tone = active.tone ?? 'default';
-  const state = item ? 'open' : 'closing';
 
   return (
-    <div
-      key={active.id}
-      className="md-snackbar"
-      role="status"
-      aria-live={tone === 'error' ? 'assertive' : 'polite'}
-      data-tone={tone}
-      data-state={state}
-    >
+    <div key={active.id} className="md-snackbar" role="status" aria-live={tone === 'error' ? 'assertive' : 'polite'} data-tone={tone} data-state={item ? 'open' : 'closing'}>
       <span className="md-snackbar-text">{active.message}</span>
       {active.actionLabel && active.onAction && (
         <button
@@ -201,14 +112,7 @@ export function Snackbar({
           {active.actionLabel}
         </button>
       )}
-      <IconButton
-        label={resolvedDismissLabel}
-        size="sm"
-        onClick={onClose}
-        style={{ color: 'inherit' }}
-      >
-        <X size={16} />
-      </IconButton>
+      <IconButton label={resolvedDismissLabel} size="sm" onClick={onClose} style={{ color: 'inherit' }}><X size={16} /></IconButton>
     </div>
   );
 }
@@ -221,57 +125,27 @@ export interface PersistentToastAction {
 }
 
 export function PersistentToast({
-  open,
-  icon,
-  message,
-  actions,
-  onClose,
-  closeLabel,
+  open, icon, message, actions, onClose, closeLabel,
 }: {
-  open: boolean;
-  icon?: ReactNode;
-  message: string;
-  actions?: PersistentToastAction[];
-  onClose: () => void;
-  closeLabel?: string;
+  open: boolean; icon?: ReactNode; message: string; actions?: PersistentToastAction[]; onClose: () => void; closeLabel?: string;
 }) {
   const resolvedCloseLabel = usePrimitiveLabel('common.close', closeLabel);
   if (!open) return null;
 
   return (
-    <div
-      className="md-snackbar md-persistent-toast"
-      role="alert"
-      aria-live="polite"
-      data-tone="default"
-      data-state="open"
-    >
+    <div className="md-snackbar md-persistent-toast" role="alert" aria-live="polite" data-tone="default" data-state="open">
       {icon && <span className="md-persistent-toast-icon">{icon}</span>}
       <span className="md-snackbar-text">{message}</span>
       {actions && actions.length > 0 && (
         <div className="md-persistent-toast-actions">
           {actions.map((action) => (
-            <button
-              key={action.label}
-              type="button"
-              className="md-snackbar-action"
-              data-variant={action.variant ?? 'primary'}
-              disabled={action.disabled}
-              onClick={action.onClick}
-            >
+            <button key={action.label} type="button" className="md-snackbar-action" data-variant={action.variant ?? 'primary'} disabled={action.disabled} onClick={action.onClick}>
               {action.label}
             </button>
           ))}
         </div>
       )}
-      <IconButton
-        label={resolvedCloseLabel}
-        size="sm"
-        onClick={onClose}
-        style={{ color: 'inherit' }}
-      >
-        <X size={16} />
-      </IconButton>
+      <IconButton label={resolvedCloseLabel} size="sm" onClick={onClose} style={{ color: 'inherit' }}><X size={16} /></IconButton>
     </div>
   );
 }

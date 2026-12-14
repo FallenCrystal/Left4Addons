@@ -147,6 +147,10 @@ impl CatalogSyncCoordinator {
     }
 }
 
+pub(super) fn is_terminal_cursor(cursor: &str) -> bool {
+    cursor.is_empty() || cursor.eq_ignore_ascii_case("done") || cursor.eq_ignore_ascii_case("null")
+}
+
 pub(super) fn apply_cached_status_snapshot(
     metrics: &mut SyncRuntimeMetrics,
     current_write_seq: u64,

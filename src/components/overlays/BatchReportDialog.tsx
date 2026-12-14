@@ -47,8 +47,7 @@ export function BatchReportDialog({
               onClick={async () => {
                 setRescanning(true);
                 try {
-                  const ok = await onRescan();
-                  if (ok) onClose();
+                  if (await onRescan()) onClose();
                 } finally {
                   setRescanning(false);
                 }
@@ -73,9 +72,7 @@ export function BatchReportDialog({
           </span>
           {profileSummary.skippedWorkshopOnly.length > 0 && (
             <span className="md-pill" data-tone="tertiary">
-              {t('organize.profileSkipped', {
-                count: profileSummary.skippedWorkshopOnly.length,
-              })}
+              {t('organize.profileSkipped', { count: profileSummary.skippedWorkshopOnly.length })}
             </span>
           )}
           {profileSummary.missingAddons.length > 0 && (
@@ -89,10 +86,7 @@ export function BatchReportDialog({
       {batch.refreshError && (
         <div
           className="l4a-path-chip"
-          style={{
-            backgroundColor: 'var(--md-sys-color-error-container)',
-            color: 'var(--md-sys-color-on-error-container)',
-          }}
+          style={{ backgroundColor: 'var(--md-sys-color-error-container)', color: 'var(--md-sys-color-on-error-container)' }}
         >
           <AlertCircle size={16} />
           <span>
@@ -104,38 +98,21 @@ export function BatchReportDialog({
       <div className="l4a-diff-table">
         {batch.items.map((item) => {
           const addon = addonsById.get(item.addonId);
-          const isRecovery =
-            item.status === 'failed' && item.error.code === 'recovery_required';
-          const tone =
-            item.status === 'applied'
-              ? 'primary'
-              : item.status === 'failed'
-                ? 'error'
-                : 'surface';
+          const isRecovery = item.status === 'failed' && item.error.code === 'recovery_required';
+          const tone = item.status === 'applied' ? 'primary' : item.status === 'failed' ? 'error' : 'surface';
           return (
             <div key={item.addonId} className="l4a-diff-row">
               <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
                 <div className="l4a-row-wrap" style={{ minWidth: 0, flex: 1 }}>
                   {item.status === 'applied' ? (
-                    <CheckCircle2
-                      size={16}
-                      style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }}
-                    />
+                    <CheckCircle2 size={16} style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }} />
                   ) : item.status === 'failed' ? (
-                    <AlertCircle
-                      size={16}
-                      style={{ color: 'var(--md-sys-color-error)', flexShrink: 0 }}
-                    />
+                    <AlertCircle size={16} style={{ color: 'var(--md-sys-color-error)', flexShrink: 0 }} />
                   ) : (
-                    <MinusCircle
-                      size={16}
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
-                    />
+                    <MinusCircle size={16} style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }} />
                   )}
                   <span className="md-title-small l4a-truncate">
-                    {addon
-                      ? formatFilteredAddonTitle(addon, namePreference, filterCtx, t)
-                      : item.addonId}
+                    {addon ? formatFilteredAddonTitle(addon, namePreference, filterCtx, t) : item.addonId}
                   </span>
                 </div>
                 <div className="l4a-row-wrap">

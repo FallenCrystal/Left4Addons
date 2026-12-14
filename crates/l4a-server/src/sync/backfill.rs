@@ -1,4 +1,4 @@
-use super::CatalogSyncCoordinator;
+use super::{is_terminal_cursor, CatalogSyncCoordinator};
 use crate::db::{STATE_BACKFILL_CURSOR, STATE_BACKFILL_SYNCED_TOTAL};
 use crate::upstream::{MATCHING_FILE_TYPE_ITEMS, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE};
 use std::sync::Arc;
@@ -13,25 +13,16 @@ impl CatalogSyncCoordinator {
         let Ok(_guard) = self.backfill_lock.try_lock() else {
             return Ok(0);
         };
-        {
-            let mut m = self.metrics.lock().unwrap();
-            m.backfill_running = true;
-        }
+        self.metrics.lock().unwrap().backfill_running = true;
 
         let res = self.run_backfill_inner().await;
 
-        {
-            let mut m = self.metrics.lock().unwrap();
-            m.backfill_running = false;
-            match &res {
-                Ok(Some(_)) => {
-                    m.last_sync_error = None;
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    m.last_sync_error = Some(err.to_string());
-                }
-            }
+        let mut m = self.metrics.lock().unwrap();
+        m.backfill_running = false;
+        match &res {
+            Ok(Some(_)) => m.last_sync_error = None,
+            Ok(None) => {}
+            Err(err) => m.last_sync_error = Some(err.to_string()),
         }
         res.map(|count| count.unwrap_or(0))
     }
@@ -65,7 +56,7 @@ impl CatalogSyncCoordinator {
         let next_cursor = page
             .next_cursor
             .map(|c| c.trim().to_string())
-            .filter(|c| !is_terminal_or_stalled_cursor(c, &cursor))
+            .filter(|c| !is_terminal_cursor(c) && c != &cursor && c != "*")
             .unwrap_or_else(|| "DONE".to_string());
         let written = self
             .db_write(move |r| r.apply_backfill_page(&page.outcomes, &next_cursor, page.total))
@@ -84,12 +75,4 @@ impl CatalogSyncCoordinator {
         })
         .await
     }
-}
-
-fn is_terminal_or_stalled_cursor(next: &str, current: &str) -> bool {
-    next.is_empty()
-        || next == current
-        || next == "*"
-        || next.eq_ignore_ascii_case("done")
-        || next.eq_ignore_ascii_case("null")
 }

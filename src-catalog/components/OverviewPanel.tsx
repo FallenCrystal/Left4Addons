@@ -1,7 +1,8 @@
 import { RefreshCw } from 'lucide-react';
 import type { CatalogOverviewResponse } from '../api';
 import { Button } from '../../src/components/m3/primitives';
-import { CatalogPageHeader } from './shared/CatalogPageHeader';
+import { CatalogPageHeader } from './shared/ui';
+import type { NotifyFn } from './shared/hooks';
 import { OnDemandFetchCard } from './overview/OnDemandFetchCard';
 import { OverviewKpiGrid } from './overview/OverviewKpiGrid';
 import { SteamStatusCard } from './overview/SteamStatusCard';
@@ -13,18 +14,16 @@ export interface OverviewPanelProps {
   onRefresh: () => Promise<void>;
   onInspectItem: (workshopId: string) => void;
   onOpenSteamAuth: () => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export function OverviewPanel({
-  overview,
+  overview: { stats, steam, sync },
   onRefresh,
   onInspectItem,
   onOpenSteamAuth,
   onNotify,
 }: OverviewPanelProps) {
-  const { stats, steam, sync } = overview;
-
   return (
     <>
       <CatalogPageHeader

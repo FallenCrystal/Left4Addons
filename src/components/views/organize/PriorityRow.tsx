@@ -104,18 +104,15 @@ export function PriorityRow({
 
   const rank = scopeIndex + 1;
   const lastIdx = allScopeCount - 1;
-  const isFirst = scopeIndex <= 0;
-  const isLast = scopeIndex >= lastIdx;
 
-  const rowInfo = (() => {
+  const { pres, onInspect, folderBadge, filePath, showRawFileName, primaryDir, sizeBytes } = (() => {
     if (row.kind === 'bundle') {
       const allMembers = row.memberIds
         .map((id) => addonsById.get(id))
         .filter((a): a is AddonSummary => Boolean(a));
       const summary = summarizeBundle(allMembers);
-      const pres = resolveBundlePresentation(row.bundle, row.members, allMembers, filterCtx, t);
       return {
-        pres,
+        pres: resolveBundlePresentation(row.bundle, row.members, allMembers, filterCtx, t),
         onInspect: () => onInspectBundle(row.bundle.id),
         folderBadge: getFolderBadgeFromTree(tree, tree.bundleToFolderId.get(row.bundle.id)),
         filePath: summary.firstPath ?? null,
@@ -125,23 +122,38 @@ export function PriorityRow({
       };
     }
     const { addon } = row;
-    const pres = resolveAddonPresentation(addon, namePreference, filterCtx, t);
+    const p = resolveAddonPresentation(addon, namePreference, filterCtx, t);
     return {
-      pres,
+      pres: p,
       onInspect: () => onSelectAddon(addon),
       folderBadge: getFolderBadgeFromTree(tree, tree.cohesiveAddonFolder.get(addon.id)),
       filePath: addon.currentPath ?? null,
       showRawFileName:
         Boolean(addon.currentFileName) &&
-        !pres.blurWholeCard &&
-        !pres.cardFilter.redactTitle &&
-        !pres.cardFilter.redactMeta,
+        !p.blurWholeCard &&
+        !p.cardFilter.redactTitle &&
+        !p.cardFilter.redactMeta,
       primaryDir: addon.primaryDir,
       sizeBytes: addon.fileSize,
     };
   })();
 
-  const { pres, onInspect, folderBadge, filePath, showRawFileName, primaryDir, sizeBytes } = rowInfo;
+  const moveActions = [
+    { label: t('priority.moveTop'), disabled: busy || scopeIndex <= 0, target: 0, icon: <ArrowUpToLine size={14} /> },
+    {
+      label: t('priority.moveAbovePrevious'),
+      disabled: busy || prevVisibleScopeIndex === null,
+      target: prevVisibleScopeIndex,
+      icon: <ArrowUp size={14} />,
+    },
+    {
+      label: t('priority.moveBelowNext'),
+      disabled: busy || nextVisibleScopeIndex === null,
+      target: nextVisibleScopeIndex,
+      icon: <ArrowDown size={14} />,
+    },
+    { label: t('priority.moveBottom'), disabled: busy || scopeIndex >= lastIdx, target: lastIdx, icon: <ArrowDownToLine size={14} /> },
+  ];
 
   return (
     <div
@@ -226,15 +238,7 @@ export function PriorityRow({
         )}
 
         <div className="l4a-picker-thumb">
-          <AddonCover
-            compact
-            src={pres.cover.src}
-            fallbackSrc={pres.cover.fallbackSrc}
-            title={pres.displayName}
-            category={pres.cover.category}
-            filterMode={pres.cover.filterMode}
-            evaluation={pres.cover.evaluation}
-          />
+          <AddonCover compact {...pres.cover} title={pres.displayName} />
         </div>
 
         <button type="button" className="l4a-card-trigger l4a-list-main" onClick={onInspect}>
@@ -242,10 +246,7 @@ export function PriorityRow({
             <span className="md-title-small l4a-truncate">{pres.displayName}</span>
             <FilterFailureBadge state={pres.failureState} />
             {delta !== 0 && (
-              <span
-                className="md-pill md-mono"
-                data-tone={delta > 0 ? 'primary' : 'tertiary'}
-              >
+              <span className="md-pill md-mono" data-tone={delta > 0 ? 'primary' : 'tertiary'}>
                 {delta > 0 ? `↑${delta}` : `↓${Math.abs(delta)}`}
               </span>
             )}
@@ -278,9 +279,7 @@ export function PriorityRow({
                 <span>·</span>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                   {primaryDir === 'loading' ? <Folder size={11} /> : <Store size={11} />}
-                  {primaryDir === 'loading'
-                    ? t('library.loadingDir')
-                    : t('library.workshopDir')}
+                  {t(primaryDir === 'loading' ? 'library.loadingDir' : 'library.workshopDir')}
                 </span>
               </>
             )}
@@ -304,46 +303,19 @@ export function PriorityRow({
             </span>
           )}
           <div className="l4a-priority-quick-actions">
-            <IconButton
-              size="sm"
-              label={t('priority.moveTop')}
-              disabled={busy || isFirst}
-              onClick={() => onMoveRowToIndex(scopeIndex, 0)}
-            >
-              <ArrowUpToLine size={14} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              label={t('priority.moveAbovePrevious')}
-              disabled={busy || prevVisibleScopeIndex === null}
-              onClick={() => {
-                if (prevVisibleScopeIndex !== null) {
-                  onMoveRowToIndex(scopeIndex, prevVisibleScopeIndex);
-                }
-              }}
-            >
-              <ArrowUp size={14} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              label={t('priority.moveBelowNext')}
-              disabled={busy || nextVisibleScopeIndex === null}
-              onClick={() => {
-                if (nextVisibleScopeIndex !== null) {
-                  onMoveRowToIndex(scopeIndex, nextVisibleScopeIndex);
-                }
-              }}
-            >
-              <ArrowDown size={14} />
-            </IconButton>
-            <IconButton
-              size="sm"
-              label={t('priority.moveBottom')}
-              disabled={busy || isLast}
-              onClick={() => onMoveRowToIndex(scopeIndex, lastIdx)}
-            >
-              <ArrowDownToLine size={14} />
-            </IconButton>
+            {moveActions.map((act) => (
+              <IconButton
+                key={act.label}
+                size="sm"
+                label={act.label}
+                disabled={act.disabled}
+                onClick={() => {
+                  if (act.target !== null) onMoveRowToIndex(scopeIndex, act.target);
+                }}
+              >
+                {act.icon}
+              </IconButton>
+            ))}
           </div>
         </div>
       </div>

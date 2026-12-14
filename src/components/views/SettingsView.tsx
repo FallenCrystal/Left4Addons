@@ -99,10 +99,20 @@ export interface SettingsViewProps {
 }
 
 const DEFAULT_GAME_STATUS = createDefaultGameInstanceStatus();
-
 const NOOP_ASYNC_NULL = async () => null;
 const NOOP_ASYNC_FALSE = async () => false;
 const NOOP_VOID = () => {};
+
+const SETTINGS_SECTIONS: ReadonlyArray<{ id: SettingsSection; icon: typeof FolderSearch }> = [
+  { id: 'paths', icon: FolderSearch },
+  { id: 'game', icon: Gamepad2 },
+  { id: 'bypass', icon: Shield },
+  { id: 'downloads', icon: Download },
+  { id: 'sources', icon: Cpu },
+  { id: 'filter', icon: Filter },
+  { id: 'rename', icon: TextCursorInput },
+  { id: 'appearance', icon: Palette },
+];
 
 export function SettingsView({
   config,
@@ -187,17 +197,6 @@ export function SettingsView({
     onRegisterFlushGameDraft,
   });
 
-  const sections: { id: SettingsSection; label: string; icon: typeof FolderSearch }[] = [
-    { id: 'paths', label: t('settings.sections.paths'), icon: FolderSearch },
-    { id: 'game', label: t('settings.sections.game'), icon: Gamepad2 },
-    { id: 'bypass', label: t('settings.sections.bypass'), icon: Shield },
-    { id: 'downloads', label: t('settings.sections.downloads'), icon: Download },
-    { id: 'sources', label: t('settings.sections.sources'), icon: Cpu },
-    { id: 'filter', label: t('settings.sections.filter'), icon: Filter },
-    { id: 'rename', label: t('settings.sections.rename'), icon: TextCursorInput },
-    { id: 'appearance', label: t('settings.sections.appearance'), icon: Palette },
-  ];
-
   const isWindows = isWindowsHost(hostOs);
   const effectiveRenameRules = normalizeRenameRules(effective.renameRules, hostOs);
 
@@ -209,21 +208,18 @@ export function SettingsView({
 
       <div className="l4a-settings-layout">
         <nav className="l4a-settings-nav" aria-label={t('settings.navLabel')}>
-          {sections.map((item) => {
-            const Icon = item.icon;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className="l4a-settings-nav-item"
-                data-active={section === item.id ? 'true' : 'false'}
-                onClick={() => onSectionChange(item.id)}
-              >
-                <Icon size={18} />
-                <span>{item.label}</span>
-              </button>
-            );
-          })}
+          {SETTINGS_SECTIONS.map(({ id, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              className="l4a-settings-nav-item"
+              data-active={section === id ? 'true' : 'false'}
+              onClick={() => onSectionChange(id)}
+            >
+              <Icon size={18} />
+              <span>{t(`settings.sections.${id}`)}</span>
+            </button>
+          ))}
         </nav>
 
         <div className="l4a-settings-pane">
@@ -286,9 +282,7 @@ export function SettingsView({
               addons={addons}
               namePreference={effective.addonNamePreference ?? 'workshop_title'}
               exclusions={exclusions}
-              onUpdateFilter={(updater) =>
-                updateDraft((d) => ({ ...d, filter: updater(d.filter) }))
-              }
+              onUpdateFilter={(updater) => updateDraft((d) => ({ ...d, filter: updater(d.filter) }))}
               onSaveDraftFirst={saveFilterDraftFirst}
               onRefreshLocalStatus={onRefreshLocalFilterStatus}
               onTestLocalCommand={onTestLocalFilterCommand}
@@ -335,9 +329,7 @@ export function SettingsView({
         disabled={busy || filterStatusBusy}
         saveDisabled={maxFilenameLengthError}
         saveLabel={
-          (dirty ? pathsChanged : lastPathsChanged)
-            ? t('settings.saveAndScan')
-            : t('common.save')
+          (dirty ? pathsChanged : lastPathsChanged) ? t('settings.saveAndScan') : t('common.save')
         }
         onDiscard={discardDraft}
         onSave={() => void handleSave()}

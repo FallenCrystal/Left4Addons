@@ -18,10 +18,7 @@ import type {
   ReconcileIssueKind,
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
-import {
-  formatFilteredAddonTitle,
-  getAddonSearchRedaction,
-} from '../../utils/contentFilter';
+import { formatFilteredAddonTitle, getAddonSearchRedaction } from '../../utils/contentFilter';
 import { getFileBaseName } from '../../utils/format';
 import { Button, Checkbox, EmptyState, FilterChip, IconButton } from '../m3/primitives';
 import {
@@ -72,22 +69,16 @@ export function ReconcileView({
   const [helpOpen, setHelpOpen] = useState(false);
 
   const [pendingConfirm, setPendingConfirm] = useState<PendingConfirmTarget | null>(null);
-  const [pendingBatch, setPendingBatch] = useState<{
-    items: ReconcileBatchItem[];
-  } | null>(null);
+  const [pendingBatch, setPendingBatch] = useState<{ items: ReconcileBatchItem[] } | null>(null);
 
-  const addonsById = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
-    for (const a of addons) map.set(a.id, a);
-    return map;
-  }, [addons]);
-
-  const addonsByWorkshopId = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
+  const { addonsById, addonsByWorkshopId } = useMemo(() => {
+    const byId = new Map<string, AddonSummary>();
+    const byWid = new Map<string, AddonSummary>();
     for (const a of addons) {
-      if (a.workshopId) map.set(a.workshopId, a);
+      byId.set(a.id, a);
+      if (a.workshopId) byWid.set(a.workshopId, a);
     }
-    return map;
+    return { addonsById: byId, addonsByWorkshopId: byWid };
   }, [addons]);
 
   const resolveIssueAddon = (issue: ReconcileIssue): AddonSummary | undefined =>
@@ -133,8 +124,7 @@ export function ReconcileView({
 
   const commonActions = useMemo(() => {
     if (visibleSelectedIssues.length === 0) return [] as ReconcileAction[];
-    const first = visibleSelectedIssues[0].availableActions;
-    return first.filter((act) =>
+    return visibleSelectedIssues[0].availableActions.filter((act) =>
       visibleSelectedIssues.every((issue) => issue.availableActions.includes(act)),
     );
   }, [visibleSelectedIssues]);
@@ -176,9 +166,14 @@ export function ReconcileView({
     void onResolve(issue.id, action);
   };
 
-  const queueBatch = (items: ReconcileBatchItem[]) => {
-    if (items.length === 0) return;
-    setPendingBatch({ items });
+  const queueBatchFor = (targetIssues: ReconcileIssue[], actionOverride?: ReconcileAction) => {
+    if (targetIssues.length === 0) return;
+    setPendingBatch({
+      items: targetIssues.map((issue) => ({
+        issueId: issue.id,
+        action: actionOverride ?? issue.recommendedAction,
+      })),
+    });
   };
 
   return (
@@ -203,14 +198,7 @@ export function ReconcileView({
             size="sm"
             disabled={busy}
             icon={<Sparkles size={14} />}
-            onClick={() =>
-              queueBatch(
-                visibleIssues.map((issue) => ({
-                  issueId: issue.id,
-                  action: issue.recommendedAction,
-                })),
-              )
-            }
+            onClick={() => queueBatchFor(visibleIssues)}
           >
             {t('reconcile.batchApplyRecommended', { count: visibleIssues.length })}
           </Button>
@@ -271,14 +259,7 @@ export function ReconcileView({
             size="sm"
             disabled={busy}
             icon={<Sparkles size={14} />}
-            onClick={() =>
-              queueBatch(
-                visibleSelectedIssues.map((issue) => ({
-                  issueId: issue.id,
-                  action: issue.recommendedAction,
-                })),
-              )
-            }
+            onClick={() => queueBatchFor(visibleSelectedIssues)}
           >
             {t('reconcile.batchApplySelected', { count: visibleSelectedIssues.length })}
           </Button>
@@ -290,14 +271,7 @@ export function ReconcileView({
               size="sm"
               disabled={busy}
               title={t(`reconcile.actionHelp.${act}`)}
-              onClick={() =>
-                queueBatch(
-                  visibleSelectedIssues.map((issue) => ({
-                    issueId: issue.id,
-                    action: act,
-                  })),
-                )
-              }
+              onClick={() => queueBatchFor(visibleSelectedIssues, act)}
             >
               {t(`reconcile.actions.${act}`)}
             </Button>
@@ -382,9 +356,7 @@ export function ReconcileView({
         onClose={() => setPendingBatch(null)}
         onConfirm={async (items) => {
           const report = await onResolveBatch(items);
-          if (report) {
-            setSelectedIds(new Set());
-          }
+          if (report) setSelectedIds(new Set());
         }}
       />
 

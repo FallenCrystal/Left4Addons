@@ -59,6 +59,76 @@ pub(super) fn base_rule(target: &str) -> MirrorRule {
     }
 }
 
+pub(super) fn rule_with(rules: &str, target: &str) -> MirrorRule {
+    MirrorRule {
+        rules: Some(rules.to_string()),
+        ..base_rule(target)
+    }
+}
+
+pub(super) fn test_router(rules: Vec<MirrorRule>) -> crate::mirror::MirrorRouter {
+    let router = crate::mirror::MirrorRouter::from_rules(rules);
+    router.set_no_proxy_for_testing(true);
+    router
+}
+
+pub(super) fn empty_router() -> crate::mirror::MirrorRouter {
+    let router = crate::mirror::MirrorRouter::empty();
+    router.set_no_proxy_for_testing(true);
+    router
+}
+
+pub(super) async fn send_get(
+    router: &crate::mirror::MirrorRouter,
+    url: &str,
+) -> Result<crate::mirror::RedirectedResponse, crate::mirror::RedirectSendError<()>> {
+    router
+        .send_with_redirects(
+            reqwest::Method::GET,
+            url,
+            crate::mirror::RedirectRequestOptions {
+                timeout: Some(std::time::Duration::from_secs(5)),
+                ..Default::default()
+            },
+            |r, _, _| r,
+            |_| Ok(()),
+            |r, _| r.send(),
+        )
+        .await
+}
+
+pub(super) async fn routed_send(
+    router: &crate::mirror::MirrorRouter,
+    method: reqwest::Method,
+    url: &str,
+    timeout: Option<std::time::Duration>,
+    connect_timeout: Option<std::time::Duration>,
+    read_timeout: Option<std::time::Duration>,
+    body: Option<&'static str>,
+) -> reqwest::Response {
+    let (client, resolved) = router
+        .resolve_and_client(
+            url,
+            false,
+            crate::mirror::pool::RedirectMode::None,
+            None,
+            connect_timeout,
+            read_timeout,
+        )
+        .unwrap();
+    let mut req = crate::mirror::rules::apply_resolved_headers(
+        client.request(method, &resolved.url),
+        &resolved,
+    );
+    if let Some(t) = timeout {
+        req = req.timeout(t);
+    }
+    if let Some(b) = body {
+        req = req.body(b);
+    }
+    req.send().await.unwrap()
+}
+
 /// Gives hyper's background HTTP/1.1 connection driver a brief window to return an idle
 /// keep-alive socket to the pool even on contended multi-threaded Tokio schedulers.
 pub(crate) async fn settle_keep_alive_pool() {
@@ -143,36 +213,49 @@ pub(super) async fn serve_http_stream<S, F>(
     }
 }
 
-pub(super) async fn start_keep_alive_server<F>(
+async fn start_test_server_inner<F>(
+    tls: Option<tokio_rustls::TlsAcceptor>,
     handler: F,
 ) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
 where
     F: Fn(&RecordedRequest) -> (String, String, String) + Send + Sync + 'static,
 {
-    use tokio::net::TcpListener;
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
+    let scheme = if tls.is_some() { "https" } else { "http" };
     let log = Arc::new(Mutex::new(Vec::new()));
     let next_conn_id = Arc::new(AtomicUsize::new(1));
     let handler = Arc::new(handler);
 
     let log_bg = Arc::clone(&log);
     tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                break;
-            };
+        while let Ok((socket, _)) = listener.accept().await {
             let conn_id = next_conn_id.fetch_add(1, Ordering::SeqCst);
+            let tls_conn = tls.clone();
             let log_conn = Arc::clone(&log_bg);
             let handler_conn = Arc::clone(&handler);
             tokio::spawn(async move {
-                serve_http_stream(socket, conn_id, log_conn, handler_conn).await;
+                if let Some(acceptor) = tls_conn {
+                    if let Ok(tls_stream) = acceptor.accept(socket).await {
+                        serve_http_stream(tls_stream, conn_id, log_conn, handler_conn).await;
+                    }
+                } else {
+                    serve_http_stream(socket, conn_id, log_conn, handler_conn).await;
+                }
             });
         }
     });
 
-    (format!("http://{addr}"), log)
+    (format!("{scheme}://{addr}"), log)
+}
+
+pub(super) async fn start_keep_alive_server<F>(
+    handler: F,
+) -> (String, Arc<Mutex<Vec<RecordedRequest>>>)
+where
+    F: Fn(&RecordedRequest) -> (String, String, String) + Send + Sync + 'static,
+{
+    start_test_server_inner(None, handler).await
 }
 
 pub(super) fn test_tls_config() -> rustls::ServerConfig {
@@ -195,35 +278,8 @@ pub(super) async fn start_self_signed_tls_server<F>(
 where
     F: Fn(&RecordedRequest) -> (String, String, String) + Send + Sync + 'static,
 {
-    use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
-
-    let acceptor = TlsAcceptor::from(Arc::new(test_tls_config()));
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let next_conn_id = Arc::new(AtomicUsize::new(1));
-    let handler = Arc::new(handler);
-
-    let log_bg = Arc::clone(&log);
-    tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                break;
-            };
-            let conn_id = next_conn_id.fetch_add(1, Ordering::SeqCst);
-            let acceptor_conn = acceptor.clone();
-            let log_conn = Arc::clone(&log_bg);
-            let handler_conn = Arc::clone(&handler);
-            tokio::spawn(async move {
-                if let Ok(tls_stream) = acceptor_conn.accept(socket).await {
-                    serve_http_stream(tls_stream, conn_id, log_conn, handler_conn).await;
-                }
-            });
-        }
-    });
-
-    (format!("https://{addr}"), log)
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(test_tls_config()));
+    start_test_server_inner(Some(acceptor), handler).await
 }
 
 pub(super) fn distinct_serving_conns(log: &Mutex<Vec<RecordedRequest>>) -> usize {

@@ -1,6 +1,7 @@
 use super::{
-    addon_path, addons_by_id, append_os_suffix, companion_dir_chunks, dir_vpk_chunk_stem,
-    find_addon, refresh_batch, require_free, run_batch, strip_suffix_ascii_case, take_addon_file,
+    addon_path, addons_by_id, append_os_suffix, companion_dir_chunks, find_addon,
+    map_companion_chunks, refresh_batch, require_free, run_batch, strip_suffix_ascii_case,
+    take_addon_file,
 };
 use crate::db::LocalDb;
 use crate::error::CoreError;
@@ -85,28 +86,15 @@ pub(crate) fn move_addons_checked(
 
         check(id)?;
         let updated = FileChanges::run(|changes| {
-            let chunk_pairs = if target_dir_type == AddonDirType::Loading
-                || target_dir_type == AddonDirType::Workshop
-            {
+            let chunk_pairs = {
                 let chunks = companion_dir_chunks(src)?;
-                if !chunks.is_empty() {
-                    let dst_stem = dir_vpk_chunk_stem(&dst);
-                    if let Some(stem) = dst_stem {
-                        let mut out = Vec::with_capacity(chunks.len());
-                        for (idx_suffix, chunk_src) in chunks {
-                            let chunk_dst = target_dir.join(format!("{stem}_{idx_suffix}.vpk"));
-                            require_free(&chunk_dst)?;
-                            out.push((changes.take(&chunk_src)?, chunk_dst));
-                        }
-                        out
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
+                let mut out = Vec::new();
+                for (chunk_src, chunk_dst) in map_companion_chunks(chunks, &dst).unwrap_or_default()
+                {
+                    require_free(&chunk_dst)?;
+                    out.push((changes.take(&chunk_src)?, chunk_dst));
                 }
-            } else {
-                Vec::new()
+                out
             };
             if occupied(&dst)? {
                 let wid = addon

@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { AlertTriangle, Folder, HelpCircle, Info, Store } from 'lucide-react';
+import { AlertTriangle, HelpCircle, Info } from 'lucide-react';
 import type {
   ReconcileAction,
   ReconcileBatchItem,
@@ -8,7 +8,7 @@ import type {
   ReconcileIssueKind,
 } from '../../../api/ipc';
 import { Button, Callout, Dialog } from '../../m3/primitives';
-import { ReconcileKindPill } from './ReconcileIssueRow';
+import { ReconcileKindPill, ReconcilePathChips } from './ReconcileIssueRow';
 
 const ALL_ISSUE_KINDS: ReconcileIssueKind[] = [
   'dummy_overwritten_by_game_update',
@@ -51,6 +51,8 @@ export function ReconcileConfirmDialog({
   onConfirm: (target: PendingConfirmTarget) => Promise<void>;
 }) {
   const { t } = useTranslation();
+  const isDeleteLoading = pendingConfirm?.action === 'keep_workshop_delete_loading';
+  const isErrorTone = isDeleteLoading || pendingConfirm?.action === 'remove_orphan_dummy';
 
   return (
     <Dialog
@@ -60,10 +62,7 @@ export function ReconcileConfirmDialog({
         <AlertTriangle
           size={20}
           style={{
-            color:
-              pendingConfirm?.action === 'keep_workshop_delete_loading'
-                ? 'var(--md-sys-color-error)'
-                : 'var(--md-sys-color-primary)',
+            color: isDeleteLoading ? 'var(--md-sys-color-error)' : 'var(--md-sys-color-primary)',
           }}
         />
       }
@@ -76,12 +75,7 @@ export function ReconcileConfirmDialog({
             </Button>
             <Button
               variant="filled"
-              tone={
-                pendingConfirm.action === 'keep_workshop_delete_loading' ||
-                pendingConfirm.action === 'remove_orphan_dummy'
-                  ? 'error'
-                  : 'default'
-              }
+              tone={isErrorTone ? 'error' : 'default'}
               disabled={busy}
               onClick={async () => {
                 const target = pendingConfirm;
@@ -101,31 +95,12 @@ export function ReconcileConfirmDialog({
             <ReconcileKindPill kind={pendingConfirm.issue.kind} />
             <span className="md-title-medium">{pendingConfirm.title}</span>
           </div>
-          {(pendingConfirm.issue.loadingPath || pendingConfirm.issue.workshopPath) && (
-            <div className="l4a-path-compare">
-              {pendingConfirm.issue.loadingPath && (
-                <span className="l4a-path-chip">
-                  <Folder size={13} style={{ color: 'var(--md-sys-color-primary)' }} />
-                  <span className="md-mono">
-                    {formatSafePathLabel(pendingConfirm.issue.loadingPath, pendingConfirm.issue)}
-                  </span>
-                </span>
-              )}
-              {pendingConfirm.issue.workshopPath && (
-                <span className="l4a-path-chip">
-                  <Store size={13} style={{ color: 'var(--md-sys-color-tertiary)' }} />
-                  <span className="md-mono">
-                    {formatSafePathLabel(
-                      pendingConfirm.issue.workshopPath,
-                      pendingConfirm.issue,
-                    )}
-                  </span>
-                </span>
-              )}
-            </div>
-          )}
+          <ReconcilePathChips
+            issue={pendingConfirm.issue}
+            formatSafePathLabel={formatSafePathLabel}
+          />
           <Callout
-            tone={pendingConfirm.action === 'keep_workshop_delete_loading' ? 'error' : 'info'}
+            tone={isDeleteLoading ? 'error' : 'info'}
             icon={<Info size={15} style={{ flexShrink: 0, marginTop: 2 }} />}
           >
             <div className="md-body-small">
@@ -259,7 +234,10 @@ export function ReconcileHelpDialog({
         </Button>
       }
     >
-      <p className="md-body-small" style={{ margin: 0, color: 'var(--md-sys-color-on-surface-variant)' }}>
+      <p
+        className="md-body-small"
+        style={{ margin: 0, color: 'var(--md-sys-color-on-surface-variant)' }}
+      >
         {t('reconcile.helpIntro')}
       </p>
 
@@ -269,7 +247,10 @@ export function ReconcileHelpDialog({
           {ALL_ISSUE_KINDS.map((kind) => (
             <div key={kind} className="l4a-help-item">
               <ReconcileKindPill kind={kind} style={{ alignSelf: 'flex-start' }} />
-              <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+              <span
+                className="md-body-small"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
                 {t(`reconcile.kindHelp.${kind}`)}
               </span>
             </div>
@@ -295,7 +276,10 @@ export function ReconcileHelpDialog({
               >
                 {t(`reconcile.actions.${act}`)}
               </span>
-              <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+              <span
+                className="md-body-small"
+                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+              >
                 {t(`reconcile.actionHelp.${act}`)}
               </span>
             </div>

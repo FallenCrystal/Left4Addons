@@ -1,8 +1,4 @@
-import type {
-  AddonNamePreference,
-  AddonSummary,
-  BundleRecord,
-} from '../../../api/ipc';
+import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
 import {
   getAddonSearchRedaction,
   isAddonTitleRedacted,
@@ -17,14 +13,7 @@ import {
   isRemoteUnavailable,
 } from './bundleHelpers';
 
-export type LibraryScope =
-  | 'all'
-  | 'loading'
-  | 'workshop'
-  | 'disabled'
-  | 'updates'
-  | 'removed';
-
+export type LibraryScope = 'all' | 'loading' | 'workshop' | 'disabled' | 'updates' | 'removed';
 export type LibrarySort = 'title' | 'size' | 'enabled' | 'disabled' | 'priority';
 
 export interface ExternalAddonFilter {
@@ -54,43 +43,31 @@ export interface LibraryScopeCounts {
 }
 
 export function computeLibraryCounts(addons: AddonSummary[]): LibraryScopeCounts {
-  let loadingCount = 0;
-  let workshopCount = 0;
-  let disabledCount = 0;
-  let updatesCount = 0;
-  let removedCount = 0;
-
+  const counts: LibraryScopeCounts = {
+    all: addons.length,
+    loading: 0,
+    workshop: 0,
+    disabled: 0,
+    updates: 0,
+    removed: 0,
+  };
   for (const a of addons) {
     if (a.installState === 'installed') {
-      if (a.primaryDir === 'loading') loadingCount += 1;
-      if (a.primaryDir === 'workshop') workshopCount += 1;
-      if (!a.enabled) disabledCount += 1;
+      if (a.primaryDir === 'loading') counts.loading += 1;
+      if (a.primaryDir === 'workshop') counts.workshop += 1;
+      if (!a.enabled) counts.disabled += 1;
     }
-    if (a.updateAvailable) updatesCount += 1;
-    if (isRemoteUnavailable(a)) {
-      removedCount += 1;
-    }
+    if (a.updateAvailable) counts.updates += 1;
+    if (isRemoteUnavailable(a)) counts.removed += 1;
   }
-
-  return {
-    all: addons.length,
-    loading: loadingCount,
-    workshop: workshopCount,
-    disabled: disabledCount,
-    updates: updatesCount,
-    removed: removedCount,
-  };
+  return counts;
 }
 
 export function computeAvailableCategories(addons: AddonSummary[]): Array<[string, number]> {
   const map = new Map<string, number>();
   for (const a of addons) {
-    if (a.categories.length === 0) {
-      map.set('Other', (map.get('Other') ?? 0) + 1);
-    } else {
-      for (const c of a.categories) {
-        map.set(c, (map.get(c) ?? 0) + 1);
-      }
+    for (const c of a.categories.length === 0 ? ['Other'] : a.categories) {
+      map.set(c, (map.get(c) ?? 0) + 1);
     }
   }
   return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
@@ -102,15 +79,9 @@ export function computeAvailableContentTags(
 ): Array<[string, number]> {
   const map = new Map<string, number>();
   for (const a of addons) {
-    if (excludedAddonIds?.has(a.id)) continue;
-    const tags = a.contentTags;
-    if (!tags || tags.length === 0) continue;
-    const seen = new Set<string>();
-    for (const tag of tags) {
-      if (!seen.has(tag)) {
-        seen.add(tag);
-        map.set(tag, (map.get(tag) ?? 0) + 1);
-      }
+    if (excludedAddonIds?.has(a.id) || !a.contentTags?.length) continue;
+    for (const tag of new Set(a.contentTags)) {
+      map.set(tag, (map.get(tag) ?? 0) + 1);
     }
   }
   return Array.from(map.entries()).sort((a, b) => b[1] - a[1] || compareContentTags(a[0], b[0]));
@@ -158,70 +129,60 @@ export function buildLibraryDisplayItems({
   filteredOutCount: number;
 } {
   const extAddonSet = externalFilter?.addonIds ? new Set(externalFilter.addonIds) : null;
-  const extWorkshopSet = externalFilter?.workshopIds
-    ? new Set(externalFilter.workshopIds)
-    : null;
+  const extWorkshopSet = externalFilter?.workshopIds ? new Set(externalFilter.workshopIds) : null;
 
   const matchesScope = (a: AddonSummary): boolean => {
     if (extAddonSet && !extAddonSet.has(a.id)) return false;
     if (extWorkshopSet && (!a.workshopId || !extWorkshopSet.has(a.workshopId))) return false;
-
-    if (scope === 'loading' && (a.installState !== 'installed' || a.primaryDir !== 'loading')) {
-      return false;
+    const installed = a.installState === 'installed';
+    switch (scope) {
+      case 'loading':
+        return installed && a.primaryDir === 'loading';
+      case 'workshop':
+        return installed && a.primaryDir === 'workshop';
+      case 'disabled':
+        return installed && !a.enabled;
+      case 'updates':
+        return Boolean(a.updateAvailable);
+      case 'removed':
+        return isRemoteUnavailable(a);
+      default:
+        return true;
     }
-    if (scope === 'workshop' && (a.installState !== 'installed' || a.primaryDir !== 'workshop')) {
-      return false;
-    }
-    if (scope === 'disabled' && (a.installState !== 'installed' || a.enabled)) {
-      return false;
-    }
-    if (scope === 'updates' && !a.updateAvailable) {
-      return false;
-    }
-    if (scope === 'removed' && !isRemoteUnavailable(a)) {
-      return false;
-    }
-    return true;
   };
 
-  const matchesCategory = (a: AddonSummary): boolean => {
-    if (effectiveCategory === 'All') return true;
-    if (effectiveCategory === 'Other') {
-      return a.categories.length === 0 || a.categories.includes('Other');
-    }
-    return a.categories.includes(effectiveCategory);
-  };
+  const matchesCategory = (a: AddonSummary): boolean =>
+    effectiveCategory === 'All' ||
+    (effectiveCategory === 'Other'
+      ? a.categories.length === 0 || a.categories.includes('Other')
+      : a.categories.includes(effectiveCategory));
 
-  const matchesContentTag = (a: AddonSummary): boolean => {
-    if (effectiveContentTag === 'All') return true;
-    if (redactedTagAddonIds?.has(a.id)) return false;
-    return Boolean(a.contentTags?.includes(effectiveContentTag));
-  };
+  const matchesContentTag = (a: AddonSummary): boolean =>
+    effectiveContentTag === 'All' ||
+    (!redactedTagAddonIds?.has(a.id) && Boolean(a.contentTags?.includes(effectiveContentTag)));
 
-  const matchesQueryWithVisibility = (a: AddonSummary, forceShowHiddenCards: boolean): boolean => {
-    if (!trimmedQuery) return true;
-    const redaction = filterCtx
-      ? getAddonSearchRedaction(a, filterCtx, { forceShowHiddenCards })
-      : undefined;
-    return matchesAddonSearch(a, trimmedQuery, redaction);
-  };
-  const matchesQuery = (a: AddonSummary): boolean => matchesQueryWithVisibility(a, !enforceHide);
+  const matchesQueryWithVisibility = (a: AddonSummary, forceShowHiddenCards: boolean): boolean =>
+    !trimmedQuery ||
+    matchesAddonSearch(
+      a,
+      trimmedQuery,
+      filterCtx ? getAddonSearchRedaction(a, filterCtx, { forceShowHiddenCards }) : undefined,
+    );
+  const matchesQuery = (a: AddonSummary) => matchesQueryWithVisibility(a, !enforceHide);
+  const matchesNonQuery = (a: AddonSummary) =>
+    matchesScope(a) && matchesCategory(a) && matchesContentTag(a);
 
-  let filteredOutCount = 0;
-  for (const addon of addons) {
-    if (
-      hiddenAddonIds?.has(addon.id) &&
-      matchesScope(addon) &&
-      matchesCategory(addon) &&
-      matchesContentTag(addon) &&
+  const filteredOutCount = addons.reduce(
+    (n, addon) =>
+      n +
+      (hiddenAddonIds?.has(addon.id) &&
+      matchesNonQuery(addon) &&
       matchesQueryWithVisibility(addon, false)
-    ) {
-      filteredOutCount += 1;
-    }
-  }
-
-  const isOmittedByFilter = (addon: AddonSummary): boolean =>
-    Boolean(enforceHide && hiddenAddonIds?.has(addon.id));
+        ? 1
+        : 0),
+    0,
+  );
+  const isOmitted = (addon: AddonSummary) => Boolean(enforceHide && hiddenAddonIds?.has(addon.id));
 
   const items: LibraryDisplayItem[] = [];
   const scopedAddonIdSet = new Set(addons.map((a) => a.id));
@@ -232,10 +193,7 @@ export function buildLibraryDisplayItems({
   if (collapseBundles && !externalFilter) {
     for (const bundle of bundles) {
       const unclaimedMembers = getInstalledBundleMembers(bundle, addonsById).filter(
-        (addon) =>
-          scopedAddonIdSet.has(addon.id) &&
-          !claimedAddonIds.has(addon.id) &&
-          !isOmittedByFilter(addon),
+        (a) => scopedAddonIdSet.has(a.id) && !claimedAddonIds.has(a.id) && !isOmitted(a),
       );
       if (!canCollapseCampaignBundle(unclaimedMembers)) continue;
 
@@ -250,8 +208,6 @@ export function buildLibraryDisplayItems({
               ? scopeMembers
               : []
             : scopeMembers.filter(matchesCategory);
-      if (categoryMembers.length === 0) continue;
-
       const tagMembers =
         effectiveContentTag === 'All'
           ? categoryMembers
@@ -270,22 +226,19 @@ export function buildLibraryDisplayItems({
             forceShowHiddenCards: !enforceHide,
           })
         : null;
-      const bundleTitleRedacted = Boolean(bundlePres?.redactTitle || bundlePres?.blurWholeCard);
       const bundleNameMatched =
         Boolean(trimmedQuery) &&
-        !bundleTitleRedacted &&
+        !bundlePres?.redactTitle &&
+        !bundlePres?.blurWholeCard &&
         bundle.name.toLowerCase().includes(trimmedQuery.toLowerCase());
 
-      const shouldCollapse =
+      if (
         matchedMembers.length >= 2 ||
         bundleNameMatched ||
-        (isGeneralBrowse && matchedMembers.length >= 1);
-
-      if (shouldCollapse) {
+        (isGeneralBrowse && matchedMembers.length >= 1)
+      ) {
         const visibleMembers = matchedMembers.length > 0 ? matchedMembers : tagMembers;
-        for (const member of unclaimedMembers) {
-          claimedAddonIds.add(member.id);
-        }
+        for (const member of unclaimedMembers) claimedAddonIds.add(member.id);
         items.push({
           kind: 'bundle',
           bundle,
@@ -299,13 +252,7 @@ export function buildLibraryDisplayItems({
   }
 
   for (const addon of addons) {
-    if (claimedAddonIds.has(addon.id) || isOmittedByFilter(addon)) continue;
-    if (
-      matchesScope(addon) &&
-      matchesCategory(addon) &&
-      matchesContentTag(addon) &&
-      matchesQuery(addon)
-    ) {
+    if (!claimedAddonIds.has(addon.id) && !isOmitted(addon) && matchesNonQuery(addon) && matchesQuery(addon)) {
       items.push({ kind: 'addon', addon });
     }
   }
@@ -333,32 +280,21 @@ export function buildLibraryDisplayItems({
 
   const itemSize = (entry: LibraryDisplayItem): number =>
     entry.kind === 'bundle'
-      ? entry.allMembers.reduce(
-          (sum, m) => (m.installState === 'installed' ? sum + m.fileSize : sum),
-          0,
-        )
+      ? entry.allMembers.reduce((sum, m) => (m.installState === 'installed' ? sum + m.fileSize : sum), 0)
       : entry.addon.fileSize;
 
   const itemStatusScore = (entry: LibraryDisplayItem, disabledFirst: boolean): number => {
-    const enabledScore = disabledFirst ? 1 : 0;
-    const disabledScore = disabledFirst ? 0 : 1;
+    const [enabledScore, disabledScore] = disabledFirst ? [1, 0] : [0, 1];
     if (entry.kind === 'addon') {
-      return entry.addon.installState !== 'installed'
-        ? 2
-        : entry.addon.enabled
-          ? enabledScore
-          : disabledScore;
+      return entry.addon.installState !== 'installed' ? 2 : entry.addon.enabled ? enabledScore : disabledScore;
     }
     const installed = entry.allMembers.filter((m) => m.installState === 'installed');
-    if (installed.length === 0) return 2;
-    return installed.some((m) => m.enabled) ? enabledScore : disabledScore;
+    return installed.length === 0 ? 2 : installed.some((m) => m.enabled) ? enabledScore : disabledScore;
   };
 
   const itemPriorityRank = (entry: LibraryDisplayItem): number => {
     if (!priorityRankById) return Number.MAX_SAFE_INTEGER;
-    if (entry.kind === 'addon') {
-      return priorityRankById.get(entry.addon.id) ?? Number.MAX_SAFE_INTEGER;
-    }
+    if (entry.kind === 'addon') return priorityRankById.get(entry.addon.id) ?? Number.MAX_SAFE_INTEGER;
     let best = Number.MAX_SAFE_INTEGER;
     for (const m of entry.allMembers) {
       const rank = priorityRankById.get(m.id);
@@ -371,33 +307,25 @@ export function buildLibraryDisplayItems({
     if (sortBy === 'priority') {
       const diff = itemPriorityRank(a) - itemPriorityRank(b);
       if (diff !== 0) return diff;
-    }
-    if (sortBy === 'size') return itemSize(b) - itemSize(a);
-    if (sortBy === 'enabled' || sortBy === 'disabled') {
-      const disabledFirst = sortBy === 'disabled';
-      const diff = itemStatusScore(a, disabledFirst) - itemStatusScore(b, disabledFirst);
+    } else if (sortBy === 'size') {
+      return itemSize(b) - itemSize(a);
+    } else if (sortBy === 'enabled' || sortBy === 'disabled') {
+      const diff = itemStatusScore(a, sortBy === 'disabled') - itemStatusScore(b, sortBy === 'disabled');
       if (diff !== 0) return diff;
     }
     return itemTitle(a).localeCompare(itemTitle(b));
   });
 
-  const flattenedVisible: AddonSummary[] = [];
+  const visibleAddons: AddonSummary[] = [];
   const seenVisible = new Set<string>();
   for (const item of items) {
-    if (item.kind === 'addon') {
-      if (!seenVisible.has(item.addon.id)) {
-        seenVisible.add(item.addon.id);
-        flattenedVisible.push(item.addon);
-      }
-    } else {
-      for (const m of item.visibleMembers) {
-        if (!seenVisible.has(m.id)) {
-          seenVisible.add(m.id);
-          flattenedVisible.push(m);
-        }
+    for (const a of item.kind === 'addon' ? [item.addon] : item.visibleMembers) {
+      if (!seenVisible.has(a.id)) {
+        seenVisible.add(a.id);
+        visibleAddons.push(a);
       }
     }
   }
 
-  return { displayItems: items, visibleAddons: flattenedVisible, filteredOutCount };
+  return { displayItems: items, visibleAddons, filteredOutCount };
 }

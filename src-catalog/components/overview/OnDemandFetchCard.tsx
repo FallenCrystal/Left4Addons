@@ -2,16 +2,17 @@ import { useState } from 'react';
 import { DownloadCloud } from 'lucide-react';
 import {
   fetchUpstreamItems,
-  formatErrorMessage,
   parseWorkshopIdsInput,
   type AdminFetchUpstreamResponse,
 } from '../../api';
 import { Button, Callout, TextField } from '../../../src/components/m3/primitives';
+import { SectionCard } from '../shared/ui';
+import { useBusyAction, type NotifyFn } from '../shared/hooks';
 
 export interface OnDemandFetchCardProps {
   onRefresh: () => Promise<void>;
   onInspectItem: (workshopId: string) => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export function OnDemandFetchCard({
@@ -20,8 +21,8 @@ export function OnDemandFetchCard({
   onNotify,
 }: OnDemandFetchCardProps) {
   const [fetchInput, setFetchInput] = useState('');
-  const [fetchingIds, setFetchingIds] = useState(false);
   const [lastFetchResult, setLastFetchResult] = useState<AdminFetchUpstreamResponse | null>(null);
+  const { busy: fetchingIds, run } = useBusyAction(onNotify);
 
   const handleFetchIds = async () => {
     const ids = parseWorkshopIdsInput(fetchInput);
@@ -29,27 +30,20 @@ export function OnDemandFetchCard({
       onNotify('请输入至少一个有效的 Workshop ID 或工坊链接', 'error');
       return;
     }
-    setFetchingIds(true);
-    try {
-      const res = await fetchUpstreamItems(ids);
-      setLastFetchResult(res);
-      await onRefresh();
-      onNotify(
+    await run(
+      async () => {
+        const res = await fetchUpstreamItems(ids);
+        setLastFetchResult(res);
+        await onRefresh();
+        return res;
+      },
+      (res) =>
         `上游拉取完成：缓存 ${res.items.length} 项，下架 ${res.removedIds.length} 项，不可用 ${res.unavailableIds.length} 项`,
-      );
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setFetchingIds(false);
-    }
+    );
   };
 
   return (
-    <section className="l4a-section-card">
-      <h3 className="md-title-medium l4a-row-wrap">
-        <DownloadCloud size={16} />
-        <span>按需预热与指定 ID 抓取</span>
-      </h3>
+    <SectionCard title="按需预热与指定 ID 抓取" icon={<DownloadCloud size={16} />}>
       <p className="md-body-small cat-muted">
         输入一个或多个 Workshop ID 或 Steam 创意工坊链接，立即向 Steam CM 请求最新元数据与{' '}
         <code className="md-mono">file_url</code> 直链（若为合集也会自动拉取子条目）。
@@ -101,6 +95,6 @@ export function OnDemandFetchCard({
           </div>
         </Callout>
       )}
-    </section>
+    </SectionCard>
   );
 }

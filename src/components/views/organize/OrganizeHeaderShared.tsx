@@ -78,27 +78,16 @@ export function SheetFolderSection({
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap }}>
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-        <span
-          className="md-label-medium"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
+        <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
           {t('detail.folder')}
         </span>
-        <IconButton
-          size="sm"
-          label={t('library.moveToFolder')}
-          disabled={busy}
-          onClick={onMove}
-        >
+        <IconButton size="sm" label={t('library.moveToFolder')} disabled={busy} onClick={onMove}>
           <FolderInput size={16} />
         </IconButton>
       </div>
       <div className="md-chip-row">
         {!badge ? (
-          <span
-            className="md-body-small"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
+          <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('detail.noFolder')}
           </span>
         ) : (
@@ -107,12 +96,7 @@ export function SheetFolderSection({
             tone="surface"
             disabled={busy}
             icon={
-              <span
-                style={{
-                  display: 'inline-flex',
-                  color: badge.color || 'var(--md-sys-color-primary)',
-                }}
-              >
+              <span style={{ display: 'inline-flex', color: badge.color || 'var(--md-sys-color-primary)' }}>
                 <FolderModeIcon mode={badge.mode} size={13} />
               </span>
             }
@@ -200,11 +184,7 @@ export function OrganizePaneHero({
         <div className="l4a-pane-hero-actions">
           {actions}
           {onOpenMenu && (
-            <IconButton
-              size="sm"
-              label={moreLabel ?? t('organize.contextMenuLabel')}
-              onClick={onOpenMenu}
-            >
+            <IconButton size="sm" label={moreLabel ?? t('organize.contextMenuLabel')} onClick={onOpenMenu}>
               <MoreVertical size={15} />
             </IconButton>
           )}
@@ -264,41 +244,25 @@ export function GroupStatusPill({
   >;
 }) {
   const { t } = useTranslation();
-
-  if (summary.loading.length === 0) {
-    if (summary.installed.length > 0) {
-      return (
-        <span className="md-pill" data-tone="secondary">
-          {t('organize.statusWorkshop')}
-        </span>
-      );
-    }
-    return (
-      <span className="md-pill" data-tone="surface">
-        {t('organize.statusEmpty')}
-      </span>
-    );
-  }
-  if (summary.allLoadingEnabled) {
-    return (
-      <span className="md-pill" data-tone="primary">
-        {t('organize.statusEnabled')}
-      </span>
-    );
-  }
-  if (summary.noneLoadingEnabled) {
-    return (
-      <span className="md-pill" data-tone="surface">
-        {t('organize.statusDisabled')}
-      </span>
-    );
-  }
+  const [tone, text] =
+    summary.loading.length === 0
+      ? summary.installed.length > 0
+        ? ['secondary', t('organize.statusWorkshop')]
+        : ['surface', t('organize.statusEmpty')]
+      : summary.allLoadingEnabled
+        ? ['primary', t('organize.statusEnabled')]
+        : summary.noneLoadingEnabled
+          ? ['surface', t('organize.statusDisabled')]
+          : [
+              'tertiary',
+              t('organize.statusPartial', {
+                enabled: summary.enabledLoading.length,
+                total: summary.loading.length,
+              }),
+            ];
   return (
-    <span className="md-pill" data-tone="tertiary">
-      {t('organize.statusPartial', {
-        enabled: summary.enabledLoading.length,
-        total: summary.loading.length,
-      })}
+    <span className="md-pill" data-tone={tone}>
+      {text}
     </span>
   );
 }

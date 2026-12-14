@@ -15,6 +15,25 @@ use steam_vent::Connection;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, WriteHalf};
 use tokio::task::AbortHandle;
 
+pub(super) fn new_flow_status(
+    prefix: &str,
+    kind: SteamAuthFlowKind,
+    state: SteamAuthFlowState,
+    account_name: Option<String>,
+) -> SteamAuthFlowStatus {
+    SteamAuthFlowStatus {
+        flow_id: format!("{prefix}_{}", uuid::Uuid::new_v4().simple()),
+        kind,
+        state,
+        challenge_url: None,
+        qr_svg: None,
+        code_prompt: None,
+        account_name,
+        error: None,
+        updated_at: Utc::now(),
+    }
+}
+
 pub(super) struct ActiveFlowHandle {
     pub(super) status: SteamAuthFlowStatus,
     pub(super) abort_handle: Option<AbortHandle>,
@@ -173,17 +192,12 @@ impl SteamCmClient {
         if account.is_empty() || password.is_empty() {
             anyhow::bail!("账号名与密码不能为空");
         }
-        let initial_status = SteamAuthFlowStatus {
-            flow_id: format!("cred_{}", uuid::Uuid::new_v4().simple()),
-            kind: SteamAuthFlowKind::Credentials,
-            state: SteamAuthFlowState::Authenticating,
-            challenge_url: None,
-            qr_svg: None,
-            code_prompt: None,
-            account_name: Some(account.clone()),
-            error: None,
-            updated_at: Utc::now(),
-        };
+        let initial_status = new_flow_status(
+            "cred",
+            SteamAuthFlowKind::Credentials,
+            SteamAuthFlowState::Authenticating,
+            Some(account.clone()),
+        );
 
         let (code_stream_handler, code_stream_controller) = tokio::io::duplex(256);
         let (handler_read, _) = tokio::io::split(code_stream_handler);
@@ -196,17 +210,15 @@ impl SteamCmClient {
             let inner_prompt = Arc::clone(&self.inner);
             tokio::spawn(async move {
                 let mut buf = [0u8; 256];
-                if let Ok(n) = prompt_read.read(&mut buf).await {
-                    if n > 0 {
-                        let prompt = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                        let mut slot = inner_prompt.auth_flow.lock().await;
-                        if slot.ensure_current(generation).is_ok() {
-                            if let Some(flow) = &mut slot.active {
-                                if flow.status.state == SteamAuthFlowState::Authenticating {
-                                    flow.status.state = SteamAuthFlowState::WaitingForCode;
-                                    flow.status.code_prompt = Some(prompt);
-                                    flow.status.updated_at = Utc::now();
-                                }
+                if let Some(n) = prompt_read.read(&mut buf).await.ok().filter(|&n| n > 0) {
+                    let prompt = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                    let mut slot = inner_prompt.auth_flow.lock().await;
+                    if slot.ensure_current(generation).is_ok() {
+                        if let Some(flow) = &mut slot.active {
+                            if flow.status.state == SteamAuthFlowState::Authenticating {
+                                flow.status.state = SteamAuthFlowState::WaitingForCode;
+                                flow.status.code_prompt = Some(prompt);
+                                flow.status.updated_at = Utc::now();
                             }
                         }
                     }

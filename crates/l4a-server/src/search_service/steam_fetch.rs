@@ -136,8 +136,7 @@ impl CatalogSearchService {
         wid: WorkshopId,
         ctx: SteamFetchCtx,
     ) -> SharedExactResult {
-        let wait_budget = remaining_timeout(ctx.deadline)
-            .map_err(|err| SteamSearchError::Unavailable(err.to_string()))?;
+        let wait_budget = remaining_budget(ctx.deadline)?;
 
         let rx = match self
             .inflight_exact
@@ -252,8 +251,7 @@ impl CatalogSearchService {
         request: &SteamSearchRequest,
         ctx: SteamFetchCtx,
     ) -> SharedPageResult {
-        let wait_budget = remaining_timeout(ctx.deadline)
-            .map_err(|err| SteamSearchError::Unavailable(err.to_string()))?;
+        let wait_budget = remaining_budget(ctx.deadline)?;
 
         if let Some(page) = self.lookup_cached_page(request, ctx) {
             self.save_page_restrictions(request, &page, ctx.app_id)
@@ -394,4 +392,8 @@ impl CatalogSearchService {
             Err(_) => Some(Err(SteamSearchError::Unavailable(timeout_msg.to_owned()))),
         }
     }
+}
+
+fn remaining_budget(deadline: Instant) -> Result<Duration, SteamSearchError> {
+    remaining_timeout(deadline).map_err(|err| SteamSearchError::Unavailable(err.to_string()))
 }

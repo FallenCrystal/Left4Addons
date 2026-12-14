@@ -2,16 +2,16 @@ use std::collections::HashSet;
 
 use l4a_protocol::{
     head_mounted_vpks, GameSessionPhase, HookRpcRequest, HookRpcResponse, HotplugApplyOptions,
-    HotplugReloadHints, HotplugSyncReport, HotplugVpkScope,
+    HotplugMapState, HotplugReloadHints, HotplugSyncReport, HotplugVpkScope,
 };
 
 use super::vpk_order::dedup_normalized_paths;
 use super::{
-    collect_unmanaged_addons_dir_vpks, vpk_match_key, vpk_paths_equivalent, EngineBackend,
-    HookStateMachine, IN_GAME_MISSION_RELOAD_CMD, IN_GAME_POST_RELOAD_BASE_CMD,
-    IN_GAME_SCRIPTS_HUD_RELOAD_CMD, IN_GAME_SOUNDSCRIPT_RELOAD_CMD, IN_GAME_SOUNDS_RELOAD_CMD,
-    MAIN_MENU_EXTRA_RELOAD_CMD, MAIN_MENU_SYNC_CMD, MODEL_AND_MAT_RELOAD_PSEUDO_CMD,
-    WARNING_MAPS_DEFERRED, WARNING_NON_ACP_PATH_SKIPPED,
+    collect_unmanaged_addons_dir_vpks, contains_vpk_path, vpk_match_key, vpk_paths_equivalent,
+    EngineBackend, EngineObservation, HookStateMachine, IN_GAME_MISSION_RELOAD_CMD,
+    IN_GAME_POST_RELOAD_BASE_CMD, IN_GAME_SCRIPTS_HUD_RELOAD_CMD, IN_GAME_SOUNDSCRIPT_RELOAD_CMD,
+    IN_GAME_SOUNDS_RELOAD_CMD, MAIN_MENU_EXTRA_RELOAD_CMD, MAIN_MENU_SYNC_CMD,
+    MODEL_AND_MAT_RELOAD_PSEUDO_CMD, WARNING_MAPS_DEFERRED, WARNING_NON_ACP_PATH_SKIPPED,
 };
 
 pub fn format_server_restriction_warning(
@@ -36,14 +36,25 @@ pub fn format_server_restriction_warning(
     }
 }
 
+fn expected_map_matches(obs: &EngineObservation, expected: Option<&HotplugMapState>) -> bool {
+    let phase = GameSessionPhase::from_connection(obs.is_connected, obs.is_in_game);
+    expected.is_none_or(|map| map.matches(phase, &obs.level_name_short, &obs.game_mode))
+}
+
 impl<B: EngineBackend> HookStateMachine<B> {
+    fn run_cmd(&mut self, report: &mut HotplugSyncReport, cmd: &str) {
+        self.backend.execute_client_cmd(cmd);
+        report.executed_commands.push(cmd.to_string());
+    }
+
     pub fn handle_request(&mut self, request: HookRpcRequest) -> HookRpcResponse {
         self.sync_initial_baseline();
         match request {
             HookRpcRequest::GetStatus => {
                 let obs = self.backend.observe();
-                let snapshot = self.build_snapshot(&obs);
-                HookRpcResponse::Status { snapshot }
+                HookRpcResponse::Status {
+                    snapshot: self.build_snapshot(&obs),
+                }
             }
             HookRpcRequest::UnmountVpks {
                 paths,
@@ -51,13 +62,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 expected_map,
             } => {
                 let obs_before = self.backend.observe();
-                let phase = GameSessionPhase::from_connection(
-                    obs_before.is_connected,
-                    obs_before.is_in_game,
-                );
-                if expected_map.is_some_and(|map| {
-                    !map.matches(phase, &obs_before.level_name_short, &obs_before.game_mode)
-                }) {
+                if !expected_map_matches(&obs_before, expected_map.as_ref()) {
                     return HookRpcResponse::MapChanged;
                 }
                 let unmounted_vpks = {
@@ -69,10 +74,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     )
                 };
                 let obs_after = self.backend.observe();
-                let snapshot = self.build_snapshot(&obs_after);
                 HookRpcResponse::Unmounted {
                     unmounted_vpks,
-                    snapshot,
+                    snapshot: self.build_snapshot(&obs_after),
                 }
             }
             HookRpcRequest::ApplyHotplug {
@@ -114,6 +118,23 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
     }
 
+    fn sync_desired_and_track_reorder(
+        &mut self,
+        norm_mounts: &[String],
+        norm_desired: &[String],
+        norm_unmounts: &[String],
+    ) {
+        let prev_desired = self.desired_enabled_addon_vpks.clone();
+        self.update_desired_list(norm_mounts, norm_desired, norm_unmounts);
+        if desired_order_changed_after_unmounts(
+            &prev_desired,
+            &self.desired_enabled_addon_vpks,
+            norm_unmounts,
+        ) {
+            self.session_reordered = true;
+        }
+    }
+
     fn apply_hotplug(
         &mut self,
         unmount_vpks: &[String],
@@ -123,13 +144,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
         options: &HotplugApplyOptions,
     ) -> HookRpcResponse {
         let obs_before = self.backend.observe();
-        let phase =
-            GameSessionPhase::from_connection(obs_before.is_connected, obs_before.is_in_game);
-        if options.expected_map.as_ref().is_some_and(|map| {
-            !map.matches(phase, &obs_before.level_name_short, &obs_before.game_mode)
-        }) || (!unmount_vpks.is_empty()
-            && obs_before.is_connected
-            && (!obs_before.is_in_game || obs_before.level_name_short.trim().is_empty()))
+        if !expected_map_matches(&obs_before, options.expected_map.as_ref())
+            || (!unmount_vpks.is_empty()
+                && obs_before.is_connected
+                && (!obs_before.is_in_game || obs_before.level_name_short.trim().is_empty()))
         {
             return HookRpcResponse::MapChanged;
         }
@@ -160,16 +178,9 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
 
             // 2. Queue native update_addon_paths; mission_reload to rebuild addonlist.txt & g_AddonInfo.
-            self.backend.execute_client_cmd(MAIN_MENU_SYNC_CMD);
-            report
-                .executed_commands
-                .push(MAIN_MENU_SYNC_CMD.to_string());
-
+            self.run_cmd(&mut report, MAIN_MENU_SYNC_CMD);
             if hints.has_scripts_or_hud || hints.force_full_reload {
-                self.backend.execute_client_cmd(MAIN_MENU_EXTRA_RELOAD_CMD);
-                report
-                    .executed_commands
-                    .push(MAIN_MENU_EXTRA_RELOAD_CMD.to_string());
+                self.run_cmd(&mut report, MAIN_MENU_EXTRA_RELOAD_CMD);
             }
             if hints.has_soundscripts
                 || hints.force_full_reload
@@ -247,18 +258,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     .iter()
                     .filter(|path| {
                         self.vpk_scopes.get(&vpk_match_key(path)) == Some(&HotplugVpkScope::Global)
-                            && norm_desired
-                                .iter()
-                                .any(|desired| vpk_paths_equivalent(desired, path))
+                            && contains_vpk_path(&norm_desired, path)
                     })
                     .cloned()
                     .collect();
                 self.record_custom_directory_mounts(&obs_before.mod_dir, &known_head_overrides);
                 for mount in &norm_mounts {
-                    if !head_before
-                        .iter()
-                        .any(|path| vpk_paths_equivalent(path, mount))
-                    {
+                    if !contains_vpk_path(head_before, mount) {
                         self.record_hotplug_override(mount);
                     }
                 }
@@ -267,11 +273,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             let effective_mounts: Vec<String> = if restricted {
                 norm_mounts
                     .iter()
-                    .filter(|m| {
-                        head_before
-                            .iter()
-                            .any(|existing| vpk_paths_equivalent(existing, m))
-                    })
+                    .filter(|m| contains_vpk_path(head_before, m))
                     .cloned()
                     .collect()
             } else {
@@ -286,19 +288,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
             let mut skipped_non_acp = false;
             let mut reloaded_models_in_scope = false;
-            let prev_desired = self.desired_enabled_addon_vpks.clone();
             if has_vpk_mutations || lock_for_models {
                 let mut scope = self.enter_mutation_scope(lock_for_models);
                 report.unmounted_vpks =
                     scope.unmount_paths_internal(&norm_unmounts, &obs_before.mounted_vpks, false);
-                scope.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
-                if desired_order_changed_after_unmounts(
-                    &prev_desired,
-                    &scope.desired_enabled_addon_vpks,
-                    &norm_unmounts,
-                ) {
-                    scope.session_reordered = true;
-                }
+                scope.sync_desired_and_track_reorder(&norm_mounts, &norm_desired, &norm_unmounts);
 
                 if !effective_mounts.is_empty() || (!restricted && hints.force_full_reload) {
                     let head_order = scope.build_in_game_head_order(
@@ -325,14 +319,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     reloaded_models_in_scope = true;
                 }
             } else {
-                self.update_desired_list(&norm_mounts, &norm_desired, &norm_unmounts);
-                if desired_order_changed_after_unmounts(
-                    &prev_desired,
-                    &self.desired_enabled_addon_vpks,
-                    &norm_unmounts,
-                ) {
-                    self.session_reordered = true;
-                }
+                self.sync_desired_and_track_reorder(&norm_mounts, &norm_desired, &norm_unmounts);
             }
 
             self.dirty_in_game = true;
@@ -354,40 +341,22 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 || !report.unmounted_vpks.is_empty()
                 || !effective_mounts.is_empty();
             if did_effective_change {
+                let force_all = !restricted && hints.force_full_reload;
                 // Post-unlock console commands (`cl_engine_reload_rosetta` + hinted subsystems; NEVER `hud_reloadscheme` in-game!).
-                if hints.has_scripts_or_hud || (!restricted && hints.force_full_reload) {
-                    self.backend
-                        .execute_client_cmd(IN_GAME_SCRIPTS_HUD_RELOAD_CMD);
-                    report
-                        .executed_commands
-                        .push(IN_GAME_SCRIPTS_HUD_RELOAD_CMD.to_string());
+                if hints.has_scripts_or_hud || force_all {
+                    self.run_cmd(&mut report, IN_GAME_SCRIPTS_HUD_RELOAD_CMD);
                 } else if reloaded_models_in_scope {
-                    self.backend
-                        .execute_client_cmd(IN_GAME_POST_RELOAD_BASE_CMD);
-                    report
-                        .executed_commands
-                        .push(IN_GAME_POST_RELOAD_BASE_CMD.to_string());
+                    self.run_cmd(&mut report, IN_GAME_POST_RELOAD_BASE_CMD);
                 }
-
-                if hints.has_missions_or_modes || (!restricted && hints.force_full_reload) {
-                    self.backend.execute_client_cmd(IN_GAME_MISSION_RELOAD_CMD);
-                    report
-                        .executed_commands
-                        .push(IN_GAME_MISSION_RELOAD_CMD.to_string());
+                if hints.has_missions_or_modes || force_all {
+                    self.run_cmd(&mut report, IN_GAME_MISSION_RELOAD_CMD);
                 }
-                if hints.has_soundscripts || (!restricted && hints.force_full_reload) {
-                    self.backend
-                        .execute_client_cmd(IN_GAME_SOUNDSCRIPT_RELOAD_CMD);
-                    report
-                        .executed_commands
-                        .push(IN_GAME_SOUNDSCRIPT_RELOAD_CMD.to_string());
+                if hints.has_soundscripts || force_all {
+                    self.run_cmd(&mut report, IN_GAME_SOUNDSCRIPT_RELOAD_CMD);
                     self.reloaded_soundscripts_in_map = true;
                     self.pending_in_game_soundemitter_reload = false;
                 } else if hints.has_sounds {
-                    self.backend.execute_client_cmd(IN_GAME_SOUNDS_RELOAD_CMD);
-                    report
-                        .executed_commands
-                        .push(IN_GAME_SOUNDS_RELOAD_CMD.to_string());
+                    self.run_cmd(&mut report, IN_GAME_SOUNDS_RELOAD_CMD);
                 }
             }
 
@@ -426,7 +395,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             obs_after.mounted_vpks.as_slice()
         };
         for path in &norm_mounts {
-            if active_after.iter().any(|m| vpk_paths_equivalent(m, path)) {
+            if contains_vpk_path(active_after, path) {
                 report.mounted_vpks.push(path.clone());
             }
         }

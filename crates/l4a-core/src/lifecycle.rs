@@ -117,36 +117,25 @@ pub async fn sync_lifecycle(
                     source,
                     observed_at,
                     ..
-                } => {
-                    db.mark_workshop_status(workshop_id, WorkshopItemStatus::Removed, source)?;
-                    if let Some(addon) = addon_by_wid.get(&workshop_id) {
-                        report.removed_upstream.push(RemovedUpstreamItem {
-                            addon_id: addon.id.clone(),
-                            workshop_id,
-                            title: addon.title.clone(),
-                            status: WorkshopItemStatus::Removed,
-                            local_file_preserved: addon.install_state == InstallState::Installed,
-                            detected_at: observed_at,
-                        });
-                    }
                 }
-                WorkshopFetchOutcome::PrivateOrUnavailable {
+                | WorkshopFetchOutcome::PrivateOrUnavailable {
                     workshop_id,
                     source,
                     observed_at,
                     ..
                 } => {
-                    db.mark_workshop_status(
-                        workshop_id,
-                        WorkshopItemStatus::PrivateOrUnavailable,
-                        source,
-                    )?;
+                    let status = if matches!(outcome, WorkshopFetchOutcome::Removed { .. }) {
+                        WorkshopItemStatus::Removed
+                    } else {
+                        WorkshopItemStatus::PrivateOrUnavailable
+                    };
+                    db.mark_workshop_status(workshop_id, status, source)?;
                     if let Some(addon) = addon_by_wid.get(&workshop_id) {
                         report.removed_upstream.push(RemovedUpstreamItem {
                             addon_id: addon.id.clone(),
                             workshop_id,
                             title: addon.title.clone(),
-                            status: WorkshopItemStatus::PrivateOrUnavailable,
+                            status,
                             local_file_preserved: addon.install_state == InstallState::Installed,
                             detected_at: observed_at,
                         });

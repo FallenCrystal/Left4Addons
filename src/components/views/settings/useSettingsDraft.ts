@@ -4,13 +4,10 @@ import { useTranslation } from 'react-i18next';
 import { MIN_MAX_FILENAME_LENGTH, type AppConfig } from '../../../api/ipc';
 import { isValidMaxFilenameLength, normalizeRenameRules } from '../../../utils/format';
 
-export function normalizeFilterConfigForDirtyCheck(f: AppConfig['filter']): AppConfig['filter'] {
-  const { localWorkingDir, ...rest } = f;
-  return {
-    ...rest,
-    localWorkingDir: localWorkingDir ?? null,
-  };
-}
+export const normalizeFilterConfigForDirtyCheck = (f: AppConfig['filter']): AppConfig['filter'] => ({
+  ...f,
+  localWorkingDir: f.localWorkingDir ?? null,
+});
 
 export interface SavePartialDraftOptions {
   nextConfig: AppConfig;
@@ -30,6 +27,20 @@ export interface UseSettingsDraftParams {
   onRegisterFlushGameDraft?: (fn: (() => Promise<boolean>) | null) => void;
 }
 
+const pickGameFields = (
+  src: AppConfig,
+  enableHotplug = src.enableHotplug,
+): Pick<
+  AppConfig,
+  'enableHotplug' | 'enableLiveHotplug' | 'inheritSteamLaunchArgs' | 'gameExePath' | 'gameLaunchArgs'
+> => ({
+  enableHotplug,
+  enableLiveHotplug: src.enableLiveHotplug,
+  inheritSteamLaunchArgs: src.inheritSteamLaunchArgs,
+  gameExePath: src.gameExePath ?? null,
+  gameLaunchArgs: src.gameLaunchArgs,
+});
+
 export function useSettingsDraft({
   config,
   hostOs,
@@ -42,44 +53,28 @@ export function useSettingsDraft({
 }: UseSettingsDraftParams) {
   const { t } = useTranslation();
   const [draft, setDraft] = useState<AppConfig | null>(null);
-
   const effective = draft ?? config;
 
   const configsEqual = useCallback(
     (a: AppConfig, b: AppConfig): boolean => {
-      const normalize = (cfg: AppConfig): AppConfig => {
-        const {
-          gameExePath,
-          catalogServerUrl,
-          filter,
-          renameRules,
-          useIdiomaticWeaponNames,
-          ...rest
-        } = cfg;
-        return {
-          ...rest,
-          gameExePath: gameExePath ?? null,
-          catalogServerUrl: catalogServerUrl ?? null,
-          renameRules: normalizeRenameRules(renameRules, hostOs),
-          useIdiomaticWeaponNames: useIdiomaticWeaponNames ?? true,
-          filter: normalizeFilterConfigForDirtyCheck(filter),
-        };
-      };
+      const normalize = (cfg: AppConfig): AppConfig => ({
+        ...cfg,
+        gameExePath: cfg.gameExePath ?? null,
+        catalogServerUrl: cfg.catalogServerUrl ?? null,
+        renameRules: normalizeRenameRules(cfg.renameRules, hostOs),
+        useIdiomaticWeaponNames: cfg.useIdiomaticWeaponNames ?? true,
+        filter: normalizeFilterConfigForDirtyCheck(cfg.filter),
+      });
       return dequal(normalize(a), normalize(b));
     },
     [hostOs],
   );
 
   const updateDraft = useCallback(
-    (updater: (curr: AppConfig) => AppConfig) => {
-      setDraft((prev) => updater(prev ?? config));
-    },
+    (updater: (curr: AppConfig) => AppConfig) => setDraft((prev) => updater(prev ?? config)),
     [config],
   );
-
-  const discardDraft = useCallback(() => {
-    setDraft(null);
-  }, []);
+  const discardDraft = useCallback(() => setDraft(null), []);
 
   const dirty = draft !== null && !configsEqual(draft, config);
   const pathsChanged =
@@ -87,57 +82,30 @@ export function useSettingsDraft({
 
   const [saveBarMounted, setSaveBarMounted] = useState(dirty);
   const [lastPathsChanged, setLastPathsChanged] = useState(pathsChanged);
-
-  if (dirty && !saveBarMounted) {
-    setSaveBarMounted(true);
-  }
-  if (dirty && pathsChanged !== lastPathsChanged) {
-    setLastPathsChanged(pathsChanged);
-  }
+  if (dirty && !saveBarMounted) setSaveBarMounted(true);
+  if (dirty && pathsChanged !== lastPathsChanged) setLastPathsChanged(pathsChanged);
 
   useEffect(() => {
     if (dirty || !saveBarMounted) return;
-    const timer = window.setTimeout(() => {
-      setSaveBarMounted(false);
-    }, 180);
+    const timer = window.setTimeout(() => setSaveBarMounted(false), 180);
     return () => window.clearTimeout(timer);
   }, [dirty, saveBarMounted]);
 
-  const maxFilenameLengthError = !isValidMaxFilenameLength(
-    effective.renameRules.maxFilenameLength,
-  );
+  const maxFilenameLengthError = !isValidMaxFilenameLength(effective.renameRules.maxFilenameLength);
 
   const handleSave = useCallback(async () => {
     if (!dirty || busy || filterStatusBusy) return;
     if (maxFilenameLengthError) {
-      onNotify(
-        t('settings.maxFilenameLengthTooSmall', { min: MIN_MAX_FILENAME_LENGTH }),
-        'error',
-      );
+      onNotify(t('settings.maxFilenameLengthTooSmall', { min: MIN_MAX_FILENAME_LENGTH }), 'error');
       return;
     }
     const savedDraft = draft;
-    const payload: AppConfig = {
-      ...effective,
-      renameRules: normalizeRenameRules(effective.renameRules, hostOs),
-    };
-    const ok = await onSaveConfig(payload, pathsChanged);
-    if (ok) {
-      setDraft((curr) => (curr === savedDraft ? null : curr));
-    }
-  }, [
-    busy,
-    dirty,
-    draft,
-    effective,
-    filterStatusBusy,
-    hostOs,
-    maxFilenameLengthError,
-    onNotify,
-    onSaveConfig,
-    pathsChanged,
-    t,
-  ]);
+    const ok = await onSaveConfig(
+      { ...effective, renameRules: normalizeRenameRules(effective.renameRules, hostOs) },
+      pathsChanged,
+    );
+    if (ok) setDraft((curr) => (curr === savedDraft ? null : curr));
+  }, [busy, dirty, draft, effective, filterStatusBusy, hostOs, maxFilenameLengthError, onNotify, onSaveConfig, pathsChanged, t]);
 
   const handleSaveRef = useRef(handleSave);
   const pendingShortcutSaveRef = useRef(false);
@@ -174,15 +142,8 @@ export function useSettingsDraft({
   }, []);
 
   const savePartialDraft = useCallback(
-    async ({
-      nextConfig,
-      blocked = false,
-      skipIfEqual = true,
-      mergeSaved,
-    }: SavePartialDraftOptions): Promise<AppConfig | null> => {
-      if (skipIfEqual && configsEqual(nextConfig, config)) {
-        return config;
-      }
+    async ({ nextConfig, blocked = false, skipIfEqual = true, mergeSaved }: SavePartialDraftOptions): Promise<AppConfig | null> => {
+      if (skipIfEqual && configsEqual(nextConfig, config)) return config;
       if (blocked) return null;
       const saved = await onSaveConfig(nextConfig, false);
       if (saved) {
@@ -197,20 +158,6 @@ export function useSettingsDraft({
     [config, configsEqual, onSaveConfig],
   );
 
-  const pickGameFields = (
-    src: AppConfig,
-    enableHotplug = src.enableHotplug,
-  ): Pick<
-    AppConfig,
-    'enableHotplug' | 'enableLiveHotplug' | 'inheritSteamLaunchArgs' | 'gameExePath' | 'gameLaunchArgs'
-  > => ({
-    enableHotplug,
-    enableLiveHotplug: src.enableLiveHotplug,
-    inheritSteamLaunchArgs: src.inheritSteamLaunchArgs,
-    gameExePath: src.gameExePath ?? null,
-    gameLaunchArgs: src.gameLaunchArgs,
-  });
-
   const mergeGameFields = useCallback(
     (curr: AppConfig, saved: AppConfig): AppConfig => ({
       ...curr,
@@ -220,25 +167,26 @@ export function useSettingsDraft({
     [],
   );
 
-  const flushGameDraft = useCallback(async (): Promise<AppConfig | null> => {
-    if (!draft) return config;
-    return savePartialDraft({
-      nextConfig: { ...config, ...pickGameFields(draft) },
-      blocked: busy || filterStatusBusy || gameBusy,
-      mergeSaved: mergeGameFields,
-    });
-  }, [busy, config, draft, filterStatusBusy, gameBusy, mergeGameFields, savePartialDraft]);
+  const flushGameDraft = useCallback(
+    async (): Promise<AppConfig | null> =>
+      draft
+        ? savePartialDraft({
+            nextConfig: { ...config, ...pickGameFields(draft) },
+            blocked: busy || filterStatusBusy || gameBusy,
+            mergeSaved: mergeGameFields,
+          })
+        : config,
+    [busy, config, draft, filterStatusBusy, gameBusy, mergeGameFields, savePartialDraft],
+  );
 
   const setHotplugEnabled = useCallback(
-    async (enabled: boolean): Promise<boolean> => {
-      const saved = await savePartialDraft({
+    async (enabled: boolean): Promise<boolean> =>
+      (await savePartialDraft({
         nextConfig: { ...config, ...pickGameFields(effective, enabled) },
         blocked: busy || filterStatusBusy || gameBusy,
         skipIfEqual: false,
         mergeSaved: mergeGameFields,
-      });
-      return saved !== null;
-    },
+      })) !== null,
     [busy, config, effective, filterStatusBusy, gameBusy, mergeGameFields, savePartialDraft],
   );
 
@@ -248,7 +196,6 @@ export function useSettingsDraft({
     const savedFilterDraft = draft.filter;
     return savePartialDraft({
       nextConfig: { ...config, filter: savedFilterDraft },
-      blocked: false,
       mergeSaved: (curr, saved) => ({
         ...curr,
         filter: curr.filter === savedFilterDraft ? saved.filter : curr.filter,
@@ -262,28 +209,18 @@ export function useSettingsDraft({
   }, [flushGameDraft]);
 
   useEffect(() => {
-    onRegisterFlushGameDraft?.(async () => {
-      const saved = await flushGameDraftRef.current();
-      return saved !== null;
-    });
+    onRegisterFlushGameDraft?.(async () => (await flushGameDraftRef.current()) !== null);
     return () => onRegisterFlushGameDraft?.(null);
   }, [onRegisterFlushGameDraft]);
-
-  const gameDirty = draft !== null && !dequal(pickGameFields(draft), pickGameFields(config));
-
-  const filterDirty =
-    draft !== null &&
-    !dequal(
-      normalizeFilterConfigForDirtyCheck(draft.filter),
-      normalizeFilterConfigForDirtyCheck(config.filter),
-    );
 
   return {
     draft,
     effective,
     dirty,
-    gameDirty,
-    filterDirty,
+    gameDirty: draft !== null && !dequal(pickGameFields(draft), pickGameFields(config)),
+    filterDirty:
+      draft !== null &&
+      !dequal(normalizeFilterConfigForDirtyCheck(draft.filter), normalizeFilterConfigForDirtyCheck(config.filter)),
     pathsChanged,
     saveBarMounted,
     lastPathsChanged,

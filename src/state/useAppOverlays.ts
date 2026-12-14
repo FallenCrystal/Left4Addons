@@ -1,19 +1,19 @@
 import { useCallback, useState } from 'react';
 import type { AddonFolder, AddonSummary, LoadoutProfile } from '../api/ipc';
 
-export interface FolderDialogState {
+interface FolderDialogState {
   open: boolean;
   initial: AddonFolder | null;
   defaultParentId?: string | null;
   preselectedAddonIds?: string[];
 }
 
-export interface ProfileDialogState {
+interface ProfileDialogState {
   open: boolean;
   initial: LoadoutProfile | null;
 }
 
-export interface WorkshopToggleTarget {
+interface WorkshopToggleTarget {
   addon: AddonSummary;
   enabled: boolean;
 }

@@ -65,6 +65,48 @@ fn build_loopback_http_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+pub(super) async fn run_blocking<T: Send + 'static>(
+    f: impl FnOnce() -> Result<T, CoreError> + Send + 'static,
+) -> Result<T, CoreError> {
+    tokio::task::spawn_blocking(f)
+        .await
+        .map_err(|err| CoreError::Io(io::Error::other(err)))?
+}
+
+#[cfg(test)]
+pub(super) fn make_test_mirror(rules: serde_json::Value) -> Arc<MirrorRouter> {
+    let parsed: Vec<crate::mirror::MirrorRule> = serde_json::from_value(rules).unwrap();
+    let mirror = Arc::new(MirrorRouter::from_rules(parsed));
+    mirror.set_no_proxy_for_testing(true);
+    mirror
+}
+
+#[cfg(test)]
+pub(super) fn make_test_engine(
+    runtime_dir: PathBuf,
+    loading_dir: &Path,
+    https_only: bool,
+    mirror: Arc<MirrorRouter>,
+) -> L4aEngine {
+    L4aEngine::with_dependencies(
+        AppPaths::from_runtime_dir(runtime_dir),
+        Arc::new(LocalDb::open_in_memory().unwrap()),
+        AppConfig {
+            loading_dir: loading_dir.to_string_lossy().into_owned(),
+            https_only,
+            ..Default::default()
+        },
+        mirror,
+        Arc::new(crate::steam::MockSteamBridge::new(false)),
+        Arc::new(WorkshopResolver::new(
+            Vec::new(),
+            crate::workshop::SourceRoutingPolicy::default(),
+        )),
+        Arc::new(NullEventSink),
+    )
+    .unwrap()
+}
+
 /// 客户端核心门面：协调本地 SQLite 状态、VPK 扫描与 Dummy v2 对账、生命周期同步、
 /// 断点续传下载以及树状目录组织与预设操作。
 pub struct L4aEngine {

@@ -14,6 +14,14 @@ const IMAGE_NT_OPTIONAL_HDR32_MAGIC: u16 = 0x010B;
 const MAX_EXPORTS: u32 = 65_536;
 const MAX_EXPORT_NAME_LEN: usize = 256;
 
+fn le_u16(buf: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([buf[off], buf[off + 1]])
+}
+
+fn le_u32(buf: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
+}
+
 /// 通过 `read_at(rva, buf)` 在大小为 `image_size` 的已映射 PE32 映像中查找指定按名导出的函数 RVA。
 pub fn find_pe32_export_rva(
     image_size: u32,
@@ -28,8 +36,8 @@ pub fn find_pe32_export_rva(
     if !read_at(0, &mut dos) {
         return None;
     }
-    let e_magic = u16::from_le_bytes([dos[0], dos[1]]);
-    let e_lfanew = i32::from_le_bytes([dos[60], dos[61], dos[62], dos[63]]);
+    let e_magic = le_u16(&dos, 0);
+    let e_lfanew = le_u32(&dos, 60) as i32;
     if e_magic != IMAGE_DOS_SIGNATURE || e_lfanew < 64 {
         return None;
     }
@@ -43,12 +51,12 @@ pub fn find_pe32_export_rva(
     if !read_at(nt_offset, &mut nt) {
         return None;
     }
-    let signature = u32::from_le_bytes([nt[0], nt[1], nt[2], nt[3]]);
-    let machine = u16::from_le_bytes([nt[4], nt[5]]);
-    let size_of_optional = u16::from_le_bytes([nt[20], nt[21]]) as u32;
-    let opt_magic = u16::from_le_bytes([nt[24], nt[25]]);
-    let header_size_of_image = u32::from_le_bytes([nt[80], nt[81], nt[82], nt[83]]);
-    let number_of_rva_and_sizes = u32::from_le_bytes([nt[116], nt[117], nt[118], nt[119]]);
+    let signature = le_u32(&nt, 0);
+    let machine = le_u16(&nt, 4);
+    let size_of_optional = le_u16(&nt, 20) as u32;
+    let opt_magic = le_u16(&nt, 24);
+    let header_size_of_image = le_u32(&nt, 80);
+    let number_of_rva_and_sizes = le_u32(&nt, 116);
     if signature != IMAGE_NT_SIGNATURE
         || machine != IMAGE_FILE_MACHINE_I386
         || opt_magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC
@@ -63,8 +71,8 @@ pub fn find_pe32_export_rva(
     }
 
     // OptionalHeader32 DataDirectory[0] (Export Directory) is at offset 24 + 96 = 120 inside IMAGE_NT_HEADERS32
-    let export_dir_rva = u32::from_le_bytes([nt[120], nt[121], nt[122], nt[123]]);
-    let export_dir_size = u32::from_le_bytes([nt[124], nt[125], nt[126], nt[127]]);
+    let export_dir_rva = le_u32(&nt, 120);
+    let export_dir_size = le_u32(&nt, 124);
     if export_dir_rva == 0
         || export_dir_size < 40
         || export_dir_rva > image_size
@@ -77,11 +85,11 @@ pub fn find_pe32_export_rva(
     if !read_at(export_dir_rva, &mut exp) {
         return None;
     }
-    let num_functions = u32::from_le_bytes([exp[20], exp[21], exp[22], exp[23]]);
-    let num_names = u32::from_le_bytes([exp[24], exp[25], exp[26], exp[27]]);
-    let addr_of_functions = u32::from_le_bytes([exp[28], exp[29], exp[30], exp[31]]);
-    let addr_of_names = u32::from_le_bytes([exp[32], exp[33], exp[34], exp[35]]);
-    let addr_of_ordinals = u32::from_le_bytes([exp[36], exp[37], exp[38], exp[39]]);
+    let num_functions = le_u32(&exp, 20);
+    let num_names = le_u32(&exp, 24);
+    let addr_of_functions = le_u32(&exp, 28);
+    let addr_of_names = le_u32(&exp, 32);
+    let addr_of_ordinals = le_u32(&exp, 36);
 
     if num_functions == 0
         || num_names == 0
@@ -223,10 +231,8 @@ mod tests {
         img
     }
 
-    #[test]
-    fn resolves_real_pe32_export_and_rejects_forwarded_or_64bit() {
-        let img = build_synthetic_pe32_image();
-        let reader = |rva: u32, dst: &mut [u8]| -> bool {
+    fn slice_reader(img: &[u8]) -> impl FnMut(u32, &mut [u8]) -> bool + '_ {
+        move |rva: u32, dst: &mut [u8]| {
             let start = rva as usize;
             let end = start + dst.len();
             if end <= img.len() {
@@ -235,52 +241,31 @@ mod tests {
             } else {
                 false
             }
-        };
+        }
+    }
 
+    #[test]
+    fn resolves_real_pe32_export_and_rejects_forwarded_or_64bit() {
+        let img = build_synthetic_pe32_image();
+        let len = img.len() as u32;
         assert_eq!(
-            find_pe32_export_rva(img.len() as u32, "LoadLibraryW", reader),
+            find_pe32_export_rva(len, "LoadLibraryW", slice_reader(&img)),
             Some(0x1234)
         );
-        assert_eq!(
-            find_pe32_export_rva(img.len() as u32, "ForwardedFn", reader),
-            None
-        );
-        assert_eq!(
-            find_pe32_export_rva(img.len() as u32, "MissingFn", reader),
-            None
-        );
-
-        let mut pe64 = img.clone();
-        pe64[0x80 + 24..0x80 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
-        assert_eq!(
-            find_pe32_export_rva(pe64.len() as u32, "LoadLibraryW", |rva, dst| {
-                let s = rva as usize;
-                dst.copy_from_slice(&pe64[s..s + dst.len()]);
-                true
-            }),
-            None
-        );
-
-        let mut tiny_opt = img.clone();
-        tiny_opt[0x80 + 20..0x80 + 22].copy_from_slice(&96u16.to_le_bytes());
-        assert_eq!(
-            find_pe32_export_rva(tiny_opt.len() as u32, "LoadLibraryW", |rva, dst| {
-                let s = rva as usize;
-                dst.copy_from_slice(&tiny_opt[s..s + dst.len()]);
-                true
-            }),
-            None
-        );
-
-        let mut zero_dirs = img;
-        zero_dirs[0x80 + 116..0x80 + 120].copy_from_slice(&0u32.to_le_bytes());
-        assert_eq!(
-            find_pe32_export_rva(zero_dirs.len() as u32, "LoadLibraryW", |rva, dst| {
-                let s = rva as usize;
-                dst.copy_from_slice(&zero_dirs[s..s + dst.len()]);
-                true
-            }),
-            None
-        );
+        for name in ["ForwardedFn", "MissingFn"] {
+            assert_eq!(find_pe32_export_rva(len, name, slice_reader(&img)), None);
+        }
+        for (offset, patch) in [
+            (0x80 + 24, &0x020Bu16.to_le_bytes()[..]),
+            (0x80 + 20, &96u16.to_le_bytes()[..]),
+            (0x80 + 116, &0u32.to_le_bytes()[..]),
+        ] {
+            let mut mutated = img.clone();
+            mutated[offset..offset + patch.len()].copy_from_slice(patch);
+            assert_eq!(
+                find_pe32_export_rva(mutated.len() as u32, "LoadLibraryW", slice_reader(&mutated)),
+                None
+            );
+        }
     }
 }

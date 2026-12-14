@@ -38,13 +38,17 @@ impl AppPaths {
     }
 
     pub fn ensure_dirs(&self) -> Result<(), CoreError> {
-        fs::create_dir_all(&self.runtime_dir)?;
-        fs::create_dir_all(&self.hooks_dir)?;
-        fs::create_dir_all(&self.config_dir)?;
-        fs::create_dir_all(&self.cache_dir)?;
-        fs::create_dir_all(&self.image_cache_dir)?;
-        fs::create_dir_all(&self.download_cache_dir)?;
-        fs::create_dir_all(&self.hook_cache_dir)?;
+        for dir in [
+            &self.runtime_dir,
+            &self.hooks_dir,
+            &self.config_dir,
+            &self.cache_dir,
+            &self.image_cache_dir,
+            &self.download_cache_dir,
+            &self.hook_cache_dir,
+        ] {
+            fs::create_dir_all(dir)?;
+        }
         Ok(())
     }
 }
@@ -178,108 +182,90 @@ mod tests {
 
     #[test]
     fn load_config_pauses_legacy_llm_only_catalog_and_git_deploy_profiles() {
+        struct MigrationCase<'a> {
+            name: &'a str,
+            filter_body: &'a str,
+            enabled: bool,
+            catalog: bool,
+            llm_only: bool,
+            local_deploy: bool,
+            max_images: Option<u32>,
+        }
         let dir = tempdir().unwrap();
+        let cases = [
+            MigrationCase {
+                name: "llm_only.toml",
+                filter_body: "mode = \"local\"\nlocalCommand = \"python l4filter.py --stdio\"\nenableDirectFlag = false\nllmEnabled = true",
+                enabled: false,
+                catalog: false,
+                llm_only: true,
+                local_deploy: false,
+                max_images: None,
+            },
+            MigrationCase {
+                name: "catalog.toml",
+                filter_body: "mode = \"catalog\"",
+                enabled: false,
+                catalog: true,
+                llm_only: false,
+                local_deploy: false,
+                max_images: None,
+            },
+            MigrationCase {
+                name: "legacy_deploy.toml",
+                filter_body: "mode = \"local\"\npreset = \"strict\"\ntrackLatest = false\npinnedCommit = \"abc1234\"\n[filter.localParams]\nmaxImages = 5",
+                enabled: false,
+                catalog: false,
+                llm_only: false,
+                local_deploy: true,
+                max_images: Some(5),
+            },
+            MigrationCase {
+                name: "minimal_legacy_local.toml",
+                filter_body: "mode = \"local\"",
+                enabled: false,
+                catalog: false,
+                llm_only: false,
+                local_deploy: true,
+                max_images: None,
+            },
+            // Current local config with a stdio command must remain untouched.
+            MigrationCase {
+                name: "normal.toml",
+                filter_body: "mode = \"local\"\nlocalCommand = \"python deploy/l4filter.py --stdio\"\nenableDirectFlag = true",
+                enabled: true,
+                catalog: false,
+                llm_only: false,
+                local_deploy: false,
+                max_images: None,
+            },
+        ];
 
-        let llm_only = dir.path().join("llm_only.toml");
-        fs::write(
-            &llm_only,
-            r#"
-loadingDir = ""
-workshopDir = ""
-
-[filter]
-enabled = true
-mode = "local"
-localCommand = "python l4filter.py --stdio"
-enableDirectFlag = false
-llmEnabled = true
-"#,
-        )
-        .unwrap();
-        let (cfg, mig) = load_config_with_migration(&llm_only).unwrap();
-        assert!(!cfg.filter.enabled);
-        assert!(!cfg.filter.enable_direct_flag);
-        assert!(mig.legacy_llm_only_routing);
-        assert!(!mig.legacy_catalog_mode);
-        assert!(!mig.legacy_local_deployment);
-
-        let catalog_mode = dir.path().join("catalog.toml");
-        fs::write(
-            &catalog_mode,
-            r#"
-loadingDir = ""
-workshopDir = ""
-
-[filter]
-enabled = true
-mode = "catalog"
-"#,
-        )
-        .unwrap();
-        let (cfg, mig) = load_config_with_migration(&catalog_mode).unwrap();
-        assert!(!cfg.filter.enabled);
-        assert!(mig.legacy_catalog_mode);
-
-        let legacy_deploy = dir.path().join("legacy_deploy.toml");
-        fs::write(
-            &legacy_deploy,
-            r#"
-loadingDir = ""
-workshopDir = ""
-
-[filter]
-enabled = true
-mode = "local"
-preset = "strict"
-trackLatest = false
-pinnedCommit = "abc1234"
-
-[filter.localParams]
-maxImages = 5
-"#,
-        )
-        .unwrap();
-        let (cfg, mig) = load_config_with_migration(&legacy_deploy).unwrap();
-        assert!(!cfg.filter.enabled);
-        assert!(mig.legacy_local_deployment);
-        assert_eq!(cfg.filter.max_images, 5);
-
-        let minimal_legacy_local = dir.path().join("minimal_legacy_local.toml");
-        fs::write(
-            &minimal_legacy_local,
-            r#"
-loadingDir = ""
-workshopDir = ""
-
-[filter]
-enabled = true
-mode = "local"
-"#,
-        )
-        .unwrap();
-        let (cfg, mig) = load_config_with_migration(&minimal_legacy_local).unwrap();
-        assert!(!cfg.filter.enabled);
-        assert!(mig.legacy_local_deployment);
-
-        // Current local config with a stdio command must remain untouched.
-        let normal = dir.path().join("normal.toml");
-        fs::write(
-            &normal,
-            r#"
-loadingDir = ""
-workshopDir = ""
-
-[filter]
-enabled = true
-mode = "local"
-localCommand = "python deploy/l4filter.py --stdio"
-enableDirectFlag = true
-"#,
-        )
-        .unwrap();
-        let (cfg, mig) = load_config_with_migration(&normal).unwrap();
-        assert!(cfg.filter.enabled);
-        assert!(!mig.any());
+        for c in cases {
+            let path = dir.path().join(c.name);
+            fs::write(
+                &path,
+                format!(
+                    "loadingDir = \"\"\nworkshopDir = \"\"\n\n[filter]\nenabled = true\n{}\n",
+                    c.filter_body
+                ),
+            )
+            .unwrap();
+            let (cfg, mig) = load_config_with_migration(&path).unwrap();
+            assert_eq!(cfg.filter.enabled, c.enabled, "{}", c.name);
+            assert_eq!(mig.legacy_catalog_mode, c.catalog, "{}", c.name);
+            assert_eq!(mig.legacy_llm_only_routing, c.llm_only, "{}", c.name);
+            assert_eq!(mig.legacy_local_deployment, c.local_deploy, "{}", c.name);
+            if let Some(max_images) = c.max_images {
+                assert_eq!(cfg.filter.max_images, max_images, "{}", c.name);
+            }
+            if c.name == "llm_only.toml" {
+                assert!(!cfg.filter.enable_direct_flag);
+            }
+            if c.enabled {
+                assert!(!mig.any(), "{}", c.name);
+            }
+        }
     }
 
     #[test]

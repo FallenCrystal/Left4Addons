@@ -52,27 +52,30 @@ impl ServerRepo {
                         && (inc.title.is_none() || cur.title == inc.title)
                 });
 
+        fn opt_eq<T: PartialEq>(inc: &Option<T>, cur: &Option<T>) -> bool {
+            inc.is_none() || inc == cur
+        }
+
         prev.record.file_type == item.file_type
             && prev.record.status == item.status
             && prev.record.source == item.source
             && (item.status != WorkshopItemStatus::Active || prev.removed_at.is_none())
             && prev.record.title == item.title
-            && (item.description.is_none() || item.description == prev.record.description)
-            && (item.creator_steam_id.is_none()
-                || item.creator_steam_id == prev.record.creator_steam_id)
-            && (item.creator_name.is_none() || item.creator_name == prev.record.creator_name)
-            && (item.preview_url.is_none() || item.preview_url == prev.record.preview_url)
+            && opt_eq(&item.description, &prev.record.description)
+            && opt_eq(&item.creator_steam_id, &prev.record.creator_steam_id)
+            && opt_eq(&item.creator_name, &prev.record.creator_name)
+            && opt_eq(&item.preview_url, &prev.record.preview_url)
             && prev.record.previews == item.previews
             && prev.record.file_url == item.file_url
-            && (item.file_size.is_none() || item.file_size == prev.record.file_size)
-            && (item.time_created.is_none() || item.time_created == prev.record.time_created)
-            && (item.time_updated.is_none() || item.time_updated == prev.record.time_updated)
+            && opt_eq(&item.file_size, &prev.record.file_size)
+            && opt_eq(&item.time_created, &prev.record.time_created)
+            && opt_eq(&item.time_updated, &prev.record.time_updated)
             && (item.tags.is_empty() || prev.record.tags == item.tags)
             && (item.collection_children.is_empty()
                 || prev.record.collection_children == item.collection_children)
-            && (item.subscriptions.is_none() || item.subscriptions == prev.record.subscriptions)
-            && (item.favorites.is_none() || item.favorites == prev.record.favorites)
-            && (consumer_appid.is_none() || consumer_appid == prev.consumer_appid)
+            && opt_eq(&item.subscriptions, &prev.record.subscriptions)
+            && opt_eq(&item.favorites, &prev.record.favorites)
+            && opt_eq(&consumer_appid, &prev.consumer_appid)
             && deps_unchanged
     }
 
@@ -160,7 +163,8 @@ impl ServerRepo {
                         epoch: "COALESCE(?8, visibility_verified_epoch, unixepoch(visibility_verified_at), ?9)",
                     ),
                     " WHERE workshop_id = ?1
-                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed"
+                     RETURNING ",
+                    item_bucket_columns!(),
                 ))?
                 .query_row(
                     params![

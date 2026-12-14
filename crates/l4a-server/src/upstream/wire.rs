@@ -224,6 +224,8 @@ pub(super) fn decode_response_lossy<Response: RpcMessage>(
     raw: &[u8],
     schema: &MessageSchema,
 ) -> Result<Response, NetworkError> {
+    let malformed =
+        |err| NetworkError::from(MalformedBody::new(EMsg::k_EMsgServiceMethodResponse, err));
     let mut slice = raw;
     match Response::parse(&mut slice) {
         Ok(parsed) => Ok(parsed),
@@ -237,11 +239,7 @@ pub(super) fn decode_response_lossy<Response: RpcMessage>(
                         error = %original_err,
                         "Steam CM response triggered a UTF-8 decode error, but no invalid bytes were found in known string fields (possibly an unhandled new field)"
                     );
-                    return Err(MalformedBody::new(
-                        EMsg::k_EMsgServiceMethodResponse,
-                        original_err,
-                    )
-                    .into());
+                    return Err(malformed(original_err));
                 }
                 Err(sanitize_err) => {
                     tracing::warn!(
@@ -250,11 +248,7 @@ pub(super) fn decode_response_lossy<Response: RpcMessage>(
                         sanitize_error = %sanitize_err,
                         "Steam CM response UTF-8 sanitization failed; keeping original parse error"
                     );
-                    return Err(MalformedBody::new(
-                        EMsg::k_EMsgServiceMethodResponse,
-                        original_err,
-                    )
-                    .into());
+                    return Err(malformed(original_err));
                 }
             };
             tracing::warn!(
@@ -263,10 +257,9 @@ pub(super) fn decode_response_lossy<Response: RpcMessage>(
                 "Steam CM response contained invalid UTF-8 bytes; sanitized lossily and continued parsing"
             );
             let mut sanitized_slice = sanitized.as_slice();
-            Response::parse(&mut sanitized_slice)
-                .map_err(|err| MalformedBody::new(EMsg::k_EMsgServiceMethodResponse, err).into())
+            Response::parse(&mut sanitized_slice).map_err(malformed)
         }
-        Err(err) => Err(MalformedBody::new(EMsg::k_EMsgServiceMethodResponse, err).into()),
+        Err(err) => Err(malformed(err)),
     }
 }
 
@@ -275,69 +268,49 @@ fn sanitize_message_bytes(
     schema: &MessageSchema,
     depth: usize,
     stats: &mut SanitizeStats,
-) -> Result<Vec<u8>, String> {
-    if depth > MAX_SANITIZE_DEPTH {
-        return Err("protobuf nesting depth exceeded".to_string());
-    }
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        depth <= MAX_SANITIZE_DEPTH,
+        "protobuf nesting depth exceeded"
+    );
     let mut is = CodedInputStream::from_bytes(raw);
     let mut out = Vec::with_capacity(raw.len());
     {
         let mut os = CodedOutputStream::vec(&mut out);
-        while let Some(tag) = is.read_raw_tag_or_eof().map_err(|e| e.to_string())? {
-            let field_number = tag >> 3;
-            let wire_type = tag & 0x07;
-            if field_number == 0 {
-                return Err("invalid protobuf field number 0".to_string());
-            }
+        while let Some(tag) = is.read_raw_tag_or_eof()? {
+            let (field_number, wire_type) = (tag >> 3, tag & 0x07);
+            anyhow::ensure!(field_number != 0, "invalid protobuf field number 0");
+            os.write_raw_varint32(tag)?;
             match wire_type {
-                WIRE_TYPE_VARINT => {
-                    let val = is.read_raw_varint64().map_err(|e| e.to_string())?;
-                    os.write_raw_varint32(tag).map_err(|e| e.to_string())?;
-                    os.write_raw_varint64(val).map_err(|e| e.to_string())?;
-                }
+                WIRE_TYPE_VARINT => os.write_raw_varint64(is.read_raw_varint64()?)?,
                 WIRE_TYPE_FIXED64 => {
-                    let val = is.read_raw_little_endian64().map_err(|e| e.to_string())?;
-                    os.write_raw_varint32(tag).map_err(|e| e.to_string())?;
-                    os.write_raw_little_endian64(val)
-                        .map_err(|e| e.to_string())?;
+                    os.write_raw_little_endian64(is.read_raw_little_endian64()?)?
+                }
+                WIRE_TYPE_FIXED32 => {
+                    os.write_raw_little_endian32(is.read_raw_little_endian32()?)?
                 }
                 WIRE_TYPE_LENGTH_DELIMITED => {
-                    let bytes = is.read_bytes().map_err(|e| e.to_string())?;
-                    os.write_raw_varint32(tag).map_err(|e| e.to_string())?;
+                    let bytes = is.read_bytes()?;
                     match schema.get(field_number) {
                         Some(FieldSpec::String) => match std::str::from_utf8(&bytes) {
-                            Ok(_) => {
-                                os.write_bytes_no_tag(&bytes).map_err(|e| e.to_string())?;
-                            }
+                            Ok(_) => os.write_bytes_no_tag(&bytes)?,
                             Err(_) => {
                                 stats.repaired_fields += 1;
-                                let repaired = String::from_utf8_lossy(&bytes);
-                                os.write_bytes_no_tag(repaired.as_bytes())
-                                    .map_err(|e| e.to_string())?;
+                                os.write_bytes_no_tag(String::from_utf8_lossy(&bytes).as_bytes())?;
                             }
                         },
                         Some(FieldSpec::Message(child_schema)) => {
                             let child =
                                 sanitize_message_bytes(&bytes, child_schema, depth + 1, stats)?;
-                            os.write_bytes_no_tag(&child).map_err(|e| e.to_string())?;
+                            os.write_bytes_no_tag(&child)?;
                         }
-                        None => {
-                            os.write_bytes_no_tag(&bytes).map_err(|e| e.to_string())?;
-                        }
+                        None => os.write_bytes_no_tag(&bytes)?,
                     }
                 }
-                WIRE_TYPE_FIXED32 => {
-                    let val = is.read_raw_little_endian32().map_err(|e| e.to_string())?;
-                    os.write_raw_varint32(tag).map_err(|e| e.to_string())?;
-                    os.write_raw_little_endian32(val)
-                        .map_err(|e| e.to_string())?;
-                }
-                other => {
-                    return Err(format!("unsupported protobuf wire type {other}"));
-                }
+                other => anyhow::bail!("unsupported protobuf wire type {other}"),
             }
         }
-        os.flush().map_err(|e| e.to_string())?;
+        os.flush()?;
     }
     Ok(out)
 }

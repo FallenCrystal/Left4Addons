@@ -13,11 +13,7 @@ import {
 export function FilterProgress({ size = 22 }: { size?: number }) {
   const { t } = useTranslation();
   return (
-    <span
-      className="l4a-filter-progress"
-      role="progressbar"
-      aria-label={t('filter.evaluatingMedia')}
-    >
+    <span className="l4a-filter-progress" role="progressbar" aria-label={t('filter.evaluatingMedia')}>
       <LoaderCircle size={size} className="md-spin" aria-hidden="true" />
     </span>
   );
@@ -39,16 +35,12 @@ export function FilterCardOverlay({
       </div>
     );
   }
-
   const showFailureNotice = state.failureDisplay === 'notice';
   return (
     <button
       type="button"
       className="l4a-blur-card-overlay"
-      onClick={(event) => {
-        event.stopPropagation();
-        onReveal();
-      }}
+      onClick={(event) => { event.stopPropagation(); onReveal(); }}
     >
       <span className="l4a-blur-card-chip">
         {showFailureNotice ? <AlertCircle size={14} /> : <Eye size={14} />}
@@ -59,7 +51,7 @@ export function FilterCardOverlay({
 }
 
 export function FilterableItemFrame({
-  as = 'article',
+  as: Tag = 'article',
   className,
   innerClassName = 'l4a-blur-card-inner',
   clickable,
@@ -79,14 +71,13 @@ export function FilterableItemFrame({
   onReveal: () => void;
   children: ReactNode;
 }) {
-  const Tag = as;
   return (
     <Tag
       className={className}
       data-clickable={clickable ? 'true' : undefined}
-      data-selected={selected !== undefined ? (selected ? 'true' : 'false') : undefined}
-      data-muted={muted !== undefined ? (muted ? 'true' : 'false') : undefined}
-      data-blur-card={state.blurWholeCard ? 'true' : 'false'}
+      data-selected={selected !== undefined ? String(selected) : undefined}
+      data-muted={muted !== undefined ? String(muted) : undefined}
+      data-blur-card={String(state.blurWholeCard)}
       data-pending-eval={state.pendingEvaluation ? 'true' : undefined}
     >
       <FilterCardOverlay state={state} onReveal={onReveal} />
@@ -113,33 +104,15 @@ export function FlaggedVerdictCallout({
   const { t } = useTranslation();
   return (
     <div className="l4a-callout">
-      <ShieldAlert
-        size={compact ? 15 : 16}
-        style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-      />
+      <ShieldAlert size={compact ? 15 : 16} style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }} />
       <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
         <div className="l4a-row-wrap" style={{ gap: 6 }}>
-          <span className={compact ? 'md-label-medium' : 'md-label-large'}>
-            {t('filter.flaggedBannerTitle')}
-          </span>
-          <span className="md-pill" data-tone="tertiary">
-            {t(`filter.decisionSource.${verdict.decisionSource}`)}
-          </span>
-          {state.imageSensitive && (
-            <span className="md-pill" data-tone="secondary">
-              [{t('filter.modImageShort')}]
-            </span>
-          )}
-          {state.textSensitive && (
-            <span className="md-pill" data-tone="secondary">
-              [{t('filter.modTextShort')}]
-            </span>
-          )}
+          <span className={compact ? 'md-label-medium' : 'md-label-large'}>{t('filter.flaggedBannerTitle')}</span>
+          <span className="md-pill" data-tone="tertiary">{t(`filter.decisionSource.${verdict.decisionSource}`)}</span>
+          {state.imageSensitive && <span className="md-pill" data-tone="secondary">[{t('filter.modImageShort')}]</span>}
+          {state.textSensitive && <span className="md-pill" data-tone="secondary">[{t('filter.modTextShort')}]</span>}
         </div>
-        <span
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
+        <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
           {t('filter.scoreSummary', {
             score: verdict.evaluatedScore.toFixed(2),
             nsfw: verdict.probabilities.nsfwProb.toFixed(2),
@@ -159,7 +132,6 @@ export function FilterFailureBadge({
   const { t } = useTranslation();
   if (state.blurWholeCard || state.pendingEvaluation || !state.failureDisplay) return null;
   if (state.failureDisplay === 'as_flagged' && state.coverMode !== 'none') return null;
-
   const showFailureNotice = state.failureDisplay === 'notice';
   return (
     <span className="md-pill" data-tone={showFailureNotice ? 'surface' : 'tertiary'}>
@@ -179,12 +151,9 @@ export function FilterStatusPills({
   withExclusionPrefix?: boolean;
 }) {
   const { t } = useTranslation();
-  const levelLabel =
-    state.exclusionActive &&
-    state.exclusionDisplayLevel &&
-    state.exclusionDisplayLevel !== 'normal'
-      ? t(`filter.levels.${state.exclusionDisplayLevel}`)
-      : null;
+  const levelLabel = state.exclusionActive && state.exclusionDisplayLevel && state.exclusionDisplayLevel !== 'normal'
+    ? t(`filter.levels.${state.exclusionDisplayLevel}`)
+    : null;
   return (
     <>
       <FilterFailureBadge state={state} />
@@ -201,10 +170,7 @@ export function FilterStatusPills({
       )}
       {state.showDiagnosticBadge && verdict && (
         <span className="md-pill" data-tone="tertiary">
-          {formatDiagnosticVerdictBadge(verdict, state, {
-            imageTag: t('filter.modImageShort'),
-            textTag: t('filter.modTextShort'),
-          })}
+          {formatDiagnosticVerdictBadge(verdict, state, { imageTag: t('filter.modImageShort'), textTag: t('filter.modTextShort') })}
         </span>
       )}
     </>
@@ -224,9 +190,7 @@ export function RevealedDescription({
   if (state.isBlurCardRevealed) {
     return (
       <div className="l4a-revealed-desc">
-        {state.redactDescription
-          ? t('filter.redactedDescription')
-          : description?.trim() || t('filter.noDescription')}
+        {state.redactDescription ? t('filter.redactedDescription') : description?.trim() || t('filter.noDescription')}
       </div>
     );
   }

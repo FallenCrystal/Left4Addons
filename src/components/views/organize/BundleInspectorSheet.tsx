@@ -5,11 +5,7 @@ import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../a
 import { formatBytes } from '../../../utils/format';
 import { Button, IconButton, Switch } from '../../m3/primitives';
 import type { ExternalAddonFilter } from '../LibraryView';
-import {
-  BundleSheetBase,
-  GroupStatusPill,
-  HiddenMemberCountPill,
-} from './OrganizeShared';
+import { BundleSheetBase, GroupStatusPill, HiddenMemberCountPill } from './OrganizeShared';
 import type { FolderBadgeInfo } from './treeHelpers';
 
 export interface BundleInspectorSheetProps {
@@ -54,9 +50,7 @@ export function BundleInspectorSheet({
   onCopy,
 }: BundleInspectorSheetProps) {
   const { t } = useTranslation();
-  const [trackedBundleId, setTrackedBundleId] = useState<string | null>(
-    inspectedBundle?.id ?? null,
-  );
+  const [trackedBundleId, setTrackedBundleId] = useState<string | null>(inspectedBundle?.id ?? null);
   const [bundleSheetTab, setBundleSheetTab] = useState<'members' | 'maps'>('members');
 
   const currentBundleId = inspectedBundle?.id ?? null;
@@ -88,7 +82,7 @@ export function BundleInspectorSheet({
         <IconButton
           size="sm"
           variant={bundle.locked ? 'filled' : 'tonal'}
-          label={bundle.locked ? t('organize.unlock') : t('organize.lock')}
+          label={t(bundle.locked ? 'organize.unlock' : 'organize.lock')}
           disabled={busy}
           onClick={() => onToggleBundleLock(bundle.id, !bundle.locked)}
         >

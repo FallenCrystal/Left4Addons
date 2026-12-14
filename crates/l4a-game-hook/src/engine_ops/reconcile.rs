@@ -77,6 +77,15 @@ impl<B: EngineBackend> HookStateMachine<B> {
         }
     }
 
+    fn record_map_and_purity(&mut self, map: &str, restricted: bool, strict_purity: bool) {
+        let trimmed = map.trim();
+        if !trimmed.is_empty() {
+            self.last_level_name_short = trimmed.to_string();
+        }
+        self.last_restricted_in_game = restricted;
+        self.last_strict_purity = strict_purity;
+    }
+
     /// Periodic ~250ms main-thread reconciliation:
     /// 1. When returning to Main Menu (`!is_connected`) after in-game hotplugging (`dirty_in_game`),
     ///    runs `update_addon_paths; mission_reload` (outside any `IMaterialSystem` lock!) so
@@ -130,9 +139,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
             if map_changed || restriction_changed {
                 self.reconcile_in_game_vpks(restricted, state.is_in_game, false, false);
-                self.last_level_name_short = new_map.to_string();
-                self.last_restricted_in_game = restricted;
-                self.last_strict_purity = strict_purity;
+                self.record_map_and_purity(new_map, restricted, strict_purity);
             } else if self.pending_transition_reload && state.is_in_game {
                 self.reconcile_in_game_vpks(restricted, true, false, true);
                 self.last_restricted_in_game = restricted;
@@ -141,23 +148,14 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 // Same-map restart or quick reconnect (`c1m1_hotel -> c1m1_hotel`) still triggers
                 // `ShouldLoadAddons`, which resets `m_VPKFiles` to stale `g_AddonInfo` state.
                 self.reconcile_in_game_vpks(restricted, true, true, false);
-                if !new_map.is_empty() {
-                    self.last_level_name_short = new_map.to_string();
-                }
-                self.last_restricted_in_game = restricted;
-                self.last_strict_purity = strict_purity;
+                self.record_map_and_purity(new_map, restricted, strict_purity);
             }
         } else if state.is_connected {
             self.pending_main_menu_post_sync = false;
             self.pending_main_menu_post_sync_model_reload = false;
             let stranded = std::mem::take(&mut self.pending_main_menu_unmounts);
             self.strand_pending_unmounts(stranded);
-            let new_map = state.level_name_short.trim();
-            if !new_map.is_empty() {
-                self.last_level_name_short = new_map.to_string();
-            }
-            self.last_restricted_in_game = restricted;
-            self.last_strict_purity = strict_purity;
+            self.record_map_and_purity(&state.level_name_short, restricted, strict_purity);
         } else {
             if self.pending_main_menu_post_sync {
                 self.reconcile_post_main_menu_cmd();

@@ -1,5 +1,41 @@
-import { vi } from 'vitest';
-import type { CatalogOverviewResponse } from './api';
+import { act, cleanup, fireEvent } from '@testing-library/react';
+import { afterEach, vi } from 'vitest';
+import {
+  DEFAULT_MCP_STATUS,
+  type CatalogMcpStatus,
+  type CatalogOverviewResponse,
+  type WorkshopItemRecord,
+} from './api';
+
+export function setupCatalogTestAfterEach() {
+  afterEach(() => {
+    cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+}
+
+export function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+export async function actClick(target: Element) {
+  await act(async () => {
+    fireEvent.click(target);
+  });
+}
+
+export async function actAdvanceTimers(ms: number) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
 
 export function createOverviewFixture(
   overrides: {
@@ -49,6 +85,39 @@ export function createOverviewFixture(
     configPath: null,
     bindAddr: '127.0.0.1:8787',
     dbPath: ':memory:',
+  };
+}
+
+export function createMcpFixture(
+  overrides: Partial<Omit<CatalogMcpStatus, 'config'>> & {
+    config?: Partial<CatalogMcpStatus['config']>;
+  } = {},
+): CatalogMcpStatus {
+  const { config, ...rest } = overrides;
+  return {
+    ...DEFAULT_MCP_STATUS,
+    ...rest,
+    config: {
+      ...DEFAULT_MCP_STATUS.config,
+      ...config,
+    },
+  };
+}
+
+export function createItemFixture(
+  overrides: Partial<WorkshopItemRecord> = {},
+): WorkshopItemRecord {
+  return {
+    workshopId: '4201',
+    fileType: 'item',
+    status: 'active',
+    title: 'Saved title',
+    tags: [],
+    dependencies: [],
+    collectionChildren: [],
+    source: 'steam_kit',
+    fetchedAt: '2026-01-01T00:00:00Z',
+    ...overrides,
   };
 }
 

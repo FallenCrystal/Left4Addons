@@ -1,4 +1,4 @@
-use super::{bad_gateway, bad_request, spawn_detached, AdminActor, ApiResult, RouteState};
+use super::{bad_gateway, bad_request, AdminActor, ApiResult, RouteState};
 use axum::{extract::State, Json};
 use l4a_protocol::{
     CatalogSteamStatus, SetRefreshTokenRequest, StartCredentialsAuthRequest, SteamAuthFlowStatus,
@@ -72,46 +72,29 @@ pub(super) async fn admin_steam_set_token(
     Json(req): Json<SetRefreshTokenRequest>,
 ) -> ApiResult<CatalogSteamStatus> {
     let account = req.account_name.trim().to_string();
-    let status = spawn_detached(async move {
-        let status = state
-            .server
-            .upstream
-            .set_refresh_token(req.account_name, req.refresh_token)
-            .await
-            .map_err(bad_request)?;
-        state
-            .audit(
-                actor,
-                "steam_auth_token",
-                format!("绑定 Steam 账号 {account} Refresh Token"),
-            )
-            .await;
-        Ok(status)
-    })
-    .await?;
-    Ok(Json(status))
+    let upstream = state.server.upstream.clone();
+    state
+        .run_audited(actor, "steam_auth_token", async move {
+            let status = upstream
+                .set_refresh_token(req.account_name, req.refresh_token)
+                .await
+                .map_err(bad_request)?;
+            Ok((status, format!("绑定 Steam 账号 {account} Refresh Token")))
+        })
+        .await
+        .map(Json)
 }
 
 pub(super) async fn admin_steam_switch_anonymous(
     State(state): State<RouteState>,
     AdminActor(actor): AdminActor,
 ) -> ApiResult<CatalogSteamStatus> {
-    let status = spawn_detached(async move {
-        let status = state
-            .server
-            .upstream
-            .switch_anonymous()
-            .await
-            .map_err(bad_gateway)?;
-        state
-            .audit(
-                actor,
-                "steam_auth_anonymous",
-                "切换回匿名 SteamKit CM 会话".into(),
-            )
-            .await;
-        Ok(status)
-    })
-    .await?;
-    Ok(Json(status))
+    let upstream = state.server.upstream.clone();
+    state
+        .run_audited(actor, "steam_auth_anonymous", async move {
+            let status = upstream.switch_anonymous().await.map_err(bad_gateway)?;
+            Ok((status, "切换回匿名 SteamKit CM 会话".into()))
+        })
+        .await
+        .map(Json)
 }

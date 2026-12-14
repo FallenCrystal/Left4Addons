@@ -1,7 +1,15 @@
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
-import { afterEach, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { expect, it, vi } from 'vitest';
 import { App } from './App';
-import { BASE_MCP_SNAPSHOT, mockAdminFetch } from './testHelpers';
+import {
+  BASE_MCP_SNAPSHOT,
+  actAdvanceTimers,
+  actClick,
+  createItemFixture,
+  deferred,
+  mockAdminFetch,
+  setupCatalogTestAfterEach,
+} from './testHelpers';
 
 vi.mock('./components/OverviewPanel', () => ({
   OverviewPanel: ({ onInspectItem }: { onInspectItem: (id: string) => void }) => (
@@ -9,42 +17,29 @@ vi.mock('./components/OverviewPanel', () => ({
   ),
 }));
 
-afterEach(() => {
-  cleanup();
-  vi.useRealTimers();
-  vi.unstubAllGlobals();
-});
+setupCatalogTestAfterEach();
+
+async function renderApp() {
+  await act(async () => {
+    render(<App />);
+  });
+}
 
 it('keeps the override draft and audit reason when the overview polls', async () => {
   vi.useFakeTimers();
-  const detail = {
-    item: {
-      workshopId: '4201',
-      status: 'active',
-      title: 'Saved title',
-      tags: [],
-      dependencies: [],
-      collectionChildren: [],
-    },
-    revisions: [],
-  };
+  const detail = { item: createItemFixture(), revisions: [] };
   const fetchMock = mockAdminFetch({
     extra: (path) => (path.endsWith('/items/4201') ? Response.json(detail) : undefined),
   });
 
-  await act(async () => {
-    render(<App />);
-  });
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'Inspect item' }));
-  });
+  await renderApp();
+  await actClick(screen.getByRole('button', { name: 'Inspect item' }));
+
   const reason = screen.getByPlaceholderText<HTMLInputElement>('如：上游误删，锁定历史元数据与依赖边');
   fireEvent.change(reason, { target: { value: 'Draft audit reason' } });
   fireEvent.change(screen.getByDisplayValue('Saved title'), { target: { value: 'Draft title' } });
 
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(8000);
-  });
+  await actAdvanceTimers(8000);
 
   expect(reason.value).toBe('Draft audit reason');
   expect(screen.getByDisplayValue('Draft title')).toBeTruthy();
@@ -66,15 +61,13 @@ it('keeps the console open on a failed logout and lets the admin retry', async (
     },
   });
 
-  await act(async () => {
-    render(<App />);
-  });
+  await renderApp();
   const logout = screen.getByRole('button', { name: '退出 (admin)' });
-  await act(async () => fireEvent.click(logout));
+  await actClick(logout);
   expect(screen.getByRole('status').textContent).toContain('退出未完成，请重试');
   expect(screen.getByRole('button', { name: '退出 (admin)' })).toBeTruthy();
 
-  await act(async () => fireEvent.click(logout));
+  await actClick(logout);
   expect(logoutAttempts).toBe(2);
   expect(screen.queryByRole('button', { name: '退出 (admin)' })).toBeNull();
 });
@@ -83,15 +76,11 @@ it('reloads overrides on unlock and can explicitly clear a cached download URL',
   const oldUrl = 'https://example.test/old.vpk';
   const newUrl = 'https://example.test/new.vpk';
   const locked = {
-    item: {
-      workshopId: '4201',
-      status: 'active',
+    item: createItemFixture({
       title: 'Override',
-      tags: [],
       dependencies: [{ workshopId: '4202', required: true }],
-      collectionChildren: [],
       fileUrl: oldUrl,
-    },
+    }),
     isAdminOverride: true,
     revisions: [],
   };
@@ -120,16 +109,14 @@ it('reloads overrides on unlock and can explicitly clear a cached download URL',
     },
   });
 
-  await act(async () => {
-    render(<App />);
-  });
-  await act(async () => fireEvent.click(screen.getByRole('button', { name: 'Inspect item' })));
+  await renderApp();
+  await actClick(screen.getByRole('button', { name: 'Inspect item' }));
   expect(screen.getByDisplayValue(oldUrl)).toBeTruthy();
-  await act(async () => fireEvent.click(screen.getByRole('button', { name: '解除覆写锁定' })));
+  await actClick(screen.getByRole('button', { name: '解除覆写锁定' }));
 
   expect(screen.getByDisplayValue('Fresh title')).toBeTruthy();
   fireEvent.change(screen.getByDisplayValue(newUrl), { target: { value: '' } });
-  await act(async () => fireEvent.click(screen.getByRole('button', { name: '保存并锁定覆写' })));
+  await actClick(screen.getByRole('button', { name: '保存并锁定覆写' }));
   expect(overridePayload).toMatchObject({
     fileUrl: '',
     dependencies: [{ workshopId: '4203', required: true }],
@@ -145,31 +132,23 @@ it('pauses overview polling while hidden, refreshes on visibility restore, and s
   });
 
   let overviewCalls = 0;
-  let resolveSlowOverview: ((res: Response) => void) | null = null;
+  const slowOverview = deferred<Response>();
   mockAdminFetch({
     overview: () => {
       overviewCalls += 1;
-      if (overviewCalls === 2) {
-        return new Promise<Response>((resolve) => {
-          resolveSlowOverview = resolve;
-        });
-      }
+      if (overviewCalls === 2) return slowOverview.promise;
       return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
     },
   });
 
   try {
-    await act(async () => {
-      render(<App />);
-    });
+    await renderApp();
     expect(overviewCalls).toBe(1);
 
     // Hide the tab: multiple 8s intervals must not trigger background /overview fetches.
     visibility = 'hidden';
     document.dispatchEvent(new Event('visibilitychange'));
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(24000);
-    });
+    await actAdvanceTimers(24000);
     expect(overviewCalls).toBe(1);
 
     // Becoming visible immediately starts an overview refresh (#2, held pending).
@@ -178,23 +157,18 @@ it('pauses overview polling while hidden, refreshes on visibility restore, and s
       document.dispatchEvent(new Event('visibilitychange'));
     });
     expect(overviewCalls).toBe(2);
-    expect(resolveSlowOverview).not.toBeNull();
 
     // While poll #2 is still in flight, subsequent 8s ticks must NOT stack duplicate polls.
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(16000);
-    });
+    await actAdvanceTimers(16000);
     expect(overviewCalls).toBe(2);
 
     // Once poll #2 settles, the next 8s interval polls normally again (#3).
     await act(async () => {
-      resolveSlowOverview?.(
+      slowOverview.resolve(
         Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
       );
     });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(8000);
-    });
+    await actAdvanceTimers(8000);
     expect(overviewCalls).toBe(3);
   } finally {
     Object.defineProperty(document, 'visibilityState', {
@@ -222,18 +196,12 @@ it('resumes overview polling after a stalled request reaches its deadline', asyn
     },
   });
 
-  await act(async () => {
-    render(<App />);
-  });
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(24_000);
-  });
+  await renderApp();
+  await actAdvanceTimers(24_000);
   expect(overviewCalls).toBe(2);
   expect(stalledSignal?.aborted).toBe(false);
 
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(8_000);
-  });
+  await actAdvanceTimers(8_000);
   expect(stalledSignal?.aborted).toBe(true);
   expect(overviewCalls).toBe(3);
 });
@@ -241,17 +209,13 @@ it('resumes overview polling after a stalled request reaches its deadline', asyn
 it('starts a fresh overview poll when an in-flight poll is superseded by a config update', async () => {
   vi.useFakeTimers();
   let overviewCalls = 0;
-  let resolveStaleOverview: ((res: Response) => void) | null = null;
+  const staleOverview = deferred<Response>();
 
   mockAdminFetch({
     csrfToken: 'csrf-tok',
     overview: () => {
       overviewCalls += 1;
-      if (overviewCalls === 2) {
-        return new Promise<Response>((resolve) => {
-          resolveStaleOverview = resolve;
-        });
-      }
+      if (overviewCalls === 2) return staleOverview.promise;
       return Response.json({
         steam: { connectionState: 'connected', mode: 'anonymous' },
         mcp: BASE_MCP_SNAPSHOT,
@@ -259,44 +223,32 @@ it('starts a fresh overview poll when an in-flight poll is superseded by a confi
     },
     extra: (path, init) => {
       if (path.endsWith('/admin/config/mcp') && init?.method === 'PATCH') {
-        const body = JSON.parse(String(init.body));
-        return Response.json({ ...BASE_MCP_SNAPSHOT, config: body });
+        return Response.json({ ...BASE_MCP_SNAPSHOT, config: JSON.parse(String(init.body)) });
       }
       return undefined;
     },
   });
 
-  await act(async () => {
-    render(<App />);
-  });
+  await renderApp();
   expect(overviewCalls).toBe(1);
 
   // Start poll #2 at t = 8s (remains pending).
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(8_000);
-  });
+  await actAdvanceTimers(8_000);
   expect(overviewCalls).toBe(2);
-  expect(resolveStaleOverview).not.toBeNull();
 
   // Supersede poll #2 via McpPanel config save (`handleMcpUpdated` advances overviewEpochRef).
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'MCP 接入' }));
-  });
+  await actClick(screen.getByRole('button', { name: 'MCP 接入' }));
   fireEvent.change(screen.getByLabelText('MCP 服务显示名称（可选）'), {
     target: { value: 'Catalog MCP' },
   });
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: '保存并热生效' }));
-  });
+  await actClick(screen.getByRole('button', { name: '保存并热生效' }));
 
   // Next 8s tick must NOT wait on superseded poll #2.
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(8_000);
-  });
+  await actAdvanceTimers(8_000);
   expect(overviewCalls).toBe(3);
 
   await act(async () => {
-    resolveStaleOverview?.(
+    staleOverview.resolve(
       Response.json({
         steam: { connectionState: 'disconnected', mode: 'anonymous' },
         mcp: BASE_MCP_SNAPSHOT,
@@ -308,35 +260,19 @@ it('starts a fresh overview poll when an in-flight poll is superseded by a confi
 it('opens the console shell immediately during startup migration and recovers automatically when overview becomes ready', async () => {
   vi.useFakeTimers();
   let overviewCalls = 0;
+  const migrationResp = (error: string) =>
+    Response.json({ starting: true, error }, { status: 503 });
 
   mockAdminFetch({
     overview: () => {
       overviewCalls += 1;
-      if (overviewCalls === 1) {
-        return new Response(
-          JSON.stringify({
-            starting: true,
-            error: '数据库正在执行启动迁移：正在校验全文检索索引…',
-          }),
-          { status: 503, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
-      if (overviewCalls === 2) {
-        return new Response(
-          JSON.stringify({
-            starting: true,
-            error: '数据库正在执行启动迁移：正在预热目录统计缓存…',
-          }),
-          { status: 503, headers: { 'Content-Type': 'application/json' } },
-        );
-      }
+      if (overviewCalls === 1) return migrationResp('数据库正在执行启动迁移：正在校验全文检索索引…');
+      if (overviewCalls === 2) return migrationResp('数据库正在执行启动迁移：正在预热目录统计缓存…');
       return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
     },
   });
 
-  await act(async () => {
-    render(<App />);
-  });
+  await renderApp();
 
   // Console navigation and logout button render immediately without hanging on session init.
   expect(screen.getByRole('button', { name: '退出 (admin)' })).toBeTruthy();
@@ -346,16 +282,12 @@ it('opens the console shell immediately during startup migration and recovers au
   expect(screen.queryByRole('status')).toBeNull();
 
   // 3s bootstrap retry updates the live migration phase.
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(3_000);
-  });
+  await actAdvanceTimers(3_000);
   expect(overviewCalls).toBe(2);
   expect(screen.getByText('数据库正在执行启动迁移：正在预热目录统计缓存…')).toBeTruthy();
 
   // Next 3s bootstrap retry transitions seamlessly into OverviewPanel.
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(3_000);
-  });
+  await actAdvanceTimers(3_000);
   expect(overviewCalls).toBe(3);
   expect(screen.getByRole('button', { name: 'Inspect item' })).toBeTruthy();
 });
@@ -369,19 +301,13 @@ it('switches to MCP tab and preserves unsaved MCP draft across overview polls', 
     },
   });
 
-  await act(async () => {
-    render(<App />);
-  });
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button', { name: 'MCP 接入' }));
-  });
+  await renderApp();
+  await actClick(screen.getByRole('button', { name: 'MCP 接入' }));
 
   const nameInput = screen.getByLabelText<HTMLInputElement>('MCP 服务显示名称（可选）');
   fireEvent.change(nameInput, { target: { value: '自定义工坊 MCP' } });
 
-  await act(async () => {
-    await vi.advanceTimersByTimeAsync(8_000);
-  });
+  await actAdvanceTimers(8_000);
 
   expect(nameInput.value).toBe('自定义工坊 MCP');
   expect(screen.getByText('有未保存修改')).toBeTruthy();

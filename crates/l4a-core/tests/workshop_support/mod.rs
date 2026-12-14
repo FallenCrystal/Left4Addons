@@ -1,11 +1,20 @@
 #![allow(dead_code)]
 
 use axum::Router;
-use l4a_core::workshop::{DownloadProgress, DownloadRequest};
-use l4a_protocol::WorkshopId;
-use serde_json::json;
+use chrono::Utc;
+use l4a_core::mirror::MirrorRouter;
+use l4a_core::workshop::{
+    CatalogBackendProvider, DownloadProgress, DownloadRequest, DownloadResult, ResilientDownloader,
+    SourceRoutingPolicy, SteamWebApiProvider, WorkshopError, WorkshopProvider, WorkshopResolver,
+};
+use l4a_protocol::{
+    MetadataSource, SearchQuery, SearchSource, WorkshopDependency, WorkshopFileType, WorkshopId,
+    WorkshopItemRecord, WorkshopItemStatus,
+};
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -15,6 +24,136 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio::time::timeout;
+
+pub fn test_mirror() -> Arc<MirrorRouter> {
+    let mirror = Arc::new(MirrorRouter::empty());
+    mirror.set_no_proxy_for_testing(true);
+    mirror
+}
+
+pub fn test_downloader(cache: &Path) -> ResilientDownloader {
+    ResilientDownloader::new(cache, test_mirror())
+}
+
+pub fn download_req(
+    wid: u64,
+    url: impl Into<String>,
+    dest_path: PathBuf,
+    max_retries: usize,
+) -> DownloadRequest {
+    DownloadRequest {
+        workshop_id: WorkshopId(wid),
+        url: url.into(),
+        dest_path,
+        max_retries,
+    }
+}
+
+pub async fn dl_ok(dl: &ResilientDownloader, req: &DownloadRequest) -> DownloadResult {
+    dl.download(req, tokio_util::sync::CancellationToken::new(), None)
+        .await
+        .unwrap()
+}
+
+pub async fn dl_err(dl: &ResilientDownloader, req: &DownloadRequest) -> WorkshopError {
+    dl.download(req, tokio_util::sync::CancellationToken::new(), None)
+        .await
+        .unwrap_err()
+}
+
+pub fn assert_unique_conns(served: &Mutex<Vec<usize>>, expected_total: usize, msg: &str) {
+    let conns = served.lock().unwrap();
+    assert_eq!(conns.len(), expected_total);
+    let unique: HashSet<usize> = conns.iter().copied().collect();
+    assert_eq!(unique.len(), 1, "{msg}");
+}
+
+pub fn sdk_item(id: u64, title: &str, deps: &[u64]) -> WorkshopItemRecord {
+    WorkshopItemRecord {
+        workshop_id: WorkshopId::new(id).unwrap(),
+        file_type: WorkshopFileType::Item,
+        status: WorkshopItemStatus::Active,
+        title: title.into(),
+        description: None,
+        creator_steam_id: None,
+        creator_name: None,
+        preview_url: None,
+        previews: Vec::new(),
+        file_url: None,
+        file_size: Some(4096),
+        time_created: None,
+        time_updated: Some(1_700_001_000),
+        tags: vec!["Campaigns".into()],
+        dependencies: deps
+            .iter()
+            .map(|&d| WorkshopDependency {
+                workshop_id: WorkshopId::new(d).unwrap(),
+                title: None,
+                required: true,
+            })
+            .collect(),
+        collection_children: Vec::new(),
+        subscriptions: None,
+        favorites: None,
+        source: MetadataSource::SteamworksSdk,
+        fetched_at: Utc::now(),
+    }
+}
+
+pub fn catalog_item_json(id: &str, title: &str, file_url: Option<&str>, source: &str) -> Value {
+    let mut item = json!({
+        "workshopId": id,
+        "fileType": "item",
+        "status": "active",
+        "title": title,
+        "tags": ["Campaigns"],
+        "dependencies": [],
+        "source": source,
+        "fetchedAt": "2026-11-24T00:00:00Z"
+    });
+    if let Some(url) = file_url {
+        item["fileUrl"] = json!(url);
+    }
+    item
+}
+
+pub fn catalog_search_json(items: Vec<Value>, page_size: u64) -> Value {
+    json!({
+        "items": items.clone(),
+        "total": items.len(),
+        "page": 1,
+        "pageSize": page_size,
+        "source": "catalog_server"
+    })
+}
+
+pub fn steam_details_json(details: Vec<Value>) -> Value {
+    json!({ "response": { "publishedfiledetails": details } })
+}
+
+pub fn steam_collections_json(details: Vec<Value>) -> Value {
+    json!({ "response": { "collectiondetails": details } })
+}
+
+pub fn catalog_provider(url: String) -> Arc<dyn WorkshopProvider> {
+    Arc::new(CatalogBackendProvider::new(url, test_mirror()))
+}
+
+pub fn steam_web_provider(url: String) -> Arc<dyn WorkshopProvider> {
+    Arc::new(SteamWebApiProvider::with_base_url(url, test_mirror()))
+}
+
+pub fn resolver(providers: Vec<Arc<dyn WorkshopProvider>>) -> WorkshopResolver {
+    WorkshopResolver::new(providers, SourceRoutingPolicy::default())
+}
+
+pub fn search_q(query: Option<&str>, search_source: Option<SearchSource>) -> SearchQuery {
+    SearchQuery {
+        query: query.map(str::to_owned),
+        search_source,
+        ..SearchQuery::default()
+    }
+}
 
 pub async fn start_router(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -42,26 +181,9 @@ pub fn seed_partial(
     total_size: Option<u64>,
     etag: Option<&str>,
 ) {
-    seed_partial_with_etag_raw(
-        cache,
-        request.workshop_id,
-        &request.url,
-        request.dest_path.file_name().unwrap().to_str().unwrap(),
-        bytes,
-        total_size,
-        etag,
-    );
-}
-
-pub fn seed_partial_with_etag_raw(
-    cache: &Path,
-    wid: WorkshopId,
-    url: &str,
-    dest_file_name: &str,
-    bytes: &[u8],
-    total_size: Option<u64>,
-    etag: Option<&str>,
-) {
+    let wid = request.workshop_id;
+    let url = &request.url;
+    let dest_file_name = request.dest_path.file_name().unwrap().to_str().unwrap();
     std::fs::create_dir_all(cache).unwrap();
     std::fs::write(cache.join(format!("{wid}.vpk.part")), bytes).unwrap();
     std::fs::write(
@@ -109,10 +231,7 @@ where
 
     let served_conns_bg = Arc::clone(&served_conns);
     tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
-                break;
-            };
+        while let Ok((mut socket, _)) = listener.accept().await {
             let conn_id = next_conn_id.fetch_add(1, Ordering::SeqCst);
             let served_conn = Arc::clone(&served_conns_bg);
             let handler_conn = Arc::clone(&handler);
@@ -134,8 +253,7 @@ where
                     };
                     let header_text = String::from_utf8_lossy(&pending[..end]).into_owned();
                     let mut lines = header_text.lines();
-                    let request_line = lines.next().unwrap_or_default();
-                    let mut parts = request_line.split_whitespace();
+                    let mut parts = lines.next().unwrap_or_default().split_whitespace();
                     let method = parts.next().unwrap_or_default().to_string();
                     let path = parts.next().unwrap_or_default().to_string();
                     let content_length = lines

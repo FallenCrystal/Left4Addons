@@ -11,9 +11,7 @@ use axum::{
     Router,
 };
 use futures_util::{stream, StreamExt};
-use l4a_core::mirror::MirrorRouter;
-use l4a_core::workshop::{DownloadRequest, ResilientDownloader, WorkshopError};
-use l4a_protocol::WorkshopId;
+use l4a_core::workshop::WorkshopError;
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
     Arc, Mutex,
@@ -25,7 +23,9 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, Notify};
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
-use workshop_support::{seed_partial, start_router, wait_for_progress};
+use workshop_support::{
+    dl_err, dl_ok, download_req, seed_partial, start_router, test_downloader, wait_for_progress,
+};
 
 #[tokio::test]
 async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials() {
@@ -58,10 +58,7 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
                     requests.fetch_add(1, Ordering::SeqCst);
                     return (
                         StatusCode::PARTIAL_CONTENT,
-                        [
-                            (header::CONTENT_RANGE, "bytes 2-3/4"),
-                            (header::ETAG, "\"v1\""),
-                        ],
+                        [(CONTENT_RANGE, "bytes 2-3/4"), (ETAG, "\"v1\"")],
                         "YZ",
                     )
                         .into_response();
@@ -69,7 +66,7 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
                 match status {
                     StatusCode::OK => (status, "WXYZ").into_response(),
                     StatusCode::PARTIAL_CONTENT => {
-                        (status, [(header::CONTENT_RANGE, "bytes 2-3/4")], "YZ").into_response()
+                        (status, [(CONTENT_RANGE, "bytes 2-3/4")], "YZ").into_response()
                     }
                     _ => status.into_response(),
                 }
@@ -94,16 +91,14 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
     .await;
 
     let dir = tempdir().unwrap();
-    let mirror = Arc::new(MirrorRouter::empty());
-    mirror.set_no_proxy_for_testing(true);
-    let downloader = ResilientDownloader::new(dir.path(), mirror)
-        .with_progress_intervals(Duration::ZERO, Duration::from_secs(1));
-    let req = DownloadRequest {
-        workshop_id: WorkshopId(784),
-        url: format!("{entry}/redirect"),
-        dest_path: dir.path().join("addon.vpk"),
-        max_retries: 0,
-    };
+    let downloader =
+        test_downloader(dir.path()).with_progress_intervals(Duration::ZERO, Duration::from_secs(1));
+    let req = download_req(
+        784,
+        format!("{entry}/redirect"),
+        dir.path().join("addon.vpk"),
+        0,
+    );
     let result = downloader
         .download(
             &req,
@@ -128,10 +123,7 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
         .remove("resourceFingerprint");
 
     switched.store(true, Ordering::SeqCst);
-    let error = downloader
-        .download(&req, CancellationToken::new(), None)
-        .await
-        .unwrap_err();
+    let error = dl_err(&downloader, &req).await;
     assert!(matches!(
         error,
         WorkshopError::HttpStatus { status: 503, .. }
@@ -141,10 +133,7 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
     assert_eq!(range_requests.load(Ordering::SeqCst), 1);
 
     *replacement_status.lock().unwrap() = StatusCode::OK;
-    let result = downloader
-        .download(&req, CancellationToken::new(), None)
-        .await
-        .unwrap();
+    let result = dl_ok(&downloader, &req).await;
     assert_eq!(result.resumed_from, 0);
     assert_eq!(std::fs::read(&req.dest_path).unwrap(), b"WXYZ");
     assert_eq!(range_requests.load(Ordering::SeqCst), 2);
@@ -154,19 +143,13 @@ async fn downloader_restarts_on_redirect_target_change_and_for_legacy_partials()
     let legacy_meta = serde_json::to_vec(&legacy).unwrap();
     std::fs::write(&meta_path, &legacy_meta).unwrap();
     *replacement_status.lock().unwrap() = StatusCode::PARTIAL_CONTENT;
-    let error = downloader
-        .download(&req, CancellationToken::new(), None)
-        .await
-        .unwrap_err();
+    let error = dl_err(&downloader, &req).await;
     assert!(matches!(error, WorkshopError::IntegrityMismatch(_)));
     assert_eq!(std::fs::read(&part_path).unwrap(), partial);
     assert_eq!(std::fs::read(&meta_path).unwrap(), legacy_meta);
 
     *replacement_status.lock().unwrap() = StatusCode::OK;
-    let result = downloader
-        .download(&req, CancellationToken::new(), None)
-        .await
-        .unwrap();
+    let result = dl_ok(&downloader, &req).await;
     assert_eq!(result.resumed_from, 0);
     assert_eq!(std::fs::read(&req.dest_path).unwrap(), b"WXYZ");
     assert_eq!(range_requests.load(Ordering::SeqCst), 2);
@@ -184,78 +167,75 @@ async fn downloader_restarts_when_an_unrecognized_signed_url_rotates() {
         let redirect_requests = Arc::new(AtomicUsize::new(0));
         let prefix_downloaded = Arc::new(Notify::new());
         let progress = Arc::clone(&prefix_downloaded);
-        let app = Router::new()
-            .route(
-                "/download",
-                get(move || {
-                    let query = if redirect_requests.fetch_add(1, Ordering::SeqCst) == 0 {
-                        OLD_QUERY
-                    } else {
-                        NEW_QUERY
-                    };
-                    async move {
-                        (
-                            StatusCode::FOUND,
-                            [(header::LOCATION, format!("/addon.vpk?{query}"))],
-                        )
-                    }
-                }),
-            )
-            .route(
-                "/addon.vpk",
-                get(move |headers: HeaderMap, uri: Uri| {
-                    downloads.fetch_add(1, Ordering::SeqCst);
-                    let prefix_downloaded = Arc::clone(&prefix_downloaded);
-                    async move {
-                        if uri.query() == Some(OLD_QUERY) {
-                            let body = Body::from_stream(
-                                stream::iter([Ok::<_, std::io::Error>("abc")]).chain(stream::once(
-                                    async move {
-                                        prefix_downloaded.notified().await;
-                                        Err(std::io::Error::other("interrupted transfer"))
-                                    },
-                                )),
-                            );
-                            return (
-                                StatusCode::OK,
-                                [(header::CONTENT_LENGTH, "6"), (header::ETAG, STRONG_ETAG)],
-                                body,
+        let base_url = start_router(
+            Router::new()
+                .route(
+                    "/download",
+                    get(move || {
+                        let query = if redirect_requests.fetch_add(1, Ordering::SeqCst) == 0 {
+                            OLD_QUERY
+                        } else {
+                            NEW_QUERY
+                        };
+                        async move {
+                            (
+                                StatusCode::FOUND,
+                                [(header::LOCATION, format!("/addon.vpk?{query}"))],
                             )
-                                .into_response();
                         }
-                        if let Some(range) = headers.get(header::RANGE) {
-                            assert_eq!(range, "bytes=3-");
-                            return (
-                                StatusCode::PARTIAL_CONTENT,
-                                [
-                                    (header::CONTENT_RANGE, "bytes 3-5/6"),
-                                    (header::ETAG, STRONG_ETAG),
-                                ],
-                                "def",
-                            )
-                                .into_response();
+                    }),
+                )
+                .route(
+                    "/addon.vpk",
+                    get(move |headers: HeaderMap, uri: Uri| {
+                        downloads.fetch_add(1, Ordering::SeqCst);
+                        let prefix_downloaded = Arc::clone(&prefix_downloaded);
+                        async move {
+                            if uri.query() == Some(OLD_QUERY) {
+                                let body = Body::from_stream(
+                                    stream::iter([Ok::<_, std::io::Error>("abc")]).chain(
+                                        stream::once(async move {
+                                            prefix_downloaded.notified().await;
+                                            Err(std::io::Error::other("interrupted transfer"))
+                                        }),
+                                    ),
+                                );
+                                return (
+                                    StatusCode::OK,
+                                    [(header::CONTENT_LENGTH, "6"), (ETAG, STRONG_ETAG)],
+                                    body,
+                                )
+                                    .into_response();
+                            }
+                            if let Some(range) = headers.get(header::RANGE) {
+                                assert_eq!(range, "bytes=3-");
+                                return (
+                                    StatusCode::PARTIAL_CONTENT,
+                                    [(CONTENT_RANGE, "bytes 3-5/6"), (ETAG, STRONG_ETAG)],
+                                    "def",
+                                )
+                                    .into_response();
+                            }
+                            (StatusCode::OK, [(ETAG, STRONG_ETAG)], "abcdef").into_response()
                         }
-                        (StatusCode::OK, [(header::ETAG, STRONG_ETAG)], "abcdef").into_response()
-                    }
-                }),
-            );
+                    }),
+                ),
+        )
+        .await;
 
-        let base_url = start_router(app).await;
         let dir = tempdir().unwrap();
-        let mirror = Arc::new(MirrorRouter::empty());
-        mirror.set_no_proxy_for_testing(true);
-        let downloader = ResilientDownloader::new(dir.path(), mirror)
+        let downloader = test_downloader(dir.path())
             .with_progress_intervals(Duration::ZERO, Duration::from_secs(1));
-        let mut request = DownloadRequest {
-            workshop_id: WorkshopId(785),
-            url: if via_redirect {
+        let mut request = download_req(
+            785,
+            if via_redirect {
                 format!("{base_url}/download")
             } else {
                 format!("{base_url}/addon.vpk?{OLD_QUERY}")
             },
-            dest_path: dir.path().join("addon.vpk"),
-            max_retries: 0,
-        };
+            dir.path().join("addon.vpk"),
+            0,
+        );
 
         let interrupted = timeout(
             Duration::from_secs(5),
@@ -280,10 +260,7 @@ async fn downloader_restarts_when_an_unrecognized_signed_url_rotates() {
         if !via_redirect {
             request.url = format!("{base_url}/addon.vpk?{NEW_QUERY}");
         }
-        let result = downloader
-            .download(&request, CancellationToken::new(), None)
-            .await
-            .unwrap();
+        let result = dl_ok(&downloader, &request).await;
         assert_eq!(result.resumed_from, 0, "redirect={via_redirect}");
         assert_eq!(std::fs::read(&request.dest_path).unwrap(), b"abcdef");
         assert_eq!(requests.load(Ordering::SeqCst), expected_requests);
@@ -345,19 +322,14 @@ async fn downloader_restarts_when_a_resume_cannot_be_validated() {
         .await;
 
         let dir = tempdir().unwrap();
-        let mirror = Arc::new(MirrorRouter::empty());
-        mirror.set_no_proxy_for_testing(true);
-        let request = DownloadRequest {
-            workshop_id: WorkshopId(1),
-            url: format!("{base_url}/addon.vpk"),
-            dest_path: dir.path().join("addon.vpk"),
-            max_retries: 0,
-        };
+        let request = download_req(
+            1,
+            format!("{base_url}/addon.vpk"),
+            dir.path().join("addon.vpk"),
+            0,
+        );
         seed_partial(dir.path(), &request, b"abc", saved_total, saved_etag);
-        let result = ResilientDownloader::new(dir.path(), mirror)
-            .download(&request, CancellationToken::new(), None)
-            .await
-            .unwrap();
+        let result = dl_ok(&test_downloader(dir.path()), &request).await;
 
         assert_eq!(result.resumed_from, 0, "{saved_etag:?} {etag:?} {range}");
         assert_eq!(
@@ -395,17 +367,15 @@ async fn downloader_rolls_back_a_chunked_body_that_exceeds_its_content_range() {
     .await;
 
     let dir = tempdir().unwrap();
-    let mirror = Arc::new(MirrorRouter::empty());
-    mirror.set_no_proxy_for_testing(true);
-    let request = DownloadRequest {
-        workshop_id: WorkshopId(1),
-        url: format!("{base_url}/addon.vpk"),
-        dest_path: dir.path().join("addon.vpk"),
-        max_retries: 0,
-    };
+    let request = download_req(
+        1,
+        format!("{base_url}/addon.vpk"),
+        dir.path().join("addon.vpk"),
+        0,
+    );
     seed_partial(dir.path(), &request, b"abc", Some(6), Some("\"v1\""));
-    let downloader = ResilientDownloader::new(dir.path(), mirror)
-        .with_progress_intervals(Duration::ZERO, Duration::from_secs(1));
+    let downloader =
+        test_downloader(dir.path()).with_progress_intervals(Duration::ZERO, Duration::from_secs(1));
     let result = timeout(
         Duration::from_secs(5),
         downloader.download(

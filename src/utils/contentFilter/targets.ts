@@ -16,9 +16,7 @@ const MASK_64 = 0xffffffffffffffffn;
 
 function pushUnique(urls: string[], value?: string): void {
   const trimmed = value?.trim();
-  if (trimmed && !urls.includes(trimmed)) {
-    urls.push(trimmed);
-  }
+  if (trimmed && !urls.includes(trimmed)) urls.push(trimmed);
 }
 
 function fnv1aHex(input: string): string {
@@ -37,8 +35,7 @@ function fnv1aHex(input: string): string {
 
 function fmtF32Fixed4(v: number): string {
   const f = Math.fround(Number.isFinite(v) ? v : 0);
-  const normalized = Object.is(f, -0) ? 0 : f;
-  return normalized.toFixed(4);
+  return (Object.is(f, -0) ? 0 : f).toFixed(4);
 }
 
 function rustDebugScoreTarget(target: FilterScoreTarget): string {
@@ -55,12 +52,18 @@ function rustDebugScoreTarget(target: FilterScoreTarget): string {
   }
 }
 
+export function getAddonDescription(addon: AddonSummary): string | undefined {
+  return addon.addonInfo.addondescription ?? addon.addonInfo.description;
+}
+
 export function isAutomaticFilterTargetEnabled(
   targetKey: string,
   config: Pick<ClientFilterConfig, 'enabled' | 'applyToLibrary' | 'applyToWorkshop'>,
 ): boolean {
-  return config.enabled &&
-    (targetKey.startsWith('addon:') ? config.applyToLibrary : config.applyToWorkshop);
+  return (
+    config.enabled &&
+    (targetKey.startsWith('addon:') ? config.applyToLibrary : config.applyToWorkshop)
+  );
 }
 
 export function createDefaultFilterConfig(): ClientFilterConfig {
@@ -92,23 +95,19 @@ export function workshopFilterKey(workshopId: string): string {
 
 export function collectAddonImageSources(addon: AddonSummary): string[] {
   const urls: string[] = [];
-  const primaryCover = addon.coverImage?.trim() || addon.localCoverImage?.trim();
-  pushUnique(urls, primaryCover);
-  for (const m of addon.maps) {
-    pushUnique(urls, m.imagePath);
-  }
+  pushUnique(urls, addon.coverImage?.trim() || addon.localCoverImage?.trim());
+  for (const m of addon.maps) pushUnique(urls, m.imagePath);
   pushUnique(urls, addon.localCoverImage);
   return urls;
 }
 
 export function hasFilterableAddonContent(addon: AddonSummary): boolean {
-  const desc = addon.addonInfo.addondescription ?? addon.addonInfo.description;
   return Boolean(
     addon.title?.trim() ||
       addon.addonTitle?.trim() ||
       addon.workshopTitle?.trim() ||
       addon.currentFileName?.trim() ||
-      desc?.trim() ||
+      getAddonDescription(addon)?.trim() ||
       addon.categories.length > 0 ||
       collectAddonImageSources(addon).length > 0,
   );
@@ -131,7 +130,7 @@ function addonFilterTitle(addon: AddonSummary): string {
 
 export function buildAddonRevisionHint(addon: AddonSummary): string {
   const imageSources = collectAddonImageSources(addon);
-  const description = (addon.addonInfo.addondescription ?? addon.addonInfo.description ?? '').trim();
+  const description = (getAddonDescription(addon) ?? '').trim();
   return [
     'v2',
     addon.contentHash ?? '',
@@ -145,20 +144,15 @@ export function buildAddonRevisionHint(addon: AddonSummary): string {
 }
 
 export function buildAddonFilterTarget(addon: AddonSummary): FilterEvaluationTarget {
-  const imageSources = collectAddonImageSources(addon);
-  const title = addonFilterTitle(addon);
-  const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
-  const revisionHint = buildAddonRevisionHint(addon);
-
   return {
     targetKey: addonFilterKey(addon.id),
     addonId: addon.id,
     workshopId: addon.workshopId,
-    title,
-    description: description?.trim() || undefined,
+    title: addonFilterTitle(addon),
+    description: getAddonDescription(addon)?.trim() || undefined,
     tags: [...addon.categories],
-    imageSources,
-    revisionHint,
+    imageSources: collectAddonImageSources(addon),
+    revisionHint: buildAddonRevisionHint(addon),
   };
 }
 
@@ -166,9 +160,15 @@ export function buildWorkshopRevisionHint(
   item: WorkshopItemRecord,
   imageSources = collectWorkshopImageUrls(item),
 ): string {
-  return fnv1aHex(JSON.stringify([
-    item.timeUpdated ?? 0, item.title, item.description?.trim() ?? '', item.tags, imageSources,
-  ]));
+  return fnv1aHex(
+    JSON.stringify([
+      item.timeUpdated ?? 0,
+      item.title,
+      item.description?.trim() ?? '',
+      item.tags,
+      imageSources,
+    ]),
+  );
 }
 
 export function buildWorkshopFilterTarget(item: WorkshopItemRecord): FilterEvaluationTarget {
@@ -188,9 +188,7 @@ export function computeFilterPolicySignature(filter: ClientFilterConfig): string
   const maxImages = Number.isFinite(filter.maxImages)
     ? Math.min(8, Math.max(1, Math.round(filter.maxImages)))
     : 2;
-
   const modePart = `local:cmd=${fnv1aHex((filter.localCommand ?? '').trim())}:cwd=${fnv1aHex((filter.localWorkingDir ?? '').trim())}:max=${maxImages}`;
-
   const raw = `v6|${modePart}|st=${rustDebugScoreTarget(filter.scoreTarget)}|df=${filter.enableDirectFlag}:${fmtF32Fixed4(filter.flagThreshold)}|sub=${filter.subdivideModalities}:${fmtF32Fixed4(filter.modalityThreshold)}`;
   return `pol_${fnv1aHex(raw)}`;
 }
