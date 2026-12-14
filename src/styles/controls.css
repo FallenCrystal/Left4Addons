@@ -241,6 +241,14 @@
   cursor: not-allowed;
 }
 
+@media (max-height: 640px) {
+  .md-fab {
+    width: 46px;
+    height: 46px;
+    border-radius: 14px;
+  }
+}
+
 /* ==========================================================================
    M3 Badge
    ========================================================================== */
@@ -413,6 +421,76 @@
 .md-checkbox:focus-visible {
   outline: 2px solid var(--md-sys-color-primary);
   outline-offset: 2px;
+}
+
+.md-radio {
+  position: relative;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 2px solid var(--md-sys-color-on-surface-variant);
+  background-color: transparent;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition:
+    border-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    opacity var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.md-radio::before {
+  content: '';
+  position: absolute;
+  inset: -10px;
+  border-radius: 9999px;
+  background-color: transparent;
+  pointer-events: none;
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.md-radio:hover:not(:disabled)::before {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 8%, transparent);
+}
+
+.md-radio:active:not(:disabled)::before {
+  background-color: color-mix(in srgb, var(--md-sys-color-on-surface) 14%, transparent);
+}
+
+.md-radio[data-checked='true'] {
+  border-color: var(--md-sys-color-primary);
+}
+
+.md-radio[data-checked='true']:hover:not(:disabled)::before {
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 10%, transparent);
+}
+
+.md-radio[data-checked='true']:active:not(:disabled)::before {
+  background-color: color-mix(in srgb, var(--md-sys-color-primary) 16%, transparent);
+}
+
+.md-radio:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.md-radio:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+
+.md-radio-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--md-sys-shape-corner-full);
+  background-color: var(--md-sys-color-primary);
+  transform: scale(0);
+  transition: transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.md-radio[data-checked='true'] .md-radio-dot {
+  transform: scale(1);
 }
 
 /* ==========================================================================
@@ -623,4 +701,31 @@
 .md-segmented-count {
   font-size: 11px;
   opacity: 0.78;
+}
+
+@media (max-width: 900px), (max-height: 600px) {
+  .l4a-view-header .md-btn {
+    height: 36px;
+    padding: 0 14px;
+    font-size: 13px;
+  }
+
+  .l4a-view-header .md-icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .md-segmented-item {
+    height: 30px;
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .md-chip {
+    height: 28px;
+    padding: 0 9px;
+    font-size: 12px;
+    gap: 5px;
+  }
 }

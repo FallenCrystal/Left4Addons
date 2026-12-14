@@ -3,7 +3,7 @@ import {
   ArrowRightLeft,
   ArrowUpCircle,
   Download,
-  FolderPlus,
+  FolderInput,
   Layers,
   Pencil,
   Power,
@@ -28,7 +28,7 @@ export interface LibraryBatchBarProps {
   onBatchToggle: (addonIds: string[], enabled: boolean) => void;
   onBatchMove: (addonIds: string[], targetDir: AddonDirType) => void;
   onBatchRename: (addonIds: string[]) => void;
-  onBatchAddToGroup: (addonIds: string[]) => void;
+  onBatchMoveToFolder: (addonIds: string[]) => void;
   onBatchCreateBundle: (addonIds: string[]) => void;
   onBatchDelete: (addons: AddonSummary[]) => void;
   onDownloadItem: (workshopId: string, title?: string) => void;
@@ -47,7 +47,7 @@ export function LibraryBatchBar({
   onBatchToggle,
   onBatchMove,
   onBatchRename,
-  onBatchAddToGroup,
+  onBatchMoveToFolder,
   onBatchCreateBundle,
   onBatchDelete,
   onDownloadItem,
@@ -145,10 +145,10 @@ export function LibraryBatchBar({
         variant="text"
         size="sm"
         disabled={busy || visibleSelectedIds.length === 0}
-        icon={<FolderPlus size={14} />}
-        onClick={() => onBatchAddToGroup(visibleSelectedIds)}
+        icon={<FolderInput size={14} />}
+        onClick={() => onBatchMoveToFolder(visibleSelectedIds)}
       >
-        {t('library.addToGroup')}
+        {t('library.moveToFolder')}
       </Button>
       <Button
         variant="text"

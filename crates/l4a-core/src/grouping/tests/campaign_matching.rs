@@ -1,6 +1,6 @@
 use super::{make_addon, make_ws_snapshot};
 use crate::db::LocalDb;
-use crate::grouping::{rebuild_auto_bundles, set_bundle_locked};
+use crate::grouping::rebuild_auto_bundles;
 use l4a_protocol::{AddonId, BundleKind};
 use std::collections::BTreeSet;
 
@@ -692,7 +692,7 @@ fn preserves_locked_bundle_ids_and_members_when_later_parts_share_root_and_autho
     let initial = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(initial.len(), 1);
     let locked_id = initial[0].id.clone();
-    set_bundle_locked(&db, &locked_id, true).unwrap();
+    db.set_bundle_locked(&locked_id, true).unwrap();
 
     // Scan two new parts with the exact same root ("afterglow") and author ("Mapper")
     db.upsert_addon(&make_addon(

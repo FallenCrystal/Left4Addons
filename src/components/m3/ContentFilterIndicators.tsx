@@ -1,6 +1,12 @@
-import { AlertCircle, Eye, LoaderCircle } from 'lucide-react';
+import { AlertCircle, AlertTriangle, Eye, LoaderCircle } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
-import type { CoverFilterMode, FilterEvaluationDisplay } from '../../utils/contentFilter';
+import type { FilterItemVerdict } from '../../api/ipc';
+import {
+  formatDiagnosticVerdictBadge,
+  type CardFilterState,
+  type CoverFilterMode,
+  type FilterEvaluationDisplay,
+} from '../../utils/contentFilter';
 
 export function FilterProgress({ size = 22 }: { size?: number }) {
   const { t } = useTranslation();
@@ -65,5 +71,47 @@ export function FilterFailureBadge({
       {showFailureNotice && <AlertCircle size={12} />}
       {t(showFailureNotice ? 'filter.evalFailed' : 'filter.sensitiveContent')}
     </span>
+  );
+}
+
+export function FilterStatusPills({
+  state,
+  verdict,
+  withExclusionPrefix = false,
+}: {
+  state: CardFilterState;
+  verdict?: FilterItemVerdict | null;
+  withExclusionPrefix?: boolean;
+}) {
+  const { t } = useTranslation();
+  const levelLabel =
+    state.exclusionActive &&
+    state.exclusionDisplayLevel &&
+    state.exclusionDisplayLevel !== 'normal'
+      ? t(`filter.levels.${state.exclusionDisplayLevel}`)
+      : null;
+  return (
+    <>
+      <FilterFailureBadge state={state} />
+      {levelLabel && (
+        <span className="md-pill" data-tone="secondary">
+          {withExclusionPrefix ? t('filter.exclusionBadge', { level: levelLabel }) : levelLabel}
+        </span>
+      )}
+      {state.exclusionInvalidated && (
+        <span className="md-pill" data-tone="error">
+          <AlertTriangle size={11} />
+          {t('filter.exclusionInvalidPill')}
+        </span>
+      )}
+      {state.showDiagnosticBadge && verdict && (
+        <span className="md-pill" data-tone="tertiary">
+          {formatDiagnosticVerdictBadge(verdict, state, {
+            imageTag: t('filter.modImageShort'),
+            textTag: t('filter.modTextShort'),
+          })}
+        </span>
+      )}
+    </>
   );
 }

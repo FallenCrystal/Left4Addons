@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -21,26 +21,25 @@ import {
   Trash2,
 } from 'lucide-react';
 import type {
+  AddonFolder,
   AddonNamePreference,
   AddonSummary,
   BundleRecord,
   DependencyCheckResult,
   ExclusionDisplayLevel,
-  UserGroup,
-  WorkshopDependency,
   WorkshopItemRecord,
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../state/useAppController';
 import {
   addonFilterKey,
-  getFilteredAddonFallbackCover,
-  collectAddonImageSources,
+  buildFilteredAddonMaps,
   formatRedactedAddonLabel,
+  getFilteredAddonFallbackCover,
   isAddonTitleRedacted,
-  isLinkedWorkshopTitleRedacted,
   matchesEvaluatedAddonTitle,
   resolveAddonVerdict,
+  resolveBundleCoverPresentation,
   resolveLibraryAddonDetailFilter,
   workshopFilterKey,
 } from '../../utils/contentFilter';
@@ -54,16 +53,22 @@ import {
 } from '../../utils/format';
 import { AddonCover } from '../m3/AddonCover';
 import { FilterFailureBadge } from '../m3/ContentFilterIndicators';
+import { WorkshopDependenciesSection } from '../m3/WorkshopDependenciesSection';
+import { useWorkshopDependencyCheck } from '../m3/useWorkshopDependencyCheck';
 import {
   Button,
-  FilterChip,
   IconButton,
-  LoadingIndicator,
   Select,
   SideSheet,
   Switch,
   Tabs,
 } from '../m3/primitives';
+import { BundleMapsList, SheetFolderSection } from '../views/organize/OrganizeShared';
+import {
+  buildCohesiveFolderLookup,
+  getFolderPathString,
+  type FolderBadgeInfo,
+} from '../views/organize/treeHelpers';
 
 export interface AddonDetailSheetProps {
   addon: AddonSummary | null;
@@ -71,7 +76,8 @@ export interface AddonDetailSheetProps {
   liveDownloads?: Record<string, LiveDownloadState>;
   namePreference?: AddonNamePreference;
   bundles: BundleRecord[];
-  userGroups: UserGroup[];
+  folders: AddonFolder[];
+  folderBadge?: FolderBadgeInfo | null;
   busy: boolean;
   onClose: () => void;
   onToggle: (addon: AddonSummary, enabled: boolean) => void;
@@ -85,8 +91,8 @@ export interface AddonDetailSheetProps {
     options?: { silent?: boolean },
   ) => Promise<DependencyCheckResult | null>;
   onSelectAddon?: (addon: AddonSummary) => void;
-  onAddToGroup: (addon: AddonSummary) => void;
-  onRemoveFromGroup: (group: UserGroup, addonId: string) => void;
+  onMoveToFolder: (addon: AddonSummary) => void;
+  onRemoveFromFolder: (addonId: string) => void;
   onOpenExternal: (url: string) => void;
   onOpenInFileManager: (path: string) => void;
   onCopy: (text: string) => void;
@@ -114,7 +120,8 @@ export function AddonDetailSheet({
   liveDownloads = {},
   namePreference = 'workshop_title',
   bundles,
-  userGroups,
+  folders,
+  folderBadge,
   busy,
   onClose,
   onToggle,
@@ -125,8 +132,8 @@ export function AddonDetailSheet({
   onUpdate,
   onCheckDependencies,
   onSelectAddon,
-  onAddToGroup,
-  onRemoveFromGroup,
+  onMoveToFolder,
+  onRemoveFromFolder,
   onOpenExternal,
   onOpenInFileManager,
   onCopy,
@@ -138,13 +145,6 @@ export function AddonDetailSheet({
   const [draftExclAddonId, setDraftExclAddonId] = useState<string | null>(null);
   const [draftLevel, setDraftLevel] = useState<ExclusionDisplayLevel>('lazy_load');
   const [draftBindFingerprint, setDraftBindFingerprint] = useState<boolean>(true);
-  const [depCheckState, setDepCheckState] = useState<{
-    workshopId: string;
-    manualChecking: boolean;
-    completed: boolean;
-    result: DependencyCheckResult | null;
-  } | null>(null);
-  const depCheckSeqRef = useRef(0);
   const tabsId = useId();
 
   const currentAddonId = addon?.id ?? null;
@@ -155,16 +155,20 @@ export function AddonDetailSheet({
     setDraftExclAddonId(null);
     setDraftLevel('lazy_load');
     setDraftBindFingerprint(true);
-    setDepCheckState(null);
   }
 
-  const addonsByWid = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
+  const { addonsById, addonsByWid } = useMemo(() => {
+    const byId = new Map<string, AddonSummary>();
+    const byWid = new Map<string, AddonSummary>();
     for (const a of addons) {
-      if (a.workshopId) map.set(a.workshopId, a);
+      byId.set(a.id, a);
+      if (a.workshopId) byWid.set(a.workshopId, a);
     }
-    return map;
-  }, [addons]);
+    if (addon && !byId.has(addon.id)) {
+      byId.set(addon.id, addon);
+    }
+    return { addonsById: byId, addonsByWid: byWid };
+  }, [addon, addons]);
 
   const currentWorkshopId = addon?.workshopId;
   const currentRemoteUnavailable =
@@ -172,38 +176,13 @@ export function AddonDetailSheet({
   const canAutoCheckDeps = Boolean(
     currentWorkshopId && !currentRemoteUnavailable && onCheckDependencies,
   );
-
-  useEffect(() => {
-    if (!currentWorkshopId || !canAutoCheckDeps || !onCheckDependencies) {
-      return;
-    }
-    const seq = ++depCheckSeqRef.current;
-    let active = true;
-    void onCheckDependencies(currentWorkshopId, { silent: true }).then((res) => {
-      if (!active || seq !== depCheckSeqRef.current) return;
-      setDepCheckState({
-        workshopId: currentWorkshopId,
-        manualChecking: false,
-        completed: true,
-        result: res,
-      });
-    });
-    return () => {
-      active = false;
-    };
-  }, [canAutoCheckDeps, currentWorkshopId, onCheckDependencies]);
-
-  const effectiveDependencies = useMemo<WorkshopDependency[]>(() => {
-    if (!addon) return [];
-    if (
-      addon.workshopId &&
-      depCheckState?.workshopId === addon.workshopId &&
-      depCheckState.result
-    ) {
-      return depCheckState.result.dependencies;
-    }
-    return addon.dependencies ?? [];
-  }, [addon, depCheckState]);
+  const depCheck = useWorkshopDependencyCheck({
+    workshopId: currentWorkshopId,
+    canAutoCheck: canAutoCheckDeps,
+    fallbackDependencies: addon?.dependencies,
+    onCheckDependencies,
+  });
+  const { effectiveDependencies } = depCheck;
 
   const filterCtx = useContentFilterContext();
   const {
@@ -309,7 +288,6 @@ export function AddonDetailSheet({
   const exclusion = exclusionsByAddonId.get(addon.id);
   const verdict = resolveAddonVerdict(addon, filterCtx) ?? undefined;
   const detailFilter = resolveLibraryAddonDetailFilter(addon, filterCtx);
-  const addonImageSources = collectAddonImageSources(addon);
 
   const canBindFingerprint = installed && Boolean(addon.contentHash);
   const activeFingerprint = installed ? addon.contentHash : exclusion?.currentFingerprint;
@@ -346,7 +324,22 @@ export function AddonDetailSheet({
   const hasMaps = addon.maps.length > 0;
   const activeTab: 'info' | 'maps' = hasMaps ? tab : 'info';
   const memberBundles = bundles.filter((b) => b.memberAddonIds.includes(addon.id));
-  const memberGroups = userGroups.filter((g) => g.addonIds.includes(addon.id));
+  const resolvedFolderBadge: FolderBadgeInfo | null =
+    folderBadge !== undefined
+      ? folderBadge
+      : (() => {
+          const { cohesiveAddonFolder } = buildCohesiveFolderLookup(folders, bundles, addonsById);
+          const fid = cohesiveAddonFolder.get(addon.id);
+          const found = fid ? folders.find((f) => f.id === fid) : null;
+          if (!found) return null;
+          return {
+            id: found.id,
+            name: found.name,
+            color: found.color,
+            mode: found.mode,
+            pathLabel: getFolderPathString(found.id, folders) ?? found.name,
+          };
+        })();
   const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
   const visibleInfoEntries = showZeroFlags
     ? [...primaryInfoEntries, ...zeroFlagEntries]
@@ -650,6 +643,53 @@ export function AddonDetailSheet({
 
             <div className="l4a-divider" />
 
+            <SheetFolderSection
+              badge={resolvedFolderBadge}
+              busy={busy}
+              gap={8}
+              onMove={() => onMoveToFolder(addon)}
+              onRemove={resolvedFolderBadge ? () => onRemoveFromFolder(addon.id) : undefined}
+            />
+
+            {memberBundles.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                <span
+                  className="md-label-medium"
+                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+                >
+                  {t('detail.bundles')}
+                </span>
+                <div className="md-chip-row">
+                  {memberBundles.map((b) => {
+                    const bMembers = b.memberAddonIds
+                      .map((id) => addonsById.get(id))
+                      .filter((m): m is AddonSummary => Boolean(m));
+                    const bPres = resolveBundleCoverPresentation(bMembers, filterCtx, {
+                      allMembers: bMembers,
+                      bundleCoverImage: b.coverImage,
+                      bundleName: b.name,
+                    });
+                    const redactBundleChip =
+                      titleRedactedForTasks || bPres.redactTitle || bPres.blurWholeCard;
+                    return (
+                      <span key={b.id} className="md-pill" data-tone="primary">
+                        <Layers size={12} />
+                        {redactBundleChip
+                          ? formatRedactedAddonLabel(
+                              addon.workshopId ?? bMembers.find((m) => m.workshopId)?.workshopId,
+                              t,
+                              detailFilter.failureDisplay ?? bPres.failureDisplay,
+                            )
+                          : b.name}
+                      </span>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="l4a-divider" />
+
             {/* Content Filter Verdict & Library Exclusion Controls */}
             <div className="l4a-filter-box">
               <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
@@ -838,284 +878,19 @@ export function AddonDetailSheet({
               </div>
             </div>
 
-            <div className="l4a-divider" />
-
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('detail.groups')}
-                </span>
-                <IconButton
-                  size="sm"
-                  label={t('library.addToGroup')}
-                  disabled={busy}
-                  onClick={() => onAddToGroup(addon)}
-                >
-                  <Plus size={16} />
-                </IconButton>
-              </div>
-              <div className="md-chip-row">
-                {memberGroups.length === 0 ? (
-                  <span
-                    className="md-body-small"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {t('detail.noGroups')}
-                  </span>
-                ) : (
-                  memberGroups.map((g) => (
-                    <FilterChip
-                      key={g.id}
-                      label={g.name}
-                      tone="surface"
-                      disabled={busy}
-                      icon={
-                        g.color ? (
-                          <span
-                            style={{
-                              width: 8,
-                              height: 8,
-                              borderRadius: 999,
-                              backgroundColor: g.color,
-                            }}
-                          />
-                        ) : undefined
-                      }
-                      onRemove={() => onRemoveFromGroup(g, addon.id)}
-                    />
-                  ))
-                )}
-              </div>
-            </div>
-
-            {memberBundles.length > 0 && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('detail.bundles')}
-                </span>
-                <div className="md-chip-row">
-                  {memberBundles.map((b) => (
-                    <span key={b.id} className="md-pill" data-tone="primary">
-                      <Layers size={12} />
-                      {titleRedactedForTasks
-                        ? formatRedactedAddonLabel(undefined, t, detailFilter.failureDisplay)
-                        : b.name}
-                    </span>
-                  ))}
-                </div>
-              </div>
+            {(addon.workshopId || effectiveDependencies.length > 0) && (
+              <WorkshopDependenciesSection
+                label={t('detail.dependencies')}
+                mutedLabel
+                controller={depCheck}
+                canManualCheck={Boolean(addon.workshopId && onCheckDependencies)}
+                addonsByWid={addonsByWid}
+                liveDownloads={liveDownloads}
+                namePreference={namePreference}
+                onDownload={onDownload}
+                onSelectAddon={onSelectAddon}
+              />
             )}
-
-            {(addon.workshopId || effectiveDependencies.length > 0) && (() => {
-              const isCheckingDeps = Boolean(
-                addon.workshopId &&
-                  onCheckDependencies &&
-                  (depCheckState?.workshopId === addon.workshopId
-                    ? depCheckState.manualChecking || !depCheckState.completed
-                    : canAutoCheckDeps),
-              );
-              const checkedResult =
-                addon.workshopId && depCheckState?.workshopId === addon.workshopId
-                  ? depCheckState.result
-                  : null;
-              const missingDeps = effectiveDependencies.filter((dep) => {
-                const depLocal = addonsByWid.get(dep.workshopId);
-                return (
-                  depLocal?.installState !== 'installed' && !liveDownloads[dep.workshopId]
-                );
-              });
-
-              return (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                  <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                    <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                      <span
-                        className="md-label-medium"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
-                        {t('detail.dependencies')}
-                      </span>
-                      {effectiveDependencies.length > 0 && (
-                        <span className="md-pill" data-tone="secondary">
-                          {effectiveDependencies.length}
-                        </span>
-                      )}
-                      {isCheckingDeps && (
-                        <LoadingIndicator size="sm" label={t('detail.checkingDependencies')} />
-                      )}
-                    </div>
-                    <div className="l4a-row-wrap" style={{ gap: 4 }}>
-                      {missingDeps.length > 1 && (
-                        <Button
-                          variant="tonal"
-                          size="sm"
-                          icon={<Download size={13} />}
-                          onClick={() => {
-                            for (const dep of missingDeps) {
-                              const depLocal = addonsByWid.get(dep.workshopId);
-                              const rawTitle = dep.title ?? depLocal?.title;
-                              const redacted = isLinkedWorkshopTitleRedacted(
-                                dep.workshopId,
-                                depLocal,
-                                rawTitle,
-                                filterCtx,
-                              );
-                              onDownload(dep.workshopId, redacted ? undefined : rawTitle);
-                            }
-                          }}
-                        >
-                          {t('detail.downloadMissingDeps', { count: missingDeps.length })}
-                        </Button>
-                      )}
-                      {addon.workshopId && onCheckDependencies && (
-                        <IconButton
-                          size="sm"
-                          label={t('detail.checkDependencies')}
-                          disabled={isCheckingDeps}
-                          onClick={() => {
-                            const wid = addon.workshopId!;
-                            const seq = ++depCheckSeqRef.current;
-                            setDepCheckState((prev) => ({
-                              workshopId: wid,
-                              manualChecking: true,
-                              completed: prev?.workshopId === wid ? prev.completed : false,
-                              result: prev?.workshopId === wid ? prev.result : null,
-                            }));
-                            void onCheckDependencies(wid, { silent: false }).then((res) => {
-                              if (seq !== depCheckSeqRef.current) return;
-                              setDepCheckState((prev) =>
-                                prev?.workshopId === wid
-                                  ? {
-                                      workshopId: wid,
-                                      manualChecking: false,
-                                      completed: true,
-                                      result: res ?? prev.result,
-                                    }
-                                  : prev,
-                              );
-                            });
-                          }}
-                        >
-                          <RefreshCw
-                            size={15}
-                            className={isCheckingDeps ? 'md-spin' : undefined}
-                          />
-                        </IconButton>
-                      )}
-                    </div>
-                  </div>
-
-                  {effectiveDependencies.length > 0 ? (
-                    <div className="l4a-list">
-                      {effectiveDependencies.map((dep) => {
-                        const depLocal = addonsByWid.get(dep.workshopId);
-                        const depInstalled = depLocal?.installState === 'installed';
-                        const depDl = liveDownloads[dep.workshopId];
-                        const rawDepTitle =
-                          dep.title ||
-                          (depLocal
-                            ? formatAddonDisplayName(depLocal, namePreference)
-                            : undefined);
-                        const depRedacted = isLinkedWorkshopTitleRedacted(
-                          dep.workshopId,
-                          depLocal,
-                          rawDepTitle,
-                          filterCtx,
-                        );
-                        const depDisplayTitle = depRedacted
-                          ? formatRedactedAddonLabel(dep.workshopId, t)
-                          : rawDepTitle || `#${dep.workshopId}`;
-                        const safeDepTitle = depRedacted ? undefined : rawDepTitle;
-
-                        return (
-                          <div
-                            key={dep.workshopId}
-                            className="l4a-list-row"
-                            style={{ cursor: 'default' }}
-                          >
-                            {depLocal && onSelectAddon ? (
-                              <button
-                                type="button"
-                                className="l4a-card-trigger l4a-list-main"
-                                onClick={() => onSelectAddon(depLocal)}
-                              >
-                                <span className="md-title-small l4a-truncate">
-                                  {depDisplayTitle}
-                                </span>
-                                <span
-                                  className="md-body-small md-mono"
-                                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                                >
-                                  #{dep.workshopId}
-                                </span>
-                              </button>
-                            ) : (
-                              <div className="l4a-list-main">
-                                <span className="md-title-small l4a-truncate">
-                                  {depDisplayTitle}
-                                </span>
-                                <span
-                                  className="md-body-small md-mono"
-                                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                                >
-                                  #{dep.workshopId}
-                                </span>
-                              </div>
-                            )}
-
-                            {depInstalled ? (
-                              <Button
-                                variant="text"
-                                size="sm"
-                                disabled
-                                icon={<Download size={13} />}
-                              >
-                                {t('workshop.status.installed')}
-                              </Button>
-                            ) : depDl ? (
-                              <Button variant="outlined" size="sm" disabled>
-                                {depDl.cancelling ? t('common.cancelling') : `${depDl.percent}%`}
-                              </Button>
-                            ) : (
-                              <Button
-                                variant="tonal"
-                                size="sm"
-                                icon={<Download size={13} />}
-                                onClick={() => onDownload(dep.workshopId, safeDepTitle)}
-                              >
-                                {t('common.download')}
-                              </Button>
-                            )}
-                          </div>
-                        );
-                      })}
-                    </div>
-                  ) : isCheckingDeps ? (
-                    <span
-                      className="md-body-small"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
-                      {t('detail.checkingDependencies')}
-                    </span>
-                  ) : (
-                    <span
-                      className="md-body-small"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
-                      {checkedResult && !checkedResult.authoritative
-                        ? t('detail.dependenciesUnavailable')
-                        : t('detail.noDependencies')}
-                    </span>
-                  )}
-                </div>
-              );
-            })()}
 
             {description && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -1215,57 +990,10 @@ export function AddonDetailSheet({
             <div className="md-title-small">{t('detail.noMaps')}</div>
           </div>
         ) : (
-          <div className="l4a-list">
-            {addon.maps.map((m) => {
-              const trimmedImg = m.imagePath?.trim();
-              const imgIdx = trimmedImg ? addonImageSources.indexOf(trimmedImg) : -1;
-              const mapImgMode = trimmedImg
-                ? imgIdx >= 0
-                  ? detailFilter.imageModeAt(imgIdx)
-                  : detailFilter.mapCoverMode
-                : 'none';
-              const mapLabel = detailFilter.redactText ? m.code : m.name;
-              return (
-                <div
-                  key={m.code}
-                  className="l4a-list-row"
-                  style={{ minHeight: 56, cursor: 'default' }}
-                >
-                  {m.imagePath && (
-                    <div className="l4a-list-thumb">
-                      <AddonCover
-                        compact
-                        src={m.imagePath}
-                        title={mapLabel}
-                        category="Map"
-                        filterMode={mapImgMode}
-                        evaluation={detailFilter}
-                      />
-                    </div>
-                  )}
-                  <div className="l4a-list-main">
-                    <span className="md-title-small">{mapLabel}</span>
-                    <span
-                      className="md-body-small md-mono"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
-                      {m.code}
-                    </span>
-                  </div>
-                  <Button
-                    variant="tonal"
-                    size="sm"
-                    icon={<Copy size={13} />}
-                    title={t('detail.copyMapCode')}
-                    aria-label={`${t('detail.copyMapCode')} ${m.code}`}
-                    onClick={() => onCopy(m.code)}
-                  >
-                    {t('common.copy')}
-                  </Button>
-                </div>
-              );
-            })}
-          </div>
+          <BundleMapsList
+            maps={buildFilteredAddonMaps(addon, filterCtx, detailFilter)}
+            onCopy={onCopy}
+          />
         )}
       </div>
     </SideSheet>

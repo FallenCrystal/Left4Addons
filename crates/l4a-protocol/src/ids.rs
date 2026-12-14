@@ -150,7 +150,7 @@ macro_rules! string_id_type {
 }
 
 string_id_type!(BundleId);
-string_id_type!(GroupId);
+string_id_type!(FolderId);
 string_id_type!(ProfileId);
 string_id_type!(IssueId);
 string_id_type!(TaskId);

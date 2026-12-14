@@ -7,8 +7,15 @@ export type {
   SegmentedOption,
 } from './primitives/actions';
 
-export { Checkbox, Switch, Tabs, TextField } from './primitives/inputs';
-export type { CheckboxProps, SwitchProps, TabItem, TextFieldProps } from './primitives/inputs';
+export { Checkbox, Radio, SearchField, Switch, Tabs, TextField } from './primitives/inputs';
+export type {
+  CheckboxProps,
+  RadioProps,
+  SearchFieldProps,
+  SwitchProps,
+  TabItem,
+  TextFieldProps,
+} from './primitives/inputs';
 
 export { Select } from './primitives/Select';
 export type { SelectOption, SelectProps } from './primitives/Select';
@@ -23,3 +30,11 @@ export {
 export type { PersistentToastAction, SnackbarData } from './primitives/feedback';
 
 export { Dialog, SideSheet, TooltipHost } from './primitives/overlays';
+export { ContextMenu } from './primitives/ContextMenu';
+export type {
+  ContextMenuDivider,
+  ContextMenuEntry,
+  ContextMenuItem,
+  ContextMenuProps,
+  ContextMenuState,
+} from './primitives/ContextMenu';

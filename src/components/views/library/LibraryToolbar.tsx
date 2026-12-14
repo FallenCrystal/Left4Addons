@@ -9,13 +9,12 @@ import {
   List,
   ListFilter,
   RefreshCw,
-  Search,
-  X,
 } from 'lucide-react';
 import {
   Button,
   FilterChip,
   IconButton,
+  SearchField,
   SegmentedButton,
   Select,
 } from '../../m3/primitives';
@@ -83,27 +82,25 @@ export function LibraryToolbar({
 }: LibraryToolbarProps) {
   const { t } = useTranslation();
 
+  const allScopeOptions: Array<{ value: LibraryScope; label: string; count: number }> = [
+    { value: 'all', label: t('scope.all'), count: counts.all },
+    { value: 'loading', label: t('scope.loading'), count: counts.loading },
+    { value: 'workshop', label: t('scope.workshop'), count: counts.workshop },
+    { value: 'disabled', label: t('scope.disabled'), count: counts.disabled },
+  ];
+  const scopeOptions = allScopeOptions.filter((opt) => opt.value === 'all' || opt.count > 0);
+
   return (
     <>
       <header className="l4a-view-header">
-        <div className="md-search-bar">
-          <Search
-            size={18}
-            style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
-          />
-          <input
-            className="md-search-input"
-            value={query}
-            onChange={(e) => onQueryChange(e.target.value)}
-            placeholder={t('library.searchPlaceholder')}
-            aria-label={t('common.search')}
-          />
-          {query && (
-            <IconButton size="sm" label={t('common.clear')} onClick={() => onQueryChange('')}>
-              <X size={16} />
-            </IconButton>
-          )}
-        </div>
+        <SearchField
+          value={query}
+          onChange={onQueryChange}
+          placeholder={t('library.searchPlaceholder')}
+          ariaLabel={t('common.search')}
+          clearLabel={t('common.clear')}
+          iconSize={18}
+        />
 
         <Select<LibrarySort>
           ariaLabel={t('common.sort')}
@@ -112,8 +109,8 @@ export function LibraryToolbar({
           options={[
             { value: 'title', label: t('sort.title') },
             { value: 'size', label: t('sort.size') },
-            { value: 'workshopId', label: t('sort.workshopId') },
-            { value: 'status', label: t('sort.status') },
+            { value: 'enabled', label: t('sort.enabled') },
+            { value: 'disabled', label: t('sort.disabled') },
           ]}
         />
 
@@ -143,13 +140,7 @@ export function LibraryToolbar({
           ariaLabel={t('common.scope')}
           value={scope === 'updates' || scope === 'removed' ? 'all' : scope}
           onChange={onScopeChange}
-          options={[
-            { value: 'all', label: t('scope.all'), count: counts.all },
-            { value: 'loading', label: t('scope.loading'), count: counts.loading },
-            { value: 'workshop', label: t('scope.workshop'), count: counts.workshop },
-            { value: 'disabled', label: t('scope.disabled'), count: counts.disabled },
-            { value: 'uninstalled', label: t('scope.uninstalled'), count: counts.uninstalled },
-          ]}
+          options={scopeOptions}
         />
 
         {hasCategories && (

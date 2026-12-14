@@ -1,109 +1,70 @@
 import { useTranslation } from 'react-i18next';
-import {
-  AlertTriangle,
-  ArrowUpCircle,
-  CloudOff,
-  Download,
-  FolderOpen,
-  Layers,
-  Map as MapIcon,
-  ShieldCheck,
-} from 'lucide-react';
-import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../api/ipc';
-import { useContentFilterContext } from '../../../state/ContentFilterContext';
-import type { LiveDownloadState } from '../../../state/useAppController';
-import {
-  getFilteredAddonFallbackCover,
-  addonFilterKey,
-  formatDiagnosticVerdictBadge,
-  formatRedactedAddonLabel,
-  resolveBundleCoverPresentation,
-  resolveLibraryAddonCardFilter,
-} from '../../../utils/contentFilter';
-import { formatAddonDisplayName, formatBytes } from '../../../utils/format';
+import { Map as MapIcon } from 'lucide-react';
+import type { AddonSummary } from '../../../api/ipc';
+import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
-import { Button, Checkbox, IconButton, Switch } from '../../m3/primitives';
+import { FilterCardOverlay } from '../../m3/ContentFilterIndicators';
+import { Button, Checkbox } from '../../m3/primitives';
+import { FolderBadgeChip } from '../organize/OrganizeShared';
+import type { LibraryDisplayItem } from './helpers';
 import {
-  isRemoteUnavailable,
-  resolveLibraryMetadataTitle,
-  summarizeBundle,
-  type LibraryDisplayItem,
-} from './helpers';
+  AddonActionControls,
+  AddonStatusPills,
+  BundleStatusPills,
+  BundleTrailingControls,
+} from './LibraryItemShared';
+import {
+  useLibraryAddonItemState,
+  useLibraryBundleItemState,
+  type LibraryFolderBadgeInfo,
+  type LibraryItemsViewProps,
+} from './useLibraryItemState';
 
-export interface LibraryListProps {
-  displayItems: LibraryDisplayItem[];
-  namePreference: AddonNamePreference;
-  validSelectedIds: Set<string>;
-  batchMode: boolean;
-  liveDownloads: Record<string, LiveDownloadState>;
-  busy: boolean;
-  forceShowHiddenCards?: boolean;
-  onToggleSelect: (id: string) => void;
-  onToggleSelectMany: (ids: string[]) => void;
-  onSelectAddon: (addon: AddonSummary) => void;
-  onInspectBundle: (bundleId: string) => void;
-  onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
-  onBatchToggle: (addonIds: string[], enabled: boolean) => void;
-  onDownloadItem: (workshopId: string, title?: string) => void;
-  onOpenInFileManager: (path: string) => void;
-}
-
-interface BundleListRowProps {
-  bundle: BundleRecord;
-  allMembers: AddonSummary[];
-  visibleMembers: AddonSummary[];
-  validSelectedIds: Set<string>;
-  batchMode: boolean;
-  busy: boolean;
-  forceShowHiddenCards: boolean;
-  onToggleSelectMany: (ids: string[]) => void;
-  onInspectBundle: (bundleId: string) => void;
-  onBatchToggle: (addonIds: string[], enabled: boolean) => void;
-  onOpenInFileManager: (path: string) => void;
-}
+export type LibraryListProps = LibraryItemsViewProps;
 
 function BundleListRow({
-  bundle,
-  allMembers,
-  visibleMembers,
-  validSelectedIds,
-  batchMode,
-  busy,
-  forceShowHiddenCards,
-  onToggleSelectMany,
-  onInspectBundle,
-  onBatchToggle,
-  onOpenInFileManager,
-}: BundleListRowProps) {
+  entry,
+  ctx,
+  folderBadge,
+}: {
+  entry: Extract<LibraryDisplayItem, { kind: 'bundle' }>;
+  ctx: LibraryListProps;
+  folderBadge: LibraryFolderBadgeInfo | null;
+}) {
+  const { bundle, allMembers, allKnownMembers, visibleMembers } = entry;
+  const {
+    validSelectedIds,
+    batchMode,
+    busy,
+    forceShowHiddenCards = false,
+    onOpenFolder,
+    onToggleSelectMany,
+    onInspectBundle,
+    onBatchToggle,
+    onOpenInFileManager,
+  } = ctx;
   const { t } = useTranslation();
-  const filterCtx = useContentFilterContext();
-  const { revealCard } = filterCtx;
-  const summary = summarizeBundle(allMembers);
-  const visibleSummary = summarizeBundle(visibleMembers);
-  const visibleIds = visibleMembers.map((m) => m.id);
-  const selected = visibleIds.length > 0 && visibleIds.every((id) => validSelectedIds.has(id));
-  const loadingIds = visibleSummary.loading.map((m) => m.id);
-  const muted = visibleSummary.installed.length > 0 && visibleSummary.enabledInstalled.length === 0;
-  const firstPath = visibleSummary.firstPath;
-
-  const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
+  const {
+    summary,
+    visibleSummary,
+    visibleIds,
+    selected,
+    loadingIds,
+    muted,
+    firstPath,
+    coverPres,
+    bundleDisplayName,
+    visibleMapsCount,
+    authorText,
+    revealAll,
+  } = useLibraryBundleItemState({
+    bundle,
     allMembers,
-    bundleCoverImage: bundle.coverImage,
-    bundleName: bundle.name,
+    allKnownMembers,
+    visibleMembers,
+    validSelectedIds,
     forceShowHiddenCards,
   });
-  const bundleDisplayName =
-    coverPres.redactTitle || coverPres.blurWholeCard
-      ? formatRedactedAddonLabel(
-          visibleSummary.firstWorkshopId ?? summary.firstWorkshopId,
-          t,
-          coverPres.failureDisplay,
-        )
-      : bundle.name;
-  const authorText = coverPres.redactAuthor
-    ? t('filter.redactedAuthor')
-    : coverPres.author || t('common.unknown');
 
   return (
     <div
@@ -116,13 +77,8 @@ function BundleListRow({
       <FilterCardOverlay
         state={coverPres}
         onReveal={() => {
-          if (batchMode) {
-            onToggleSelectMany(visibleIds);
-          } else {
-            for (const member of visibleMembers) {
-              revealCard(addonFilterKey(member.id));
-            }
-          }
+          if (batchMode) onToggleSelectMany(visibleIds);
+          else revealAll();
         }}
       />
 
@@ -157,56 +113,37 @@ function BundleListRow({
         >
           <div className="l4a-row-wrap" style={{ gap: 6 }}>
             <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
-            <FilterFailureBadge state={coverPres} />
-            <span className="md-pill" data-tone="secondary">
-              <Layers size={11} />
-              {t('library.bundleParts', { count: allMembers.length })}
-            </span>
-            {summary.hasDummyBypass && (
-              <span className="md-pill" data-tone="primary">
-                <ShieldCheck size={11} />
-              </span>
-            )}
-            {summary.updateAvailable && (
-              <span className="md-pill" data-tone="tertiary">
-                <ArrowUpCircle size={11} />
-              </span>
-            )}
-            {summary.removedUpstream && (
-              <span className="md-pill" data-tone="error">
-                <CloudOff size={11} />
-              </span>
-            )}
-            {loadingIds.length > 0 && !visibleSummary.allLoadingEnabled && (
-              <span
-                className="md-pill"
-                data-tone={visibleSummary.noneLoadingEnabled ? 'surface' : 'tertiary'}
-              >
-                {visibleSummary.noneLoadingEnabled
-                  ? t('common.disabled')
-                  : t('organize.statusPartial', {
-                      enabled: visibleSummary.enabledLoading.length,
-                      total: loadingIds.length,
-                    })}
-              </span>
-            )}
+            <BundleStatusPills
+              coverPres={coverPres}
+              partsCount={allMembers.length}
+              summary={summary}
+              iconSize={11}
+              visibleSummaryForPartial={visibleSummary}
+            />
           </div>
           <div className="l4a-addon-meta">
             <span className="l4a-truncate">{authorText}</span>
             <span>·</span>
             <span>{formatBytes(summary.totalSize)}</span>
-            {bundle.maps.length > 0 && (
+            {visibleMapsCount > 0 && (
               <>
                 <span>·</span>
                 <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                   <MapIcon size={11} />
-                  {bundle.maps.length}
+                  {visibleMapsCount}
                 </span>
               </>
             )}
           </div>
         </button>
         <div className="l4a-list-trailing">
+          {folderBadge && (
+            <FolderBadgeChip
+              badge={folderBadge}
+              tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+              onClick={() => onOpenFolder?.(folderBadge.id)}
+            />
+          )}
           {visibleSummary.primaryDir && (
             <span className="md-pill" data-tone="surface">
               {visibleSummary.primaryDir === 'loading'
@@ -214,83 +151,57 @@ function BundleListRow({
                 : t('library.workshopDir')}
             </span>
           )}
-          {firstPath && (
-            <IconButton
-              size="sm"
-              label={t('common.openInExplorer')}
-              onClick={(e) => {
-                e.stopPropagation();
-                onOpenInFileManager(firstPath);
-              }}
-            >
-              <FolderOpen size={15} />
-            </IconButton>
-          )}
-          {loadingIds.length > 0 && (
-            <Switch
-              compact
-              checked={visibleSummary.allLoadingEnabled}
-              disabled={busy}
-              label={bundleDisplayName}
-              onChange={(next) => onBatchToggle(loadingIds, next)}
-            />
-          )}
+          <BundleTrailingControls
+            firstPath={firstPath}
+            loadingIds={loadingIds}
+            allLoadingEnabled={visibleSummary.allLoadingEnabled}
+            busy={busy}
+            label={bundleDisplayName}
+            onOpenInFileManager={onOpenInFileManager}
+            onBatchToggle={onBatchToggle}
+          />
         </div>
       </div>
     </div>
   );
 }
 
-interface AddonListRowProps {
-  addon: AddonSummary;
-  namePreference: AddonNamePreference;
-  selected: boolean;
-  batchMode: boolean;
-  dl?: LiveDownloadState;
-  busy: boolean;
-  forceShowHiddenCards: boolean;
-  onToggleSelect: (id: string) => void;
-  onSelectAddon: (addon: AddonSummary) => void;
-  onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
-  onDownloadItem: (workshopId: string, title?: string) => void;
-  onOpenInFileManager: (path: string) => void;
-}
-
 function AddonListRow({
   addon,
-  namePreference,
-  selected,
-  batchMode,
-  dl,
-  busy,
-  forceShowHiddenCards,
-  onToggleSelect,
-  onSelectAddon,
-  onToggleSingle,
-  onDownloadItem,
-  onOpenInFileManager,
-}: AddonListRowProps) {
+  ctx,
+  folderBadge,
+}: {
+  addon: AddonSummary;
+  ctx: LibraryListProps;
+  folderBadge: LibraryFolderBadgeInfo | null;
+}) {
+  const {
+    namePreference,
+    validSelectedIds,
+    batchMode,
+    liveDownloads,
+    busy,
+    forceShowHiddenCards = false,
+    onOpenFolder,
+    onToggleSelect,
+    onSelectAddon,
+    onToggleSingle,
+    onDownloadItem,
+    onOpenInFileManager,
+  } = ctx;
+  const selected = validSelectedIds.has(addon.id);
+  const dl = addon.workshopId ? liveDownloads[addon.workshopId] : undefined;
   const { t } = useTranslation();
-  const filterCtx = useContentFilterContext();
-  const { verdicts, revealCard } = filterCtx;
-
-  const cardKey = addonFilterKey(addon.id);
-  const verdict = verdicts[cardKey];
-  const cardFilter = resolveLibraryAddonCardFilter(addon, filterCtx, {
-    forceShowHiddenCards,
-  });
-
-  const rawDisplayName = formatAddonDisplayName(addon, namePreference);
-  const displayName = cardFilter.redactTitle
-    ? formatRedactedAddonLabel(addon.workshopId, t, cardFilter.failureDisplay)
-    : rawDisplayName;
-  const authorText = cardFilter.redactMeta
-    ? t('filter.redactedAuthor')
-    : addon.author || t('common.unknown');
-  const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
-
-  const installed = addon.installState === 'installed';
-  const remoteUnavailable = isRemoteUnavailable(addon);
+  const {
+    verdict,
+    cardFilter,
+    fallbackCoverSrc,
+    displayName,
+    authorText,
+    description,
+    installed,
+    reveal,
+  } = useLibraryAddonItemState({ addon, namePreference, forceShowHiddenCards });
 
   return (
     <div
@@ -304,7 +215,7 @@ function AddonListRow({
         state={cardFilter}
         onReveal={() => {
           if (batchMode) onToggleSelect(addon.id);
-          else revealCard(cardKey);
+          else reveal();
         }}
       />
 
@@ -322,7 +233,7 @@ function AddonListRow({
           <AddonCover
             compact
             src={addon.coverImage}
-            fallbackSrc={getFilteredAddonFallbackCover(addon, filterCtx)}
+            fallbackSrc={fallbackCoverSrc}
             title={displayName}
             category={addon.categories[0]}
             filterMode={cardFilter.coverMode}
@@ -339,55 +250,12 @@ function AddonListRow({
         >
           <div className="l4a-row-wrap" style={{ gap: 6 }}>
             <span className="md-title-small l4a-truncate">{displayName}</span>
-            <FilterFailureBadge state={cardFilter} />
-            {cardFilter.exclusionActive &&
-              cardFilter.exclusionDisplayLevel &&
-              cardFilter.exclusionDisplayLevel !== 'normal' && (
-                <span className="md-pill" data-tone="secondary">
-                  {t('filter.exclusionBadge', {
-                    level: t(`filter.levels.${cardFilter.exclusionDisplayLevel}`),
-                  })}
-                </span>
-              )}
-            {cardFilter.exclusionInvalidated && (
-              <span className="md-pill" data-tone="error">
-                <AlertTriangle size={11} />
-                {t('filter.exclusionInvalidPill')}
-              </span>
-            )}
-            {cardFilter.showDiagnosticBadge && verdict && (
-              <span className="md-pill" data-tone="tertiary">
-                {formatDiagnosticVerdictBadge(verdict, cardFilter, {
-                  imageTag: t('filter.modImageShort'),
-                  textTag: t('filter.modTextShort'),
-                })}
-              </span>
-            )}
-            {addon.hasDummyBypass && (
-              <span className="md-pill" data-tone="primary">
-                <ShieldCheck size={11} />
-              </span>
-            )}
-            {addon.updateAvailable && (
-              <span className="md-pill" data-tone="tertiary">
-                <ArrowUpCircle size={11} />
-              </span>
-            )}
-            {remoteUnavailable && (
-              <span className="md-pill" data-tone="error">
-                <CloudOff size={11} />
-              </span>
-            )}
-            {addon.installState === 'missing_file' && (
-              <span className="md-pill" data-tone="error">
-                {t('library.missingFile')}
-              </span>
-            )}
-            {installed && !addon.enabled && (
-              <span className="md-pill" data-tone="surface">
-                {t('common.disabled')}
-              </span>
-            )}
+            <AddonStatusPills
+              addon={addon}
+              cardFilter={cardFilter}
+              verdict={verdict}
+              variant="list"
+            />
           </div>
           <div className="l4a-addon-meta">
             <span className="l4a-truncate">{authorText}</span>
@@ -414,6 +282,13 @@ function AddonListRow({
               {t('common.inspect')}
             </Button>
           )}
+          {folderBadge && (
+            <FolderBadgeChip
+              badge={folderBadge}
+              tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+              onClick={() => onOpenFolder?.(folderBadge.id)}
+            />
+          )}
           {addon.primaryDir && (
             <span className="md-pill" data-tone="surface">
               {addon.primaryDir === 'loading'
@@ -421,109 +296,41 @@ function AddonListRow({
                 : t('library.workshopDir')}
             </span>
           )}
-          {installed ? (
-            <>
-              {addon.currentPath && (
-                <IconButton
-                  size="sm"
-                  label={t('common.openInExplorer')}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenInFileManager(addon.currentPath!);
-                  }}
-                >
-                  <FolderOpen size={15} />
-                </IconButton>
-              )}
-              <Switch
-                compact
-                checked={addon.enabled}
-                disabled={busy}
-                label={displayName}
-                onChange={(next) => onToggleSingle(addon, next)}
-              />
-            </>
-          ) : addon.workshopId && !remoteUnavailable ? (
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={Boolean(dl)}
-              icon={<Download size={13} />}
-              onClick={() =>
-                onDownloadItem(
-                  addon.workshopId!,
-                  resolveLibraryMetadataTitle(addon, namePreference, filterCtx),
-                )
-              }
-            >
-              {dl
-                ? dl.cancelling
-                  ? t('common.cancelling')
-                  : `${dl.percent}%`
-                : t('common.download')}
-            </Button>
-          ) : null}
+          <AddonActionControls
+            addon={addon}
+            namePreference={namePreference}
+            displayName={displayName}
+            dl={dl}
+            busy={busy}
+            onOpenInFileManager={onOpenInFileManager}
+            onToggleSingle={onToggleSingle}
+            onDownloadItem={onDownloadItem}
+          />
         </div>
       </div>
     </div>
   );
 }
 
-export function LibraryList({
-  displayItems,
-  namePreference,
-  validSelectedIds,
-  batchMode,
-  liveDownloads,
-  busy,
-  forceShowHiddenCards = false,
-  onToggleSelect,
-  onToggleSelectMany,
-  onSelectAddon,
-  onInspectBundle,
-  onToggleSingle,
-  onBatchToggle,
-  onDownloadItem,
-  onOpenInFileManager,
-}: LibraryListProps) {
+export function LibraryList(props: LibraryListProps) {
+  const { displayItems, getFolderBadge } = props;
   return (
     <div className="l4a-list">
       {displayItems.map((entry) => {
-        if (entry.kind === 'bundle') {
-          return (
-            <BundleListRow
-              key={`bundle:${entry.bundle.id}`}
-              bundle={entry.bundle}
-              allMembers={entry.allMembers}
-              visibleMembers={entry.visibleMembers}
-              validSelectedIds={validSelectedIds}
-              batchMode={batchMode}
-              busy={busy}
-              forceShowHiddenCards={forceShowHiddenCards}
-              onToggleSelectMany={onToggleSelectMany}
-              onInspectBundle={onInspectBundle}
-              onBatchToggle={onBatchToggle}
-              onOpenInFileManager={onOpenInFileManager}
-            />
-          );
-        }
-
-        const { addon } = entry;
-        return (
+        const folderBadge = getFolderBadge?.(entry) ?? null;
+        return entry.kind === 'bundle' ? (
+          <BundleListRow
+            key={`bundle:${entry.bundle.id}`}
+            entry={entry}
+            ctx={props}
+            folderBadge={folderBadge}
+          />
+        ) : (
           <AddonListRow
-            key={addon.id}
-            addon={addon}
-            namePreference={namePreference}
-            selected={validSelectedIds.has(addon.id)}
-            batchMode={batchMode}
-            dl={addon.workshopId ? liveDownloads[addon.workshopId] : undefined}
-            busy={busy}
-            forceShowHiddenCards={forceShowHiddenCards}
-            onToggleSelect={onToggleSelect}
-            onSelectAddon={onSelectAddon}
-            onToggleSingle={onToggleSingle}
-            onDownloadItem={onDownloadItem}
-            onOpenInFileManager={onOpenInFileManager}
+            key={entry.addon.id}
+            addon={entry.addon}
+            ctx={props}
+            folderBadge={folderBadge}
           />
         );
       })}

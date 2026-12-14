@@ -181,13 +181,6 @@ input:-webkit-autofill:focus {
   letter-spacing: 0.5px;
 }
 
-.md-label-small {
-  font-size: 11px;
-  line-height: 16px;
-  font-weight: 500;
-  letter-spacing: 0.5px;
-}
-
 .md-mono {
   font-family: var(--md-sys-typescale-font-mono);
 }

@@ -13,7 +13,7 @@
 | 无远程数据缓存服务端，重复请求受限流折磨 | 新增 `l4a-server`（Axum + SQLite + `/admin` 管理页），支持可信玩家提交与冲突裁决 |
 | 未建模远程下架、版本变更与依赖包退场 | `l4a-core::lifecycle` 维护状态快照与依赖边历史，支持多父模组引用安全检测 |
 | Dummy Bypass 被游戏更新覆写或自动下新包时盲人摸象 | `l4a-vpk` 引入 Dummy v2 元信息。`l4a-core::reconcile` 在扫描时主动检出 6 类漂移并提供修复动作 |
-| 分组模型混合自动聚类、合集同步与用户标签，双向引用易丢失 | 拆为正交 4 层：`Bundle` / `TrackedCollection` / `UserGroup` / `LoadoutProfile` |
+| 分组模型混合自动聚类、合集同步与用户标签，双向引用易丢失 | 拆为树状目录与多包共生模型：`Bundle` / `TrackedCollection` / `AddonFolder` / `LoadoutProfile` |
 | 单测仅作为事后补丁，依赖真实 Steam/网络/文件系统 | 所有外设边界均有 Trait 抽象与本地内存/Mock Server 测试，零外网依赖秒级跑通全量测试 |
 
 ## 2. Crate 依赖有向无环图 (DAG)
@@ -59,4 +59,4 @@ flowchart TD
 
 重命名先校验整批目标。执行阶段遇到首个错误即停止，先前提交的项目保留。只清除记录时要求模组处于未安装状态。文件删除针对当前主文件和匹配的 Dummy，剩余的真实副本会被后续扫描重新识别。
 
-批次执行后统一刷新磁盘库存和对账告警。若返回 `refreshError`，可运行 `scan_workspace` 重试刷新，`items` 仍记录已提交的操作。`apply_profile` 在 `batch` 字段返回同一结果结构，启停数量按实际提交的项目统计。
+批次执行后统一刷新磁盘库存和对账告警。若返回 `refreshError`，可运行 `scan_workspace` 重试刷新，`items` 仍记录已提交的操作。`apply_profile`、`toggle_folder`、`toggle_addons_in_folder` 与 `roll_random_folder`（`FolderToggleReport`）均在 `batch` 字段返回同一结果结构，启停数量按实际提交的项目统计。

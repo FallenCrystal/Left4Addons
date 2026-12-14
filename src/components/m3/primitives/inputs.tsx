@@ -1,6 +1,7 @@
 import type { InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
 import { useId, useRef } from 'react';
-import { Check } from 'lucide-react';
+import { Check, Search, X } from 'lucide-react';
+import { IconButton } from './actions';
 
 export interface SwitchProps {
   checked: boolean;
@@ -54,6 +55,35 @@ export function Checkbox({ checked, onChange, label }: CheckboxProps) {
       }}
     >
       {checked && <Check size={13} strokeWidth={3} />}
+    </button>
+  );
+}
+
+export interface RadioProps {
+  checked: boolean;
+  onSelect: () => void;
+  disabled?: boolean;
+  label: string;
+  tooltip?: string;
+}
+
+export function Radio({ checked, onSelect, disabled, label, tooltip }: RadioProps) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={checked}
+      aria-label={label}
+      data-tooltip={tooltip}
+      disabled={disabled}
+      className="md-radio"
+      data-checked={checked ? 'true' : 'false'}
+      onClick={(e) => {
+        e.stopPropagation();
+        if (!disabled) onSelect();
+      }}
+    >
+      <span className="md-radio-dot" aria-hidden="true" />
     </button>
   );
 }
@@ -148,6 +178,52 @@ export function Tabs<T extends string>({
           </button>
         );
       })}
+    </div>
+  );
+}
+
+export interface SearchFieldProps {
+  value: string;
+  onChange: (next: string) => void;
+  placeholder: string;
+  ariaLabel: string;
+  clearLabel: string;
+  className?: string;
+  iconSize?: number;
+  stopContextMenu?: boolean;
+}
+
+export function SearchField({
+  value,
+  onChange,
+  placeholder,
+  ariaLabel,
+  clearLabel,
+  className = '',
+  iconSize = 15,
+  stopContextMenu = false,
+}: SearchFieldProps) {
+  return (
+    <div
+      className={`md-search-bar ${className}`.trim()}
+      onContextMenu={stopContextMenu ? (e) => e.stopPropagation() : undefined}
+    >
+      <Search
+        size={iconSize}
+        style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
+      />
+      <input
+        className="md-search-input"
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        placeholder={placeholder}
+        aria-label={ariaLabel}
+      />
+      {value && (
+        <IconButton size="sm" label={clearLabel} onClick={() => onChange('')}>
+          <X size={14} />
+        </IconButton>
+      )}
     </div>
   );
 }
