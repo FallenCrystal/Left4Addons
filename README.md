@@ -1,9 +1,10 @@
 <div align="center">
-<h1>Left4Addons</h1>
-<h3>另一个现代的 求生之路2 (L4D2) 模组管理器</h3>
-<sub>月宝是阿卡琳姐姐的小宠物喵.. (才不是) 就是怎么了  <br />
-月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵 (小孩子兼小宠物怎么了喵)
-</sub>
+  <h1>Left4Addons</h1>
+  <h3>另一个现代的 求生之路2 (L4D2) 模组管理器</h3>
+  <img src="docs/preview/small_preview.png" alt="实机下最小窗口尺寸的截图, 启用 Hotplug 游玩广州增城 5.12 城中村 ">
+  <sub>月宝是阿卡琳姐姐的小宠物喵.. (才不是) 就是怎么了  <br />
+  月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵 (小孩子兼小宠物怎么了喵)
+  </sub>
 </div>
 <div align="center">
 <p>
@@ -14,7 +15,7 @@
 <p>
   <a href="https://github.com/FallenCrystal/Left4Addons/releases">下载便携版</a> ·
   <a href="#quickstart">源码构建</a> ·
-  <a href="docs/guides/catalog-server-guide.md">部署 Catalog &amp; MCP</a> ·
+  <a href="docs/guides/catalog-server-guide.md">部署 Catalog 搜索后端</a> ·
   <a href="docs/README.md">架构文档</a>
 </p>
 </div>
@@ -35,11 +36,11 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 
 <details>
 <summary>查看由 Gemini 4 Neon 剪裁渲染的实机图片</summary>
-<img src="preview/promo-hero.png" alt="Left4Addons — 为《求生之路 2》而生的现代模组管理器：多卷聚合、建图代码、深浅双色主题" width="100%" />
-<img src="preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与树状目录组织模型" width="100%" />
-<img src="preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
-<img src="preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
-<img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 MCP AI 搜图" width="100%" />
+<img src="docs/preview/promo-hero.png" alt="Left4Addons — 为《求生之路 2》而生的现代模组管理器：多卷聚合、建图代码、深浅双色主题" width="100%" />
+<img src="docs/preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与树状目录组织模型" width="100%" />
+<img src="docs/preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
+<img src="docs/preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
+<img src="docs/preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 MCP AI 搜图" width="100%" />
 </details>
 
 ### 功能列表:
@@ -49,10 +50,17 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 - 自动检测从创意工坊上下架的物品
 - Dummy Bypass : 将创意工坊的组件移出 `workshop` 而无需取消订阅. [了解更多](docs/Q&A.md#dummy-bypass)
 - Hotplug: 动态加载模组. [了解更多](docs/Q&A.md#hotplug-相关)
+- 分组: 树状/文件夹嵌套, 单选规则以及一键切换 Playlist 等. [了解更多](docs/architecture/06-grouping-model.md)
+
+<details>
+<summary>还有一些无关紧要的东西...</summary>
+
 - 内容过滤器: 基于 [Left4Filters 小模型](https://github.com/FallenCrystal/Left4Filters) 的内容过滤器. [为什么会有这个?](docs/Q&A.md#为什么会有-left4filters) / [部署](docs/guides/local-filter-setup.md)
 - 直接在启动器内启动游戏 (也可以顺带自动注入 Hotplug)
-- 自动对多Part地图进行整合分包. [不能保证分类所有战役Part.](docs/Q&A.md#未能自动合并战役-即使热门的战役也是如此)
-- 分组: 树状/文件夹嵌套, 单选规则以及一键切换 Playlist 等. [了解更多](docs/architecture/06-grouping-model.md)
+- 自动对多Part地图进行整合分包 (默认开启). [不能保证分类所有战役Part.](docs/Q&A.md#未能自动合并战役-即使热门的战役也是如此)
+- 使用[Catalog上的MCP](docs/guides/catalog-server-guide.md#catalog-mcp可选)改善AI的搜索结果.  
+让它给你推荐地图, 整理模组, 或是代替从b站视频里提取组件之类的..
+</details>
 
 不需要安装器, 直接将exe和l4a文件夹解压在空白文件夹就可以使用了.  
 如果网络不佳无法访问 Steam, 请使用或部署一个 Catalog 服务器, 并使用加速器或代理软件.

@@ -17,7 +17,7 @@
 | `crates/l4a-steam-bridge/` | Steamworks C-ABI cdylib |
 | `crates/l4a-game-hook/` | `-insecure` 游戏实例 32 位热插拔 Hook |
 
-静态资源位于 `src/assets/` 与 `public/`，截图位于 `preview/`。Crate 边界与依赖 DAG 见 [01-overview.md](../architecture/01-overview.md)。
+静态资源位于 `src/assets/` 与 `public/`，截图位于 `../preview`。Crate 边界与依赖 DAG 见 [01-overview.md](../architecture/01-overview.md)。
 
 ## 2. 构建与开发命令
 

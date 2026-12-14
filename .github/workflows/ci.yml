@@ -9,7 +9,6 @@ on:
       - 'AGENTS.md'
       - '**/AGENTS.md'
       - 'docs/**'
-      - 'preview/**'
       - '.agents/**'
   workflow_call:
   workflow_dispatch:
