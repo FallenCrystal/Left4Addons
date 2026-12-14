@@ -155,7 +155,6 @@ export interface CatalogMcpConfigDto {
   serverName?: string;
   instructions?: string;
   toolDescriptions: CatalogMcpToolDescriptionsDto;
-  allowHybrid: boolean;
   allowImages: boolean;
   maxResults: number;
   maxPage: number;
@@ -452,7 +451,6 @@ export const DEFAULT_MCP_STATUS: CatalogMcpStatus = {
   config: {
     enabled: false,
     toolDescriptions: {},
-    allowHybrid: true,
     allowImages: false,
     maxResults: 20,
     maxPage: 20,

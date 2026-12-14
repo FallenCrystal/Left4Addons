@@ -2,10 +2,10 @@ pub mod auth;
 pub mod config;
 mod credentials;
 pub mod db;
-pub mod hybrid_search;
 mod mcp;
 pub mod routes;
 pub mod search;
+pub mod search_service;
 pub mod sync;
 pub mod upstream;
 pub mod web_assets;
@@ -64,8 +64,8 @@ pub(crate) fn purge_allocator_pages() {}
 use auth::AdminAuthManager;
 use config::{CatalogConfig, CatalogConfigStore};
 use db::ServerRepo;
-use hybrid_search::HybridSearchService;
 use mcp::McpService;
+use search_service::CatalogSearchService;
 use std::path::Path;
 use std::sync::Arc;
 use sync::CatalogSyncCoordinator;
@@ -78,7 +78,7 @@ pub struct ServerState {
     pub auth: Arc<AdminAuthManager>,
     pub upstream: Arc<dyn WorkshopUpstream>,
     pub sync: Arc<CatalogSyncCoordinator>,
-    pub search: Arc<HybridSearchService>,
+    pub search: Arc<CatalogSearchService>,
     pub mcp: Arc<McpService>,
 }
 
@@ -131,7 +131,7 @@ impl ServerState {
     ) -> Self {
         let sync =
             CatalogSyncCoordinator::new(config_store.clone(), repo.clone(), upstream.clone());
-        let search = Arc::new(HybridSearchService::new(
+        let search = Arc::new(CatalogSearchService::new(
             config_store.clone(),
             repo.clone(),
             upstream.clone(),

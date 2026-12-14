@@ -238,6 +238,9 @@ impl WorkshopProvider for CatalogBackendProvider {
                 params.push(("fileType", ft_str));
             }
         }
+        if let Some(search_source) = query.search_source {
+            params.push(("source", search_source.as_str().to_string()));
+        }
 
         let resp = self
             .mirror
@@ -259,9 +262,19 @@ impl WorkshopProvider for CatalogBackendProvider {
         let status = resp.status();
         if !status.is_success() {
             let body = resp.text().await.unwrap_or_default();
+            let message = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or(body);
             return Err(WorkshopError::HttpStatus {
                 status: status.as_u16(),
-                body,
+                body: message,
             });
         }
 

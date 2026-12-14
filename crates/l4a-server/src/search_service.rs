@@ -1,9 +1,8 @@
 use crate::config::{CatalogConfigStore, SyncSection};
 use crate::db::{
-    is_stale_steam_version, CatalogIndexPolicy, QueryAbortedError, QueryCancelToken,
-    RankedCatalogMatch, ServerRepo,
+    is_stale_steam_version, CatalogIndexPolicy, QueryAbortedError, QueryCancelToken, ServerRepo,
 };
-use crate::search::{self, MatchRank, ParsedQuery};
+use crate::search;
 use crate::sync::with_catalog_source;
 use crate::upstream::{
     SteamSearchRequest, SteamSearchTarget, WorkshopObservation, WorkshopQueryPage,
@@ -13,10 +12,9 @@ use crate::upstream::{
     QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE,
 };
 use chrono::Utc;
-use futures_util::stream::{FuturesUnordered, StreamExt};
 use l4a_protocol::{
-    MetadataSource, SearchQuery, SearchResponse, WorkshopFetchOutcome, WorkshopFileType,
-    WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
+    MetadataSource, SearchQuery, SearchResponse, SearchSource, WorkshopFetchOutcome,
+    WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
 };
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -28,47 +26,48 @@ const MAX_SEARCH_CACHE_ENTRIES: u64 = 512;
 const MAX_INFLIGHT_SEARCHES: usize = 64;
 const MAX_WARM_QUEUE_BATCHES: usize = 16;
 const WARM_WRITE_CHUNK_SIZE: usize = 25;
-const STEAM_SCAN_PAGE_SIZE: u32 = 100;
-const MAX_STEAM_MERGE_ITEMS: u64 = 8 * STEAM_SCAN_PAGE_SIZE as u64;
-// Preserve full merges for ID lookups, where the exact hit may be absent from QueryFiles.
-const MAX_STEAM_ID_MERGE_ITEMS: u64 = 24 * STEAM_SCAN_PAGE_SIZE as u64;
-const MAX_CONCURRENT_PAGES_PER_SEARCH: usize = 4;
 const MAX_CONCURRENT_LOCAL_SEARCHES: usize = 4;
 const MAX_CONCURRENT_VISIBILITY_WRITES: usize = 2;
 const LOCAL_SEARCH_QUEUE_WAIT: Duration = Duration::from_secs(2);
 const LOCAL_SEARCH_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCAL_SUPPLEMENT_QUEUE_WAIT: Duration = Duration::from_millis(500);
-const LOCAL_SUPPLEMENT_TIMEOUT: Duration = Duration::from_secs(2);
 const VISIBILITY_WRITE_QUEUE_WAIT: Duration = Duration::from_secs(1);
 const VISIBILITY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ADMIN_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchExecutionMode {
-    LocalOnly,
-    Hybrid,
-    LocalFallback,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum SearchPolicy {
-    LocalOnly,
-    Hybrid,
-    SteamRanked,
+    Steam,
+    Catalog,
+    CatalogFallback,
 }
 
 impl SearchExecutionMode {
     pub fn as_header_value(self) -> &'static str {
         match self {
-            Self::LocalOnly => "local",
-            Self::Hybrid => "hybrid",
-            Self::LocalFallback => "local-fallback",
+            Self::Steam => "steam",
+            Self::Catalog => "catalog",
+            Self::CatalogFallback => "catalog-fallback",
+        }
+    }
+
+    pub fn effective_source(self) -> SearchSource {
+        match self {
+            Self::Steam => SearchSource::Steam,
+            Self::Catalog | Self::CatalogFallback => SearchSource::Catalog,
         }
     }
 }
 
+#[derive(Debug, Clone, thiserror::Error)]
+pub enum SearchServiceError {
+    #[error("{0}")]
+    UnsupportedForSource(String),
+    #[error("{0}")]
+    SteamUnavailable(String),
+}
+
 #[derive(Debug, Clone)]
-pub struct HybridSearchOutput {
+pub struct CatalogSearchOutput {
     pub response: SearchResponse,
     pub mode: SearchExecutionMode,
     pub(crate) steam_ranked: bool,
@@ -87,25 +86,9 @@ struct CachedSteamPage {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DeterministicSort {
-    BrowseRelevance,
-    Subscriptions,
-    Updated,
-    Newest,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum MergeStrategy {
-    Relevance,
-    SteamOrder,
-    Deterministic(DeterministicSort),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SteamSortPlan {
     query_type: u32,
     days: Option<u32>,
-    merge: MergeStrategy,
 }
 
 #[derive(Clone, Copy)]
@@ -128,25 +111,12 @@ enum SteamSearchError {
     VisibilityAborted(#[from] QueryAbortedError),
 }
 
-enum SteamResults {
-    Complete(Vec<Arc<SharedSteamPage>>),
-    NativePage {
-        page: Option<Arc<SharedSteamPage>>,
-        total: u64,
-    },
-}
-
 enum ExactLookup {
     Indexed,
-    LocalOnly,
+    ReadThroughDisabled,
+    LocalRestricted,
     Steam(Option<Arc<WorkshopObservation>>),
-    Unavailable,
-}
-
-#[derive(Default)]
-struct SearchOverlay {
-    items: Vec<WorkshopItemRecord>,
-    restricted_ids: HashSet<WorkshopId>,
+    Unavailable(String),
 }
 
 #[derive(Clone, Copy)]
@@ -169,8 +139,8 @@ impl Pagination {
         items: Vec<WorkshopItemRecord>,
         total: u64,
         mode: SearchExecutionMode,
-    ) -> HybridSearchOutput {
-        HybridSearchOutput {
+    ) -> CatalogSearchOutput {
+        CatalogSearchOutput {
             response: SearchResponse {
                 items: items.into_iter().map(with_catalog_source).collect(),
                 total,
@@ -181,69 +151,6 @@ impl Pagination {
             mode,
             steam_ranked: false,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum SearchHit<'a> {
-    Catalog(RankedCatalogMatch),
-    Steam(&'a WorkshopItemRecord),
-}
-
-impl SearchHit<'_> {
-    fn id(self) -> WorkshopId {
-        match self {
-            Self::Catalog(matched) => matched.id,
-            Self::Steam(item) => item.workshop_id,
-        }
-    }
-
-    fn should_promote(self, steam_best_tier: Option<u8>) -> bool {
-        let Self::Catalog(matched) = self else {
-            // An exact ID fetched separately from Steam participates as a tier-zero match.
-            return true;
-        };
-        matched.is_active
-            && matched.rank.is_some_and(|rank| {
-                rank.tier == 0
-                    || (matched.is_admin_override && rank.tier <= 3)
-                    || (rank.tier <= 5 && steam_best_tier.is_none_or(|best| rank.tier < best))
-            })
-    }
-
-    fn sort_key(self, sort: DeterministicSort) -> (Reverse<i128>, Reverse<i128>, u64) {
-        let primary = match (self, sort) {
-            (
-                Self::Catalog(matched),
-                DeterministicSort::Subscriptions | DeterministicSort::BrowseRelevance,
-            ) => i128::from(matched.sort_value.max(0)),
-            (Self::Catalog(matched), _) => i128::from(matched.sort_value),
-            (
-                Self::Steam(item),
-                DeterministicSort::Subscriptions | DeterministicSort::BrowseRelevance,
-            ) => i128::from(item.subscriptions.unwrap_or(0)),
-            (Self::Steam(item), DeterministicSort::Updated) => {
-                i128::from(item.time_updated.unwrap_or(0))
-            }
-            (Self::Steam(item), DeterministicSort::Newest) => {
-                i128::from(item.time_created.unwrap_or(0))
-            }
-        };
-        let secondary = match (self, sort) {
-            (Self::Catalog(matched), DeterministicSort::BrowseRelevance) => {
-                i128::from(matched.secondary_sort_value)
-            }
-            (Self::Steam(item), DeterministicSort::BrowseRelevance) => {
-                i128::from(item.time_updated.unwrap_or(0))
-            }
-            _ => 0,
-        };
-        let id = self.id().as_u64();
-        let tie_breaker = match sort {
-            DeterministicSort::Subscriptions | DeterministicSort::BrowseRelevance => id,
-            DeterministicSort::Updated | DeterministicSort::Newest => u64::MAX - id,
-        };
-        (Reverse(primary), Reverse(secondary), tie_breaker)
     }
 }
 
@@ -378,7 +285,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-pub struct HybridSearchService {
+pub struct CatalogSearchService {
     config_store: Arc<CatalogConfigStore>,
     repo: Arc<ServerRepo>,
     upstream: Arc<dyn WorkshopUpstream>,
@@ -389,8 +296,6 @@ pub struct HybridSearchService {
     visibility_write_gate: Arc<Semaphore>,
     local_search_queue_wait: Duration,
     local_search_timeout: Duration,
-    local_supplement_queue_wait: Duration,
-    local_supplement_timeout: Duration,
     visibility_write_queue_wait: Duration,
     visibility_write_timeout: Duration,
     admin_search_timeout: Duration,
@@ -398,7 +303,7 @@ pub struct HybridSearchService {
     warm_rx: StdMutex<Option<mpsc::Receiver<WarmBatch>>>,
 }
 
-impl HybridSearchService {
+impl CatalogSearchService {
     pub fn new(
         config_store: Arc<CatalogConfigStore>,
         repo: Arc<ServerRepo>,
@@ -424,8 +329,6 @@ impl HybridSearchService {
             visibility_write_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_VISIBILITY_WRITES)),
             local_search_queue_wait: LOCAL_SEARCH_QUEUE_WAIT,
             local_search_timeout: LOCAL_SEARCH_TIMEOUT,
-            local_supplement_queue_wait: LOCAL_SUPPLEMENT_QUEUE_WAIT,
-            local_supplement_timeout: LOCAL_SUPPLEMENT_TIMEOUT,
             visibility_write_queue_wait: VISIBILITY_WRITE_QUEUE_WAIT,
             visibility_write_timeout: VISIBILITY_WRITE_TIMEOUT,
             admin_search_timeout: ADMIN_SEARCH_TIMEOUT,
@@ -505,20 +408,14 @@ impl HybridSearchService {
         self: &Arc<Self>,
         query: &SearchQuery,
         accept_language: Option<&str>,
-    ) -> anyhow::Result<HybridSearchOutput> {
-        self.search_with_policy(query, accept_language, SearchPolicy::Hybrid)
-            .await
-    }
-
-    pub(crate) async fn search_with_policy(
-        self: &Arc<Self>,
-        query: &SearchQuery,
-        accept_language: Option<&str>,
-        policy: SearchPolicy,
-    ) -> anyhow::Result<HybridSearchOutput> {
+    ) -> anyhow::Result<CatalogSearchOutput> {
         let pagination = Pagination::new(query);
         let cfg = self.config_store.get();
         let search_cfg = &cfg.search;
+
+        let explicit_source = query.search_source;
+        let target_source = explicit_source.unwrap_or(search_cfg.default_source);
+        let allow_fallback = explicit_source.is_none();
 
         let parsed = query.query.as_deref().and_then(search::parse_query);
         let is_pure_url = parsed
@@ -553,13 +450,26 @@ impl HybridSearchService {
             query.file_type = Some(WorkshopFileType::Item);
         }
 
-        if policy == SearchPolicy::LocalOnly
-            || !search_cfg.enable_hybrid_search
-            || should_use_local_only(&query)
-        {
+        if target_source == SearchSource::Catalog {
+            if !is_direct_exact && is_steam_only_sort(&query) {
+                return Err(SearchServiceError::UnsupportedForSource(
+                    "catalog 搜索源不支持 trend / toprated 排序，请改用 steam 搜索源或其它排序"
+                        .to_owned(),
+                )
+                .into());
+            }
             return self
-                .run_local_only(&query, exact_untyped_id, SearchExecutionMode::LocalOnly)
+                .run_local_only(&query, exact_untyped_id, SearchExecutionMode::Catalog)
                 .await;
+        }
+
+        if let Some(reason) = steam_incompatible_reason(&query, is_direct_exact) {
+            if allow_fallback {
+                return self
+                    .run_local_only(&query, exact_untyped_id, SearchExecutionMode::Catalog)
+                    .await;
+            }
+            return Err(SearchServiceError::UnsupportedForSource(reason.to_owned()).into());
         }
 
         let steam_timeout = Duration::from_millis(search_cfg.steam_timeout_ms);
@@ -572,54 +482,66 @@ impl HybridSearchService {
             restriction_generation: self.repo.search_restriction_generation(),
         };
 
-        let exact_lookup_id = if is_direct_exact {
-            parsed
+        if is_direct_exact {
+            if let Some(wid) = parsed
                 .as_ref()
                 .and_then(|p| p.exact_workshop_id)
                 .map(WorkshopId)
-        } else {
-            bare_long_exact_id
-        };
-
-        let mut exact_observation = None;
-        let mut indexed_exact_id = None;
-        if let Some(wid) = exact_lookup_id {
-            match self.lookup_exact(wid, ctx, &cfg.sync).await? {
-                ExactLookup::Indexed | ExactLookup::LocalOnly if is_direct_exact => {
-                    return self
-                        .run_local_only(&query, exact_untyped_id, SearchExecutionMode::LocalOnly)
-                        .await;
-                }
-                ExactLookup::Unavailable if is_direct_exact => {
-                    return self
-                        .run_local_only(
-                            &query,
-                            exact_untyped_id,
-                            SearchExecutionMode::LocalFallback,
-                        )
-                        .await;
-                }
-                ExactLookup::Steam(observation) if is_direct_exact => {
-                    let items = self
-                        .apply_local_overlay(&query, ctx.app_id, observation.as_deref(), false)
-                        .await?
-                        .items;
-                    let total = items.len() as u64;
-                    let items = items.into_iter().skip(pagination.offset).collect();
-                    return self
-                        .finish_search_with_current_restrictions(
-                            pagination.output(items, total, SearchExecutionMode::Hybrid),
-                            &query,
-                            exact_untyped_id,
-                            ctx,
-                        )
-                        .await;
-                }
-                ExactLookup::Steam(observation) => exact_observation = observation,
-                ExactLookup::Indexed => indexed_exact_id = Some(wid),
-                ExactLookup::LocalOnly | ExactLookup::Unavailable => {}
+            {
+                return self
+                    .search_direct_exact(
+                        &query,
+                        wid,
+                        exact_untyped_id,
+                        pagination,
+                        ctx,
+                        &cfg.sync,
+                        allow_fallback,
+                    )
+                    .await;
             }
         }
+
+        let exact_query = if !explicit_file_type {
+            let mut q = query.clone();
+            q.file_type = None;
+            q
+        } else {
+            query.clone()
+        };
+
+        let mut exact_lookup_unavailable: Option<String> = None;
+        let exact_item = if pagination.page == 1 && !is_steam_only_sort(&query) {
+            if let Some(wid) = bare_long_exact_id {
+                match self
+                    .lookup_exact(wid, ctx, &cfg.sync, allow_fallback)
+                    .await?
+                {
+                    ExactLookup::Indexed => {
+                        self.load_exact_match(&exact_query, ctx.app_id, None, Some(wid))
+                            .await?
+                    }
+                    ExactLookup::Steam(observation) => {
+                        self.load_exact_match(
+                            &exact_query,
+                            ctx.app_id,
+                            observation.as_deref(),
+                            None,
+                        )
+                        .await?
+                    }
+                    ExactLookup::Unavailable(reason) => {
+                        exact_lookup_unavailable = Some(reason);
+                        None
+                    }
+                    ExactLookup::ReadThroughDisabled | ExactLookup::LocalRestricted => None,
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let search_text = query
             .query
@@ -654,193 +576,190 @@ impl HybridSearchService {
             days: sort_plan.days,
         };
 
-        let force_native_paging =
-            sort_plan.merge == MergeStrategy::SteamOrder && search_text.is_none();
-        let merge_limit = if bare_long_exact_id.is_some() {
-            MAX_STEAM_ID_MERGE_ITEMS
-        } else {
-            MAX_STEAM_MERGE_ITEMS
-        };
-        let steam = self
-            .fetch_steam_results(&request, ctx, force_native_paging, merge_limit)
-            .await;
-        let exact_query = if !explicit_file_type {
-            let mut q = query.clone();
-            q.file_type = None;
-            q
-        } else {
-            query.clone()
-        };
-        let output = match steam {
+        let page = match self.fetch_steam_page_cached(&request, ctx).await {
+            Ok(page) => page,
             Err(
                 err @ (SteamSearchError::Visibility(_) | SteamSearchError::VisibilityAborted(_)),
-            ) => Err(err.into()),
-            Ok(SteamResults::Complete(pages)) if policy == SearchPolicy::SteamRanked => {
-                let mut items = self
-                    .apply_local_overlay(
-                        &query,
-                        ctx.app_id,
-                        pages.iter().flat_map(|page| &page.raw.outcomes),
-                        true,
-                    )
-                    .await?
-                    .items;
-                let mut seen = HashSet::new();
-                items.retain(|item| seen.insert(item.workshop_id));
-                let total = items.len() as u64;
-                let items = items
-                    .into_iter()
-                    .skip(pagination.offset)
-                    .take(pagination.size as usize)
-                    .collect();
-                let mut output = pagination.output(items, total, SearchExecutionMode::Hybrid);
-                output.steam_ranked = true;
-                Ok(output)
-            }
-            Ok(SteamResults::Complete(pages)) if !pages.is_empty() => {
-                let (local, local_degraded) = match self
-                    .catalog_matches_with_budget(
-                        &query,
-                        exact_untyped_id,
-                        self.local_supplement_queue_wait,
-                        self.local_supplement_timeout,
-                    )
-                    .await
-                {
-                    Ok(matches) => (matches, false),
-                    Err(err)
-                        if err
-                            .chain()
-                            .any(|cause| cause.downcast_ref::<QueryAbortedError>().is_some()) =>
-                    {
-                        tracing::warn!(
-                            error = %err,
-                            "Local catalog supplementary search busy or timed out; hybrid search degraded to live Steam results only"
-                        );
-                        (Vec::new(), true)
-                    }
-                    Err(err) => return Err(err),
-                };
-                let overlay = self
-                    .apply_local_overlay(
-                        &query,
-                        ctx.app_id,
-                        pages.iter().flat_map(|page| &page.raw.outcomes),
-                        true,
-                    )
-                    .await?;
-                let exact = self
-                    .load_exact_match(
-                        &exact_query,
-                        ctx.app_id,
-                        exact_observation.as_deref(),
-                        if local_degraded {
-                            indexed_exact_id
-                        } else {
-                            None
-                        },
-                    )
-                    .await?;
-                let hits = merge_matches(
-                    &local,
-                    &overlay.items,
-                    &overlay.restricted_ids,
-                    pagination.size as usize,
-                    exact.as_ref(),
-                    sort_plan.merge,
-                    parsed.as_ref(),
-                    search_target,
-                );
-                self.finish_hits(
-                    &query,
-                    &exact_query,
-                    exact_untyped_id,
-                    pagination,
-                    hits,
-                    SearchExecutionMode::Hybrid,
-                )
-                .await
-            }
-            Ok(SteamResults::NativePage { page, total }) => {
-                let exact_collection =
-                    if policy != SearchPolicy::SteamRanked && exact_untyped_id.is_some() {
-                        self.load_exact_match(
-                            &exact_query,
-                            ctx.app_id,
-                            exact_observation.as_deref(),
-                            exact_untyped_id,
-                        )
-                        .await?
-                        .filter(|item| item.file_type == WorkshopFileType::Collection)
-                    } else {
-                        None
-                    };
-                if let Some(collection) = exact_collection.as_ref() {
-                    // The native item feed cannot contain this exact collection.
-                    self.local_with_exact(
-                        &query,
-                        exact_untyped_id,
-                        pagination,
-                        Some(collection),
-                        sort_plan.merge,
-                        SearchExecutionMode::Hybrid,
-                    )
-                    .await
-                } else {
-                    let mut items = self
-                        .apply_local_overlay(
+            ) => return Err(err.into()),
+            Err(SteamSearchError::Unavailable(err)) => {
+                if allow_fallback {
+                    tracing::warn!(
+                        error = %err,
+                        "Steam CM search failed; falling back to local catalog index"
+                    );
+                    return self
+                        .run_local_only(
                             &query,
-                            ctx.app_id,
-                            page.iter().flat_map(|page| &page.raw.outcomes),
-                            true,
+                            exact_untyped_id,
+                            SearchExecutionMode::CatalogFallback,
                         )
-                        .await?
-                        .items;
-                    let mut seen = HashSet::new();
-                    items.retain(|item| seen.insert(item.workshop_id));
-                    // Keep the native page boundaries and ranking.
-                    let mut output = pagination.output(items, total, SearchExecutionMode::Hybrid);
-                    output.steam_ranked = true;
-                    Ok(output)
+                        .await;
+                }
+                return Err(SearchServiceError::SteamUnavailable(format!(
+                    "Steam 搜索暂不可用: {err}"
+                ))
+                .into());
+            }
+        };
+
+        let mut items = self
+            .apply_local_overlay(&query, ctx.app_id, &page.raw.outcomes, true)
+            .await?;
+        let mut seen = HashSet::with_capacity(items.len());
+        items.retain(|item| seen.insert(item.workshop_id));
+
+        if !allow_fallback {
+            if let (Some(wid), Some(reason)) = (bare_long_exact_id, exact_lookup_unavailable) {
+                if !items.iter().any(|item| item.workshop_id == wid) {
+                    return Err(SearchServiceError::SteamUnavailable(format!(
+                        "Steam 精确查询暂不可用: {reason}"
+                    ))
+                    .into());
                 }
             }
-            remaining => {
-                let mode = if let Err(SteamSearchError::Unavailable(err)) = remaining {
-                    tracing::warn!(error = %err, "Steam CM hybrid search failed; falling back to local index");
-                    SearchExecutionMode::LocalFallback
+        }
+
+        let raw_total = steam_total(&page.raw);
+        let mut total = if pagination.page == 1 && raw_total <= u64::from(pagination.size) {
+            items.len() as u64
+        } else {
+            raw_total
+        };
+
+        if let Some(exact) = exact_item {
+            if !items
+                .iter()
+                .any(|item| item.workshop_id == exact.workshop_id)
+            {
+                items.insert(0, exact);
+                items.truncate(pagination.size as usize);
+                if raw_total < u64::from(pagination.size) {
+                    total = total.saturating_add(1);
                 } else {
-                    SearchExecutionMode::Hybrid
-                };
-                let exact = self
-                    .load_exact_match(&exact_query, ctx.app_id, exact_observation.as_deref(), None)
+                    total = total.max(items.len() as u64);
+                }
+            }
+        }
+
+        let mut output = pagination.output(items, total, SearchExecutionMode::Steam);
+        output.steam_ranked = true;
+        self.finish_search_with_current_restrictions(
+            output,
+            &query,
+            exact_untyped_id,
+            ctx,
+            allow_fallback,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn search_direct_exact(
+        self: &Arc<Self>,
+        query: &SearchQuery,
+        wid: WorkshopId,
+        exact_untyped_id: Option<WorkshopId>,
+        pagination: Pagination,
+        ctx: SteamFetchCtx,
+        sync: &SyncSection,
+        allow_fallback: bool,
+    ) -> anyhow::Result<CatalogSearchOutput> {
+        match self.lookup_exact(wid, ctx, sync, allow_fallback).await? {
+            ExactLookup::ReadThroughDisabled => {
+                if allow_fallback {
+                    self.run_local_only(query, exact_untyped_id, SearchExecutionMode::Catalog)
+                        .await
+                } else {
+                    Err(SearchServiceError::SteamUnavailable(
+                        "服务端已关闭 Steam 穿透查询 (sync.enable_read_through = false)，请改用 catalog 搜索源"
+                            .to_owned(),
+                    )
+                    .into())
+                }
+            }
+            ExactLookup::Indexed => {
+                let matched = self
+                    .load_exact_match(query, ctx.app_id, None, Some(wid))
                     .await?;
-                self.local_with_exact(
-                    &query,
+                let items: Vec<_> = matched.into_iter().collect();
+                let total = items.len() as u64;
+                let items = items.into_iter().skip(pagination.offset).collect();
+                self.finish_search_with_current_restrictions(
+                    pagination.output(items, total, SearchExecutionMode::Steam),
+                    query,
                     exact_untyped_id,
-                    pagination,
-                    exact.as_ref(),
-                    sort_plan.merge,
-                    mode,
+                    ctx,
+                    allow_fallback,
                 )
                 .await
             }
-        }?;
-        self.finish_search_with_current_restrictions(output, &query, exact_untyped_id, ctx)
-            .await
+            ExactLookup::LocalRestricted => {
+                self.finish_search_with_current_restrictions(
+                    pagination.output(Vec::new(), 0, SearchExecutionMode::Steam),
+                    query,
+                    exact_untyped_id,
+                    ctx,
+                    allow_fallback,
+                )
+                .await
+            }
+            ExactLookup::Steam(observation) => {
+                let items = self
+                    .apply_local_overlay(query, ctx.app_id, observation.as_deref(), false)
+                    .await?;
+                let total = items.len() as u64;
+                let items = items.into_iter().skip(pagination.offset).collect();
+                self.finish_search_with_current_restrictions(
+                    pagination.output(items, total, SearchExecutionMode::Steam),
+                    query,
+                    exact_untyped_id,
+                    ctx,
+                    allow_fallback,
+                )
+                .await
+            }
+            ExactLookup::Unavailable(reason) => {
+                if allow_fallback {
+                    self.run_local_only(
+                        query,
+                        exact_untyped_id,
+                        SearchExecutionMode::CatalogFallback,
+                    )
+                    .await
+                } else {
+                    Err(SearchServiceError::SteamUnavailable(format!(
+                        "Steam 精确查询暂不可用: {reason}"
+                    ))
+                    .into())
+                }
+            }
+        }
     }
 
     async fn finish_search_with_current_restrictions(
         &self,
-        output: HybridSearchOutput,
+        output: CatalogSearchOutput,
         query: &SearchQuery,
         exact_untyped_id: Option<WorkshopId>,
         ctx: SteamFetchCtx,
-    ) -> anyhow::Result<HybridSearchOutput> {
+        allow_fallback: bool,
+    ) -> anyhow::Result<CatalogSearchOutput> {
         if ctx.restriction_generation == self.repo.search_restriction_generation() {
             return Ok(output);
         }
-        self.run_local_only(query, exact_untyped_id, SearchExecutionMode::LocalFallback)
+        if allow_fallback {
+            self.run_local_only(
+                query,
+                exact_untyped_id,
+                SearchExecutionMode::CatalogFallback,
+            )
             .await
+        } else {
+            Err(SearchServiceError::SteamUnavailable(
+                "Steam 搜索期间可见性缓存已刷新，请重试".to_owned(),
+            )
+            .into())
+        }
     }
 
     async fn load_exact_match(
@@ -854,13 +773,11 @@ impl HybridSearchService {
             return Ok(self
                 .apply_local_overlay(query, app_id, [observation], false)
                 .await?
-                .items
                 .pop());
         }
         let Some(wid) = indexed_id else {
             return Ok(None);
         };
-        // Steam or another request may have changed the indexed row while the search ran.
         let stored = self.db_call(move |repo| repo.get_item(wid)).await?;
         Ok(stored
             .filter(|meta| {
@@ -877,34 +794,48 @@ impl HybridSearchService {
         wid: WorkshopId,
         ctx: SteamFetchCtx,
         sync: &SyncSection,
+        allow_fallback: bool,
     ) -> anyhow::Result<ExactLookup> {
         if !sync.enable_read_through {
-            return Ok(ExactLookup::LocalOnly);
+            return Ok(ExactLookup::ReadThroughDisabled);
         }
         let stored = self.db_call(move |r| r.get_item(wid)).await?;
         if let Some(meta) = stored {
-            if meta.is_in_public_catalog() {
-                return Ok(ExactLookup::Indexed);
+            if meta.is_admin_override {
+                return Ok(
+                    if meta.is_in_public_catalog()
+                        && meta.record.status == WorkshopItemStatus::Active
+                    {
+                        ExactLookup::Indexed
+                    } else {
+                        ExactLookup::LocalRestricted
+                    },
+                );
             }
-            if meta.is_admin_override
-                || meta.record.status == WorkshopItemStatus::PrivateOrUnavailable
+            if meta.record.status == WorkshopItemStatus::PrivateOrUnavailable
                 || meta.is_listed == Some(false)
             {
-                return Ok(ExactLookup::LocalOnly);
+                return Ok(ExactLookup::LocalRestricted);
             }
             let age_secs = (Utc::now() - meta.last_verified_at).num_seconds().max(0) as u64;
-            if age_secs < sync.item_ttl_secs {
-                if meta.record.status == WorkshopItemStatus::Removed {
-                    return Ok(ExactLookup::LocalOnly);
+            if meta.record.status == WorkshopItemStatus::Removed {
+                if age_secs < sync.item_ttl_secs {
+                    return Ok(ExactLookup::LocalRestricted);
                 }
-                if let Some(consumer_appid) = meta.consumer_appid.filter(|_| {
-                    meta.record.status == WorkshopItemStatus::Active && meta.is_listed == Some(true)
-                }) {
-                    return Ok(ExactLookup::Steam(Some(Arc::new(WorkshopObservation {
-                        outcome: WorkshopFetchOutcome::Found { item: meta.record },
-                        listed: true,
-                        consumer_appid: Some(consumer_appid),
-                    }))));
+            } else if meta.record.status == WorkshopItemStatus::Active {
+                if allow_fallback && meta.is_in_public_catalog() {
+                    return Ok(ExactLookup::Indexed);
+                }
+                if age_secs < sync.item_ttl_secs {
+                    if let Some(consumer_appid) =
+                        meta.consumer_appid.filter(|_| meta.is_listed == Some(true))
+                    {
+                        return Ok(ExactLookup::Steam(Some(Arc::new(WorkshopObservation {
+                            outcome: WorkshopFetchOutcome::Found { item: meta.record },
+                            listed: true,
+                            consumer_appid: Some(consumer_appid),
+                        }))));
+                    }
                 }
             }
         }
@@ -912,14 +843,14 @@ impl HybridSearchService {
             .repo
             .has_fresh_search_restriction(wid, sync.item_ttl_secs)
         {
-            return Ok(ExactLookup::LocalOnly);
+            return Ok(ExactLookup::LocalRestricted);
         }
 
         match self.fetch_exact_singleflight(wid, ctx).await {
             Ok(observation) => Ok(ExactLookup::Steam(observation)),
             Err(SteamSearchError::Unavailable(err)) => {
                 tracing::warn!(workshop_id = %wid, error = %err, "Steam CM exact-ID lookup failed");
-                Ok(ExactLookup::Unavailable)
+                Ok(ExactLookup::Unavailable(err))
             }
             Err(
                 err @ (SteamSearchError::Visibility(_) | SteamSearchError::VisibilityAborted(_)),
@@ -1072,7 +1003,7 @@ impl HybridSearchService {
         query: &SearchQuery,
         exact_untyped_id: Option<WorkshopId>,
         mode: SearchExecutionMode,
-    ) -> anyhow::Result<HybridSearchOutput> {
+    ) -> anyhow::Result<CatalogSearchOutput> {
         let query = query.clone();
         let resp = self
             .run_cancellable_local_search(
@@ -1083,281 +1014,10 @@ impl HybridSearchService {
                 },
             )
             .await?;
-        Ok(HybridSearchOutput {
+        Ok(CatalogSearchOutput {
             response: normalize_response(resp),
             mode,
             steam_ranked: false,
-        })
-    }
-
-    async fn local_with_exact(
-        &self,
-        query: &SearchQuery,
-        exact_untyped_id: Option<WorkshopId>,
-        pagination: Pagination,
-        exact: Option<&WorkshopItemRecord>,
-        strategy: MergeStrategy,
-        mode: SearchExecutionMode,
-    ) -> anyhow::Result<HybridSearchOutput> {
-        let Some(exact) = exact else {
-            return self.run_local_only(query, exact_untyped_id, mode).await;
-        };
-        let exact_query = if exact_untyped_id.is_some() {
-            let mut q = query.clone();
-            q.file_type = None;
-            q
-        } else {
-            query.clone()
-        };
-        let local = self
-            .catalog_matches_with_budget(
-                query,
-                exact_untyped_id,
-                self.local_search_queue_wait,
-                self.local_search_timeout,
-            )
-            .await?;
-        let mut hits: Vec<_> = std::iter::once(SearchHit::Steam(exact))
-            .chain(
-                local
-                    .into_iter()
-                    .filter(|matched| matched.id != exact.workshop_id)
-                    .map(SearchHit::Catalog),
-            )
-            .collect();
-        if let MergeStrategy::Deterministic(sort) = strategy {
-            hits.sort_unstable_by_key(|hit| hit.sort_key(sort));
-        }
-        self.finish_hits(
-            query,
-            &exact_query,
-            exact_untyped_id,
-            pagination,
-            hits,
-            mode,
-        )
-        .await
-    }
-
-    async fn catalog_matches_with_budget(
-        &self,
-        query: &SearchQuery,
-        exact_untyped_id: Option<WorkshopId>,
-        queue_wait: Duration,
-        exec_timeout: Duration,
-    ) -> anyhow::Result<Vec<RankedCatalogMatch>> {
-        let query = query.clone();
-        self.run_cancellable_local_search(queue_wait, exec_timeout, move |r, cancel| {
-            r.catalog_search_matches_with_exact_untyped(&query, exact_untyped_id, cancel)
-        })
-        .await
-    }
-
-    async fn finish_hits(
-        &self,
-        query: &SearchQuery,
-        exact_query: &SearchQuery,
-        exact_untyped_id: Option<WorkshopId>,
-        pagination: Pagination,
-        hits: Vec<SearchHit<'_>>,
-        mode: SearchExecutionMode,
-    ) -> anyhow::Result<HybridSearchOutput> {
-        let mut total = hits.len() as u64;
-        let page: Vec<_> = hits
-            .into_iter()
-            .skip(pagination.offset)
-            .take(pagination.size as usize)
-            .collect();
-        let ids: Vec<_> = page
-            .iter()
-            .filter_map(|hit| match hit {
-                SearchHit::Catalog(matched) => Some(matched.id),
-                SearchHit::Steam(_) => None,
-            })
-            .collect();
-        let mut local = HashMap::new();
-        if !ids.is_empty() {
-            let (stored, _) = self.db_call(move |r| r.get_batch(&ids)).await?;
-            // A sync or admin update can change visibility/status between ranking and loading the page.
-            local.extend(
-                stored
-                    .into_iter()
-                    .filter(|meta| {
-                        let filter_query = if exact_untyped_id == Some(meta.record.workshop_id) {
-                            exact_query
-                        } else {
-                            query
-                        };
-                        meta.is_in_public_catalog()
-                            && matches_filters(&meta.record, filter_query, true)
-                    })
-                    .map(|meta| (meta.record.workshop_id, meta.record)),
-            );
-        }
-        let mut dropped = 0u64;
-        let mut items = Vec::with_capacity(page.len());
-        for hit in page {
-            match hit {
-                SearchHit::Catalog(matched) => {
-                    if let Some(item) = local.remove(&matched.id) {
-                        items.push(item);
-                    } else {
-                        dropped += 1;
-                    }
-                }
-                SearchHit::Steam(item) => items.push(item.clone()),
-            }
-        }
-        total = total.saturating_sub(dropped);
-        Ok(pagination.output(items, total, mode))
-    }
-
-    async fn fetch_steam_results(
-        self: &Arc<Self>,
-        request: &SteamSearchRequest,
-        ctx: SteamFetchCtx,
-        force_native_paging: bool,
-        merge_limit: u64,
-    ) -> Result<SteamResults, SteamSearchError> {
-        let mut scan_request = request.clone();
-        scan_request.page = 1;
-        let mut first = self.fetch_steam_page_cached(&scan_request, ctx).await?;
-        let mut total = steam_total(&first.raw);
-        // For very broad searches or Steam-only browse sorts (trend/toprated), keep native Steam paging.
-        if total > merge_limit || (force_native_paging && total > 0) {
-            return self.resolve_native_page(request, first, total, ctx).await;
-        }
-        if total == 0 {
-            return Ok(SteamResults::Complete(Vec::new()));
-        }
-
-        // Probe with the native page size, then scan in larger pages when merging multiple pages.
-        if total > u64::from(request.num_per_page) && request.num_per_page < STEAM_SCAN_PAGE_SIZE {
-            scan_request.num_per_page = STEAM_SCAN_PAGE_SIZE;
-            let repaged_first = self.fetch_steam_page_cached(&scan_request, ctx).await?;
-            let updated_total = steam_total(&repaged_first.raw);
-            if updated_total == 0 {
-                return Err(SteamSearchError::Unavailable(
-                    "Steam CM 检索结果在重新分页时发生变化".to_owned(),
-                ));
-            }
-            if updated_total > merge_limit {
-                return self
-                    .resolve_native_page(request, first, updated_total, ctx)
-                    .await;
-            }
-            first = repaged_first;
-            total = updated_total;
-        }
-
-        let num_pages = total.div_ceil(u64::from(scan_request.num_per_page)) as u32;
-        let mut pages = Vec::with_capacity(num_pages as usize);
-        pages.push(first);
-        if num_pages >= 2 {
-            pages.extend(
-                self.fetch_steam_page_range(&scan_request, 2..=num_pages, ctx)
-                    .await?,
-            );
-        }
-
-        if pages.iter().all(|page| page.raw.outcomes.is_empty()) {
-            pages.clear();
-        }
-        Ok(SteamResults::Complete(pages))
-    }
-
-    async fn fetch_steam_page_range(
-        self: &Arc<Self>,
-        scan_request: &SteamSearchRequest,
-        mut pending: std::ops::RangeInclusive<u32>,
-        ctx: SteamFetchCtx,
-    ) -> Result<Vec<Arc<SharedSteamPage>>, SteamSearchError> {
-        let mut in_flight = FuturesUnordered::new();
-        let mut collected: Vec<(u32, Arc<SharedSteamPage>)> = Vec::new();
-        let mut first_unavailable: Option<SteamSearchError> = None;
-        let mut first_visibility: Option<SteamSearchError> = None;
-
-        let push_next = |pending: &mut std::ops::RangeInclusive<u32>,
-                         in_flight: &mut FuturesUnordered<_>| {
-            while in_flight.len() < MAX_CONCURRENT_PAGES_PER_SEARCH {
-                let Some(page) = pending.next() else {
-                    break;
-                };
-                let mut req = scan_request.clone();
-                req.page = page;
-                let svc = Arc::clone(self);
-                in_flight.push(async move {
-                    let res = svc.fetch_steam_page_cached(&req, ctx).await;
-                    (page, res)
-                });
-            }
-        };
-
-        push_next(&mut pending, &mut in_flight);
-        while let Some((page, res)) = in_flight.next().await {
-            match res {
-                Ok(shared_page) => {
-                    collected.push((page, shared_page));
-                    if first_unavailable.is_none()
-                        && first_visibility.is_none()
-                        && Instant::now() < ctx.deadline
-                    {
-                        push_next(&mut pending, &mut in_flight);
-                    }
-                }
-                Err(
-                    err
-                    @ (SteamSearchError::Visibility(_) | SteamSearchError::VisibilityAborted(_)),
-                ) => {
-                    if first_visibility.is_none() {
-                        first_visibility = Some(err);
-                    }
-                }
-                Err(err @ SteamSearchError::Unavailable(_)) => {
-                    if first_unavailable.is_none() {
-                        first_unavailable = Some(err);
-                    }
-                }
-            }
-        }
-
-        // Wait for all already-launched page restrictions before allowing a local fallback.
-        if let Some(err) = first_visibility {
-            return Err(err);
-        }
-        if let Some(err) = first_unavailable {
-            return Err(err);
-        }
-        if pending.next().is_some() {
-            return Err(SteamSearchError::Unavailable(
-                "Steam CM 请求超出检索超时预算".to_owned(),
-            ));
-        }
-        collected.sort_unstable_by_key(|(page, _)| *page);
-        Ok(collected.into_iter().map(|(_, page)| page).collect())
-    }
-
-    async fn resolve_native_page(
-        self: &Arc<Self>,
-        request: &SteamSearchRequest,
-        first: Arc<SharedSteamPage>,
-        total: u64,
-        ctx: SteamFetchCtx,
-    ) -> Result<SteamResults, SteamSearchError> {
-        if request.page == 1 {
-            return Ok(SteamResults::NativePage {
-                page: Some(first),
-                total,
-            });
-        }
-        let offset = u64::from(request.page - 1).saturating_mul(u64::from(request.num_per_page));
-        if offset >= total {
-            return Ok(SteamResults::NativePage { page: None, total });
-        }
-        let page = self.fetch_steam_page_cached(request, ctx).await?;
-        Ok(SteamResults::NativePage {
-            page: Some(page),
-            total,
         })
     }
 
@@ -1367,10 +1027,10 @@ impl HybridSearchService {
         app_id: u32,
         observations: impl IntoIterator<Item = &'a WorkshopObservation>,
         steam_enforced_tags: bool,
-    ) -> anyhow::Result<SearchOverlay> {
+    ) -> anyhow::Result<Vec<WorkshopItemRecord>> {
         let obs_list: Vec<&WorkshopObservation> = observations.into_iter().collect();
         if obs_list.is_empty() {
-            return Ok(SearchOverlay::default());
+            return Ok(Vec::new());
         }
 
         let ids: Vec<WorkshopId> = obs_list
@@ -1386,22 +1046,12 @@ impl HybridSearchService {
             })
             .await?;
 
-        let mut out = SearchOverlay {
-            items: Vec::with_capacity(obs_list.len()),
-            restricted_ids: HashSet::new(),
-        };
+        let mut items = Vec::with_capacity(obs_list.len());
         for obs in obs_list {
             let wid = obs.outcome.workshop_id();
             let meta = meta_map.get(&wid);
             if let Some(meta) = meta.filter(|meta| meta.is_admin_override) {
-                if !meta.is_in_public_catalog()
-                    || (query.status.is_none()
-                        && matches!(
-                            meta.status,
-                            WorkshopItemStatus::PrivateOrUnavailable | WorkshopItemStatus::Removed
-                        ))
-                {
-                    out.restricted_ids.insert(wid);
+                if !meta.is_in_public_catalog() || meta.status != WorkshopItemStatus::Active {
                     continue;
                 }
                 if let Some(record) = meta
@@ -1409,13 +1059,11 @@ impl HybridSearchService {
                     .as_ref()
                     .filter(|record| matches_filters(record, query, true))
                 {
-                    out.items.push(record.clone());
+                    items.push(record.clone());
                 }
                 continue;
             }
 
-            // Restrictions have already been applied in snapshot order. An older Steam
-            // restriction that lost to a newer public row must leave the local match visible.
             let local_restriction = meta.filter(|meta| {
                 matches!(
                     meta.status,
@@ -1428,9 +1076,6 @@ impl HybridSearchService {
                         || is_stale_steam_version(marker.steam_version, meta.steam_version)
                 })
             });
-            if local_restriction.is_some() || marker.is_some() {
-                out.restricted_ids.insert(wid);
-            }
 
             if !is_public_active_for_app(obs, app_id) {
                 continue;
@@ -1455,9 +1100,9 @@ impl HybridSearchService {
             if item.creator_name.is_none() {
                 item.creator_name = meta.and_then(|meta| meta.creator_name.clone());
             }
-            out.items.push(item);
+            items.push(item);
         }
-        Ok(out)
+        Ok(items)
     }
 
     fn lookup_cached_page(
@@ -1815,99 +1460,12 @@ fn search_restrictions_changed() -> SteamSearchError {
     SteamSearchError::Unavailable("Steam CM 搜索期间可见性缓存已失效".to_owned())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn merge_matches<'a>(
-    local: &[RankedCatalogMatch],
-    steam: &'a [WorkshopItemRecord],
-    restricted_ids: &HashSet<WorkshopId>,
-    first_page_len: usize,
-    exact: Option<&'a WorkshopItemRecord>,
-    strategy: MergeStrategy,
-    parsed: Option<&ParsedQuery>,
-    target: Option<SteamSearchTarget>,
-) -> Vec<SearchHit<'a>> {
-    let mut steam_by_id: HashMap<WorkshopId, &'a WorkshopItemRecord> =
-        HashMap::with_capacity(steam.len());
-    let steam: Vec<_> = steam
-        .iter()
-        .filter(|item| steam_by_id.insert(item.workshop_id, *item).is_none())
-        .collect();
-    let local = exact.into_iter().map(SearchHit::Steam).chain(
-        local
-            .iter()
-            .filter(|matched| {
-                !restricted_ids.contains(&matched.id)
-                    && exact.is_none_or(|item| item.workshop_id != matched.id)
-            })
-            .copied()
-            .map(SearchHit::Catalog),
-    );
-
-    let mut hits = if strategy == MergeStrategy::Relevance {
-        let first_page_ids: HashSet<_> = steam
-            .iter()
-            .take(first_page_len)
-            .map(|item| item.workshop_id)
-            .collect();
-        let steam_best_tier = parsed.and_then(|parsed| {
-            steam
-                .iter()
-                .take(5)
-                .filter_map(|item| score_for_target(parsed, target, item))
-                .map(|rank| rank.tier)
-                .min()
-        });
-        let (promoted_raw, tail): (Vec<_>, Vec<_>) = local.partition(|hit| {
-            !first_page_ids.contains(&hit.id()) && hit.should_promote(steam_best_tier)
-        });
-        let mut promoted: Vec<SearchHit<'a>> = promoted_raw
-            .into_iter()
-            .map(|hit| match hit {
-                SearchHit::Catalog(matched) => steam_by_id
-                    .get(&matched.id)
-                    .copied()
-                    .map(SearchHit::Steam)
-                    .unwrap_or(SearchHit::Catalog(matched)),
-                steam_hit => steam_hit,
-            })
-            .collect();
-        let promoted_ids: HashSet<_> = promoted.iter().map(|hit| hit.id()).collect();
-        promoted.extend(
-            steam
-                .into_iter()
-                .filter(|item| !promoted_ids.contains(&item.workshop_id))
-                .map(SearchHit::Steam),
-        );
-        promoted.extend(
-            tail.into_iter()
-                .filter(|hit| !steam_by_id.contains_key(&hit.id())),
-        );
-        promoted
-    } else {
-        steam
-            .into_iter()
-            .map(SearchHit::Steam)
-            .chain(local.filter(|hit| !steam_by_id.contains_key(&hit.id())))
-            .collect()
-    };
-    if let MergeStrategy::Deterministic(sort) = strategy {
-        hits.sort_unstable_by_key(|hit| hit.sort_key(sort));
-    }
-    hits
-}
-
 fn normalize_response(mut resp: SearchResponse) -> SearchResponse {
     resp.items = resp.items.into_iter().map(with_catalog_source).collect();
     resp
 }
 
-fn should_use_local_only(query: &SearchQuery) -> bool {
-    if query
-        .status
-        .is_some_and(|status| status != WorkshopItemStatus::Active)
-    {
-        return true;
-    }
+pub(crate) fn is_steam_only_sort(query: &SearchQuery) -> bool {
     matches!(
         query
             .sort
@@ -1915,8 +1473,32 @@ fn should_use_local_only(query: &SearchQuery) -> bool {
             .map(str::trim)
             .map(str::to_ascii_lowercase)
             .as_deref(),
-        Some("updated_asc" | "title")
+        Some("trend" | "toprated")
     )
+}
+
+fn steam_incompatible_reason(query: &SearchQuery, is_direct_exact: bool) -> Option<&'static str> {
+    if query
+        .status
+        .is_some_and(|status| status != WorkshopItemStatus::Active)
+    {
+        return Some("steam 搜索源仅支持查询 active 状态的公开条目，请改用 catalog 搜索源");
+    }
+    if is_direct_exact {
+        return None;
+    }
+    match query
+        .sort
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("updated_asc" | "title") => {
+            Some("steam 搜索源不支持 updated_asc / title 排序，请改用 catalog 搜索源")
+        }
+        _ => None,
+    }
 }
 
 fn resolve_sort_plan(sort: Option<&str>, has_query: bool) -> SteamSortPlan {
@@ -1924,37 +1506,30 @@ fn resolve_sort_plan(sort: Option<&str>, has_query: bool) -> SteamSortPlan {
         Some("trend") => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_TREND,
             days: Some(7),
-            merge: MergeStrategy::SteamOrder,
         },
         Some("toprated") => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_VOTE,
             days: None,
-            merge: MergeStrategy::SteamOrder,
         },
         Some("subscriptions" | "totalprofiles" | "popular") => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
             days: None,
-            merge: MergeStrategy::Deterministic(DeterministicSort::Subscriptions),
         },
         Some("updated" | "lastupdated") => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
             days: None,
-            merge: MergeStrategy::Deterministic(DeterministicSort::Updated),
         },
         Some("newest" | "mostrecent") => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
             days: None,
-            merge: MergeStrategy::Deterministic(DeterministicSort::Newest),
         },
         _ if has_query => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
             days: None,
-            merge: MergeStrategy::Relevance,
         },
         _ => SteamSortPlan {
             query_type: QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
             days: None,
-            merge: MergeStrategy::Deterministic(DeterministicSort::BrowseRelevance),
         },
     }
 }
@@ -2000,26 +1575,6 @@ fn matches_filters(item: &WorkshopItemRecord, query: &SearchQuery, check_tag: bo
         }
     }
     true
-}
-
-fn score_for_target(
-    parsed: &ParsedQuery,
-    target: Option<SteamSearchTarget>,
-    item: &WorkshopItemRecord,
-) -> Option<MatchRank> {
-    match target {
-        Some(SteamSearchTarget::Title) => search::score_title_only_candidate(parsed, &item.title),
-        Some(SteamSearchTarget::Description) => item
-            .description
-            .as_deref()
-            .and_then(|d| search::score_desc_candidate(parsed, d)),
-        _ => search::score_primary_candidate(
-            parsed,
-            item.workshop_id.as_u64(),
-            &item.title,
-            item.creator_name.as_deref(),
-        ),
-    }
 }
 
 pub fn resolve_steam_language(
@@ -2227,40 +1782,26 @@ mod tests {
 
         let text_rel = resolve_sort_plan(None, true);
         assert_eq!(text_rel.query_type, QUERY_TYPE_RANKED_BY_TEXT_SEARCH);
-        assert_eq!(text_rel.merge, MergeStrategy::Relevance);
+        assert_eq!(text_rel.days, None);
 
         let browse_rel = resolve_sort_plan(None, false);
         assert_eq!(
             browse_rel.query_type,
             QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS
         );
-        assert_eq!(
-            browse_rel.merge,
-            MergeStrategy::Deterministic(DeterministicSort::BrowseRelevance)
-        );
 
         let trend = resolve_sort_plan(Some("trend"), true);
         assert_eq!(trend.query_type, QUERY_TYPE_RANKED_BY_TREND);
         assert_eq!(trend.days, Some(7));
-        assert_eq!(trend.merge, MergeStrategy::SteamOrder);
 
         let toprated = resolve_sort_plan(Some("toprated"), false);
         assert_eq!(toprated.query_type, QUERY_TYPE_RANKED_BY_VOTE);
-        assert_eq!(toprated.merge, MergeStrategy::SteamOrder);
 
         let updated = resolve_sort_plan(Some("updated"), true);
         assert_eq!(updated.query_type, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE);
-        assert_eq!(
-            updated.merge,
-            MergeStrategy::Deterministic(DeterministicSort::Updated)
-        );
 
         let newest = resolve_sort_plan(Some("newest"), false);
         assert_eq!(newest.query_type, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE);
-        assert_eq!(
-            newest.merge,
-            MergeStrategy::Deterministic(DeterministicSort::Newest)
-        );
     }
 
     fn unit_sample_item(id: u64, title: &str) -> WorkshopItemRecord {
@@ -2346,24 +1887,19 @@ mod tests {
             },
         );
 
-        let svc = Arc::new(HybridSearchService::new(
+        let svc = Arc::new(CatalogSearchService::new(
             config_store,
             repo.clone(),
             upstream.clone(),
         ));
         let query = SearchQuery {
             query: Some("WarmOnce".to_string()),
-            tag: None,
-            status: None,
-            sort: None,
-            page: 1,
-            page_size: 30,
             language: Some("en".to_string()),
-            search_target: None,
-            file_type: None,
+            ..Default::default()
         };
 
         let first = svc.search(&query, None).await.unwrap();
+        assert_eq!(first.mode, SearchExecutionMode::Steam);
         assert_eq!(first.response.total, 1);
 
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2398,190 +1934,22 @@ mod tests {
         localized.fetched_at = Utc::now() + chrono::Duration::seconds(60);
         let fresh = unit_sample_item(7903, "新入库条目");
 
-        let summary = repo
-            .apply_upstream_outcomes_with_policy(
-                &[
-                    WorkshopObservation::from(WorkshopFetchOutcome::Found { item: localized }),
-                    WorkshopObservation::from(WorkshopFetchOutcome::Found { item: fresh }),
-                ],
-                CatalogIndexPolicy::InsertOnlyCache,
-            )
-            .unwrap();
+        repo.apply_upstream_outcomes_with_policy(
+            &[
+                WorkshopObservation::from(WorkshopFetchOutcome::Found { item: localized }),
+                WorkshopObservation::from(WorkshopFetchOutcome::Found { item: fresh }),
+            ],
+            CatalogIndexPolicy::InsertOnlyCache,
+        )
+        .unwrap();
 
-        assert_eq!(summary.skipped_stale, 1);
-        assert_eq!(summary.active_upserted, 1);
-        assert_eq!(
-            repo.get_item(WorkshopId(7902))
-                .unwrap()
-                .unwrap()
-                .record
-                .title,
-            "English Canonical"
-        );
-        assert_eq!(
-            repo.get_item(WorkshopId(7903))
-                .unwrap()
-                .unwrap()
-                .record
-                .title,
-            "新入库条目"
-        );
-    }
+        let kept = repo.get_item(WorkshopId(7902)).unwrap().unwrap();
+        assert_eq!(kept.record.title, "English Canonical");
+        assert!(kept.is_in_public_catalog());
 
-    #[tokio::test]
-    async fn multi_page_search_bounds_fanout_and_short_circuits_on_failure() {
-        use crate::config::CatalogConfig;
-        use crate::upstream::MockWorkshopUpstream;
-
-        let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
-        let config_store = Arc::new(CatalogConfigStore::new(None, CatalogConfig::default()));
-        let upstream = Arc::new(MockWorkshopUpstream::new());
-        repo.upsert_item(&unit_sample_item(8100, "Fanout Local Item"), false, true)
-            .unwrap();
-
-        let make_req = |page, num_per_page| SteamSearchRequest {
-            query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            file_type: MATCHING_FILE_TYPE_ITEMS,
-            page,
-            num_per_page,
-            search_text: Some("Fanout".to_string()),
-            required_tags: Vec::new(),
-            language: 0,
-            days: None,
-            search_text_target: None,
-        };
-        for size in [1, STEAM_SCAN_PAGE_SIZE] {
-            upstream.insert_search_page(
-                make_req(1, size),
-                WorkshopQueryPage {
-                    total: 600,
-                    next_cursor: None,
-                    outcomes: vec![WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                        item: unit_sample_item(8101, "Fanout 1"),
-                    })],
-                },
-            );
-        }
-        // Fail every page in the first bounded window so scheduling order cannot advance the window.
-        for page in 2..=(1 + MAX_CONCURRENT_PAGES_PER_SEARCH as u32) {
-            upstream.fail_search_request(make_req(page, STEAM_SCAN_PAGE_SIZE));
-        }
-
-        let svc = Arc::new(HybridSearchService::new(
-            config_store,
-            repo,
-            upstream.clone(),
-        ));
-        let out = svc
-            .search(
-                &SearchQuery {
-                    query: Some("Fanout".to_string()),
-                    tag: None,
-                    status: None,
-                    sort: None,
-                    page: 1,
-                    page_size: 1,
-                    language: Some("en".to_string()),
-                    search_target: None,
-                    file_type: None,
-                },
-                None,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(out.mode, SearchExecutionMode::LocalFallback);
-        assert_eq!(out.response.total, 1);
-        let recorded = upstream.recorded_searches();
-        assert_eq!(
-            recorded.len(),
-            2 + MAX_CONCURRENT_PAGES_PER_SEARCH,
-            "expected two first-page requests and {} scan pages, got {:?}",
-            MAX_CONCURRENT_PAGES_PER_SEARCH,
-            recorded.iter().map(|r| r.page).collect::<Vec<_>>()
-        );
-        assert!(
-            recorded
-                .iter()
-                .all(|r| r.page <= 1 + MAX_CONCURRENT_PAGES_PER_SEARCH as u32),
-            "pages beyond the first window must never be launched"
-        );
-    }
-
-    #[tokio::test]
-    async fn indexed_exact_match_is_rechecked_after_restrictions_when_local_supplement_is_busy() {
-        use crate::config::CatalogConfig;
-        use crate::upstream::MockWorkshopUpstream;
-
-        let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
-        let cfg = Arc::new(CatalogConfigStore::new(None, CatalogConfig::default()));
-        let upstream = Arc::new(MockWorkshopUpstream::new());
-        let mut svc = HybridSearchService::new(cfg, repo.clone(), upstream.clone());
-        svc.local_supplement_queue_wait = Duration::from_millis(10);
-        let svc = Arc::new(svc);
-        let total_local_permits = svc.local_search_gate.available_permits() as u32;
-        assert!(total_local_permits >= 1);
-        let _local_permits = svc
-            .local_search_gate
-            .try_acquire_many(total_local_permits)
-            .unwrap();
-
-        for (wid, private, total) in [(810001, true, 2), (810002, false, 2), (810003, true, 2500)] {
-            let item = unit_sample_item(wid, "Previously listed exact item");
-            repo.upsert_item(&item, false, true).unwrap();
-            let observed_at = item.fetched_at + chrono::Duration::seconds(1);
-            let restriction = if private {
-                WorkshopFetchOutcome::PrivateOrUnavailable {
-                    workshop_id: item.workshop_id,
-                    source: MetadataSource::SteamKit,
-                    observed_at,
-                    reason: None,
-                }
-            } else {
-                WorkshopFetchOutcome::Found {
-                    item: WorkshopItemRecord {
-                        fetched_at: observed_at,
-                        ..item
-                    },
-                }
-            };
-            let query = SearchQuery {
-                query: Some(wid.to_string()),
-                ..Default::default()
-            };
-            upstream.insert_search_page(
-                SteamSearchRequest {
-                    query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-                    file_type: MATCHING_FILE_TYPE_ITEMS,
-                    page: 1,
-                    num_per_page: query.page_size,
-                    search_text: query.query.clone(),
-                    required_tags: Vec::new(),
-                    language: 0,
-                    days: None,
-                    search_text_target: None,
-                },
-                WorkshopQueryPage {
-                    total,
-                    next_cursor: None,
-                    outcomes: vec![
-                        WorkshopObservation {
-                            outcome: restriction,
-                            listed: false,
-                            consumer_appid: Some(550),
-                        },
-                        WorkshopFetchOutcome::Found {
-                            item: unit_sample_item(810010, "Unrelated live item"),
-                        }
-                        .into(),
-                    ],
-                },
-            );
-            let output = svc.search(&query, None).await.unwrap();
-            assert_eq!(output.mode, SearchExecutionMode::Hybrid);
-            assert_eq!(output.response.items.len(), 1);
-            assert_eq!(output.response.items[0].workshop_id, WorkshopId(810010));
-        }
+        let inserted = repo.get_item(WorkshopId(7903)).unwrap().unwrap();
+        assert_eq!(inserted.record.title, "新入库条目");
+        assert!(!inserted.is_in_public_catalog());
     }
 
     #[tokio::test]
@@ -2595,7 +1963,7 @@ mod tests {
         cfg.search.cache_steam_results = false;
         let config_store = Arc::new(CatalogConfigStore::new(None, cfg));
         let upstream = Arc::new(MockWorkshopUpstream::new());
-        let svc = Arc::new(HybridSearchService::new(
+        let svc = Arc::new(CatalogSearchService::new(
             config_store,
             repo.clone(),
             upstream.clone(),
@@ -2698,17 +2066,15 @@ mod tests {
         use crate::upstream::MockWorkshopUpstream;
         use async_trait::async_trait;
         use l4a_protocol::{CatalogSteamStatus, SteamAuthFlowStatus};
-        use tokio::sync::{oneshot, Notify};
 
-        struct GatedSearchUpstream {
+        struct GatedUpstream {
             inner: Arc<MockWorkshopUpstream>,
-            hold_keyword: &'static str,
-            entered: StdMutex<Option<oneshot::Sender<()>>>,
-            release: Arc<Notify>,
+            hold_entered: tokio::sync::Notify,
+            hold_release: tokio::sync::Notify,
         }
 
         #[async_trait]
-        impl WorkshopUpstream for GatedSearchUpstream {
+        impl WorkshopUpstream for GatedUpstream {
             async fn fetch_details(
                 &self,
                 ids: &[WorkshopId],
@@ -2730,15 +2096,13 @@ mod tests {
 
             async fn search_files(
                 &self,
-                request: &SteamSearchRequest,
+                req: &SteamSearchRequest,
             ) -> anyhow::Result<WorkshopQueryPage> {
-                if request.search_text.as_deref() == Some(self.hold_keyword) {
-                    if let Some(tx) = self.entered.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    self.release.notified().await;
+                if req.search_text.as_deref() == Some("HoldSlot") {
+                    self.hold_entered.notify_one();
+                    self.hold_release.notified().await;
                 }
-                self.inner.search_files(request).await
+                self.inner.search_files(req).await
             }
 
             async fn status(&self) -> CatalogSteamStatus {
@@ -2788,29 +2152,26 @@ mod tests {
 
         let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
         let mut cfg = CatalogConfig::default();
-        // request_concurrency = 2 -> steam_rpc_gate has 1 permit for searches.
-        cfg.steam.request_concurrency = 2;
-        cfg.search.steam_timeout_ms = 5_000;
+        cfg.steam.request_concurrency = 1;
+        cfg.search.cache_ttl_secs = 0;
         let config_store = Arc::new(CatalogConfigStore::new(None, cfg));
         let mock = Arc::new(MockWorkshopUpstream::new());
-
-        let make_steam_req = |kw: &str| SteamSearchRequest {
-            query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            file_type: MATCHING_FILE_TYPE_ITEMS,
-            page: 1,
-            num_per_page: 30,
-            search_text: Some(kw.to_string()),
-            required_tags: Vec::new(),
-            language: 0,
-            days: None,
-            search_text_target: None,
-        };
         for (idx, kw) in ["HoldSlot", "DropWhileQueued", "StillWaiting"]
             .into_iter()
             .enumerate()
         {
             mock.insert_search_page(
-                make_steam_req(kw),
+                SteamSearchRequest {
+                    query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+                    file_type: MATCHING_FILE_TYPE_ITEMS,
+                    page: 1,
+                    num_per_page: 30,
+                    search_text: Some(kw.to_string()),
+                    required_tags: Vec::new(),
+                    language: 0,
+                    days: None,
+                    search_text_target: None,
+                },
                 WorkshopQueryPage {
                     total: 1,
                     next_cursor: None,
@@ -2821,82 +2182,59 @@ mod tests {
             );
         }
 
-        let (entered_tx, entered_rx) = oneshot::channel();
-        let release = Arc::new(Notify::new());
-        let gated: Arc<dyn WorkshopUpstream> = Arc::new(GatedSearchUpstream {
-            inner: Arc::clone(&mock),
-            hold_keyword: "HoldSlot",
-            entered: StdMutex::new(Some(entered_tx)),
-            release: Arc::clone(&release),
+        let gated = Arc::new(GatedUpstream {
+            inner: mock.clone(),
+            hold_entered: tokio::sync::Notify::new(),
+            hold_release: tokio::sync::Notify::new(),
         });
+        let svc = Arc::new(CatalogSearchService::new(config_store, repo, gated.clone()));
 
-        let svc = Arc::new(HybridSearchService::new(config_store, repo, gated));
         let make_query = |kw: &str| SearchQuery {
             query: Some(kw.to_string()),
-            tag: None,
-            status: None,
-            sort: None,
-            page: 1,
-            page_size: 30,
             language: Some("en".to_string()),
-            search_target: None,
-            file_type: None,
+            ..Default::default()
         };
 
         let svc1 = Arc::clone(&svc);
-        let q1 = tokio::spawn(async move { svc1.search(&make_query("HoldSlot"), None).await });
-        entered_rx.await.unwrap();
-
-        let drop_req = make_steam_req("DropWhileQueued");
-        let still_req = make_steam_req("StillWaiting");
+        let q1 = make_query("HoldSlot");
+        let hold_task = tokio::spawn(async move { svc1.search(&q1, None).await.unwrap() });
+        gated.hold_entered.notified().await;
 
         let svc2 = Arc::clone(&svc);
-        let q2 =
-            tokio::spawn(async move { svc2.search(&make_query("DropWhileQueued"), None).await });
-        tokio::time::timeout(Duration::from_secs(2), async {
-            while !svc
-                .inflight_state
-                .lock()
-                .await
-                .inflight
-                .contains_key(&drop_req)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
-
-        // Cancel q2 after it is confirmed queued in `inflight` behind the single permit.
-        q2.abort();
-        let _ = q2.await;
+        let q2 = make_query("DropWhileQueued");
+        let drop_task = tokio::spawn(async move { svc2.search(&q2, None).await });
 
         let svc3 = Arc::clone(&svc);
-        let q3 = tokio::spawn(async move { svc3.search(&make_query("StillWaiting"), None).await });
+        let q3 = make_query("StillWaiting");
+        let wait_task = tokio::spawn(async move { svc3.search(&q3, None).await.unwrap() });
+
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !svc
-                .inflight_state
-                .lock()
-                .await
-                .inflight
-                .contains_key(&still_req)
-            {
-                tokio::task::yield_now().await;
+            loop {
+                if svc.inflight_state.lock().await.inflight.len() == 3 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
         .unwrap();
 
-        release.notify_one();
+        drop_task.abort();
+        let _ = drop_task.await;
+        tokio::task::yield_now().await;
 
-        let out1 = q1.await.unwrap().unwrap();
-        let out3 = q3.await.unwrap().unwrap();
-        assert_eq!(out1.mode, SearchExecutionMode::Hybrid);
-        assert_eq!(out3.mode, SearchExecutionMode::Hybrid);
+        gated.hold_release.notify_one();
+        let out1 = hold_task.await.unwrap();
+        let out3 = wait_task.await.unwrap();
+        assert_eq!(out1.mode, SearchExecutionMode::Steam);
+        assert_eq!(out3.mode, SearchExecutionMode::Steam);
 
         tokio::time::timeout(Duration::from_secs(2), async {
-            while !svc.inflight_state.lock().await.inflight.is_empty() {
-                tokio::task::yield_now().await;
+            loop {
+                if svc.inflight_state.lock().await.inflight.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
         })
         .await
@@ -2949,7 +2287,6 @@ mod tests {
             (id1, id2, eid1, eid2)
         };
 
-        // Contend the lock while dropping stale guards to exercise the deferred spawn cleanup path.
         let lock_guard = state.lock().await;
         drop(PageInflightGuard {
             state: Arc::clone(&state),
@@ -2974,7 +2311,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_search_bulkhead_sheds_overload_fast_and_hybrid_degrades_gracefully() {
+    async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent() {
         use crate::config::CatalogConfig;
         use crate::upstream::MockWorkshopUpstream;
         use crate::{build_router, ServerState};
@@ -3013,34 +2350,25 @@ mod tests {
         );
 
         let mut svc =
-            HybridSearchService::new(config_store.clone(), repo.clone(), upstream.clone());
+            CatalogSearchService::new(config_store.clone(), repo.clone(), upstream.clone());
         svc.local_search_queue_wait = Duration::from_millis(50);
         svc.local_search_timeout = Duration::from_millis(200);
-        svc.local_supplement_queue_wait = Duration::from_millis(50);
-        svc.local_supplement_timeout = Duration::from_millis(200);
         let svc = Arc::new(svc);
 
-        // Hold all local search bulkhead permits to simulate saturated broad local scans.
         let mut held = Vec::new();
         let total_permits = svc.local_search_gate.available_permits();
         for _ in 0..total_permits {
             held.push(svc.local_search_gate.try_acquire().unwrap());
         }
 
-        // 1. Local-only search fails fast with QueryAbortedError::Busy instead of hanging.
+        // 1. Local catalog search fails fast with QueryAbortedError::Busy instead of hanging.
         let started = Instant::now();
         let err = svc
             .search(
                 &SearchQuery {
                     query: Some("Saturated".to_string()),
-                    tag: None,
-                    status: None,
                     sort: Some("title".to_string()),
-                    page: 1,
-                    page_size: 30,
-                    language: None,
-                    search_target: None,
-                    file_type: None,
+                    ..Default::default()
                 },
                 None,
             )
@@ -3052,30 +2380,23 @@ mod tests {
         );
         assert!(started.elapsed() < Duration::from_millis(1500));
 
-        // 2. Hybrid search with Steam hits degrades cleanly to Steam-only instead of failing.
-        let hybrid = svc
+        // 2. Pure Steam search does not depend on local FTS5 bulkhead permits at all.
+        let steam = svc
             .search(
                 &SearchQuery {
                     query: Some("SteamSurvives".to_string()),
-                    tag: None,
-                    status: None,
-                    sort: None,
-                    page: 1,
-                    page_size: 30,
                     language: Some("en".to_string()),
-                    search_target: None,
-                    file_type: None,
+                    ..Default::default()
                 },
                 None,
             )
             .await
             .unwrap();
-        assert_eq!(hybrid.mode, SearchExecutionMode::Hybrid);
-        assert_eq!(hybrid.response.total, 1);
-        assert_eq!(hybrid.response.items[0].workshop_id, WorkshopId(8302));
+        assert_eq!(steam.mode, SearchExecutionMode::Steam);
+        assert_eq!(steam.response.total, 1);
+        assert_eq!(steam.response.items[0].workshop_id, WorkshopId(8302));
 
-        // 3. HTTP layer returns 503 for saturated public search while admin search, /health & /items stay 200,
-        //    and returns 503 for admin search when the dedicated admin reader gate itself is saturated.
+        // 3. HTTP layer returns 503 for saturated public catalog search while admin search, /health & /items stay 200.
         let mut state =
             ServerState::with_components(config_store.clone(), repo.clone(), upstream.clone());
         let admin_token = state.auth.login("admin", "test-pw").unwrap().token;
@@ -3086,7 +2407,7 @@ mod tests {
             .clone()
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/items/search?q=Saturated&sort=title")
+                    .uri("/api/v1/items/search?q=Saturated&source=catalog")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3182,7 +2503,7 @@ mod tests {
         lock_entered_rx.recv().unwrap();
 
         let mut timeout_svc =
-            HybridSearchService::new(config_store.clone(), timeout_repo.clone(), upstream.clone());
+            CatalogSearchService::new(config_store.clone(), timeout_repo.clone(), upstream.clone());
         timeout_svc.local_search_timeout = Duration::from_millis(30);
         let mut timeout_state = ServerState::with_components(config_store, timeout_repo, upstream);
         timeout_state.search = Arc::new(timeout_svc);
@@ -3190,7 +2511,7 @@ mod tests {
         let timeout_resp = timeout_app
             .oneshot(
                 Request::builder()
-                    .uri("/api/v1/items/search?q=Saturated&sort=title")
+                    .uri("/api/v1/items/search?q=Saturated&source=catalog")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -3213,7 +2534,6 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
-        // Seed a public local item so we can prove stalled visibility never falls back to exposing it!
         repo.upsert_item(
             &unit_sample_item(8401, "ShouldNotLeakWhenUnverified"),
             false,
@@ -3251,7 +2571,7 @@ mod tests {
         }
 
         let mut svc =
-            HybridSearchService::new(config_store.clone(), repo.clone(), upstream.clone());
+            CatalogSearchService::new(config_store.clone(), repo.clone(), upstream.clone());
         svc.visibility_write_queue_wait = Duration::from_millis(40);
         svc.visibility_write_timeout = Duration::from_millis(80);
         let svc = Arc::new(svc);
@@ -3260,7 +2580,6 @@ mod tests {
         state.search = Arc::clone(&svc);
         let app = build_router(state);
 
-        // Hold the SQLite writer lock so visibility writes stall.
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let repo_for_writer = Arc::clone(&repo);
@@ -3275,7 +2594,6 @@ mod tests {
         });
         locked_rx.recv().unwrap();
 
-        // Launch 8 distinct Steam searches that each require persisting visibility restrictions.
         let mut tasks = Vec::new();
         for idx in 0..8u32 {
             let app_clone = app.clone();
@@ -3292,7 +2610,6 @@ mod tests {
             }));
         }
 
-        // Ordinary catalog reads stay responsive while visibility writes are bounded and stalled.
         let read_started = Instant::now();
         let health_resp = app
             .clone()
@@ -3318,16 +2635,13 @@ mod tests {
         assert_eq!(item_resp.status(), StatusCode::OK);
         assert!(read_started.elapsed() < Duration::from_secs(2));
 
-        // Every search must fail closed (HTTP 503) without falling back to the unverified local hit.
         for task in tasks {
             let resp = task.await.unwrap();
             assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         }
 
-        // At most MAX_CONCURRENT_VISIBILITY_WRITES blocking tasks were spawned and still hold permits.
         assert!(svc.visibility_write_gate.available_permits() <= MAX_CONCURRENT_VISIBILITY_WRITES);
 
-        // Release the SQLite writer lock and verify all permits return and restrictions persist.
         let _ = release_tx.send(());
         writer_holder.join().unwrap();
 
@@ -3369,13 +2683,12 @@ mod tests {
         repo.upsert_item(&short_collection, false, true).unwrap();
 
         let mut cfg = CatalogConfig::default();
-        cfg.search.enable_hybrid_search = false;
+        cfg.search.default_source = SearchSource::Catalog;
         let config_store = Arc::new(CatalogConfigStore::new(None, cfg));
         let upstream = Arc::new(MockWorkshopUpstream::new());
         let state = ServerState::with_components(config_store, repo, upstream);
         let app = build_router(state);
 
-        // Both `#42` (<6 digits) and schemeless Steam Workshop URL match the collection without requiring fileType=collection
         for uri in [
             "/api/v1/items/search?q=%2342",
             "/api/v1/items/search?q=steamcommunity.com/sharedfiles/filedetails/?id=42",
@@ -3393,7 +2706,6 @@ mod tests {
             assert_eq!(parsed.items[0].file_type, WorkshopFileType::Collection);
         }
 
-        // Explicit fileType=item excludes the collection even for `#42`
         let filtered_resp = app
             .clone()
             .oneshot(
@@ -3411,7 +2723,6 @@ mod tests {
         let filtered_parsed: SearchResponse = serde_json::from_slice(&filtered_body).unwrap();
         assert_eq!(filtered_parsed.total, 0);
 
-        // `#0` does not panic and returns 200 OK
         let zero_resp = app
             .oneshot(
                 Request::builder()
@@ -3430,7 +2741,7 @@ mod tests {
         use crate::upstream::MockWorkshopUpstream;
 
         let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
-        let svc = HybridSearchService::new(
+        let svc = CatalogSearchService::new(
             Arc::new(CatalogConfigStore::new(None, CatalogConfig::default())),
             repo.clone(),
             Arc::new(MockWorkshopUpstream::new()),
@@ -3479,7 +2790,6 @@ mod tests {
         svc.page_cache.run_pending_tasks();
         assert!(svc.page_cache.entry_count() <= MAX_SEARCH_CACHE_ENTRIES);
 
-        // Zero TTL bypasses without deleting; expired or stale-generation entries are evicted on lookup.
         let stale_req = make_req("stale");
         svc.page_cache.insert(
             stale_req.clone(),
@@ -3511,7 +2821,6 @@ mod tests {
             .is_none());
         assert!(!svc.page_cache.contains_key(&stale_req));
 
-        // Pointer-guarded invalidation preserves a newer replacement entry.
         let ptr_req = make_req("ptr_guard");
         let (old_page, new_page) = (make_page(10, gen0), make_page(20, gen0));
         svc.page_cache.insert(
@@ -3528,5 +2837,270 @@ mod tests {
         assert!(Arc::ptr_eq(&kept, &new_page));
         svc.invalidate_cached_page_if_same(&ptr_req, &new_page);
         assert!(!svc.page_cache.contains_key(&ptr_req));
+    }
+
+    #[tokio::test]
+    async fn explicit_steam_is_strict_while_default_steam_falls_back_to_catalog() {
+        use crate::config::CatalogConfig;
+        use crate::upstream::MockWorkshopUpstream;
+
+        let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
+        repo.upsert_item(&unit_sample_item(8501, "Fallback Map"), false, true)
+            .unwrap();
+
+        let config_store = Arc::new(CatalogConfigStore::new(None, CatalogConfig::default()));
+        let upstream = Arc::new(MockWorkshopUpstream::new());
+        upstream.set_fail_searches(true);
+        let svc = Arc::new(CatalogSearchService::new(
+            config_store.clone(),
+            repo.clone(),
+            upstream.clone(),
+        ));
+
+        // 1. Omitted source (default = steam) falls back to catalog when Steam fails.
+        let default_fallback = svc
+            .search(
+                &SearchQuery {
+                    query: Some("Fallback".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(default_fallback.mode, SearchExecutionMode::CatalogFallback);
+        assert_eq!(default_fallback.response.items.len(), 1);
+        assert_eq!(
+            default_fallback.response.items[0].workshop_id,
+            WorkshopId(8501)
+        );
+
+        // 2. Explicit source = steam returns SteamUnavailable instead of falling back.
+        let strict_err = svc
+            .search(
+                &SearchQuery {
+                    query: Some("Fallback".to_string()),
+                    search_source: Some(SearchSource::Steam),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("explicit steam should fail without fallback");
+        assert!(matches!(
+            strict_err.downcast_ref::<SearchServiceError>(),
+            Some(SearchServiceError::SteamUnavailable(_))
+        ));
+
+        // 3. Explicit source = steam rejects catalog-only sorts (title, updated_asc) and non-active status.
+        for bad_query in [
+            SearchQuery {
+                sort: Some("title".to_string()),
+                search_source: Some(SearchSource::Steam),
+                ..Default::default()
+            },
+            SearchQuery {
+                sort: Some("updated_asc".to_string()),
+                search_source: Some(SearchSource::Steam),
+                ..Default::default()
+            },
+            SearchQuery {
+                status: Some(WorkshopItemStatus::Removed),
+                search_source: Some(SearchSource::Steam),
+                ..Default::default()
+            },
+        ] {
+            let err = svc
+                .search(&bad_query, None)
+                .await
+                .expect_err("explicit steam must reject local-only filter/sort");
+            assert!(matches!(
+                err.downcast_ref::<SearchServiceError>(),
+                Some(SearchServiceError::UnsupportedForSource(_))
+            ));
+        }
+
+        // 4. Omitted source (default = steam) routes title sort cleanly to catalog.
+        let title_default = svc
+            .search(
+                &SearchQuery {
+                    sort: Some("title".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(title_default.mode, SearchExecutionMode::Catalog);
+        assert_eq!(title_default.response.total, 1);
+
+        // 5. Explicit source = catalog rejects Steam-only sorts (trend, toprated).
+        for steam_sort in ["trend", "toprated"] {
+            let err = svc
+                .search(
+                    &SearchQuery {
+                        sort: Some(steam_sort.to_string()),
+                        search_source: Some(SearchSource::Catalog),
+                        ..Default::default()
+                    },
+                    None,
+                )
+                .await
+                .expect_err("catalog must reject steam-only sort");
+            assert!(matches!(
+                err.downcast_ref::<SearchServiceError>(),
+                Some(SearchServiceError::UnsupportedForSource(_))
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn direct_exact_and_bare_id_enforce_strict_steam_tombstone_ttl_and_sort_rules() {
+        let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
+        let upstream = Arc::new(crate::upstream::MockWorkshopUpstream::new());
+        let config_store = Arc::new(CatalogConfigStore::new(
+            None,
+            crate::config::CatalogConfig::default(),
+        ));
+        let svc = Arc::new(CatalogSearchService::new(
+            config_store.clone(),
+            repo.clone(),
+            upstream.clone(),
+        ));
+
+        // 1. Tombstoned indexed item: stays suppressed while fresh, recovers from Steam once item_ttl_secs expires.
+        let mut tombstoned = unit_sample_item(910001, "Restored Campaign");
+        tombstoned.status = WorkshopItemStatus::Removed;
+        repo.upsert_item(&tombstoned, false, true).unwrap();
+        let mut restored = unit_sample_item(910001, "Restored Campaign Live");
+        restored.time_updated = Some(1_800_000_000);
+        upstream.insert_item(restored.clone());
+
+        let fresh_res = svc
+            .search(
+                &SearchQuery {
+                    query: Some("#910001".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(fresh_res.response.total, 0);
+        assert_eq!(upstream.fetch_count(WorkshopId(910001)), 0);
+
+        // Age the tombstone past item_ttl_secs so Steam re-verification runs.
+        repo.with_transaction(|tx| {
+            tx.execute(
+                "UPDATE workshop_items
+                 SET last_verified_at = '2020-01-01T00:00:00Z',
+                     visibility_verified_at = '2020-01-01T00:00:00Z'
+                 WHERE workshop_id = 910001",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let restored_res = svc
+            .search(
+                &SearchQuery {
+                    query: Some("#910001".to_string()),
+                    search_source: Some(SearchSource::Steam),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(restored_res.mode, SearchExecutionMode::Steam);
+        assert_eq!(restored_res.response.total, 1);
+        assert_eq!(
+            restored_res.response.items[0].title,
+            "Restored Campaign Live"
+        );
+        assert_eq!(upstream.fetch_count(WorkshopId(910001)), 1);
+
+        // 2. Explicit source=steam does not silently serve unverified stale local catalog rows.
+        let stale_local = unit_sample_item(910002, "Stale Local Title");
+        repo.upsert_item(&stale_local, false, true).unwrap();
+        let fresh_steam = unit_sample_item(910002, "Fresh Steam Title");
+        upstream.insert_item(fresh_steam);
+
+        let strict_live = svc
+            .search(
+                &SearchQuery {
+                    query: Some("#910002".to_string()),
+                    sort: Some("title".to_string()),
+                    search_source: Some(SearchSource::Steam),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(strict_live.mode, SearchExecutionMode::Steam);
+        assert_eq!(strict_live.response.total, 1);
+        assert_eq!(strict_live.response.items[0].title, "Fresh Steam Title");
+        assert_eq!(upstream.fetch_count(WorkshopId(910002)), 1);
+
+        // Direct #ID still rejects non-active status under explicit source=steam.
+        let bad_status = svc
+            .search(
+                &SearchQuery {
+                    query: Some("#910002".to_string()),
+                    status: Some(WorkshopItemStatus::Removed),
+                    search_source: Some(SearchSource::Steam),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("explicit steam direct query must reject non-active status");
+        assert!(matches!(
+            bad_status.downcast_ref::<SearchServiceError>(),
+            Some(SearchServiceError::UnsupportedForSource(_))
+        ));
+
+        // 3. Bare 6+ digit ID under explicit source=steam surfaces SteamUnavailable if GetDetails fails
+        //    and QueryFiles does not contain the ID.
+        upstream.set_fail_fetches(true);
+        let bare_err = svc
+            .search(
+                &SearchQuery {
+                    query: Some("910003".to_string()),
+                    search_source: Some(SearchSource::Steam),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("bare 6-digit ID should surface SteamUnavailable on explicit steam");
+        assert!(matches!(
+            bare_err.downcast_ref::<SearchServiceError>(),
+            Some(SearchServiceError::SteamUnavailable(_))
+        ));
+        upstream.set_fail_fetches(false);
+
+        // 4. sync.enable_read_through = false + explicit source=steam returns SteamUnavailable
+        //    instead of serving SQLite labeled as steam.
+        config_store
+            .update(|cfg| cfg.sync.enable_read_through = false)
+            .unwrap();
+        let rt_disabled_err = svc
+            .search(
+                &SearchQuery {
+                    query: Some("#910002".to_string()),
+                    search_source: Some(SearchSource::Steam),
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .expect_err("disabled read-through must return SteamUnavailable for explicit steam");
+        assert!(matches!(
+            rt_disabled_err.downcast_ref::<SearchServiceError>(),
+            Some(SearchServiceError::SteamUnavailable(_))
+        ));
     }
 }

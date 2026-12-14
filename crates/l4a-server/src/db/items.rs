@@ -151,7 +151,7 @@ impl ServerRepo {
         })
     }
 
-    /// Lightweight batched lookup for hybrid search local overlays; full records are loaded only for admin overrides.
+    /// Lightweight batched lookup for Steam search local overlays; full records are loaded only for admin overrides.
     pub(crate) fn get_overlay_batch(
         &self,
         ids: &[WorkshopId],

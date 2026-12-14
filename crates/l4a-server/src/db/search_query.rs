@@ -9,25 +9,14 @@ use std::collections::BinaryHeap;
 
 const SEARCH_ORDER_COLUMNS: &str = "
     w.workshop_id, w.title, COALESCE(w.subscriptions, 0),
-    COALESCE(w.time_updated, 0), COALESCE(w.time_created, 0),
-    w.status = 'active', w.is_admin_override";
+    COALESCE(w.time_updated, 0), COALESCE(w.time_created, 0)";
 // Keep FTS5 on the outside of the join so SQLite runs MATCH once before looking up items.
 const FTS_FIRST_SOURCE: &str = "
     FROM workshop_items_fts CROSS JOIN workshop_items w ON w.workshop_id = workshop_items_fts.rowid";
 const FTS_COLLECTION_SOURCE: &str = "
     FROM workshop_items_fts JOIN workshop_items w ON w.workshop_id = workshop_items_fts.rowid";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RankedCatalogMatch {
-    pub id: WorkshopId,
-    pub rank: Option<MatchRank>,
-    pub is_active: bool,
-    pub is_admin_override: bool,
-    pub sort_value: i64,
-    pub secondary_sort_value: i64,
-}
-
-type RankedMatchPage = (u64, Vec<RankedCatalogMatch>);
+type MatchedIdPage = (u64, Vec<WorkshopId>);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalSearchTarget {
@@ -166,27 +155,6 @@ impl SearchSort {
             }
         })
     }
-
-    fn ranked_match(
-        self,
-        row: &Row<'_>,
-        id: WorkshopId,
-        rank: Option<MatchRank>,
-    ) -> rusqlite::Result<RankedCatalogMatch> {
-        Ok(RankedCatalogMatch {
-            id,
-            rank,
-            is_active: row.get(5)?,
-            is_admin_override: row.get(6)?,
-            sort_value: match self {
-                Self::Subscriptions | Self::Relevance => row.get(2)?,
-                Self::Updated => row.get(3)?,
-                Self::Newest => row.get(4)?,
-                _ => 0,
-            },
-            secondary_sort_value: row.get(3)?,
-        })
-    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -201,7 +169,7 @@ enum PageEntry {
 #[derive(PartialEq, Eq)]
 struct RankedEntry {
     entry: PageEntry,
-    matched: RankedCatalogMatch,
+    id: WorkshopId,
 }
 
 impl Ord for RankedEntry {
@@ -216,35 +184,22 @@ impl PartialOrd for RankedEntry {
     }
 }
 
-enum PageStorage {
-    Bounded {
-        limit: u64,
-        best: BinaryHeap<RankedEntry>,
-    },
-    Unbounded(Vec<RankedEntry>),
-}
-
 struct SearchPage {
     sort: SearchSort,
     offset: u64,
+    limit: u64,
     total: u64,
-    storage: PageStorage,
+    best: BinaryHeap<RankedEntry>,
 }
 
 impl SearchPage {
-    fn new(sort: SearchSort, page_size: Option<u32>, offset: u64) -> Self {
-        let storage = match page_size {
-            Some(size) => PageStorage::Bounded {
-                limit: offset.saturating_add(u64::from(size)),
-                best: BinaryHeap::new(),
-            },
-            None => PageStorage::Unbounded(Vec::new()),
-        };
+    fn new(sort: SearchSort, page_size: u32, offset: u64) -> Self {
         Self {
             sort,
             offset,
+            limit: offset.saturating_add(u64::from(page_size)),
             total: 0,
-            storage,
+            best: BinaryHeap::new(),
         }
     }
 
@@ -265,21 +220,14 @@ impl SearchPage {
                 self.total += 1;
                 let entry = RankedEntry {
                     entry: self.sort.entry(row, id, rank)?,
-                    matched: self.sort.ranked_match(row, id, Some(rank))?,
+                    id,
                 };
-                match &mut self.storage {
-                    PageStorage::Bounded { limit, best } => {
-                        // Count every validated match and keep only the best entries through this page.
-                        if (best.len() as u64) < *limit {
-                            best.push(entry);
-                        } else if let Some(mut last) = best.peek_mut() {
-                            if entry.entry < last.entry {
-                                *last = entry;
-                            }
-                        }
-                    }
-                    PageStorage::Unbounded(all) => {
-                        all.push(entry);
+                // Count every validated match and keep only the best entries through this page.
+                if (self.best.len() as u64) < self.limit {
+                    self.best.push(entry);
+                } else if let Some(mut last) = self.best.peek_mut() {
+                    if entry.entry < last.entry {
+                        *last = entry;
                     }
                 }
             }
@@ -290,29 +238,16 @@ impl SearchPage {
         Ok(())
     }
 
-    fn finish(self) -> RankedMatchPage {
+    fn finish(mut self) -> MatchedIdPage {
         let offset = usize::try_from(self.offset).unwrap_or(usize::MAX);
-        match self.storage {
-            PageStorage::Bounded { mut best, .. } => {
-                let page_len = best.len().saturating_sub(offset);
-                // The requested page is at the end of the retained entries in sort order.
-                let mut matches: Vec<_> = std::iter::from_fn(|| best.pop())
-                    .take(page_len)
-                    .map(|ranked| ranked.matched)
-                    .collect();
-                matches.reverse();
-                (self.total, matches)
-            }
-            PageStorage::Unbounded(mut all) => {
-                all.sort_unstable();
-                let matches = all
-                    .into_iter()
-                    .skip(offset)
-                    .map(|ranked| ranked.matched)
-                    .collect();
-                (self.total, matches)
-            }
-        }
+        let page_len = self.best.len().saturating_sub(offset);
+        // The requested page is at the end of the retained entries in sort order.
+        let mut ids: Vec<_> = std::iter::from_fn(|| self.best.pop())
+            .take(page_len)
+            .map(|ranked| ranked.id)
+            .collect();
+        ids.reverse();
+        (self.total, ids)
     }
 }
 
@@ -370,21 +305,21 @@ impl ServerRepo {
         let page_size = query.page_size.clamp(1, 100);
         let offset = u64::from(page - 1) * u64::from(page_size);
         self.with_cancellable_read_snapshot(cancel, |conn| {
-            let (total, matches) = self.ranked_matches(
+            let (total, ids) = self.ranked_matches(
                 conn,
                 query,
                 public_only,
                 exact_untyped_id,
                 offset,
-                Some(page_size),
+                page_size,
                 cancel,
             )?;
-            let mut items = Vec::with_capacity(matches.len());
-            for matched in matches {
+            let mut items = Vec::with_capacity(ids.len());
+            for id in ids {
                 if cancel.is_cancelled() {
                     return Err(QueryAbortedError::Cancelled.into());
                 }
-                if let Some(meta) = Self::get_item_with_conn(conn, matched.id)? {
+                if let Some(meta) = Self::get_item_with_conn(conn, id)? {
                     items.push(meta.record);
                 }
             }
@@ -398,20 +333,6 @@ impl ServerRepo {
         })
     }
 
-    /// Return compact matches for the hybrid merge, which loads full local records after paging.
-    pub(crate) fn catalog_search_matches_with_exact_untyped(
-        &self,
-        query: &SearchQuery,
-        exact_untyped_id: Option<WorkshopId>,
-        cancel: &QueryCancelToken,
-    ) -> anyhow::Result<Vec<RankedCatalogMatch>> {
-        self.with_cancellable_read_snapshot(cancel, |conn| {
-            let (_, matches) =
-                self.ranked_matches(conn, query, true, exact_untyped_id, 0, None, cancel)?;
-            Ok(matches)
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn ranked_matches(
         &self,
@@ -420,9 +341,9 @@ impl ServerRepo {
         public_only: bool,
         exact_untyped_id: Option<WorkshopId>,
         offset: u64,
-        limit: Option<u32>,
+        limit: u32,
         cancel: &QueryCancelToken,
-    ) -> anyhow::Result<RankedMatchPage> {
+    ) -> anyhow::Result<MatchedIdPage> {
         if cancel.is_cancelled() {
             return Err(QueryAbortedError::Cancelled.into());
         }
@@ -439,7 +360,7 @@ impl ServerRepo {
             .exact_workshop_id
             .filter(|_| parsed.numeric_prefix.is_none() || is_hash_exact)
         {
-            return Self::search_exact_id(conn, &filters, sort, id, offset);
+            return Self::search_exact_id(conn, &filters, id, offset);
         }
 
         let mut selection = SearchPage::new(sort, limit, offset);
@@ -492,22 +413,22 @@ impl ServerRepo {
         conn: &Connection,
         filters: &SearchFilters,
         sort: SearchSort,
-        page_size: Option<u32>,
+        page_size: u32,
         offset: u64,
         cancel: &QueryCancelToken,
-    ) -> anyhow::Result<RankedMatchPage> {
+    ) -> anyhow::Result<MatchedIdPage> {
         let mut filter_params = Vec::new();
         let where_clause = filters.build_where(&mut filter_params);
         let order_by = sort.browse_order();
 
         let mut list_params = filter_params.clone();
-        list_params.push(Value::Integer(page_size.map_or(-1, i64::from)));
+        list_params.push(Value::Integer(i64::from(page_size)));
         let limit_idx = list_params.len();
         list_params.push(Value::Integer(i64::try_from(offset).unwrap_or(i64::MAX)));
         let offset_idx = list_params.len();
 
         let seq_before = self.write_seq();
-        let pre_cached = (page_size.is_some() && seq_before & 1 == 0)
+        let pre_cached = (seq_before & 1 == 0)
             .then(|| self.try_cached_counts())
             .flatten()
             .and_then(|c| {
@@ -515,12 +436,12 @@ impl ServerRepo {
             });
 
         let sql = format!(
-            "SELECT {SEARCH_ORDER_COLUMNS} FROM workshop_items w WHERE {where_clause}
+            "SELECT w.workshop_id FROM workshop_items w WHERE {where_clause}
              ORDER BY {order_by} LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
         );
         let mut stmt = conn.prepare_cached(&sql)?;
         let mut rows = stmt.query(params_from_iter(list_params.iter()))?;
-        let mut matches = Vec::new();
+        let mut ids = Vec::new();
         let first = rows.next()?;
         // First `rows.next()` pins the WAL snapshot. Check for local and external commits.
         let snapshot_verified_total = pre_cached
@@ -530,68 +451,54 @@ impl ServerRepo {
             .map(|(total, _)| total);
         if let Some(row) = first {
             let mut scanned: u32 = 1;
-            matches.push(sort.ranked_match(row, parse_workshop_id_col(0, row.get(0)?)?, None)?);
+            ids.push(parse_workshop_id_col(0, row.get(0)?)?);
             while let Some(row) = rows.next()? {
                 scanned = scanned.wrapping_add(1);
                 if scanned & 0xFF == 0 && cancel.is_cancelled() {
                     return Err(QueryAbortedError::Cancelled.into());
                 }
-                matches.push(sort.ranked_match(
-                    row,
-                    parse_workshop_id_col(0, row.get(0)?)?,
-                    None,
-                )?);
+                ids.push(parse_workshop_id_col(0, row.get(0)?)?);
             }
         }
         drop(rows);
         if cancel.is_cancelled() {
             return Err(QueryAbortedError::Cancelled.into());
         }
-        let total = if page_size.is_some() {
-            if let Some(fast_total) = snapshot_verified_total {
-                fast_total
-            } else {
-                let count_sql =
-                    format!("SELECT COUNT(*) FROM workshop_items w WHERE {where_clause}");
-                let mut count_stmt = conn.prepare_cached(&count_sql)?;
-                count_stmt.query_row(params_from_iter(filter_params.iter()), |r| r.get(0))?
-            }
+        let total = if let Some(fast_total) = snapshot_verified_total {
+            fast_total
         } else {
-            matches.len() as u64
+            let count_sql = format!("SELECT COUNT(*) FROM workshop_items w WHERE {where_clause}");
+            let mut count_stmt = conn.prepare_cached(&count_sql)?;
+            count_stmt.query_row(params_from_iter(filter_params.iter()), |r| r.get(0))?
         };
-        Ok((total, matches))
+        Ok((total, ids))
     }
 
     fn search_exact_id(
         conn: &Connection,
         filters: &SearchFilters,
-        sort: SearchSort,
         id: u64,
         offset: u64,
-    ) -> anyhow::Result<RankedMatchPage> {
+    ) -> anyhow::Result<MatchedIdPage> {
         let Ok(id) = i64::try_from(id) else {
             return Ok((0, Vec::new()));
         };
         let mut params = vec![Value::Integer(id)];
         let where_clause = filters.build_where(&mut params);
         let mut stmt = conn.prepare_cached(&format!(
-            "SELECT {SEARCH_ORDER_COLUMNS} FROM workshop_items w
+            "SELECT w.workshop_id FROM workshop_items w
              WHERE w.workshop_id = ?1 AND {where_clause}"
         ))?;
         let mut rows = stmt.query(params_from_iter(params.iter()))?;
-        let Some(row) = rows.next()? else {
+        if rows.next()?.is_none() {
             return Ok((0, Vec::new()));
-        };
-        let matches = if offset == 0 {
-            let rank = MatchRank {
-                tier: 0,
-                sub_rank: 0,
-            };
-            vec![sort.ranked_match(row, WorkshopId(id as u64), Some(rank))?]
+        }
+        let ids = if offset == 0 {
+            vec![WorkshopId(id as u64)]
         } else {
             Vec::new()
         };
-        Ok((1, matches))
+        Ok((1, ids))
     }
 
     fn search_indexed(
@@ -665,7 +572,7 @@ impl ServerRepo {
                 let rows = stmt.query(params_from_iter(params.iter()))?;
                 page.collect(rows, cancel, |row, id| {
                     let title = row.get_ref(1)?.as_str()?;
-                    let creator = row.get_ref(7)?.as_str_or_null()?;
+                    let creator = row.get_ref(5)?.as_str_or_null()?;
                     Ok(match target {
                         LocalSearchTarget::TitleOnly => {
                             search::score_title_only_candidate(parsed, title)
@@ -697,7 +604,7 @@ impl ServerRepo {
                 ))?;
                 let rows = stmt.query(params_from_iter(params.iter()))?;
                 page.collect(rows, cancel, |row, _| {
-                    let description = row.get_ref(7)?.as_str_or_null()?;
+                    let description = row.get_ref(5)?.as_str_or_null()?;
                     Ok(description.and_then(|desc| search::score_desc_candidate(parsed, desc)))
                 })?;
             }
@@ -742,7 +649,7 @@ impl ServerRepo {
             ))?;
             let rows = stmt.query(params_from_iter(params.iter()))?;
             page.collect(rows, cancel, |row, _| {
-                let description = row.get_ref(7)?.as_str()?;
+                let description = row.get_ref(5)?.as_str()?;
                 Ok(search::score_symbol_only_desc(parsed, description))
             })?;
         }

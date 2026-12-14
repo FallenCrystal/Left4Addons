@@ -215,7 +215,11 @@ class PreviewEngine {
         filtered.sort((a, b) => (a.timeUpdated ?? 0) - (b.timeUpdated ?? 0));
         break;
       case 'subscriptions':
+      case 'trend':
         filtered.sort((a, b) => (b.subscriptions ?? 0) - (a.subscriptions ?? 0));
+        break;
+      case 'toprated':
+        filtered.sort((a, b) => (b.favorites ?? 0) - (a.favorites ?? 0));
         break;
       case 'newest':
         filtered.sort((a, b) => (b.timeCreated ?? 0) - (a.timeCreated ?? 0));

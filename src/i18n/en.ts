@@ -374,12 +374,21 @@ export const en = {
     subscribedUpToDate: 'All subscriptions installed',
     sort: {
       relevance: 'Relevance',
+      trend: 'Trending',
+      toprated: 'Top Rated',
       updated: 'Updated',
       updated_asc: 'Oldest Updated',
       subscriptions: 'Popular',
       newest: 'Newest',
       title: 'Title',
     },
+    searchSource: 'Search source',
+    searchSources: {
+      default: 'Default',
+      steam: 'Steam',
+      catalog: 'Catalog',
+    },
+    switchToCatalog: 'Switch to Catalog',
     tags: {
       Campaigns: 'Campaigns',
       Maps: 'Maps',

@@ -1,7 +1,7 @@
 use crate::workshop::error::WorkshopError;
 use crate::workshop::provider::WorkshopProvider;
 use l4a_protocol::{
-    extract_steam_workshop_url_id, MetadataSource, SearchQuery, SearchResponse,
+    extract_steam_workshop_url_id, MetadataSource, SearchQuery, SearchResponse, SearchSource,
     WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopFileType, WorkshopId,
     WorkshopItemRecord, WorkshopItemStatus,
 };
@@ -251,38 +251,40 @@ impl WorkshopResolver {
                     for item in &mut resp.items {
                         normalize_item_urls(item);
                     }
-                    if let Some(direct) = direct_query {
-                        let wid = direct.workshop_id();
-                        let should_supplement = query.page.max(1) == 1
-                            && !resp.items.iter().any(|item| item.workshop_id == wid)
-                            && (resp.items.is_empty() || direct.is_explicit_or_long());
-                        if should_supplement {
-                            let supplement_providers: Vec<Arc<dyn WorkshopProvider>> = self
-                                .providers
-                                .iter()
-                                .filter(|p| {
-                                    let caps = p.capabilities();
-                                    !caps.search && (caps.fetch_items || caps.fetch_collection)
-                                })
-                                .cloned()
-                                .collect();
-                            if !supplement_providers.is_empty() {
-                                let supplement =
-                                    Self::new(supplement_providers, self.policy.clone());
-                                if let Ok((mut direct_resp, mut direct_warnings)) =
-                                    supplement.resolve_direct_workshop_id(wid, query).await
-                                {
-                                    warnings.append(&mut direct_warnings);
-                                    if !direct_resp.items.is_empty() {
-                                        if resp.items.is_empty() {
-                                            return Ok((direct_resp, warnings));
-                                        }
-                                        let exact_item = direct_resp.items.remove(0);
-                                        resp.items.insert(0, exact_item);
-                                        resp.total = resp.total.saturating_add(1);
-                                        let max_len = resp.page_size.max(1) as usize;
-                                        if resp.items.len() > max_len {
-                                            resp.items.truncate(max_len);
+                    if query.search_source != Some(SearchSource::Catalog) {
+                        if let Some(direct) = direct_query {
+                            let wid = direct.workshop_id();
+                            let should_supplement = query.page.max(1) == 1
+                                && !resp.items.iter().any(|item| item.workshop_id == wid)
+                                && (resp.items.is_empty() || direct.is_explicit_or_long());
+                            if should_supplement {
+                                let supplement_providers: Vec<Arc<dyn WorkshopProvider>> = self
+                                    .providers
+                                    .iter()
+                                    .filter(|p| {
+                                        let caps = p.capabilities();
+                                        !caps.search && (caps.fetch_items || caps.fetch_collection)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                if !supplement_providers.is_empty() {
+                                    let supplement =
+                                        Self::new(supplement_providers, self.policy.clone());
+                                    if let Ok((mut direct_resp, mut direct_warnings)) =
+                                        supplement.resolve_direct_workshop_id(wid, query).await
+                                    {
+                                        warnings.append(&mut direct_warnings);
+                                        if !direct_resp.items.is_empty() {
+                                            if resp.items.is_empty() {
+                                                return Ok((direct_resp, warnings));
+                                            }
+                                            let exact_item = direct_resp.items.remove(0);
+                                            resp.items.insert(0, exact_item);
+                                            resp.total = resp.total.saturating_add(1);
+                                            let max_len = resp.page_size.max(1) as usize;
+                                            if resp.items.len() > max_len {
+                                                resp.items.truncate(max_len);
+                                            }
                                         }
                                     }
                                 }
@@ -299,27 +301,37 @@ impl WorkshopResolver {
             }
         }
 
-        if let Some(direct) = direct_query {
-            let wid = direct.workshop_id();
-            let fallback_providers: Vec<Arc<dyn WorkshopProvider>> = self
-                .providers
-                .iter()
-                .filter(|p| {
-                    let caps = p.capabilities();
-                    (!attempted || !caps.search) && (caps.fetch_items || caps.fetch_collection)
-                })
-                .cloned()
-                .collect();
-            if !fallback_providers.is_empty() {
-                let fallback = Self::new(fallback_providers, self.policy.clone());
-                match fallback.resolve_direct_workshop_id(wid, query).await {
-                    Ok((resp, mut direct_warnings)) => {
-                        warnings.append(&mut direct_warnings);
-                        return Ok((resp, warnings));
-                    }
-                    Err(err) if !attempted => return Err(err),
-                    Err(err) => {
-                        warnings.push(err.to_string());
+        let allow_direct_fallback = query.search_source != Some(SearchSource::Catalog)
+            && (!attempted
+                || (query.search_source != Some(SearchSource::Steam)
+                    && !matches!(
+                        last_error,
+                        Some(WorkshopError::HttpStatus { status, .. })
+                            if (400..500).contains(&status)
+                    )));
+        if allow_direct_fallback {
+            if let Some(direct) = direct_query {
+                let wid = direct.workshop_id();
+                let fallback_providers: Vec<Arc<dyn WorkshopProvider>> = self
+                    .providers
+                    .iter()
+                    .filter(|p| {
+                        let caps = p.capabilities();
+                        (!attempted || !caps.search) && (caps.fetch_items || caps.fetch_collection)
+                    })
+                    .cloned()
+                    .collect();
+                if !fallback_providers.is_empty() {
+                    let fallback = Self::new(fallback_providers, self.policy.clone());
+                    match fallback.resolve_direct_workshop_id(wid, query).await {
+                        Ok((resp, mut direct_warnings)) => {
+                            warnings.append(&mut direct_warnings);
+                            return Ok((resp, warnings));
+                        }
+                        Err(err) if !attempted => return Err(err),
+                        Err(err) => {
+                            warnings.push(err.to_string());
+                        }
                     }
                 }
             }

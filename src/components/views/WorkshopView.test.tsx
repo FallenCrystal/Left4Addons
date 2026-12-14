@@ -491,4 +491,132 @@ describe('WorkshopView', () => {
     await screen.findByText('Campaign 2814104912');
     expect(calls.at(-1)?.fileType).toBe('collection');
   });
+
+  it('lets users switch between Default, Steam, and Catalog search sources and resets incompatible sorts', async () => {
+    const calls: SearchQuery[] = [];
+    const onSearch = vi.fn(async (query: SearchQuery): Promise<SearchResponse> => {
+      calls.push(query);
+      return {
+        items: [sampleRecord(query.page ?? 1)],
+        total: 48,
+        page: query.page ?? 1,
+        pageSize: 24,
+        source: 'catalog_server',
+      };
+    });
+
+    renderWorkshop(onSearch);
+    await screen.findByText('Campaign 1');
+    expect(calls[0]?.searchSource).toBeUndefined();
+
+    const sourceGroup = screen.getByRole('group', { name: 'Search source' });
+    const defaultBtn = Array.from(sourceGroup.querySelectorAll('button')).find(
+      (btn) => btn.textContent === 'Default',
+    )!;
+    const steamBtn = Array.from(sourceGroup.querySelectorAll('button')).find(
+      (btn) => btn.textContent === 'Steam',
+    )!;
+    const catalogBtn = Array.from(sourceGroup.querySelectorAll('button')).find(
+      (btn) => btn.textContent === 'Catalog',
+    )!;
+    expect(defaultBtn.getAttribute('aria-pressed')).toBe('true');
+
+    const openSortMenu = () => {
+      const trigger = screen.getByRole('combobox', { name: 'Sort' });
+      fireEvent.click(trigger);
+      return screen.getAllByRole('option');
+    };
+
+    // Go to page 2, select local-only sort 'title', then switch to Steam -> resets page to 1 and sort to relevance
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+    await waitFor(() => expect(calls.at(-1)?.page).toBe(2));
+
+    openSortMenu();
+    fireEvent.click(screen.getByRole('option', { name: 'Title' }));
+    await waitFor(() => expect(calls.at(-1)?.sort).toBe('title'));
+
+    fireEvent.click(steamBtn);
+    await waitFor(() => {
+      expect(calls.at(-1)).toMatchObject({
+        searchSource: 'steam',
+        page: 1,
+      });
+      expect(calls.at(-1)?.sort).toBeUndefined();
+    });
+    expect(steamBtn.getAttribute('aria-pressed')).toBe('true');
+
+    const steamSortLabels = openSortMenu().map((opt) => opt.textContent?.trim());
+    expect(steamSortLabels).toContain('Trending');
+    expect(steamSortLabels).toContain('Top Rated');
+    expect(steamSortLabels).not.toContain('Title');
+    expect(steamSortLabels).not.toContain('Oldest Updated');
+
+    // Choose Steam-only sort 'trend', then switch to Catalog -> resets sort to relevance
+    fireEvent.click(screen.getByRole('option', { name: 'Trending' }));
+    await waitFor(() => expect(calls.at(-1)?.sort).toBe('trend'));
+
+    fireEvent.click(catalogBtn);
+    await waitFor(() => {
+      expect(calls.at(-1)).toMatchObject({
+        searchSource: 'catalog',
+        page: 1,
+      });
+      expect(calls.at(-1)?.sort).toBeUndefined();
+    });
+    const catalogSortLabels = openSortMenu().map((opt) => opt.textContent?.trim());
+    expect(catalogSortLabels).toContain('Title');
+    expect(catalogSortLabels).toContain('Oldest Updated');
+    expect(catalogSortLabels).not.toContain('Trending');
+    expect(catalogSortLabels).not.toContain('Top Rated');
+    fireEvent.click(screen.getByRole('combobox', { name: 'Sort' }));
+
+    // Switching back to Default omits searchSource so catalog.toml default_source takes over
+    fireEvent.click(defaultBtn);
+    await waitFor(() => {
+      expect(calls.at(-1)?.searchSource).toBeUndefined();
+      expect(calls.at(-1)?.page).toBe(1);
+    });
+  });
+
+  it('offers Switch to Catalog recovery when explicit Steam search fails and resets Steam-only sort', async () => {
+    const calls: SearchQuery[] = [];
+    const onSearch = vi.fn(async (query: SearchQuery): Promise<SearchResponse> => {
+      calls.push(query);
+      if (query.searchSource === 'steam') {
+        throw new IpcError('network', 'Steam search is temporarily unavailable');
+      }
+      return {
+        items: [sampleRecord(query.searchSource === 'catalog' ? 777 : 1)],
+        total: 1,
+        page: 1,
+        pageSize: 24,
+        source: 'catalog_server',
+      };
+    });
+
+    renderWorkshop(onSearch);
+    await screen.findByText('Campaign 1');
+
+    const sourceGroup = screen.getByRole('group', { name: 'Search source' });
+    const steamBtn = Array.from(sourceGroup.querySelectorAll('button')).find(
+      (btn) => btn.textContent === 'Steam',
+    )!;
+    fireEvent.click(steamBtn);
+
+    await screen.findByText('Steam search is temporarily unavailable');
+    // Select Steam-only sort while in Steam error state to verify Switch to Catalog resets it
+    fireEvent.click(screen.getByRole('combobox', { name: 'Sort' }));
+    fireEvent.click(screen.getByRole('option', { name: 'Trending' }));
+    await waitFor(() => expect(calls.at(-1)?.sort).toBe('trend'));
+
+    const switchBtn = await screen.findByRole('button', { name: 'Switch to Catalog' });
+    fireEvent.click(switchBtn);
+
+    await screen.findByText('Campaign 777');
+    expect(calls.at(-1)).toMatchObject({
+      searchSource: 'catalog',
+      page: 1,
+    });
+    expect(calls.at(-1)?.sort).toBeUndefined();
+  });
 });

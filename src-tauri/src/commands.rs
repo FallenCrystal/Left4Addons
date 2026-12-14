@@ -315,8 +315,8 @@ pub async fn search_workshop(
     audited(
         "search_workshop",
         format!(
-            "query={:?} tag={:?} sort={:?} page={} page_size={}",
-            query.query, query.tag, query.sort, query.page, query.page_size
+            "query={:?} tag={:?} sort={:?} source={:?} page={} page_size={}",
+            query.query, query.tag, query.sort, query.search_source, query.page, query.page_size
         ),
         search_summary,
         state.engine.search_workshop(&query),

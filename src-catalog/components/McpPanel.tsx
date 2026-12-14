@@ -357,9 +357,6 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
         <div className="cat-kpi">
           <span className="cat-kpi-label">开放工具能力</span>
           <div className="cat-row" style={{ marginTop: 2 }}>
-            <span className="cat-badge" data-tone={effective.allowHybrid ? 'info' : undefined}>
-              {effective.allowHybrid ? 'Steam 混合检索' : '仅本地索引'}
-            </span>
             <span className="cat-badge" data-tone={effective.allowImages ? 'success' : undefined}>
               {effective.allowImages ? '已暴露看图工具' : '未暴露看图工具'}
             </span>
@@ -557,23 +554,6 @@ location ~ ^/(mcp(/|$)|\\.well-known/) {
               显示在 MCP 握手信息标题中。
             </span>
           </div>
-        </div>
-
-        <div className="cat-toggle-row">
-          <div>
-            <div style={{ fontWeight: 560 }}>允许 Steam 实时混合检索</div>
-            <div style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
-              需同时启用全局 <code className="cat-mono">[search].enable_hybrid_search</code>；关闭则 MCP 仅查询本地 SQLite 缓存。
-            </div>
-          </div>
-          <input
-            aria-label="允许 Steam 实时混合检索"
-            type="checkbox"
-            checked={effective.allowHybrid}
-            onChange={(e) =>
-              updateDraft((curr) => ({ ...curr, allowHybrid: e.target.checked }))
-            }
-          />
         </div>
 
         <div className="cat-toggle-row">

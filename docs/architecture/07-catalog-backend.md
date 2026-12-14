@@ -41,7 +41,7 @@ flowchart TD
    - 管理员可在 Web 控制台中通过 **手机 Steam 扫码 (`BeginAuthSessionViaQR`)**、**账号密码 + Steam Guard 验证码/手机确认** 或 **导入 Refresh Token** 登录普通 Steam 账号；
    - 成功后仅将持久化 `refresh_token` 写入 `catalog.toml`（绝不落盘明文密码），并支持通过 `Player.GetPlayerLinkDetails` 批量补全创作者昵称 (`creator_name`)。
 
-## 4. 混合搜索引擎 (`crates/l4a-server/src/hybrid_search.rs`)
+## 4. 双源搜索引擎 (`crates/l4a-server/src/search_service.rs`)
 
 ### 4.1 为什么 Steamworks SDK 与旧版请求会搜偏
 早期的客户端 `l4a-steam-bridge`（`ISteamUGC`）在构造 `QueryFiles` 时同时传入了 `creator_appid = 550` 与 `consumer_appid = 550`。然而《求生之路 2》绝大多数战役与地图是通过 **Left 4 Dead 2 Authoring Tools (`creator_appid = 563`)** 发布的（仅 `consumer_appid = 550`），导致 SDK 将所有官方工具上传的战役全部漏掉并退化为宽松匹配。
@@ -53,10 +53,13 @@ flowchart TD
 
 经实测，上述协议调用返回与 `steamcommunity.com/workshop/browse/` 逐条一致的相关性排序、多语言本地化标题与 `total` 总数，同时一步带回 `file_url`、依赖树与画廊预览，无需 HTML 抓取。
 
-### 4.2 混合融合、单飞短缓存与暖缓存策略
-- **本地强命中提升 & 本地兜底**：Steam CM 负责全量语义检索与官方排序；本地 SQLite FTS5 补充中文拼音（如 `guangzhou` → `广州增城`）、去空格/驼峰复合词（如 `EarlyDays` / `DayBreak`）、作者名检索、`AdminOverride` 覆写与离线/超时降级（`X-L4A-Search-Mode: local-fallback`）。
+### 4.2 显式双源路由、单飞短缓存与暖缓存策略
+- **纯 Steam / 纯 Catalog 独立搜索源**：搜索服务不再混合或跨页拼接 Steam 与本地索引结果，而是按调用方显式传入的 `source`（`steam` / `catalog`）或 `catalog.toml` `[search].default_source`（默认 `"steam"`）执行单一搜索源：
+  - `steam` 源执行单页原生 Steam CM `QueryFiles` 检索与分页；
+  - `catalog` 源执行纯本地 SQLite FTS5 检索（支持中文拼音、去空格/驼峰复合词、作者名、`AdminOverride` 覆写与本地排序 `updated_asc` / `title`），零 Steam CM 请求；
+  - 当请求未显式指定 `source` 且默认源为 `steam` 时，Steam 超时或失败会自动优雅降级至本地目录（`X-L4A-Search-Mode: catalog-fallback`）；若请求显式指定 `source=steam`，则严格执行 Steam 查询而不回退，不可用时返回 `503`。
 - **单飞并发合并与 60 秒内存缓存**：相同的 `SteamSearchRequest` 共享同一个在途 CM 请求并在内存中缓存 `cache_ttl_secs`（默认 60 秒，上限 512 项），避免连续翻页或重复搜索放大上游延迟。
-- **覆写、隐私隔离与异步暖缓存**。合并阶段过滤未列出、消费 App ID 不符和本地已知受限的 Steam 条目，并叠加 `AdminOverride` 与本地 `creator_name`。Steam 确认的私密、下架和未列出状态按版本与观测时间更新本地已有 SQLite 记录（其中未列出仅更新可见性标记而不覆写英文主元数据），尚未入库的未知受限 ID 记入内存负缓存，供后续搜索过滤使用。可选暖缓存通过有界后台队列异步保存公开条目，英文搜索可刷新穿透缓存，非英文搜索仅写入新的 ID。已收录的公开目录由同步维护。
+- **覆写、隐私隔离与异步暖缓存**：Steam 结果展示前会过滤未列出、消费 App ID 不符和本地已知受限的条目，并叠加 `AdminOverride` 与本地 `creator_name`。Steam 确认的私密、下架和未列出状态按版本与观测时间更新本地已有 SQLite 记录（其中未列出仅更新可见性标记而不覆写英文主元数据），尚未入库的未知受限 ID 记入内存负缓存，供后续搜索过滤使用。可选暖缓存通过有界后台队列异步保存公开条目，英文搜索可刷新穿透缓存，非英文搜索仅写入新的 ID。已收录的公开目录由同步维护。
 
 ## 5. 管理控制台 (`GET /admin/`) 与安全边界
 
