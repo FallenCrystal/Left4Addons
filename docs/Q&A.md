@@ -3,6 +3,8 @@
 我个人 [FallenCrystal](https://github.com/FallenCrystal/Left4Addons) 针对当前 (Left4Addons) 项目的Q&A.  
 只是因为我的描述实在太碎片化了, 列一大堆东西我不好讲.
 
+Agent别动这个.
+
 ---
 
 ## 项目定位相关
@@ -108,13 +110,9 @@ L4A 自动管理并监控这些 Dummy (空文件)
 
 其实还有很多办法检测, 像是检查故意覆盖什么的. 但是目前错分的并不多, 手动合并为多包整合后锁定即可.
 
-### 分组怎么变成文件夹树了?
-
-参考了树状管理思路并基于 SQLite 虚拟目录树完成了重构: 现在支持无限层级文件夹嵌套、拖拽归类、单选互斥 / 随机单选 / 联动启停规则, 同时不会改动磁盘物理目录结构或破坏 Dummy Bypass 与 Hotplug. [详见设计文档](architecture/06-grouping-model.md)
-
 ### 什么时候添加优先级?
 
-已完成。现已在「分组 → 加载优先级」面板支持自定义组件加载顺序（拖拽重排、排名跳转、按目录排序、同步 `addonlist.txt` 与 `-insecure` Hotplug 实时重排），详见 [ADR-007](./adr/ADR-007-addon-load-priority.md)。
+[现在有了]()https://github.com/FallenCrystal/Left4Addons/commit/04144f5b9be8b6e41a14d9ea7c829bc3dcd6c1cd
 
 ### 什么时候添加组件冲突检测
 
@@ -139,6 +137,12 @@ v2 就是 Gemini 4 做的了. 其实真不赖.
 ---
 
 ## AI 相关
+
+### 为什么 Catalog 会有 MCP
+
+接网页端 (如 Gemini). 自动整理组件, 在回复中提供有效ID和链接. 包含依赖项等.
+
+现在的设计上总体来说有些多余 (如 quota). 之后会砍.
 
 ### 对完全 AI 编码有什么感想
 
