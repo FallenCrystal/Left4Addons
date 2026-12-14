@@ -1430,13 +1430,18 @@ class PreviewEngine {
     this.customLoadOrder = deduped;
     this.state.loadPriority = this.buildLoadPriorityState();
     this.emit({ type: 'snapshot_updated', externalChange: false });
+    const hasEnabledReal = this.state.addons.some(
+      (a) => a.installState === 'installed' && a.enabled && seen.has(a.id),
+    );
     const runningUnhooked =
-      this.gameStatus.state !== 'stopped' && this.gameStatus.state !== 'hook_ready';
+      this.gameStatus.state !== 'stopped' &&
+      this.gameStatus.state !== 'hook_ready' &&
+      this.gameStatus.state !== 'error';
     return {
       orderedCount: deduped.length,
       addonlistSynced: true,
       appliedLive: this.gameStatus.state === 'hook_ready',
-      requiresRestart: runningUnhooked,
+      requiresRestart: runningUnhooked && deduped.length > 0 && hasEnabledReal,
       warnings: [],
     };
   }

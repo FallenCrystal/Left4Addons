@@ -123,6 +123,27 @@ export function reconcileDraftOrder(
   return next;
 }
 
+/**
+ * Returns true when a committed `LoadPriorityState` changed due to an explicit save, reorder,
+ * or reset (as opposed to background addon installs/deletions that preserve surviving order).
+ */
+export function didCommittedLoadOrderChange(
+  prev: { customOrderActive: boolean; orderedAddonIds: readonly string[] },
+  next: { customOrderActive: boolean; orderedAddonIds: readonly string[] },
+): boolean {
+  if (prev.customOrderActive !== next.customOrderActive) {
+    return true;
+  }
+  if (!next.customOrderActive) {
+    return false;
+  }
+  const nextSet = new Set(next.orderedAddonIds);
+  const prevCommon = prev.orderedAddonIds.filter((id) => nextSet.has(id));
+  const prevSet = new Set(prevCommon);
+  const nextCommon = next.orderedAddonIds.filter((id) => prevSet.has(id));
+  return !areOrdersEqual(prevCommon, nextCommon);
+}
+
 export function buildPriorityRankMaps(
   orderedAddonIds: readonly string[],
   addonsById: ReadonlyMap<string, AddonSummary>,
@@ -293,7 +314,11 @@ export function reorderPriorityRow(
   }
 
   const anchorRow = remainingRows[clampedTarget];
-  const anchorSet = new Set(anchorRow.memberIds);
+  const anchorIds =
+    anchorRow.kind === 'bundle'
+      ? anchorRow.members.map((m) => m.id)
+      : anchorRow.memberIds;
+  const anchorSet = new Set(anchorIds);
   const insertPos = remaining.findIndex((id) => anchorSet.has(id));
   if (insertPos < 0) {
     return [...remaining, ...movingIds];

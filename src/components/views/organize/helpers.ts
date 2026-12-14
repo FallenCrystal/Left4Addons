@@ -176,13 +176,17 @@ export function matchesBundleSearch(
   visibleMembers: readonly AddonSummary[],
   query: string,
   filterCtx: ContentFilterContextValue,
+  allKnownMembers: readonly AddonSummary[] = visibleMembers,
 ): boolean {
   const needle = query.trim().toLowerCase();
   if (!needle) return true;
-  const allRedacted =
-    visibleMembers.length > 0 &&
-    visibleMembers.every((m) => getAddonSearchRedaction(m, filterCtx).redactTitle);
-  if (!allRedacted && bundle.name.toLowerCase().includes(needle)) return true;
+  const pres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
+    allMembers: allKnownMembers,
+    bundleCoverImage: bundle.coverImage,
+    bundleName: bundle.name,
+  });
+  const bundleTitleRedacted = pres.redactTitle || pres.blurWholeCard;
+  if (!bundleTitleRedacted && bundle.name.toLowerCase().includes(needle)) return true;
   return visibleMembers.some((m) =>
     matchesAddonSearch(m, query, getAddonSearchRedaction(m, filterCtx)),
   );
