@@ -298,8 +298,10 @@ async fn config_write_failure_preserves_password_settings_and_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("catalog.toml");
     std::fs::create_dir(&path).unwrap();
+    let old_password = l4a_server::auth::generate_token();
+    let new_password = l4a_server::auth::generate_token();
     let mut config = CatalogConfig::default();
-    config.admin.password = "old-password".into();
+    config.admin.password = old_password.clone();
     let store = Arc::new(CatalogConfigStore::new(Some(path.clone()), config));
     let state = ServerState::with_components(
         store.clone(),
@@ -313,19 +315,19 @@ async fn config_write_failure_preserves_password_settings_and_sessions() {
         .update(|cfg| cfg.sync.incremental_interval_secs = 321)
         .is_err());
     assert_eq!(store.get().sync.incremental_interval_secs, old_interval);
-    let other_session = state.auth.login("admin", "old-password").unwrap();
+    let other_session = state.auth.login("admin", &old_password).unwrap();
     let (status, _) = json_request(
         &app,
         "POST",
         "/api/v1/admin/auth/password",
-        vec![("X-Admin-Token", "old-password")],
-        Some(json!({"currentPassword": "old-password", "newPassword": "new-password"})),
+        vec![("X-Admin-Token", &old_password)],
+        Some(json!({"currentPassword": old_password, "newPassword": new_password})),
     )
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(store.get().admin.password, "old-password");
-    assert!(state.auth.login("admin", "old-password").is_ok());
-    assert!(state.auth.login("admin", "new-password").is_err());
+    assert_eq!(store.get().admin.password, old_password);
+    assert!(state.auth.login("admin", &old_password).is_ok());
+    assert!(state.auth.login("admin", &new_password).is_err());
     let (status, _) = json_request(
         &app,
         "GET",

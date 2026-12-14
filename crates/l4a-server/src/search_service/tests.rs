@@ -629,8 +629,9 @@ async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent
     repo.upsert_item(&unit_sample_item(8301, "Saturated Local"), false, true)
         .unwrap();
 
+    let test_password = crate::auth::generate_token();
     let mut cfg = CatalogConfig::default();
-    cfg.admin.password = "test-pw".to_string();
+    cfg.admin.password = test_password.clone();
     let config_store = Arc::new(CatalogConfigStore::new(None, cfg));
     let upstream = Arc::new(MockWorkshopUpstream::new());
     upstream.insert_search_page(
@@ -703,7 +704,7 @@ async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent
     // 3. HTTP layer returns 503 for saturated public catalog search while admin search, /health & /items stay 200.
     let mut state =
         ServerState::with_components(config_store.clone(), repo.clone(), upstream.clone());
-    let admin_token = state.auth.login("admin", "test-pw").unwrap().token;
+    let admin_token = state.auth.login("admin", &test_password).unwrap().token;
     state.search = Arc::clone(&svc);
     let app = build_router(state);
 
