@@ -1,4 +1,4 @@
-use crate::db::repo::strip_vpk_file_stem;
+use crate::ops::strip_vpk_stem;
 use l4a_protocol::{AddonSummary, FilterEvaluationTarget};
 use sha2::{Digest, Sha256};
 
@@ -33,13 +33,16 @@ pub fn collect_addon_image_sources(addon: &AddonSummary) -> Vec<String> {
 }
 
 fn addon_filter_title(addon: &AddonSummary) -> String {
-    let file_stem = addon.current_file_name.as_deref().map(strip_vpk_file_stem);
+    let file_stem = addon
+        .current_file_name
+        .as_deref()
+        .map(|name| strip_vpk_stem(name.trim()));
     let mut titles = Vec::new();
     for title in [
         addon.workshop_title.as_deref(),
         addon.addon_title.as_deref(),
         Some(addon.title.as_str()),
-        file_stem.as_deref(),
+        file_stem,
     ]
     .into_iter()
     .flatten()

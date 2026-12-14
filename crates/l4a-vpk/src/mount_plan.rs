@@ -225,6 +225,14 @@ fn same_vpk_path(a: &str, b: &str) -> bool {
     win_vpk_paths_eq(a, b)
 }
 
+impl VpkMountScope {
+    fn companion_crc(&self) -> Option<u32> {
+        (!self.has_missions && !self.has_modes && !self.has_bsp_maps)
+            .then_some(self.addoninfo_crc)
+            .flatten()
+    }
+}
+
 /// Checks whether `candidate_vpk` provides the active custom `.bsp` map or is a companion asset
 /// VPK (sharing `addoninfo.txt` CRC32) for the custom campaign currently running on `current_map`.
 ///
@@ -247,22 +255,21 @@ pub fn vpk_backs_active_custom_map(
     {
         return true;
     }
-    if !scope.has_missions && !scope.has_modes && !scope.has_bsp_maps {
-        if let Some(crc) = scope.addoninfo_crc {
-            for enabled_path in all_enabled_vpks {
-                let p = Path::new(enabled_path);
-                if let Ok(other) = inspect_vpk_mount_scope(p) {
-                    if other.addoninfo_crc == Some(crc)
-                        && (other.has_missions || other.has_bsp_maps)
-                        && other.custom_map_codes.iter().any(|c| c == &map_norm)
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    false
+    let Some(crc) = scope.companion_crc() else {
+        return false;
+    };
+    let companion_maps = campaign_maps_by_companion_crc(all_enabled_vpks, &HashSet::from([crc]));
+    companion_maps
+        .get(&crc)
+        .is_some_and(|codes| codes.iter().any(|c| c == &map_norm))
+}
+
+fn collect_companion_maps<'a>(
+    scopes: impl Iterator<Item = &'a VpkMountScope>,
+    all_enabled_vpks: &[String],
+) -> HashMap<u32, Vec<String>> {
+    let crcs: HashSet<u32> = scopes.filter_map(VpkMountScope::companion_crc).collect();
+    campaign_maps_by_companion_crc(all_enabled_vpks, &crcs)
 }
 
 fn campaign_maps_by_companion_crc(
@@ -317,13 +324,10 @@ pub fn inspect_hotplug_vpk_scopes(
             (path.clone(), scope.ok())
         })
         .collect();
-    let companion_crcs = inspected
-        .iter()
-        .filter_map(|(_, scope)| scope.as_ref())
-        .filter(|scope| !scope.has_missions && !scope.has_bsp_maps && !scope.has_modes)
-        .filter_map(|scope| scope.addoninfo_crc)
-        .collect();
-    let companion_maps = campaign_maps_by_companion_crc(all_enabled_vpks, &companion_crcs);
+    let companion_maps = collect_companion_maps(
+        inspected.iter().filter_map(|(_, scope)| scope.as_ref()),
+        all_enabled_vpks,
+    );
     inspected
         .into_iter()
         .map(|(path, scope)| {
@@ -334,7 +338,7 @@ pub fn inspect_hotplug_vpk_scopes(
                 }
                 Some(scope) if scope.has_modes => HotplugVpkScope::Mode,
                 Some(scope) => scope
-                    .addoninfo_crc
+                    .companion_crc()
                     .and_then(|crc| companion_maps.get(&crc))
                     .map_or(HotplugVpkScope::Global, |maps| {
                         campaign_hotplug_scope(maps.clone())
@@ -351,25 +355,6 @@ fn campaign_hotplug_scope(maps: Vec<String>) -> HotplugVpkScope {
     } else {
         HotplugVpkScope::Selective { maps }
     }
-}
-
-/// Filters candidate in-game `mount_vpks` according to `engine.dll!ShouldLoadAddons`'s selective
-/// campaign/mode rules under an unrestricted server (`ServerAddonPolicy::default()`).
-pub fn plan_in_game_vpk_mounts(
-    candidates: &[String],
-    all_enabled_vpks: &[String],
-    already_mounted_vpks: &[String],
-    current_map: &str,
-    evict_stray_campaigns: bool,
-) -> InGameVpkMountPlan {
-    plan_in_game_vpk_mounts_with_policy(
-        candidates,
-        all_enabled_vpks,
-        already_mounted_vpks,
-        current_map,
-        evict_stray_campaigns,
-        ServerAddonPolicy::default(),
-    )
 }
 
 /// Filters candidate in-game `mount_vpks` according to both:
@@ -427,64 +412,62 @@ pub fn plan_in_game_vpk_mounts_with_policy(
     //   `pak01_dir.vpk` (placed there natively by `ShouldLoadAddons` on local servers) stay untouched.
     let mut eval_items: Vec<(String, bool)> =
         candidates.iter().map(|c| (c.clone(), true)).collect();
-    if restricts_addons {
-        for mounted in already_mounted_vpks {
-            if !eval_items.iter().any(|(p, _)| same_vpk_path(p, mounted))
-                && all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted))
-            {
-                eval_items.push((mounted.clone(), false));
-            }
-        }
+    let extra_mounted: &[String] = if restricts_addons {
+        already_mounted_vpks
     } else if evict_stray_campaigns {
-        for mounted in head_mounted {
-            if !eval_items.iter().any(|(p, _)| same_vpk_path(p, mounted))
-                && all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted))
-            {
-                eval_items.push((mounted.clone(), false));
-            }
+        head_mounted
+    } else {
+        &[]
+    };
+    for mounted in extra_mounted {
+        if !eval_items.iter().any(|(p, _)| same_vpk_path(p, mounted))
+            && all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted))
+        {
+            eval_items.push((mounted.clone(), false));
         }
     }
 
-    let mut inspected: Vec<(String, Option<VpkMountScope>, bool, bool, bool)> =
-        Vec::with_capacity(eval_items.len());
-    let mut candidate_companion_crcs: HashSet<u32> = HashSet::new();
+    let inspected: Vec<_> = eval_items
+        .into_iter()
+        .map(|(path_str, is_candidate)| {
+            let is_head_mounted = head_mounted.iter().any(|m| same_vpk_path(m, &path_str));
+            let is_any_mounted = is_head_mounted
+                || already_mounted_vpks
+                    .iter()
+                    .any(|m| same_vpk_path(m, &path_str));
+            let scope = if is_head_mounted && !evict_stray_campaigns && !restricts_addons {
+                None
+            } else {
+                inspect_vpk_mount_scope(Path::new(&path_str)).ok()
+            };
+            (
+                path_str,
+                scope,
+                is_head_mounted,
+                is_any_mounted,
+                is_candidate,
+            )
+        })
+        .collect();
 
-    for (path_str, is_candidate) in eval_items {
-        let is_head_mounted = head_mounted.iter().any(|m| same_vpk_path(m, &path_str));
-        let is_any_mounted = is_head_mounted
-            || already_mounted_vpks
-                .iter()
-                .any(|m| same_vpk_path(m, &path_str));
-        if is_head_mounted && !evict_stray_campaigns && !restricts_addons {
-            inspected.push((path_str, None, true, true, is_candidate));
-            continue;
-        }
-        let scope = inspect_vpk_mount_scope(Path::new(&path_str)).ok();
-        if let Some(ref sc) = scope {
-            if !sc.has_missions && !sc.has_modes && !sc.has_bsp_maps {
-                if let Some(crc) = sc.addoninfo_crc {
-                    candidate_companion_crcs.insert(crc);
-                }
-            }
-        }
-        inspected.push((
-            path_str,
-            scope,
-            is_head_mounted,
-            is_any_mounted,
-            is_candidate,
-        ));
-    }
-
-    let companion_mission_maps =
-        campaign_maps_by_companion_crc(all_enabled_vpks, &candidate_companion_crcs);
+    let companion_mission_maps = collect_companion_maps(
+        inspected.iter().filter_map(|(_, scope, ..)| scope.as_ref()),
+        all_enabled_vpks,
+    );
 
     let official_map = is_official_valve_map(&map_norm);
     let mut plan = InGameVpkMountPlan::default();
 
     for (path_str, maybe_scope, is_head_mounted, is_any_mounted, is_candidate) in inspected {
-        let Some(scope) = maybe_scope else {
-            // Already head-mounted, `!evict_stray_campaigns`, and `!restricts_addons` (or unreadable VPK):
+        let companion_maps = maybe_scope
+            .as_ref()
+            .and_then(VpkMountScope::companion_crc)
+            .and_then(|crc| companion_mission_maps.get(&crc));
+        let is_selective = maybe_scope.as_ref().is_some_and(|scope| {
+            scope.has_missions || scope.has_bsp_maps || scope.has_modes || companion_maps.is_some()
+        });
+        let Some(scope) = maybe_scope.filter(|_| is_selective) else {
+            // Global third-party addon (`eAddonType == 0`), head-mounted fast-path, or unreadable VPK:
             if restricts_addons {
                 if is_any_mounted {
                     plan.restricted_mounted_vpks.push(path_str.clone());
@@ -497,86 +480,38 @@ pub fn plan_in_game_vpk_mounts_with_policy(
             }
             continue;
         };
-
-        let companion_maps = (!scope.has_missions && !scope.has_modes && !scope.has_bsp_maps)
-            .then(|| {
-                scope
-                    .addoninfo_crc
-                    .and_then(|crc| companion_mission_maps.get(&crc))
-            })
-            .flatten();
-
-        let is_campaign_or_bsp =
-            scope.has_missions || scope.has_bsp_maps || companion_maps.is_some();
-
-        if !is_campaign_or_bsp && !scope.has_modes {
-            // Global third-party addon (`eAddonType == 0`: skins, models, materials, sounds, scripts, HUD):
-            if restricts_addons {
-                if is_any_mounted {
-                    plan.restricted_mounted_vpks.push(path_str.clone());
-                }
-                if is_candidate {
-                    plan.deferred_server_restricted_vpks.push(path_str);
-                }
-            } else if is_candidate {
-                plan.mount_vpks.push(path_str);
-            }
-            continue;
-        }
 
         let matches_custom_map = !map_unknown_loading
             && !official_map
             && (scope.custom_map_codes.iter().any(|c| c == &map_norm)
                 || companion_maps.is_some_and(|codes| codes.iter().any(|c| c == &map_norm)));
 
-        if scope.has_modes {
+        let allowed = if scope.has_modes {
             // Mutation mode VPK (`eAddonType == 2`): only `is_head_mounted` indicates `ShouldLoadAddons`
             // activated this mode for the current session (tail-mounted modes behind `pak01_dir.vpk`
             // on local servers are dormant).
-            let allowed_in_mode = if policy.sv_pure_level >= 2 {
+            if policy.sv_pure_level >= 2 {
                 is_head_mounted && matches_custom_map
             } else if restricts_addons {
                 is_head_mounted
             } else {
                 is_head_mounted || matches_custom_map
-            };
-
-            if allowed_in_mode {
-                if is_candidate {
-                    plan.mount_vpks.push(path_str);
-                }
-            } else {
-                if restricts_addons
-                    && !matches_custom_map
-                    && (is_head_mounted || (policy.sv_pure_level >= 2 && is_any_mounted))
-                {
-                    plan.restricted_mounted_vpks.push(path_str.clone());
-                }
-                if is_candidate {
-                    if restricts_addons {
-                        plan.deferred_server_restricted_vpks.push(path_str);
-                    } else {
-                        plan.deferred_selective_vpks.push(path_str);
-                    }
-                }
             }
-            continue;
-        }
-
-        // Pure campaign / companion / BSP VPK (`eAddonType == 1`):
-        let has_known_custom_maps = !scope.custom_map_codes.is_empty()
-            || companion_maps.is_some_and(|codes| !codes.is_empty());
-
-        let allowed_campaign = if policy.sv_pure_level >= 2 {
-            // Strict `sv_pure 2`: only preserve an already head-mounted custom map VPK for the active custom map.
-            is_head_mounted && (matches_custom_map || map_unknown_loading)
         } else {
-            matches_custom_map
-                || (is_head_mounted
-                    && (map_unknown_loading || (!official_map && !has_known_custom_maps)))
+            // Pure campaign / companion / BSP VPK (`eAddonType == 1`):
+            let has_known_custom_maps = !scope.custom_map_codes.is_empty()
+                || companion_maps.is_some_and(|codes| !codes.is_empty());
+            if policy.sv_pure_level >= 2 {
+                // Strict `sv_pure 2`: only preserve an already head-mounted custom map VPK for the active custom map.
+                is_head_mounted && (matches_custom_map || map_unknown_loading)
+            } else {
+                matches_custom_map
+                    || (is_head_mounted
+                        && (map_unknown_loading || (!official_map && !has_known_custom_maps)))
+            }
         };
 
-        if allowed_campaign {
+        if allowed {
             if is_candidate {
                 plan.mount_vpks.push(path_str);
             }
@@ -587,11 +522,15 @@ pub fn plan_in_game_vpk_mounts_with_policy(
                 {
                     plan.restricted_mounted_vpks.push(path_str.clone());
                 }
-            } else if evict_stray_campaigns && is_head_mounted {
+            } else if !scope.has_modes && evict_stray_campaigns && is_head_mounted {
                 plan.stray_mounted_campaign_vpks.push(path_str.clone());
             }
             if is_candidate {
-                plan.deferred_selective_vpks.push(path_str);
+                if scope.has_modes && restricts_addons {
+                    plan.deferred_server_restricted_vpks.push(path_str);
+                } else {
+                    plan.deferred_selective_vpks.push(path_str);
+                }
             }
         }
     }
@@ -602,6 +541,23 @@ pub fn plan_in_game_vpk_mounts_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn plan_in_game_vpk_mounts(
+        candidates: &[String],
+        all_enabled_vpks: &[String],
+        already_mounted_vpks: &[String],
+        current_map: &str,
+        evict_stray_campaigns: bool,
+    ) -> InGameVpkMountPlan {
+        plan_in_game_vpk_mounts_with_policy(
+            candidates,
+            all_enabled_vpks,
+            already_mounted_vpks,
+            current_map,
+            evict_stray_campaigns,
+            ServerAddonPolicy::default(),
+        )
+    }
 
     #[test]
     fn official_valve_maps_table_is_strictly_sorted_and_recognized() {

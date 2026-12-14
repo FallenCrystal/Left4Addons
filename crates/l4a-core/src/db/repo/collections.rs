@@ -1,9 +1,10 @@
-use super::row_ext::RowExt;
+use super::group_rows_by_parent;
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
 use l4a_protocol::{TrackedCollectionRecord, WorkshopId};
 use rusqlite::{params, Connection, Row};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 fn map_tracked_collection_row(r: &Row<'_>) -> rusqlite::Result<TrackedCollectionRecord> {
     Ok(TrackedCollectionRecord {
@@ -30,21 +31,19 @@ impl LocalDb {
                  ORDER BY title COLLATE NOCASE ASC",
             )?
             .query_map(params![filter_id], map_tracked_collection_row)?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         if list.is_empty() {
             return Ok(list);
         }
 
-        let mut by_collection: HashMap<WorkshopId, Vec<WorkshopId>> = HashMap::new();
-        let mut mem_stmt = conn.prepare_cached(
+        let mut by_collection = group_rows_by_parent(
+            conn,
             "SELECT collection_id, workshop_id FROM collection_items
              WHERE (?1 IS NULL OR collection_id = ?1)
              ORDER BY position ASC",
+            params![filter_id],
+            |r| Ok((r.get_wid(0)?, r.get_wid(1)?)),
         )?;
-        for row in mem_stmt.query_map(params![filter_id], |r| Ok((r.get_wid(0)?, r.get_wid(1)?)))? {
-            let (cid, wid) = row?;
-            by_collection.entry(cid).or_default().push(wid);
-        }
         for c in &mut list {
             if let Some(members) = by_collection.remove(&c.collection_id) {
                 c.member_workshop_ids = members;

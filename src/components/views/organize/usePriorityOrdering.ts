@@ -1,6 +1,5 @@
 import {
   useCallback,
-  useEffect,
   useMemo,
   useRef,
   useState,
@@ -267,16 +266,6 @@ export function usePriorityOrdering({
     setEditingRankKey(null);
   }, [onDraftChange]);
 
-  const latestRef = useRef({
-    busy,
-    allScopeRows,
-    displayedEntries,
-    moveRowToIndex,
-  });
-  useEffect(() => {
-    latestRef.current = { busy, allScopeRows, displayedEntries, moveRowToIndex };
-  });
-
   const {
     activeDrag,
     hoveredTarget: dropTarget,
@@ -284,15 +273,14 @@ export function usePriorityOrdering({
     startPointerDrag: startRowPointerDrag,
   } = usePointerDragSession<PriorityDragSource, PriorityDropTarget>({
     noDragSelector: INTERACTIVE_NO_DRAG_SELECTOR,
-    canStart: () => !latestRef.current.busy && latestRef.current.displayedEntries.length >= 2,
+    canStart: () => !busy && displayedEntries.length >= 2,
     resolveTarget: (clientX, clientY, _fallbackTarget, source) => {
       if (typeof document === 'undefined' || typeof document.elementFromPoint !== 'function') {
         return null;
       }
-      const entries = latestRef.current.displayedEntries;
-      const fromDisplayIndex = entries.findIndex((entry) => entry.row.key === source.rowKey);
+      const fromDisplayIndex = displayedEntries.findIndex((entry) => entry.row.key === source.rowKey);
       if (fromDisplayIndex < 0) return null;
-      const fromScopeIndex = entries[fromDisplayIndex].scopeIndex;
+      const fromScopeIndex = displayedEntries[fromDisplayIndex].scopeIndex;
 
       let rowEl: HTMLElement | null =
         document
@@ -338,7 +326,9 @@ export function usePriorityOrdering({
       if (rawIdx === null) return null;
       const hoverScopeIndex = Number.parseInt(rawIdx, 10);
       if (!Number.isFinite(hoverScopeIndex) || hoverScopeIndex < 0) return null;
-      const hoverDisplayIndex = entries.findIndex((entry) => entry.scopeIndex === hoverScopeIndex);
+      const hoverDisplayIndex = displayedEntries.findIndex(
+        (entry) => entry.scopeIndex === hoverScopeIndex,
+      );
       if (hoverDisplayIndex < 0) return null;
       const rect = rowEl.getBoundingClientRect();
       const placement: 'before' | 'after' =
@@ -356,10 +346,10 @@ export function usePriorityOrdering({
       a?.placement === b?.placement &&
       a?.toIndex === b?.toIndex,
     onDrop: (source, target) => {
-      if (!target || latestRef.current.busy) return;
-      const fromIndex = latestRef.current.allScopeRows.findIndex((r) => r.key === source.rowKey);
+      if (!target || busy) return;
+      const fromIndex = allScopeRows.findIndex((r) => r.key === source.rowKey);
       if (fromIndex < 0) return;
-      latestRef.current.moveRowToIndex(fromIndex, target.toIndex);
+      moveRowToIndex(fromIndex, target.toIndex);
     },
   });
 

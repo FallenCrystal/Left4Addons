@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as ipc from '../api/ipc';
 import type { SteamCapabilities, SyncReport } from '../api/ipc';
+import { formatErrorMessage } from '../shared/format';
 import { isLinkedWorkshopTitleRedacted, type FilterLookupSource } from '../utils/contentFilter';
 import type { BatchDialogPayload } from './controller/types';
 import { getClient } from './controller/types';
@@ -70,14 +71,18 @@ export function useAppController(onOpenReconcile?: () => void) {
       setSteamCaps({
         bridgeAvailable: false,
         bridgeInitialized: false,
-        lastError: err instanceof Error ? err.message : String(err),
+        lastError: formatErrorMessage(err),
       });
     } finally {
       setCheckingSteamCaps(false);
     }
   }, [client]);
 
-  const contentFilter = useContentFilter({
+  const {
+    handleFilterVerdictsUpdated,
+    handleLocalFilterStatusChanged,
+    ...publicContentFilter
+  } = useContentFilter({
     client,
     snapshot,
     snapshotRef,
@@ -98,14 +103,14 @@ export function useAppController(onOpenReconcile?: () => void) {
       const liveSnapshot = snapshotRef.current;
       const freshExclusions = liveSnapshot
         ? new Map(liveSnapshot.filterExclusions.map((e) => [e.addonId, e]))
-        : contentFilter.exclusionsByAddonId;
+        : publicContentFilter.exclusionsByAddonId;
       const lookup: FilterLookupSource = {
-        filterConfig: liveSnapshot?.config.filter ?? contentFilter.filterConfig,
-        verdicts: contentFilter.filterVerdicts,
-        evaluatedRevisions: contentFilter.evaluatedRevisions,
+        filterConfig: liveSnapshot?.config.filter ?? publicContentFilter.filterConfig,
+        verdicts: publicContentFilter.filterVerdicts,
+        evaluatedRevisions: publicContentFilter.evaluatedRevisions,
         exclusionsByAddonId: freshExclusions,
-        revealedCardIds: contentFilter.revealedCardIds,
-        failedTargetKeys: contentFilter.failedTargetKeys,
+        revealedCardIds: publicContentFilter.revealedCardIds,
+        failedTargetKeys: publicContentFilter.failedTargetKeys,
       };
       const addons = liveSnapshot?.addons ?? [];
       const found =
@@ -114,53 +119,59 @@ export function useAppController(onOpenReconcile?: () => void) {
       return isLinkedWorkshopTitleRedacted(workshopId, found, rawTitle, lookup, options);
     },
     [
-      contentFilter.evaluatedRevisions,
-      contentFilter.exclusionsByAddonId,
-      contentFilter.failedTargetKeys,
-      contentFilter.filterConfig,
-      contentFilter.filterVerdicts,
-      contentFilter.revealedCardIds,
+      publicContentFilter.evaluatedRevisions,
+      publicContentFilter.exclusionsByAddonId,
+      publicContentFilter.failedTargetKeys,
+      publicContentFilter.filterConfig,
+      publicContentFilter.filterVerdicts,
+      publicContentFilter.revealedCardIds,
       snapshotRef,
     ],
   );
 
-  const gameInstance = useGameInstance({ client, tRef, notify });
+  const {
+    gameStatusRef,
+    markPendingHotplugOrderReload,
+    clearPendingHotplugOrderReload,
+    getHotplugNotifySeq,
+    getLastHotplugSnackId,
+    hasHotplugNotifiedForAddon,
+    handleGameInstanceStatusChanged,
+    handleAddonHotplugApplied,
+    ...publicGameInstance
+  } = useGameInstance({ client, tRef, notify });
 
-  const refreshGameStatusOnSubscribe = gameInstance.refreshGameStatus;
-  const handleCoreEventsSubscribed = useCallback(() => {
-    void refreshGameStatusOnSubscribe({ silent: true });
-  }, [refreshGameStatusOnSubscribe]);
+  const { refreshGameStatus } = publicGameInstance;
+  const refreshGameStatusSilent = useCallback(() => {
+    void refreshGameStatus({ silent: true });
+  }, [refreshGameStatus]);
 
   const liveDownloadController = useLiveDownloads({
     client,
     snapshot,
     snapshotRef,
-    gameStatusRef: gameInstance.gameStatusRef,
-    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
-    hasHotplugNotifiedForAddon: gameInstance.hasHotplugNotifiedForAddon,
+    gameStatusRef,
+    getHotplugNotifySeq,
+    hasHotplugNotifiedForAddon,
     tRef,
     onOpenReconcileRef,
     notify,
     refresh,
     isWorkshopTitleRedacted,
-    registerWorkshopItems: contentFilter.registerWorkshopItems,
-    onFilterVerdictsUpdated: contentFilter.handleFilterVerdictsUpdated,
-    onLocalFilterStatusChanged: contentFilter.handleLocalFilterStatusChanged,
-    onGameInstanceStatusChanged: gameInstance.handleGameInstanceStatusChanged,
-    onAddonHotplugApplied: gameInstance.handleAddonHotplugApplied,
-    onCoreEventsSubscribed: handleCoreEventsSubscribed,
+    registerWorkshopItems: publicContentFilter.registerWorkshopItems,
+    onFilterVerdictsUpdated: handleFilterVerdictsUpdated,
+    onLocalFilterStatusChanged: handleLocalFilterStatusChanged,
+    onGameInstanceStatusChanged: handleGameInstanceStatusChanged,
+    onAddonHotplugApplied: handleAddonHotplugApplied,
+    onCoreEventsSubscribed: refreshGameStatusSilent,
   });
-
-  const handleAfterSaveConfig = useCallback(() => {
-    void refreshGameStatusOnSubscribe({ silent: true });
-  }, [refreshGameStatusOnSubscribe]);
 
   const addonActions = useAddonActions({
     client,
     isTauri,
     snapshotRef,
-    gameStatusRef: gameInstance.gameStatusRef,
-    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
+    gameStatusRef,
+    getHotplugNotifySeq,
     tRef,
     commitSnapshot,
     commitSavedConfig,
@@ -173,23 +184,23 @@ export function useAppController(onOpenReconcile?: () => void) {
     setSyncReport,
     setSteamCaps,
     setBatchReport,
-    onClearFailedFilterEvaluations: contentFilter.retryFailedEvaluations,
-    onAfterSaveConfig: handleAfterSaveConfig,
+    onClearFailedFilterEvaluations: publicContentFilter.retryFailedEvaluations,
+    onAfterSaveConfig: refreshGameStatusSilent,
   });
 
   const organizeActions = useOrganizeActions({
     client,
-    gameStatusRef: gameInstance.gameStatusRef,
-    getHotplugNotifySeq: gameInstance.getHotplugNotifySeq,
-    getLastHotplugSnackId: gameInstance.getLastHotplugSnackId,
+    gameStatusRef,
+    getHotplugNotifySeq,
+    getLastHotplugSnackId,
     getLatestSnack,
     tRef,
     notify,
     refresh,
     setBusy,
     setBatchReport,
-    onLoadOrderSavedWhileUnhooked: gameInstance.markPendingHotplugOrderReload,
-    onLoadOrderAppliedLive: gameInstance.clearPendingHotplugOrderReload,
+    onLoadOrderSavedWhileUnhooked: markPendingHotplugOrderReload,
+    onLoadOrderAppliedLive: clearPendingHotplugOrderReload,
   });
 
   return {
@@ -214,37 +225,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     refreshSteamCapabilities,
     ...addonActions,
     ...organizeActions,
-    filterConfig: contentFilter.filterConfig,
-    filterVerdicts: contentFilter.filterVerdicts,
-    evaluatedRevisions: contentFilter.evaluatedRevisions,
-    exclusionsByAddonId: contentFilter.exclusionsByAddonId,
-    localFilterStatus: contentFilter.localFilterStatus,
-    filterStatusBusy: contentFilter.filterStatusBusy,
-    filterEvaluationLog: contentFilter.filterEvaluationLog,
-    revealedCardIds: contentFilter.revealedCardIds,
-    failedTargetKeys: contentFilter.failedTargetKeys,
-    revealCard: contentFilter.revealCard,
-    retryFailedEvaluations: contentFilter.retryFailedEvaluations,
-    prioritizeFilterTargets: contentFilter.prioritizeFilterTargets,
-    registerWorkshopItems: contentFilter.registerWorkshopItems,
-    refreshLocalFilterStatus: contentFilter.refreshLocalFilterStatus,
-    testLocalFilterCommand: contentFilter.testLocalFilterCommand,
-    startLocalFilterService: contentFilter.startLocalFilterService,
-    stopLocalFilterService: contentFilter.stopLocalFilterService,
-    clearFilterCache: contentFilter.clearFilterCache,
-    evaluateSandboxTarget: contentFilter.evaluateSandboxTarget,
-    upsertFilterExclusion: contentFilter.upsertFilterExclusion,
-    deleteFilterExclusion: contentFilter.deleteFilterExclusion,
-    gameStatus: gameInstance.gameStatus,
-    gameBusy: gameInstance.gameBusy,
-    lastHotplugReport: gameInstance.lastHotplugReport,
-    hotplugReloadToastOpen: gameInstance.hotplugReloadToastOpen,
-    dismissHotplugReloadToast: gameInstance.dismissHotplugReloadToast,
-    refreshGameStatus: gameInstance.refreshGameStatus,
-    launchGame: gameInstance.launchGame,
-    attachGameHook: gameInstance.attachGameHook,
-    detachGameHook: gameInstance.detachGameHook,
-    syncGameHotplug: gameInstance.syncGameHotplug,
+    ...publicContentFilter,
+    ...publicGameInstance,
   };
 }
 

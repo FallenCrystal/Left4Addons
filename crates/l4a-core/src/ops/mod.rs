@@ -5,7 +5,6 @@ mod rename;
 mod tests;
 
 pub use l4a_protocol::L4D2_MAX_ADDON_PATH_BYTES;
-pub use mutations::{delete_addons, move_addons, toggle_addons};
 pub(crate) use mutations::{delete_addons_checked, move_addons_checked, toggle_addons_checked};
 pub use naming::{
     build_target_vpk_name, build_target_vpk_name_in_dir, measure_path_bytes,
@@ -13,7 +12,7 @@ pub use naming::{
     validate_rename_rules,
 };
 pub(crate) use rename::apply_renames_checked;
-pub use rename::{apply_renames, preview_batch_rename};
+pub use rename::preview_batch_rename;
 
 use crate::db::LocalDb;
 use crate::error::CoreError;
@@ -40,6 +39,26 @@ pub(crate) fn strip_suffix_ascii_case<'a>(input: &'a str, suffix: &str) -> Optio
         .get(start..)?
         .eq_ignore_ascii_case(suffix)
         .then(|| &input[..start])
+}
+
+pub(crate) fn strip_vpk_stem(raw: &str) -> &str {
+    let s = strip_suffix_ascii_case(raw, ".disabled").unwrap_or(raw);
+    strip_suffix_ascii_case(s, ".vpk").unwrap_or(s)
+}
+
+pub(crate) fn strip_leading_bracket_prefixes(raw: &str) -> &str {
+    let mut rest = raw.trim();
+    while let Some(after_open) = rest.strip_prefix('[') {
+        if let Some((_, tail)) = after_open.split_once(']') {
+            let trimmed_tail = tail.trim();
+            if !trimmed_tail.is_empty() {
+                rest = trimmed_tail;
+                continue;
+            }
+        }
+        break;
+    }
+    rest
 }
 
 pub(super) fn addons_by_id(db: &LocalDb) -> Result<HashMap<AddonId, AddonSummary>, CoreError> {

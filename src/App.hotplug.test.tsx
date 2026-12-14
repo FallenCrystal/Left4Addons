@@ -4,7 +4,13 @@ import { setAppLanguage } from './i18n';
 import { createDefaultGameInstanceStatus, type GameInstanceStatus } from './api/ipc';
 import { previewEngine } from './api/previewStore';
 import { App } from './App';
-import { emitCoreEvent, invokeMock, setTauriMode, setupAppTestHooks } from './test/appHarness';
+import {
+  createGameStatus,
+  emitCoreEvent,
+  invokeMock,
+  setTauriMode,
+  setupAppTestHooks,
+} from './test/appHarness';
 
 vi.mock('@tauri-apps/api/core', async () => (await import('./test/appHarness')).tauriCoreMock);
 vi.mock('@tauri-apps/api/window', async () => (await import('./test/appHarness')).tauriWindowMock);
@@ -261,23 +267,13 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.enableHotplug = true;
-    const securedStatus: GameInstanceStatus = {
+    const securedStatus = createGameStatus({
       state: 'running_secured',
-      phase: 'unknown',
       pid: 9988,
       exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
-      insecureMode: false,
-      canAttachHook: false,
-      hookAttached: false,
-      hookProtocolVersion: null,
-      currentMap: null,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
 
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_game_instance_status') return securedStatus;
@@ -301,7 +297,7 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.enableHotplug = true;
-    const restrictedStatus: GameInstanceStatus = {
+    const restrictedStatus = createGameStatus({
       state: 'hook_ready',
       phase: 'in_game',
       pid: 14550,
@@ -309,7 +305,6 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
       insecureMode: true,
-      canAttachHook: false,
       hookAttached: true,
       hookProtocolVersion: 4,
       currentMap: 'c1m1_hotel',
@@ -317,11 +312,8 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
       svPureLevel: 2,
       serverVanillaMode: true,
       addonsRestrictedByServer: true,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
       pendingMainMenuSync: true,
-      lastError: null,
-    };
+    });
 
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_game_instance_status') return restrictedStatus;
@@ -382,7 +374,7 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
         updatedAt: '2026-12-07T00:00:05Z',
       },
     ];
-    const loadingMapStatus: GameInstanceStatus = {
+    const loadingMapStatus = createGameStatus({
       state: 'hook_ready',
       phase: 'loading_map',
       pid: 14550,
@@ -390,15 +382,12 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
       insecureMode: true,
-      canAttachHook: false,
       hookAttached: true,
       hookProtocolVersion: 4,
       currentMap: 'c1m1_hotel',
       mountedVpkCount: 2,
       mountedAddonVpks: ['yama.vpk', 'chernobyl.vpk'],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
 
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_game_instance_status') return loadingMapStatus;
@@ -508,23 +497,15 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
     snapshot.config.enableHotplug = true;
     snapshot.config.enableLiveHotplug = false;
 
-    const unattachedStatus: GameInstanceStatus = {
+    const unattachedStatus = createGameStatus({
       state: 'running_insecure_unattached',
-      phase: 'unknown',
       pid: 15550,
       exePath: 'C:/Custom/Left 4 Dead 2/left4dead2.exe',
       resolvedExePath: 'C:/Custom/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
       insecureMode: true,
       canAttachHook: true,
-      hookAttached: false,
-      hookProtocolVersion: null,
-      currentMap: null,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
 
     const callOrder: string[] = [];
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
@@ -576,23 +557,10 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
     snapshot.config.enableHotplug = true;
     snapshot.config.enableLiveHotplug = true;
 
-    const stoppedStatus: GameInstanceStatus = {
-      state: 'stopped',
-      phase: 'unknown',
-      pid: null,
-      exePath: null,
+    const stoppedStatus = createGameStatus({
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
-      insecureMode: false,
-      canAttachHook: false,
-      hookAttached: false,
-      hookProtocolVersion: null,
-      currentMap: null,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
     const waitingEngineStatus: GameInstanceStatus = {
       ...stoppedStatus,
       state: 'waiting_for_engine',
@@ -667,23 +635,10 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
     snapshot.config.enableHotplug = true;
     snapshot.config.enableLiveHotplug = false;
 
-    let currentStatus: GameInstanceStatus = {
-      state: 'stopped',
-      phase: 'unknown',
-      pid: null,
-      exePath: null,
+    let currentStatus = createGameStatus({
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
-      insecureMode: false,
-      canAttachHook: false,
-      hookAttached: false,
-      hookProtocolVersion: null,
-      currentMap: null,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
 
     let releaseScan: (() => void) | null = null;
     const callOrder: string[] = [];
@@ -774,23 +729,10 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
   it('prevents synchronous double-clicks on Launch button via gameBusyRef guard', async () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
-    const stoppedStatus: GameInstanceStatus = {
-      state: 'stopped',
-      phase: 'unknown',
-      pid: null,
-      exePath: null,
+    const stoppedStatus = createGameStatus({
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       hookDllStaged: true,
-      insecureMode: false,
-      canAttachHook: false,
-      hookAttached: false,
-      hookProtocolVersion: null,
-      currentMap: null,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
 
     let launchCalls = 0;
     let resolveLaunch: ((status: GameInstanceStatus) => void) | null = null;
@@ -823,23 +765,13 @@ describe('Left4Addons v2 — Game instance & hotplug flows', () => {
     snapshot.config.enableLiveHotplug = true;
     snapshot.config.gameExePath = undefined;
 
-    let currentStatus: GameInstanceStatus = {
+    let currentStatus = createGameStatus({
       state: 'error',
-      phase: 'unknown',
       pid: 18880,
       exePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
       resolvedExePath: 'C:/Steam/steamapps/common/Left 4 Dead 2/left4dead2.exe',
-      hookDllStaged: false,
       insecureMode: true,
-      canAttachHook: false,
-      hookAttached: false,
-      hookProtocolVersion: null,
-      currentMap: null,
-      mountedVpkCount: 0,
-      mountedAddonVpks: [],
-      pendingMainMenuSync: false,
-      lastError: null,
-    };
+    });
 
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_game_instance_status') return currentStatus;

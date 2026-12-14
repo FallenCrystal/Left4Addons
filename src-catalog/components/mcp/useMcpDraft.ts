@@ -2,12 +2,12 @@ import { useRef, useState } from 'react';
 import { dequal } from 'dequal';
 import {
   ApiError,
+  formatErrorMessage,
   getMcpStatus,
   updateMcpConfig,
   type CatalogMcpConfigDto,
   type CatalogMcpStatus,
 } from '../../api';
-import { formatErrorMessage } from '../shared/errorMessage';
 import { normalizeConfigForCompare } from './mcpConfigUtils';
 
 export interface McpDraftState {

@@ -116,40 +116,58 @@ export function useFolderActions({ client, ctx }: UseFolderActionsParams) {
     [client, ctx],
   );
 
+  const createToggleAccumulator = () => {
+    let enabledCount = 0;
+    let disabledCount = 0;
+    let refreshError: FolderToggleReport['batch']['refreshError'];
+    const skippedSet = new Set<string>();
+    const selectedSet = new Set<string>();
+    const items: FolderToggleReport['batch']['items'] = [];
+    return {
+      addFolderReport(r: FolderToggleReport) {
+        enabledCount += r.enabledCount;
+        disabledCount += r.disabledCount;
+        if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
+        for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
+        for (const s of r.selectedAddonIds) selectedSet.add(s);
+        items.push(...r.batch.items);
+      },
+      addBatch(batch: FolderToggleReport['batch'], enabled: boolean) {
+        if (!refreshError && batch.refreshError) refreshError = batch.refreshError;
+        for (const item of batch.items) {
+          items.push(item);
+          if (item.status === 'applied') {
+            if (enabled) enabledCount += 1;
+            else disabledCount += 1;
+          }
+        }
+      },
+      finish: () => ({
+        enabledCount,
+        disabledCount,
+        selectedAddonIds: Array.from(selectedSet),
+        skippedWorkshopOnly: Array.from(skippedSet),
+        batch: refreshError ? { items, refreshError } : { items },
+      }),
+    };
+  };
+
   const rollAllRandomFolders = useCallback(
     async (folderIds: string[]) => {
       if (folderIds.length === 0) return null;
       return runToggleAction(ctx, async () => {
-        let enabledCount = 0;
-        let disabledCount = 0;
-        let refreshError: FolderToggleReport['batch']['refreshError'];
-        const skippedSet = new Set<string>();
-        const selectedSet = new Set<string>();
-        const items: FolderToggleReport['batch']['items'] = [];
+        const acc = createToggleAccumulator();
         let mutated = false;
         try {
           for (const fid of folderIds) {
-            const r = await client.rollRandomFolder(fid);
+            acc.addFolderReport(await client.rollRandomFolder(fid));
             mutated = true;
-            enabledCount += r.enabledCount;
-            disabledCount += r.disabledCount;
-            if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
-            for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
-            for (const s of r.selectedAddonIds) selectedSet.add(s);
-            items.push(...r.batch.items);
           }
         } catch (err) {
           if (mutated) await refresh();
           throw err;
         }
-        return {
-          folderId: folderIds[0],
-          enabledCount,
-          disabledCount,
-          selectedAddonIds: Array.from(selectedSet),
-          skippedWorkshopOnly: Array.from(skippedSet),
-          batch: refreshError ? { items, refreshError } : { items },
-        };
+        return { folderId: folderIds[0], ...acc.finish() };
       });
     },
     [client, ctx, refresh],
@@ -162,38 +180,14 @@ export function useFolderActions({ client, ctx }: UseFolderActionsParams) {
     ) => {
       if (plan.unruledIds.length === 0 && plan.ruledByFolder.size === 0) return null;
       return runToggleAction(ctx, async () => {
-        let enabledCount = 0;
-        let disabledCount = 0;
-        let refreshError: FolderToggleReport['batch']['refreshError'];
-        const skippedSet = new Set<string>();
-        const items: FolderToggleReport['batch']['items'] = [];
-
+        const acc = createToggleAccumulator();
         if (plan.unruledIds.length > 0) {
-          const batch = await client.toggleAddons(plan.unruledIds, enabled, false);
-          if (!refreshError && batch.refreshError) refreshError = batch.refreshError;
-          for (const item of batch.items) {
-            items.push(item);
-            if (item.status === 'applied') {
-              if (enabled) enabledCount += 1;
-              else disabledCount += 1;
-            }
-          }
+          acc.addBatch(await client.toggleAddons(plan.unruledIds, enabled, false), enabled);
         }
         for (const [fid, ids] of plan.ruledByFolder.entries()) {
-          const r = await client.toggleAddonsInFolder(fid, ids, enabled);
-          enabledCount += r.enabledCount;
-          disabledCount += r.disabledCount;
-          if (!refreshError && r.batch.refreshError) refreshError = r.batch.refreshError;
-          for (const s of r.skippedWorkshopOnly) skippedSet.add(s);
-          items.push(...r.batch.items);
+          acc.addFolderReport(await client.toggleAddonsInFolder(fid, ids, enabled));
         }
-
-        return {
-          enabledCount,
-          disabledCount,
-          skippedWorkshopOnly: Array.from(skippedSet),
-          batch: refreshError ? { items, refreshError } : { items },
-        };
+        return acc.finish();
       });
     },
     [client, ctx],

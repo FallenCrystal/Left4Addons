@@ -1,8 +1,7 @@
-import { useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { dequal } from 'dequal';
 import { Save } from 'lucide-react';
-import { updateSyncConfig, type CatalogSyncConfigDto } from '../../api';
-import { formatErrorMessage } from '../shared/errorMessage';
+import { formatErrorMessage, updateSyncConfig, type CatalogSyncConfigDto } from '../../api';
 
 const MIN_LISTING_RECHECK_TTL = 60;
 const MAX_LISTING_RECHECK_TTL = 604_800;
@@ -11,6 +10,54 @@ interface SyncFormState {
   draft: CatalogSyncConfigDto | null;
   recheckInput: string | null;
 }
+
+type SyncBoolKey = 'enableReadThrough' | 'enableIncrementalSync' | 'enableBackfill';
+type SyncIntKey =
+  | 'itemTtlSecs'
+  | 'incrementalIntervalSecs'
+  | 'incrementalPagesPerTick'
+  | 'backfillIntervalSecs'
+  | 'backfillBatchSize';
+
+const SYNC_TOGGLES: ReadonlyArray<{ key: SyncBoolKey; title: string; desc: ReactNode }> = [
+  {
+    key: 'enableReadThrough',
+    title: 'Read-Through 穿透缓存与过期刷新',
+    desc: (
+      <>
+        客户端查询未命中或超过 TTL 时自动向 Steam CM 拉取最新 <code className="cat-mono">file_url</code>
+      </>
+    ),
+  },
+  {
+    key: 'enableIncrementalSync',
+    title: '定时增量同步 (RankedByLastUpdatedDate)',
+    desc: '主动追踪工坊组件更新并即时刷新失效的旧版下载直链',
+  },
+  {
+    key: 'enableBackfill',
+    title: '后台全量索引回填 (Cursor Backfill)',
+    desc: (
+      <>
+        使用 <code className="cat-mono">QueryFiles</code> 游标逐步归档全量求生之路 2 创意工坊条目
+      </>
+    ),
+  },
+];
+
+const SYNC_INT_FIELDS: ReadonlyArray<{
+  key: SyncIntKey;
+  label: string;
+  min: number;
+  max?: number;
+  fallback: number;
+}> = [
+  { key: 'itemTtlSecs', label: '单条缓存 TTL (秒)', min: 30, fallback: 300 },
+  { key: 'incrementalIntervalSecs', label: '增量轮询间隔 (秒)', min: 30, fallback: 180 },
+  { key: 'incrementalPagesPerTick', label: '每轮增量页数', min: 1, max: 20, fallback: 2 },
+  { key: 'backfillIntervalSecs', label: '全量回填间隔 (秒)', min: 2, fallback: 15 },
+  { key: 'backfillBatchSize', label: '全量单批条数 (1-100)', min: 1, max: 100, fallback: 50 },
+];
 
 function resolveRecheckTtl(input: string | null, fallback: number): number {
   const trimmed = input?.trim() ?? '';
@@ -32,10 +79,9 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
 
   const effectiveSync = syncForm.draft ?? config;
   const recheckTtl = effectiveSync.listingRecheckTtlSecs ?? 86_400;
-  const nextRecheckTtl = resolveRecheckTtl(syncForm.recheckInput, recheckTtl);
   const candidateSync: CatalogSyncConfigDto = {
     ...effectiveSync,
-    listingRecheckTtlSecs: nextRecheckTtl,
+    listingRecheckTtlSecs: resolveRecheckTtl(syncForm.recheckInput, recheckTtl),
   };
 
   const updateDraft = (updater: (curr: CatalogSyncConfigDto) => CatalogSyncConfigDto) => {
@@ -57,15 +103,14 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
     try {
       await updateSyncConfig(candidateSync);
       await onRefresh();
-      setSyncForm((curr) => {
-        if (curr === savedForm) {
-          return { draft: null, recheckInput: null };
-        }
-        const recheckInput =
-          curr.recheckInput === savedForm.recheckInput ? null : curr.recheckInput;
-        const draft = curr.draft === savedForm.draft ? null : curr.draft;
-        return { draft, recheckInput };
-      });
+      setSyncForm((curr) =>
+        curr === savedForm
+          ? { draft: null, recheckInput: null }
+          : {
+              draft: curr.draft === savedForm.draft ? null : curr.draft,
+              recheckInput: curr.recheckInput === savedForm.recheckInput ? null : curr.recheckInput,
+            },
+      );
       onNotify('同步策略已保存并写入 catalog.toml');
     } catch (err) {
       onNotify(formatErrorMessage(err), 'error');
@@ -73,6 +118,27 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
       setSavingSync(false);
     }
   };
+
+  const renderIntField = (spec: (typeof SYNC_INT_FIELDS)[number]) => (
+    <div key={spec.key} className="cat-field">
+      <label className="cat-label">{spec.label}</label>
+      <input
+        type="number"
+        min={spec.min}
+        max={spec.max}
+        className="cat-input cat-mono"
+        value={effectiveSync[spec.key]}
+        onChange={(e) => {
+          const parsed = Number.parseInt(e.target.value || String(spec.fallback), 10) || spec.fallback;
+          const clamped =
+            spec.max !== undefined
+              ? Math.min(spec.max, Math.max(spec.min, parsed))
+              : Math.max(spec.min, parsed);
+          updateDraft((d) => ({ ...d, [spec.key]: clamped }));
+        }}
+      />
+    </div>
+  );
 
   return (
     <section className="cat-card">
@@ -90,107 +156,22 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
       </div>
 
       <div>
-        <div className="cat-toggle-row">
-          <div>
-            <div style={{ fontWeight: 560 }}>Read-Through 穿透缓存与过期刷新</div>
-            <div style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
-              客户端查询未命中或超过 TTL 时自动向 Steam CM 拉取最新 <code className="cat-mono">file_url</code>
+        {SYNC_TOGGLES.map((item) => (
+          <div key={item.key} className="cat-toggle-row">
+            <div>
+              <div style={{ fontWeight: 560 }}>{item.title}</div>
+              <div style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>{item.desc}</div>
             </div>
+            <input
+              type="checkbox"
+              checked={effectiveSync[item.key]}
+              onChange={(e) => updateDraft((d) => ({ ...d, [item.key]: e.target.checked }))}
+            />
           </div>
-          <input
-            type="checkbox"
-            checked={effectiveSync.enableReadThrough}
-            onChange={(e) =>
-              updateDraft((d) => ({ ...d, enableReadThrough: e.target.checked }))
-            }
-          />
-        </div>
-
-        <div className="cat-toggle-row">
-          <div>
-            <div style={{ fontWeight: 560 }}>定时增量同步 (RankedByLastUpdatedDate)</div>
-            <div style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
-              主动追踪工坊组件更新并即时刷新失效的旧版下载直链
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={effectiveSync.enableIncrementalSync}
-            onChange={(e) =>
-              updateDraft((d) => ({ ...d, enableIncrementalSync: e.target.checked }))
-            }
-          />
-        </div>
-
-        <div className="cat-toggle-row">
-          <div>
-            <div style={{ fontWeight: 560 }}>后台全量索引回填 (Cursor Backfill)</div>
-            <div style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
-              使用 <code className="cat-mono">QueryFiles</code> 游标逐步归档全量求生之路 2 创意工坊条目
-            </div>
-          </div>
-          <input
-            type="checkbox"
-            checked={effectiveSync.enableBackfill}
-            onChange={(e) => updateDraft((d) => ({ ...d, enableBackfill: e.target.checked }))}
-          />
-        </div>
+        ))}
       </div>
 
-      <div className="cat-row">
-        <div className="cat-field">
-          <label className="cat-label">单条缓存 TTL (秒)</label>
-          <input
-            type="number"
-            min={30}
-            className="cat-input cat-mono"
-            value={effectiveSync.itemTtlSecs}
-            onChange={(e) =>
-              updateDraft((d) => ({
-                ...d,
-                itemTtlSecs: Math.max(30, Number.parseInt(e.target.value || '300', 10) || 300),
-              }))
-            }
-          />
-        </div>
-        <div className="cat-field">
-          <label className="cat-label">增量轮询间隔 (秒)</label>
-          <input
-            type="number"
-            min={30}
-            className="cat-input cat-mono"
-            value={effectiveSync.incrementalIntervalSecs}
-            onChange={(e) =>
-              updateDraft((d) => ({
-                ...d,
-                incrementalIntervalSecs: Math.max(
-                  30,
-                  Number.parseInt(e.target.value || '180', 10) || 180,
-                ),
-              }))
-            }
-          />
-        </div>
-        <div className="cat-field">
-          <label className="cat-label">每轮增量页数</label>
-          <input
-            type="number"
-            min={1}
-            max={20}
-            className="cat-input cat-mono"
-            value={effectiveSync.incrementalPagesPerTick}
-            onChange={(e) =>
-              updateDraft((d) => ({
-                ...d,
-                incrementalPagesPerTick: Math.min(
-                  20,
-                  Math.max(1, Number.parseInt(e.target.value || '2', 10) || 2),
-                ),
-              }))
-            }
-          />
-        </div>
-      </div>
+      <div className="cat-row">{SYNC_INT_FIELDS.slice(0, 3).map(renderIntField)}</div>
 
       <div className="cat-row">
         <div className="cat-field">
@@ -204,63 +185,20 @@ export function SyncPolicyCard({ config, onRefresh, onNotify }: SyncPolicyCardPr
             max={MAX_LISTING_RECHECK_TTL}
             className="cat-input cat-mono"
             value={syncForm.recheckInput ?? recheckTtl}
-            onChange={(e) => {
-              const recheckInput = e.target.value;
-              setSyncForm((prev) => ({ ...prev, recheckInput }));
-            }}
+            onChange={(e) => setSyncForm((prev) => ({ ...prev, recheckInput: e.target.value }))}
             onBlur={() => {
               setSyncForm((prev) => {
                 const base = prev.draft ?? config;
                 const fallback = base.listingRecheckTtlSecs ?? 86_400;
                 const resolved = resolveRecheckTtl(prev.recheckInput, fallback);
-                if (resolved === fallback) {
-                  return { ...prev, recheckInput: null };
-                }
-                return {
-                  draft: { ...base, listingRecheckTtlSecs: resolved },
-                  recheckInput: null,
-                };
+                return resolved === fallback
+                  ? { ...prev, recheckInput: null }
+                  : { draft: { ...base, listingRecheckTtlSecs: resolved }, recheckInput: null };
               });
             }}
           />
         </div>
-        <div className="cat-field">
-          <label className="cat-label">全量回填间隔 (秒)</label>
-          <input
-            type="number"
-            min={2}
-            className="cat-input cat-mono"
-            value={effectiveSync.backfillIntervalSecs}
-            onChange={(e) =>
-              updateDraft((d) => ({
-                ...d,
-                backfillIntervalSecs: Math.max(
-                  2,
-                  Number.parseInt(e.target.value || '15', 10) || 15,
-                ),
-              }))
-            }
-          />
-        </div>
-        <div className="cat-field">
-          <label className="cat-label">全量单批条数 (1-100)</label>
-          <input
-            type="number"
-            min={1}
-            max={100}
-            className="cat-input cat-mono"
-            value={effectiveSync.backfillBatchSize}
-            onChange={(e) =>
-              updateDraft((d) => ({
-                ...d,
-                backfillBatchSize: Math.min(
-                  100,
-                  Math.max(1, Number.parseInt(e.target.value || '50', 10) || 50),
-                ),
-              }))
-            }
-          />
-        </div>
+        {SYNC_INT_FIELDS.slice(3).map(renderIntField)}
       </div>
     </section>
   );

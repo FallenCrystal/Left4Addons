@@ -9,37 +9,6 @@ pub(super) fn shorten(value: &str, limit: usize) -> &str {
         .map_or(value.len(), |(end, _)| end)]
 }
 
-fn is_steam_bbcode_tag(tag_body: &str) -> bool {
-    let trimmed = tag_body.trim();
-    let name = trimmed.strip_prefix('/').unwrap_or(trimmed);
-    let name = name.split('=').next().unwrap_or(name);
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "b" | "i"
-            | "u"
-            | "s"
-            | "strike"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "url"
-            | "img"
-            | "list"
-            | "olist"
-            | "*"
-            | "quote"
-            | "code"
-            | "spoiler"
-            | "noparse"
-            | "table"
-            | "tr"
-            | "th"
-            | "td"
-            | "hr"
-            | "previewyoutube"
-    )
-}
-
 fn description_snippet(raw: Option<&str>, limit: usize) -> Option<String> {
     if limit == 0 {
         return None;
@@ -50,30 +19,25 @@ fn description_snippet(raw: Option<&str>, limit: usize) -> Option<String> {
     let mut truncated = false;
     let mut pending_space = false;
 
-    let push_slice = |slice: &str,
-                      collapsed: &mut String,
-                      count: &mut usize,
-                      pending_space: &mut bool,
-                      truncated: &mut bool|
-     -> bool {
+    let mut push_slice = |slice: &str| -> bool {
         for ch in slice.chars() {
             if ch.is_whitespace() || ch.is_control() {
-                if *count > 0 {
-                    *pending_space = true;
+                if count > 0 {
+                    pending_space = true;
                 }
             } else {
-                let needed = usize::from(*pending_space) + 1;
-                if *count + needed > limit {
-                    *truncated = true;
+                let needed = usize::from(pending_space) + 1;
+                if count + needed > limit {
+                    truncated = true;
                     return true;
                 }
-                if *pending_space {
+                if pending_space {
                     collapsed.push(' ');
-                    *count += 1;
-                    *pending_space = false;
+                    count += 1;
+                    pending_space = false;
                 }
                 collapsed.push(ch);
-                *count += 1;
+                count += 1;
             }
         }
         false
@@ -82,50 +46,21 @@ fn description_snippet(raw: Option<&str>, limit: usize) -> Option<String> {
     let mut rest = raw;
     while !rest.is_empty() {
         let Some(open) = rest.find('[') else {
-            push_slice(
-                rest,
-                &mut collapsed,
-                &mut count,
-                &mut pending_space,
-                &mut truncated,
-            );
+            push_slice(rest);
             break;
         };
-        if push_slice(
-            &rest[..open],
-            &mut collapsed,
-            &mut count,
-            &mut pending_space,
-            &mut truncated,
-        ) {
+        if push_slice(&rest[..open]) {
             break;
         }
-        let after_open = &rest[open + 1..];
-        if let Some(close) = after_open
-            .as_bytes()
-            .iter()
-            .take(161)
-            .position(|&b| b == b']')
-        {
-            let inside = &after_open[..close];
-            if is_steam_bbcode_tag(inside) {
-                if count > 0 {
-                    pending_space = true;
-                }
-                rest = &after_open[close + 1..];
-                continue;
-            }
+        if let Some(tag) = crate::search::parse_steam_bbcode_tag(&rest[open..], Some(161)) {
+            push_slice(" ");
+            rest = &rest[open + tag.end..];
+            continue;
         }
-        if push_slice(
-            "[",
-            &mut collapsed,
-            &mut count,
-            &mut pending_space,
-            &mut truncated,
-        ) {
+        if push_slice("[") {
             break;
         }
-        rest = after_open;
+        rest = &rest[open + 1..];
     }
 
     if collapsed.is_empty() {

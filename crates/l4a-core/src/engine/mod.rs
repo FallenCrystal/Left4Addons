@@ -30,6 +30,7 @@ use crate::scanner::scan_workspace;
 use crate::steam::{DynamicSteamBridge, SteamBridge, SteamCapabilities};
 use crate::watcher::AddonWatcher;
 use crate::workshop::{ResilientDownloader, WorkshopResolver};
+pub(crate) use covers::write_cached_cover;
 use filter::sanitize_filter_config_for_startup;
 pub(crate) use filter::FilterCacheState;
 use l4a_protocol::{AppConfig, CoreEvent, WorkshopId};
@@ -97,6 +98,63 @@ pub struct L4aEngine {
 }
 
 impl L4aEngine {
+    #[allow(clippy::too_many_arguments)]
+    fn build_inner(
+        paths: AppPaths,
+        db: Arc<LocalDb>,
+        mut config: AppConfig,
+        mirror: Arc<MirrorRouter>,
+        steam_bridge: Arc<dyn SteamBridge>,
+        dynamic_bridge: Option<Arc<DynamicSteamBridge>>,
+        resolver: Arc<WorkshopResolver>,
+        game_bridge: Arc<dyn GameHookBridge>,
+        events: Arc<dyn EventSink>,
+    ) -> Result<Self, CoreError> {
+        paths.ensure_dirs()?;
+        if let Err(err) = db.cancel_interrupted_tasks() {
+            tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
+        }
+        config.download_concurrency = config.download_concurrency.clamp(1, 8);
+        sanitize_filter_config_for_startup(&mut config.filter);
+        mirror.set_https_only(config.https_only);
+        let local_filter = Arc::new(LocalFilterManager::new(events.clone()));
+        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
+        local_filter.set_launch_config(
+            &config.filter.local_command,
+            config.filter.local_working_dir.as_deref(),
+        );
+        let loopback_http_client = build_loopback_http_client();
+
+        Ok(Self {
+            downloader: ResilientDownloader::new(&paths.download_cache_dir, mirror.clone()),
+            download_gate: DownloadGate::new(config.download_concurrency),
+            paths,
+            db,
+            config: RwLock::new(config),
+            mirror,
+            steam_bridge,
+            dynamic_bridge,
+            resolver: RwLock::new(resolver),
+            watcher: Mutex::new(AddonWatcher::default()),
+            watcher_rescan_cb: Mutex::new(None),
+            events,
+            active_cancellations: Mutex::new(HashMap::new()),
+            hydrating_workshop: AtomicBool::new(false),
+            hydration_pending: AtomicBool::new(false),
+            hydration_backoff: Mutex::new(HashMap::new()),
+            local_filter,
+            game_manager,
+            game_monitor_started: AtomicBool::new(false),
+            game_monitor_cancel: CancellationToken::new(),
+            game_monitor_task: Mutex::new(None),
+            deferred_hotplug: Arc::new(Mutex::new(None)),
+            filter_eval_semaphore: tokio::sync::Semaphore::new(4),
+            filter_cache: Mutex::new(FilterCacheState::default()),
+            allow_loopback_image_urls_for_testing: AtomicBool::new(false),
+            loopback_http_client,
+        })
+    }
+
     pub fn open_default(
         runtime_dir: impl AsRef<Path>,
         events: Arc<dyn EventSink>,
@@ -148,7 +206,6 @@ impl L4aEngine {
         let mirror = Arc::new(
             MirrorRouter::from_file(&paths.mirrors_path).unwrap_or_else(|_| MirrorRouter::empty()),
         );
-        mirror.set_https_only(config.https_only);
         let exe_dir = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(Path::to_path_buf));
@@ -168,48 +225,20 @@ impl L4aEngine {
             !config.disable_steamworks_sdk,
         ));
         let steam_bridge: Arc<dyn SteamBridge> = dynamic_bridge.clone();
-
         let db = Arc::new(LocalDb::open(&paths.db_path)?);
-        if let Err(err) = db.cancel_interrupted_tasks() {
-            tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
-        }
         let resolver = build_resolver_from_config(&config, mirror.clone(), steam_bridge.clone());
-        let local_filter = Arc::new(LocalFilterManager::new(events.clone()));
-        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
-        local_filter.set_launch_config(
-            &config.filter.local_command,
-            config.filter.local_working_dir.as_deref(),
-        );
-        let loopback_http_client = build_loopback_http_client();
 
-        Ok(Self {
-            downloader: ResilientDownloader::new(&paths.download_cache_dir, mirror.clone()),
-            download_gate: DownloadGate::new(config.download_concurrency),
+        Self::build_inner(
             paths,
             db,
-            config: RwLock::new(config),
+            config,
             mirror,
             steam_bridge,
-            dynamic_bridge: Some(dynamic_bridge),
-            resolver: RwLock::new(resolver),
-            watcher: Mutex::new(AddonWatcher::default()),
-            watcher_rescan_cb: Mutex::new(None),
+            Some(dynamic_bridge),
+            resolver,
+            game_bridge,
             events,
-            active_cancellations: Mutex::new(HashMap::new()),
-            hydrating_workshop: AtomicBool::new(false),
-            hydration_pending: AtomicBool::new(false),
-            hydration_backoff: Mutex::new(HashMap::new()),
-            local_filter,
-            game_manager,
-            game_monitor_started: AtomicBool::new(false),
-            game_monitor_cancel: CancellationToken::new(),
-            game_monitor_task: Mutex::new(None),
-            deferred_hotplug: Arc::new(Mutex::new(None)),
-            filter_eval_semaphore: tokio::sync::Semaphore::new(4),
-            filter_cache: Mutex::new(FilterCacheState::default()),
-            allow_loopback_image_urls_for_testing: AtomicBool::new(false),
-            loopback_http_client,
-        })
+        )
     }
 
     pub fn with_dependencies(
@@ -244,49 +273,18 @@ impl L4aEngine {
         game_bridge: Arc<dyn GameHookBridge>,
         events: Arc<dyn EventSink>,
     ) -> Result<Self, CoreError> {
-        paths.ensure_dirs()?;
-        if let Err(err) = db.cancel_interrupted_tasks() {
-            tracing::warn!(error = %err, "Failed to cancel interrupted tasks from previous session");
-        }
-        config.download_concurrency = config.download_concurrency.clamp(1, 8);
-        sanitize_filter_config_for_startup(&mut config.filter);
         crate::ops::normalize_rename_rules(&mut config.rename_rules);
-        mirror.set_https_only(config.https_only);
-        let local_filter = Arc::new(LocalFilterManager::new(events.clone()));
-        let game_manager = Arc::new(GameInstanceManager::new(game_bridge, events.clone()));
-        local_filter.set_launch_config(
-            &config.filter.local_command,
-            config.filter.local_working_dir.as_deref(),
-        );
-        let loopback_http_client = build_loopback_http_client();
-        Ok(Self {
-            downloader: ResilientDownloader::new(&paths.download_cache_dir, mirror.clone()),
-            download_gate: DownloadGate::new(config.download_concurrency),
+        Self::build_inner(
             paths,
             db,
-            config: RwLock::new(config),
+            config,
             mirror,
             steam_bridge,
-            dynamic_bridge: None,
-            resolver: RwLock::new(resolver),
-            watcher: Mutex::new(AddonWatcher::default()),
-            watcher_rescan_cb: Mutex::new(None),
+            None,
+            resolver,
+            game_bridge,
             events,
-            active_cancellations: Mutex::new(HashMap::new()),
-            hydrating_workshop: AtomicBool::new(false),
-            hydration_pending: AtomicBool::new(false),
-            hydration_backoff: Mutex::new(HashMap::new()),
-            local_filter,
-            game_manager,
-            game_monitor_started: AtomicBool::new(false),
-            game_monitor_cancel: CancellationToken::new(),
-            game_monitor_task: Mutex::new(None),
-            deferred_hotplug: Arc::new(Mutex::new(None)),
-            filter_eval_semaphore: tokio::sync::Semaphore::new(4),
-            filter_cache: Mutex::new(FilterCacheState::default()),
-            allow_loopback_image_urls_for_testing: AtomicBool::new(false),
-            loopback_http_client,
-        })
+        )
     }
 
     /// Enables loopback (`http://127.0.0.1` / `http://localhost`) image URLs strictly for integration tests.

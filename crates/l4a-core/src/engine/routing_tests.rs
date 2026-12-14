@@ -1,4 +1,5 @@
 use super::*;
+use crate::mirror::tests::support::settle_keep_alive_pool;
 use crate::steam::MockSteamBridge;
 use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
 use l4a_logging::http::AuditedSend;
@@ -8,11 +9,6 @@ use std::sync::atomic::AtomicUsize;
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-async fn settle_keep_alive_pool() {
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
-}
 
 async fn start_routed_keep_alive_server() -> (SocketAddr, Arc<Mutex<Vec<(String, usize)>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

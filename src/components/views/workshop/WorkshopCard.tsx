@@ -12,10 +12,15 @@ import {
   resolveCardFilterState,
   resolveWorkshopVerdict,
   workshopFilterKey,
+  type CardFilterState,
 } from '../../../utils/contentFilter';
 import { formatBytes, formatCompactNumber } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
+import {
+  FilterableItemFrame,
+  FilterFailureBadge,
+  RevealedDescription,
+} from '../../m3/ContentFilterIndicators';
 import { Button, LinearProgress } from '../../m3/primitives';
 
 export interface WorkshopPrimaryActionProps {
@@ -26,6 +31,7 @@ export interface WorkshopPrimaryActionProps {
   isTracking: boolean;
   busy: boolean;
   showingFilteredCards: boolean;
+  cardFilter?: CardFilterState;
   stopProp?: boolean;
   onDownload: (workshopId: string, title?: string) => void;
   onUpdate: (workshopId: string, title?: string) => void;
@@ -41,6 +47,7 @@ export function WorkshopPrimaryAction({
   isTracking,
   busy,
   showingFilteredCards,
+  cardFilter,
   stopProp = false,
   onDownload,
   onUpdate,
@@ -54,15 +61,17 @@ export function WorkshopPrimaryAction({
   const isCollection = item.fileType === 'collection';
   const unavailable = item.status === 'removed' || item.status === 'private_or_unavailable';
   const itemKey = workshopFilterKey(item.workshopId);
-  const itemCardFilter = resolveCardFilterState({
-    config: filterConfig,
-    scope: 'workshop',
-    verdict: resolveWorkshopVerdict(item, filterCtx),
-    revealed: revealedCardIds.has(itemKey),
-    forceShowHiddenCards: showingFilteredCards,
-    hasTargetFailed: failedTargetKeys.has(itemKey),
-    hasContent: hasFilterableWorkshopContent(item),
-  });
+  const itemCardFilter =
+    cardFilter ??
+    resolveCardFilterState({
+      config: filterConfig,
+      scope: 'workshop',
+      verdict: resolveWorkshopVerdict(item, filterCtx),
+      revealed: revealedCardIds.has(itemKey),
+      forceShowHiddenCards: showingFilteredCards,
+      hasTargetFailed: failedTargetKeys.has(itemKey),
+      hasContent: hasFilterableWorkshopContent(item),
+    });
   const shouldOmitTaskTitle =
     (local ? isAddonTitleRedacted(local, filterCtx) : false) ||
     Boolean(getCardSearchRedaction(itemCardFilter).redactTitle);
@@ -197,161 +206,136 @@ export function WorkshopCard({
     : item.title;
 
   return (
-    <article
+    <FilterableItemFrame
       className="md-card"
-      data-clickable="true"
-      data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
-      data-pending-eval={cardFilter.pendingEvaluation ? 'true' : undefined}
+      clickable
+      state={cardFilter}
+      onReveal={() => revealCard(cardKey)}
     >
-      <FilterCardOverlay state={cardFilter} onReveal={() => revealCard(cardKey)} />
-
-      <div
-        className="l4a-blur-card-inner"
-        inert={cardFilter.blurWholeCard || undefined}
-        aria-hidden={cardFilter.blurWholeCard || undefined}
-      >
-        <div className="l4a-addon-cover-wrap">
-          <div
-            className="l4a-card-trigger"
-            style={{ height: '100%' }}
-            onClick={() => onSelect(item)}
-          >
-            <AddonCover
-              src={item.previewUrl}
-              title={displayTitle}
-              category={item.tags[0]}
-              filterMode={cardFilter.coverMode}
-              evaluation={cardFilter}
-            />
-          </div>
-          <div className="l4a-cover-overlay-top">
-            <span className="md-pill" data-tone="surface">
-              {t(`workshop.type.${item.fileType}`)}
-            </span>
-            <div className="l4a-status-pills">
-              <FilterFailureBadge state={cardFilter} />
-              {cardFilter.showDiagnosticBadge && verdict && (
-                <span className="md-pill" data-tone="tertiary">
-                  {formatDiagnosticVerdictBadge(verdict, cardFilter, {
-                    imageTag: t('filter.modImageShort'),
-                    textTag: t('filter.modTextShort'),
-                  })}
-                </span>
-              )}
-              {isTracked && (
-                <span className="md-pill" data-tone="primary">
-                  {t('workshop.tracked')}
-                </span>
-              )}
-              {local?.installState === 'installed' && (
-                <span className="md-pill" data-tone="primary">
-                  {t('workshop.status.installed')}
-                </span>
-              )}
-              {local && local.installState !== 'installed' && (
-                <span className="md-pill" data-tone="secondary">
-                  {t('workshop.status.known')}
-                </span>
-              )}
-              {(item.status === 'removed' || item.status === 'private_or_unavailable') && (
-                <span className="md-pill" data-tone="error">
-                  {t(`workshop.status.${item.status}`)}
-                </span>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {dl && (
-          <LinearProgress
-            value={dl.percent}
-            indeterminate={dl.cancelling || dl.percent === 0}
-            label={displayTitle}
+      <div className="l4a-addon-cover-wrap">
+        <div
+          className="l4a-card-trigger"
+          style={{ height: '100%' }}
+          onClick={() => onSelect(item)}
+        >
+          <AddonCover
+            src={item.previewUrl}
+            title={displayTitle}
+            category={item.tags[0]}
+            filterMode={cardFilter.coverMode}
+            evaluation={cardFilter}
           />
-        )}
-
-        <div className="l4a-addon-card-body">
-          <button
-            type="button"
-            className="l4a-card-trigger"
-            onClick={() => onSelect(item)}
-          >
-            <div className="l4a-addon-title">{displayTitle}</div>
-          </button>
-          <div className="l4a-addon-meta">
-            <span className="l4a-truncate">
-              {cardFilter.redactMeta
-                ? t('filter.redactedAuthor')
-                : item.creatorName || t('common.unknown')}
-            </span>
-            {item.fileSize ? (
-              <>
-                <span>·</span>
-                <span>{formatBytes(item.fileSize)}</span>
-              </>
-            ) : null}
-            {item.subscriptions ? (
-              <>
-                <span>·</span>
-                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                  <Users size={11} />
-                  {formatCompactNumber(item.subscriptions)}
-                </span>
-              </>
-            ) : null}
-          </div>
-
-          {cardFilter.isBlurCardRevealed && (
-            <div className="l4a-revealed-desc">
-              {cardFilter.redactDescription
-                ? t('filter.redactedDescription')
-                : item.description?.trim() || t('filter.noDescription')}
-            </div>
-          )}
-
-          {!cardFilter.isBlurCardRevealed &&
-            cardFilter.redactDescription &&
-            !cardFilter.redactTitle && (
-              <div className="l4a-revealed-desc">
-                {t('filter.redactedDescription')}
-              </div>
-            )}
-
-          <div className="l4a-addon-card-footer">
-            <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              <span
-                className="md-body-small md-mono"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                #{item.workshopId}
+        </div>
+        <div className="l4a-cover-overlay-top">
+          <span className="md-pill" data-tone="surface">
+            {t(`workshop.type.${item.fileType}`)}
+          </span>
+          <div className="l4a-status-pills">
+            <FilterFailureBadge state={cardFilter} />
+            {cardFilter.showDiagnosticBadge && verdict && (
+              <span className="md-pill" data-tone="tertiary">
+                {formatDiagnosticVerdictBadge(verdict, cardFilter, {
+                  imageTag: t('filter.modImageShort'),
+                  textTag: t('filter.modTextShort'),
+                })}
               </span>
-              {cardFilter.isBlurCardRevealed && (
-                <Button
-                  variant="text"
-                  size="sm"
-                  onClick={() => onSelect(item)}
-                >
-                  {t('common.inspect')}
-                </Button>
-              )}
-            </div>
-            <WorkshopPrimaryAction
-              item={item}
-              local={local}
-              dl={dl}
-              isTracked={isTracked}
-              isTracking={isTracking}
-              busy={busy}
-              showingFilteredCards={showingFilteredCards}
-              stopProp
-              onDownload={onDownload}
-              onUpdate={onUpdate}
-              onCancelDownload={onCancelDownload}
-              onTrackCollection={onTrackCollection}
-            />
+            )}
+            {isTracked && (
+              <span className="md-pill" data-tone="primary">
+                {t('workshop.tracked')}
+              </span>
+            )}
+            {local?.installState === 'installed' && (
+              <span className="md-pill" data-tone="primary">
+                {t('workshop.status.installed')}
+              </span>
+            )}
+            {local && local.installState !== 'installed' && (
+              <span className="md-pill" data-tone="secondary">
+                {t('workshop.status.known')}
+              </span>
+            )}
+            {(item.status === 'removed' || item.status === 'private_or_unavailable') && (
+              <span className="md-pill" data-tone="error">
+                {t(`workshop.status.${item.status}`)}
+              </span>
+            )}
           </div>
         </div>
       </div>
-    </article>
+
+      {dl && (
+        <LinearProgress
+          value={dl.percent}
+          indeterminate={dl.cancelling || dl.percent === 0}
+          label={displayTitle}
+        />
+      )}
+
+      <div className="l4a-addon-card-body">
+        <button
+          type="button"
+          className="l4a-card-trigger"
+          onClick={() => onSelect(item)}
+        >
+          <div className="l4a-addon-title">{displayTitle}</div>
+        </button>
+        <div className="l4a-addon-meta">
+          <span className="l4a-truncate">
+            {cardFilter.redactMeta
+              ? t('filter.redactedAuthor')
+              : item.creatorName || t('common.unknown')}
+          </span>
+          {item.fileSize ? (
+            <>
+              <span>·</span>
+              <span>{formatBytes(item.fileSize)}</span>
+            </>
+          ) : null}
+          {item.subscriptions ? (
+            <>
+              <span>·</span>
+              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
+                <Users size={11} />
+                {formatCompactNumber(item.subscriptions)}
+              </span>
+            </>
+          ) : null}
+        </div>
+
+        <RevealedDescription state={cardFilter} description={item.description} />
+
+        <div className="l4a-addon-card-footer">
+          <div className="l4a-row-wrap" style={{ gap: 6 }}>
+            <span
+              className="md-body-small md-mono"
+              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
+            >
+              #{item.workshopId}
+            </span>
+            {cardFilter.isBlurCardRevealed && (
+              <Button variant="text" size="sm" onClick={() => onSelect(item)}>
+                {t('common.inspect')}
+              </Button>
+            )}
+          </div>
+          <WorkshopPrimaryAction
+            item={item}
+            local={local}
+            dl={dl}
+            isTracked={isTracked}
+            isTracking={isTracking}
+            busy={busy}
+            showingFilteredCards={showingFilteredCards}
+            cardFilter={cardFilter}
+            stopProp
+            onDownload={onDownload}
+            onUpdate={onUpdate}
+            onCancelDownload={onCancelDownload}
+            onTrackCollection={onTrackCollection}
+          />
+        </div>
+      </div>
+    </FilterableItemFrame>
   );
 }

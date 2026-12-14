@@ -14,17 +14,10 @@ import * as organize from './preview/organize';
 import * as reconcile from './preview/reconcile';
 import * as workshop from './preview/workshop';
 
-type AnyFn = (...args: never[]) => unknown;
 type CtxFn = (ctx: PreviewContext, ...args: never[]) => unknown;
 
 type AsyncBoundSlice<T extends Record<string, CtxFn>> = {
   [K in keyof T]: T[K] extends (ctx: PreviewContext, ...args: infer A) => infer R
-    ? (...args: A) => Promise<Awaited<R>>
-    : never;
-};
-
-type AsyncPlainSlice<T extends Record<string, AnyFn>> = {
-  [K in keyof T]: T[K] extends (...args: infer A) => infer R
     ? (...args: A) => Promise<Awaited<R>>
     : never;
 };
@@ -40,24 +33,8 @@ function bindAsyncSlice<T extends Record<string, CtxFn>>(
   return out as AsyncBoundSlice<T>;
 }
 
-function wrapAsyncSlice<T extends Record<string, AnyFn>>(slice: T): AsyncPlainSlice<T> {
-  const out: Record<string, unknown> = {};
-  for (const [key, fn] of Object.entries(slice)) {
-    out[key] = async (...args: never[]) => fn(...args);
-  }
-  return out as AsyncPlainSlice<T>;
-}
-
 function createPreviewEngine() {
   const ctx = new PreviewContext();
-  const { openExternalUrl, openInFileManager, ...ctxAddons } = addons;
-  const {
-    searchWorkshop,
-    fetchWorkshopItem,
-    checkWorkshopDependencies,
-    cancelDownload,
-    ...ctxWorkshop
-  } = workshop;
 
   return {
     reset(): void {
@@ -98,24 +75,14 @@ function createPreviewEngine() {
       };
     },
 
-    ...bindAsyncSlice(ctx, ctxAddons),
-    ...bindAsyncSlice(ctx, ctxWorkshop),
+    ...bindAsyncSlice(ctx, addons),
+    ...bindAsyncSlice(ctx, workshop),
     ...bindAsyncSlice(ctx, reconcile),
     ...bindAsyncSlice(ctx, folders),
     ...bindAsyncSlice(ctx, organize),
     ...bindAsyncSlice(ctx, filter),
     ...bindAsyncSlice(ctx, game),
-    ...wrapAsyncSlice({
-      openExternalUrl,
-      openInFileManager,
-      searchWorkshop,
-      fetchWorkshopItem,
-      checkWorkshopDependencies,
-      cancelDownload,
-    }),
   };
 }
-
-export type PreviewEngine = ReturnType<typeof createPreviewEngine>;
 
 export const previewEngine = createPreviewEngine();

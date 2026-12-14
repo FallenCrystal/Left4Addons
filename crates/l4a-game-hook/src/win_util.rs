@@ -6,7 +6,7 @@
 
 use std::ptr;
 
-use l4a_protocol::HookRpcResponse;
+use crate::engine_ops::hook_error_json;
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS,
@@ -22,7 +22,8 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, TokenAppContainerSid, TokenUser, PSECURITY_DESCRIPTOR,
-    SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+    SECURITY_ATTRIBUTES, TOKEN_APPCONTAINER_INFORMATION, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
+    TOKEN_USER,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FlushFileBuffers, GetFileAttributesW, GetLongPathNameW, GetShortPathNameW, ReadFile, WriteFile,
@@ -109,20 +110,26 @@ pub fn path_exists_win32(path: &str) -> bool {
     attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0
 }
 
-fn try_short_path_wide(wide_with_nul: &[u16]) -> Option<Vec<u16>> {
-    let needed = unsafe { GetShortPathNameW(wide_with_nul.as_ptr(), ptr::null_mut(), 0) };
+unsafe fn win32_wide_path_transform(
+    wide_with_nul: &[u16],
+    api: unsafe extern "system" fn(*const u16, *mut u16, u32) -> u32,
+) -> Option<Vec<u16>> {
+    let needed = unsafe { api(wide_with_nul.as_ptr(), ptr::null_mut(), 0) };
     if needed == 0 {
         return None;
     }
     let mut buf = vec![0u16; (needed as usize) + 1];
-    let written =
-        unsafe { GetShortPathNameW(wide_with_nul.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    let written = unsafe { api(wide_with_nul.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
     if written == 0 || (written as usize) >= buf.len() {
         return None;
     }
     buf.truncate((written as usize) + 1);
     buf[written as usize] = 0;
     Some(buf)
+}
+
+fn try_short_path_wide(wide_with_nul: &[u16]) -> Option<Vec<u16>> {
+    unsafe { win32_wide_path_transform(wide_with_nul, GetShortPathNameW) }
 }
 
 fn encode_wide_to_acp(wide_with_nul: &[u16]) -> Option<(Vec<u8>, bool)> {
@@ -184,16 +191,8 @@ pub fn try_long_path_utf8(path: &str) -> Option<String> {
         return None;
     }
     let wide = wide_null(path);
-    let needed = unsafe { GetLongPathNameW(wide.as_ptr(), ptr::null_mut(), 0) };
-    if needed == 0 {
-        return None;
-    }
-    let mut buf = vec![0u16; (needed as usize) + 1];
-    let written = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
-    if written == 0 || (written as usize) >= buf.len() {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..written as usize]))
+    let out = unsafe { win32_wide_path_transform(&wide, GetLongPathNameW) }?;
+    Some(String::from_utf16_lossy(&out[..out.len() - 1]))
 }
 
 /// Lowercases the directory prefix (up to and including the last `\` or `/`) of an ASCII/8.3
@@ -340,18 +339,19 @@ unsafe fn sid_to_string_sddl(sid: *mut core::ffi::c_void) -> Option<String> {
     }
 }
 
-/// Queries the current process token's user SID string (e.g., `"S-1-5-21-..."`) for SDDL ACL construction.
-pub fn current_process_user_sid_sddl() -> Option<String> {
+fn query_process_token_sid(
+    info_class: TOKEN_INFORMATION_CLASS,
+    extract_sid: unsafe fn(*const u8) -> *mut core::ffi::c_void,
+) -> Option<String> {
     let mut raw_token: HANDLE = ptr::null_mut();
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
-    if opened == FALSE {
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) } == FALSE {
         return None;
     }
     let token = HandleGuard::new(raw_token)?;
 
     let mut needed = 0u32;
     unsafe {
-        let _ = GetTokenInformation(token.raw(), TokenUser, ptr::null_mut(), 0, &mut needed);
+        let _ = GetTokenInformation(token.raw(), info_class, ptr::null_mut(), 0, &mut needed);
     }
     if needed == 0 {
         return None;
@@ -361,7 +361,7 @@ pub fn current_process_user_sid_sddl() -> Option<String> {
     let ok = unsafe {
         GetTokenInformation(
             token.raw(),
-            TokenUser,
+            info_class,
             buf.as_mut_ptr().cast(),
             needed,
             &mut needed,
@@ -371,51 +371,23 @@ pub fn current_process_user_sid_sddl() -> Option<String> {
         return None;
     }
 
-    let token_user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    unsafe { sid_to_string_sddl(token_user.User.Sid) }
+    unsafe { sid_to_string_sddl(extract_sid(buf.as_ptr())) }
+}
+
+/// Queries the current process token's user SID string (e.g., `"S-1-5-21-..."`) for SDDL ACL construction.
+pub fn current_process_user_sid_sddl() -> Option<String> {
+    query_process_token_sid(TokenUser, |ptr| unsafe {
+        (*(ptr as *const TOKEN_USER)).User.Sid
+    })
 }
 
 /// If running inside a Windows AppContainer (such as a sandboxed test runner), returns the
 /// `S-1-15-2-...` package SID so same-container pipe clients pass kernel AppContainer access checks.
 /// Returns `None` for normal Win32 desktop processes (`left4dead2.exe` / `Left4Addons.exe`).
 pub fn current_process_appcontainer_sid_sddl() -> Option<String> {
-    let mut raw_token: HANDLE = ptr::null_mut();
-    let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
-    if opened == FALSE {
-        return None;
-    }
-    let token = HandleGuard::new(raw_token)?;
-
-    let mut needed = 0u32;
-    unsafe {
-        let _ = GetTokenInformation(
-            token.raw(),
-            TokenAppContainerSid,
-            ptr::null_mut(),
-            0,
-            &mut needed,
-        );
-    }
-    if needed == 0 {
-        return None;
-    }
-
-    let mut buf = vec![0u8; needed as usize];
-    let ok = unsafe {
-        GetTokenInformation(
-            token.raw(),
-            TokenAppContainerSid,
-            buf.as_mut_ptr().cast(),
-            needed,
-            &mut needed,
-        )
-    };
-    if ok == FALSE {
-        return None;
-    }
-
-    let info = unsafe { &*(buf.as_ptr() as *const TOKEN_APPCONTAINER_INFORMATION) };
-    unsafe { sid_to_string_sddl(info.TokenAppContainer) }
+    query_process_token_sid(TokenAppContainerSid, |ptr| unsafe {
+        (*(ptr as *const TOKEN_APPCONTAINER_INFORMATION)).TokenAppContainer
+    })
 }
 
 /// Creates a manual-reset Win32 event and reports whether it already existed.
@@ -803,17 +775,13 @@ pub fn run_overlapped_pipe_server<P, H>(
 
                 let (mut resp_json, is_shutdown) = match std::str::from_utf8(&line_bytes) {
                     Ok(line_str) => handle_line(line_str),
-                    Err(err) => {
-                        let resp = HookRpcResponse::Error {
-                            code: "invalid_utf8".to_string(),
-                            message: format!("request is not valid UTF-8: {err}"),
-                        };
-                        let s = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                            r#"{"status":"error","code":"invalid_utf8","message":"invalid UTF-8"}"#
-                                .into()
-                        });
-                        (s, false)
-                    }
+                    Err(err) => (
+                        hook_error_json(
+                            "invalid_utf8",
+                            format!("request is not valid UTF-8: {err}"),
+                        ),
+                        false,
+                    ),
                 };
                 resp_json.push('\n');
 
@@ -839,22 +807,18 @@ pub fn run_overlapped_pipe_server<P, H>(
             }
 
             if recv_buf.len() > MAX_RPC_LINE_BYTES {
-                let resp = HookRpcResponse::Error {
-                    code: "frame_too_large".to_string(),
-                    message: format!(
-                        "RPC request exceeded {MAX_RPC_LINE_BYTES} bytes without newline"
-                    ),
-                };
-                if let Ok(mut s) = serde_json::to_string(&resp) {
-                    s.push('\n');
-                    let _ = write_pipe_all_interruptible(
-                        pipe_guard.raw(),
-                        io_event.raw(),
-                        unhook_raw,
-                        s.as_bytes(),
-                        &mut on_idle_poll,
-                    );
-                }
+                let mut s = hook_error_json(
+                    "frame_too_large",
+                    format!("RPC request exceeded {MAX_RPC_LINE_BYTES} bytes without newline"),
+                );
+                s.push('\n');
+                let _ = write_pipe_all_interruptible(
+                    pipe_guard.raw(),
+                    io_event.raw(),
+                    unhook_raw,
+                    s.as_bytes(),
+                    &mut on_idle_poll,
+                );
                 break 'client;
             }
 

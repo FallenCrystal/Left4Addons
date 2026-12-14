@@ -1,17 +1,17 @@
 use std::collections::HashSet;
 
 use l4a_protocol::{
-    head_mounted_vpks, strip_win_dir_prefix, GameSessionPhase, HookRpcRequest, HookRpcResponse,
-    HotplugApplyOptions, HotplugReloadHints, HotplugSyncReport, HotplugVpkScope,
+    head_mounted_vpks, GameSessionPhase, HookRpcRequest, HookRpcResponse, HotplugApplyOptions,
+    HotplugReloadHints, HotplugSyncReport, HotplugVpkScope,
 };
 
 use super::vpk_order::dedup_normalized_paths;
 use super::{
-    normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend, HookStateMachine,
-    IN_GAME_MISSION_RELOAD_CMD, IN_GAME_POST_RELOAD_BASE_CMD, IN_GAME_SCRIPTS_HUD_RELOAD_CMD,
-    IN_GAME_SOUNDSCRIPT_RELOAD_CMD, IN_GAME_SOUNDS_RELOAD_CMD, MAIN_MENU_EXTRA_RELOAD_CMD,
-    MAIN_MENU_SYNC_CMD, MODEL_AND_MAT_RELOAD_PSEUDO_CMD, WARNING_MAPS_DEFERRED,
-    WARNING_NON_ACP_PATH_SKIPPED,
+    collect_unmanaged_addons_dir_vpks, vpk_match_key, vpk_paths_equivalent, EngineBackend,
+    HookStateMachine, IN_GAME_MISSION_RELOAD_CMD, IN_GAME_POST_RELOAD_BASE_CMD,
+    IN_GAME_SCRIPTS_HUD_RELOAD_CMD, IN_GAME_SOUNDSCRIPT_RELOAD_CMD, IN_GAME_SOUNDS_RELOAD_CMD,
+    MAIN_MENU_EXTRA_RELOAD_CMD, MAIN_MENU_SYNC_CMD, MODEL_AND_MAT_RELOAD_PSEUDO_CMD,
+    WARNING_MAPS_DEFERRED, WARNING_NON_ACP_PATH_SKIPPED,
 };
 
 pub fn format_server_restriction_warning(
@@ -187,29 +187,17 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 .map(|p| vpk_match_key(p))
                 .collect();
             let obs_mid = self.backend.observe();
-            let addons_dir_mid = if obs_mid.mod_dir.trim().is_empty() {
-                String::new()
-            } else {
-                format!("{}\\addons", normalize_win_path(&obs_mid.mod_dir))
-            };
             let mut lingering_unmounts: Vec<String> = norm_unmounts
                 .iter()
                 .filter(|p| !desired_keys.contains(&vpk_match_key(p)))
                 .cloned()
                 .collect();
-            if !addons_dir_mid.is_empty() {
-                for mounted in head_mounted_vpks(&obs_mid.mounted_vpks) {
-                    let norm_m = normalize_win_path(mounted);
-                    if strip_win_dir_prefix(&norm_m, &addons_dir_mid).is_some()
-                        && !desired_keys.contains(&vpk_match_key(&norm_m))
-                        && !lingering_unmounts
-                            .iter()
-                            .any(|e| vpk_paths_equivalent(e, &norm_m))
-                    {
-                        lingering_unmounts.push(norm_m);
-                    }
-                }
-            }
+            collect_unmanaged_addons_dir_vpks(
+                &obs_mid.mod_dir,
+                head_mounted_vpks(&obs_mid.mounted_vpks),
+                &desired_keys,
+                &mut lingering_unmounts,
+            );
             let head_order = self.build_target_head_order(&norm_mounts);
 
             let mut skipped_non_acp = false;
@@ -244,15 +232,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
             self.pending_main_menu_post_sync_model_reload = false;
             self.pending_main_menu_unmounts = lingering_unmounts;
 
-            self.dirty_in_game = false;
-            self.dirty_hud_in_game = false;
-            self.session_reordered = false;
-            self.pending_transition_reload = false;
-            self.was_connected = false;
-            self.was_in_game = false;
-            self.last_restricted_in_game = false;
-            self.last_strict_purity = false;
-            self.last_level_name_short.clear();
+            self.reset_session_tracking();
             self.session_unmounted_vpks.clear();
             report.deferred_to_main_menu = false;
         } else {

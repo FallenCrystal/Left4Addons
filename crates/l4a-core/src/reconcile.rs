@@ -41,17 +41,6 @@ fn issue_fingerprint(
     hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
-/// Dummy Bypass v2 对账检测器：基于 `physical_files` 检出 6 类磁盘状态异常，
-/// 尤其是「游戏更新覆写 Dummy」与「游戏自动下载新组件进入 workshop/」。
-pub fn detect_reconcile_issues(
-    db: &LocalDb,
-    config: &AppConfig,
-) -> Result<Vec<ReconcileIssue>, CoreError> {
-    let detected = collect_issues(&db.list_physical_files()?, config);
-    db.replace_open_reconcile_issues(&detected)?;
-    db.list_open_reconcile_issues()
-}
-
 pub(crate) fn collect_issues(
     files: &[PhysicalFileRow],
     config: &AppConfig,
@@ -328,21 +317,6 @@ pub fn select_auto_policy_action(
         }
         _ => None,
     }
-}
-
-/// 根据配置自动处理可自动决策的对账问题（仅在用户显式配置了自动策略时触发）。
-pub fn auto_resolve_by_policy(
-    db: &LocalDb,
-    config: &AppConfig,
-    image_cache_dir: &Path,
-    issues: &[ReconcileIssue],
-) -> Result<usize, CoreError> {
-    let (resolved, first_err) =
-        auto_resolve_by_policy_checked(db, config, image_cache_dir, issues, |_| Ok(()))?;
-    if let Some(err) = first_err {
-        return Err(err);
-    }
-    Ok(resolved)
 }
 
 /// 逐项检查并自动处理可自动决策的对账问题，返回 `(已解决数量, 首个单项错误)`，

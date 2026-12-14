@@ -1,7 +1,5 @@
-#[path = "support/game.rs"]
-mod game_support;
+mod support;
 
-use game_support::{make_engine_with_hook, setup_fake_game_layout_with_hotplug, write_custom_vpk};
 use l4a_core::game::mock::{MockGameHookBridge, MockHookCall};
 use l4a_core::game::{DiscoveredGameProcess, GameHookBridge};
 use l4a_core::L4aEngine;
@@ -13,6 +11,7 @@ use l4a_vpk::{generate_dummy_vpk, AddonListFile, DummySpec};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use support::game::{make_engine_with_hook, setup_fake_game_layout_with_hotplug, write_custom_vpk};
 use tempfile::tempdir;
 
 fn ws_addon_id(id: u64) -> AddonId {

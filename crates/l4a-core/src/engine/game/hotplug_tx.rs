@@ -7,22 +7,19 @@ use super::paths_and_locks::{
     is_sharing_violation, path_in_list, path_in_list_with_junctions, paths_eq, push_unique_path,
 };
 use super::{
-    append_in_game_policy_warnings, has_active_map, hotplug_apply_options, policy_from_snapshot,
-    ACTIVE_CUSTOM_MAP_UNLOAD, ADDONLIST_SYNC_FAILED, HOOK_TIMEOUT, HOTPLUG_MAP_CHANGED,
-    HOTPLUG_SYNC_QUEUED, STARTUP_VPK_LOCKED,
+    apply_hotplug_and_update, collect_reload_hints, has_active_map, merge_reload_hints,
+    plan_hotplug_mounts, HotplugApplySpec, ACTIVE_CUSTOM_MAP_UNLOAD, ADDONLIST_SYNC_FAILED,
+    HOOK_TIMEOUT, HOTPLUG_MAP_CHANGED, HOTPLUG_SYNC_QUEUED, STARTUP_VPK_LOCKED,
 };
 use crate::engine::L4aEngine;
 use crate::error::CoreError;
 use crate::ops::addon_path;
 use l4a_protocol::{
     head_mounted_vpks, AddonId, AddonSummary, AppConfig, CoreEvent, GameInstanceState,
-    GameInstanceStatus, HookRuntimeSnapshot, HotplugApplyOptions, HotplugMapState,
-    HotplugReloadHints, HotplugSyncReport, IssueId,
+    GameInstanceStatus, HookRuntimeSnapshot, HotplugMapState, HotplugReloadHints,
+    HotplugSyncReport, IssueId,
 };
-use l4a_vpk::{
-    inspect_dummy_vpk, inspect_vpk_reload_hints, plan_in_game_vpk_mounts_with_policy,
-    AddonListFile, DummyInspection,
-};
+use l4a_vpk::{inspect_dummy_vpk, inspect_vpk_reload_hints, AddonListFile, DummyInspection};
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io;
@@ -947,75 +944,44 @@ impl L4aEngine {
                 .filter(|path| path_in_list(&desired_vpks, path))
                 .cloned()
                 .collect();
-            let mut effective_mounts = mounted_vpks.clone();
-            let mut deferred_selective_vpks = Vec::new();
-            let mut deferred_restricted_vpks = Vec::new();
-            let mut evicted_restricted_vpks = Vec::new();
-
-            if snap.is_connected {
-                let scope_mounted = expand_engine_path_aliases(
-                    &mounts_for_scope(&prepared.pre_unmounted_head, cfg, snap),
-                    cfg,
-                    &snap.mod_dir,
-                );
-                let plan = plan_in_game_vpk_mounts_with_policy(
-                    &mounted_vpks,
-                    &post_enabled_vpks,
-                    &scope_mounted,
-                    &snap.level_name_short,
-                    false,
-                    policy_from_snapshot(snap),
-                );
-                for restricted in &plan.restricted_mounted_vpks {
-                    push_unique_path(&mut unmounted_vpks, restricted.clone());
-                }
-                effective_mounts = plan.mount_vpks;
-                deferred_selective_vpks = plan.deferred_selective_vpks;
-                deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
-                evicted_restricted_vpks = plan.restricted_mounted_vpks;
+            let scope_base = mounts_for_scope(&prepared.pre_unmounted_head, cfg, snap);
+            let plan = plan_hotplug_mounts(
+                cfg,
+                snap,
+                &mounted_vpks,
+                &post_enabled_vpks,
+                &scope_base,
+                false,
+            );
+            for restricted in &plan.restricted_mounted_vpks {
+                push_unique_path(&mut unmounted_vpks, restricted.clone());
             }
             unmounted_vpks = expand_engine_path_aliases(&unmounted_vpks, cfg, &snap.mod_dir);
 
             let mut merged_hints = prepared.pre_hints.clone();
-            for path_str in &effective_mounts {
-                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
-                    merged_hints.merge(&hints);
-                }
-            }
-            for path_str in &evicted_restricted_vpks {
-                if let Ok(hints) = inspect_vpk_reload_hints(Path::new(path_str)) {
-                    merged_hints.merge(&hints);
-                }
-            }
+            merge_reload_hints(&mut merged_hints, &plan.mount_vpks);
+            merge_reload_hints(&mut merged_hints, &plan.restricted_mounted_vpks);
 
-            let options = HotplugApplyOptions {
-                pre_unmount_applied: prepared.pre_hints != HotplugReloadHints::default(),
-                ..hotplug_apply_options(
-                    cfg,
-                    snap,
-                    &unmounted_vpks,
-                    &mount_candidates,
-                    &desired_vpks,
-                    &post_enabled_vpks,
-                )
-            };
-            let _mutation_guard = self.game_manager.enter_mutation_rpc();
-            match self.game_manager.bridge().apply_hotplug(
-                pid,
-                &unmounted_vpks,
-                &effective_mounts,
-                &desired_vpks,
-                &merged_hints,
-                &options,
+            match apply_hotplug_and_update(
+                &self.game_manager,
+                cfg,
+                snap,
+                &HotplugApplySpec {
+                    pid,
+                    unmounts: &unmounted_vpks,
+                    mounts: &plan.mount_vpks,
+                    scope_candidates: &mount_candidates,
+                    desired: &desired_vpks,
+                    on_disk: &post_enabled_vpks,
+                    hints: &merged_hints,
+                    pre_unmount_applied: prepared.pre_hints != HotplugReloadHints::default(),
+                    temporary_restore: false,
+                    restricted_warning: !plan.deferred_server_restricted_vpks.is_empty()
+                        || !plan.restricted_mounted_vpks.is_empty(),
+                    selective_warning: !plan.deferred_selective_vpks.is_empty(),
+                },
             ) {
-                Ok((mut report, updated_snap)) => {
-                    append_in_game_policy_warnings(
-                        &mut report.warnings,
-                        snap,
-                        !deferred_restricted_vpks.is_empty() || !evicted_restricted_vpks.is_empty(),
-                        !deferred_selective_vpks.is_empty(),
-                    );
-                    self.game_manager.update_from_snapshot(cfg, &updated_snap);
+                Ok(report) => {
                     self.events.emit(CoreEvent::AddonHotplugApplied { report });
                 }
                 Err(err) => {
@@ -1100,7 +1066,7 @@ impl L4aEngine {
         ) {
             desired.retain(|path| path_in_list(&restore.previous_desired, path));
         }
-        let mut still_on_disk: Vec<String> = restore
+        let candidates: Vec<String> = restore
             .paths
             .iter()
             .filter(|p| {
@@ -1109,45 +1075,31 @@ impl L4aEngine {
             })
             .cloned()
             .collect();
-        if snap.is_connected {
-            let scope_mounted = expand_engine_path_aliases(
-                &mounts_for_scope(&restore.previous_head, cfg, snap),
-                cfg,
-                &snap.mod_dir,
-            );
-            still_on_disk = plan_in_game_vpk_mounts_with_policy(
-                &still_on_disk,
-                &on_disk,
-                &scope_mounted,
-                &snap.level_name_short,
-                false,
-                policy_from_snapshot(snap),
-            )
-            .mount_vpks;
-        }
+        let scope_base = mounts_for_scope(&restore.previous_head, cfg, snap);
+        let still_on_disk =
+            plan_hotplug_mounts(cfg, snap, &candidates, &on_disk, &scope_base, false).mount_vpks;
         if still_on_disk.is_empty() && desired == restore.previous_desired {
             return Ok(());
         }
-        let mut hints = HotplugReloadHints::default();
-        for path in &still_on_disk {
-            if let Ok(mounted_hints) = inspect_vpk_reload_hints(Path::new(path)) {
-                hints.merge(&mounted_hints);
-            }
-        }
-        let options = HotplugApplyOptions {
-            temporary_restore: true,
-            ..hotplug_apply_options(cfg, snap, &[], &restore.paths, &desired, &on_disk)
-        };
-        let _mutation_guard = self.game_manager.enter_mutation_rpc();
-        let (_, snap) = self.game_manager.bridge().apply_hotplug(
-            pid,
-            &[],
-            &still_on_disk,
-            &desired,
-            &hints,
-            &options,
+        let hints = collect_reload_hints(&still_on_disk);
+        let _ = apply_hotplug_and_update(
+            &self.game_manager,
+            cfg,
+            snap,
+            &HotplugApplySpec {
+                pid,
+                unmounts: &[],
+                mounts: &still_on_disk,
+                scope_candidates: &restore.paths,
+                desired: &desired,
+                on_disk: &on_disk,
+                hints: &hints,
+                pre_unmount_applied: false,
+                temporary_restore: true,
+                restricted_warning: false,
+                selective_warning: false,
+            },
         )?;
-        self.game_manager.update_from_snapshot(cfg, &snap);
         Ok(())
     }
 }

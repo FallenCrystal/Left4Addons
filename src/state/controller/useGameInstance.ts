@@ -162,25 +162,8 @@ export function useGameInstance({ client, tRef, notify }: UseGameInstanceParams)
   );
 
   useEffect(() => {
-    let active = true;
-    lastProbeAtRef.current = Date.now();
-    const seq = bumpStatusSeq();
-    void client
-      .getGameInstanceStatus()
-      .then((raw) => {
-        if (!active) return;
-        const normalized = normalizeGameInstanceStatus(raw);
-        if (normalized) {
-          commitGameStatus(seq, normalized);
-        }
-      })
-      .catch(() => {
-        // Ignore initial status probe errors on startup.
-      });
-    return () => {
-      active = false;
-    };
-  }, [bumpStatusSeq, client, commitGameStatus]);
+    void refreshGameStatus({ silent: true });
+  }, [refreshGameStatus]);
 
   useEffect(() => {
     if (typeof window === 'undefined' || typeof document === 'undefined') {

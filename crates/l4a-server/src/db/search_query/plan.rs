@@ -1,6 +1,7 @@
 use crate::db::codec::{serialize_json_enum, RowExt};
 use crate::db::{QueryAbortedError, QueryCancelToken};
 use crate::search::MatchRank;
+use crate::search_service::SearchSort;
 use l4a_protocol::{SearchQuery, WorkshopFileType, WorkshopId};
 use rusqlite::{types::Value, Row, Rows};
 use std::cmp::Reverse;
@@ -16,23 +17,6 @@ const FTS_COLLECTION_SOURCE: &str = "
     FROM workshop_items_fts JOIN workshop_items w ON w.workshop_id = workshop_items_fts.rowid";
 
 pub(super) type MatchedIdPage = (u64, Vec<WorkshopId>);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LocalSearchTarget {
-    All,
-    TitleOnly,
-    DescriptionOnly,
-}
-
-impl LocalSearchTarget {
-    pub(super) fn from_name(raw: Option<&str>) -> Self {
-        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("title" | "1") => Self::TitleOnly,
-            Some("description" | "desc" | "2") => Self::DescriptionOnly,
-            _ => Self::All,
-        }
-    }
-}
 
 pub(super) struct SearchFilters {
     pub(super) tag: Option<String>,
@@ -109,55 +93,39 @@ impl SearchFilters {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SearchSort {
-    Updated,
-    UpdatedAscending,
-    Title,
-    Subscriptions,
-    Newest,
-    Relevance,
+pub(super) fn browse_order(sort: SearchSort) -> &'static str {
+    match sort {
+        SearchSort::Updated => "COALESCE(w.time_updated, 0) DESC, w.workshop_id DESC",
+        SearchSort::UpdatedAscending => "COALESCE(w.time_updated, 0) ASC, w.workshop_id ASC",
+        SearchSort::Title => "w.title COLLATE NOCASE ASC, w.workshop_id ASC",
+        SearchSort::Subscriptions | SearchSort::Trend | SearchSort::TopRated => {
+            "COALESCE(w.subscriptions, 0) DESC, w.workshop_id ASC"
+        }
+        SearchSort::Newest => "COALESCE(w.time_created, 0) DESC, w.workshop_id DESC",
+        SearchSort::Relevance => {
+            "COALESCE(w.subscriptions, 0) DESC, COALESCE(w.time_updated, 0) DESC, w.workshop_id ASC"
+        }
+    }
 }
 
-impl SearchSort {
-    pub(super) fn from_name(sort: Option<&str>) -> Self {
-        match sort.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-            Some("updated" | "lastupdated") => Self::Updated,
-            Some("updated_asc") => Self::UpdatedAscending,
-            Some("title") => Self::Title,
-            Some("subscriptions" | "totalprofiles" | "popular" | "trend" | "toprated") => {
-                Self::Subscriptions
-            }
-            Some("newest" | "mostrecent") => Self::Newest,
-            _ => Self::Relevance,
+fn page_entry(
+    sort: SearchSort,
+    row: &Row<'_>,
+    id: WorkshopId,
+    rank: MatchRank,
+) -> rusqlite::Result<PageEntry> {
+    Ok(match sort {
+        SearchSort::Updated => PageEntry::TimeDescending(Reverse((row.get(3)?, id))),
+        SearchSort::UpdatedAscending => PageEntry::TimeAscending(row.get(3)?, id),
+        SearchSort::Title => PageEntry::Title(row.get_ref(1)?.as_str()?.to_ascii_lowercase(), id),
+        SearchSort::Subscriptions | SearchSort::Trend | SearchSort::TopRated => {
+            PageEntry::Subscriptions(Reverse(row.get(2)?), id)
         }
-    }
-
-    pub(super) fn browse_order(self) -> &'static str {
-        match self {
-            Self::Updated => "COALESCE(w.time_updated, 0) DESC, w.workshop_id DESC",
-            Self::UpdatedAscending => "COALESCE(w.time_updated, 0) ASC, w.workshop_id ASC",
-            Self::Title => "w.title COLLATE NOCASE ASC, w.workshop_id ASC",
-            Self::Subscriptions => "COALESCE(w.subscriptions, 0) DESC, w.workshop_id ASC",
-            Self::Newest => "COALESCE(w.time_created, 0) DESC, w.workshop_id DESC",
-            Self::Relevance => {
-                "COALESCE(w.subscriptions, 0) DESC, COALESCE(w.time_updated, 0) DESC, w.workshop_id ASC"
-            }
+        SearchSort::Newest => PageEntry::TimeDescending(Reverse((row.get(4)?, id))),
+        SearchSort::Relevance => {
+            PageEntry::Relevance(rank, Reverse(row.get(2)?), Reverse(row.get(3)?), id)
         }
-    }
-
-    fn entry(self, row: &Row<'_>, id: WorkshopId, rank: MatchRank) -> rusqlite::Result<PageEntry> {
-        Ok(match self {
-            Self::Updated => PageEntry::TimeDescending(Reverse((row.get(3)?, id))),
-            Self::UpdatedAscending => PageEntry::TimeAscending(row.get(3)?, id),
-            Self::Title => PageEntry::Title(row.get_ref(1)?.as_str()?.to_ascii_lowercase(), id),
-            Self::Subscriptions => PageEntry::Subscriptions(Reverse(row.get(2)?), id),
-            Self::Newest => PageEntry::TimeDescending(Reverse((row.get(4)?, id))),
-            Self::Relevance => {
-                PageEntry::Relevance(rank, Reverse(row.get(2)?), Reverse(row.get(3)?), id)
-            }
-        })
-    }
+    })
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -218,11 +186,11 @@ impl SearchPage {
             if scanned & 0xFF == 0 && cancel.is_cancelled() {
                 return Err(QueryAbortedError::Cancelled.into());
             }
-            let id = row.workshop_id(0)?;
+            let id = row.get_wid(0)?;
             if let Some(rank) = score(row, id)? {
                 self.total += 1;
                 let entry = RankedEntry {
-                    entry: self.sort.entry(row, id, rank)?,
+                    entry: page_entry(self.sort, row, id, rank)?,
                     id,
                 };
                 // Count every validated match and keep only the best entries through this page.

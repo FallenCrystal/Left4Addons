@@ -1,5 +1,6 @@
 use super::{is_stale, with_catalog_source, CatalogSyncCoordinator, PUBLIC_REFRESH_BUDGET};
 use crate::db::{CatalogIndexPolicy, StoredItemMeta};
+use crate::empty_item_record;
 use crate::upstream::{WorkshopObservation, DETAILS_BATCH_SIZE};
 use chrono::Utc;
 use l4a_protocol::{
@@ -8,7 +9,6 @@ use l4a_protocol::{
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::sync::broadcast;
 use tokio::time::Instant;
 
 impl CatalogSyncCoordinator {
@@ -129,28 +129,13 @@ impl CatalogSyncCoordinator {
         let now = Utc::now();
         for wid in still_missing {
             if let Some(neg_status) = self.repo.negative_status(wid, sync_cfg.item_ttl_secs) {
-                items.push(WorkshopItemRecord {
-                    workshop_id: wid,
-                    file_type: WorkshopFileType::Item,
-                    status: neg_status,
-                    title: format!("Workshop #{wid}"),
-                    description: None,
-                    creator_steam_id: None,
-                    creator_name: None,
-                    preview_url: None,
-                    previews: Vec::new(),
-                    file_url: None,
-                    file_size: None,
-                    time_created: None,
-                    time_updated: None,
-                    tags: Vec::new(),
-                    dependencies: Vec::new(),
-                    collection_children: Vec::new(),
-                    subscriptions: None,
-                    favorites: None,
-                    source: MetadataSource::CatalogServer,
-                    fetched_at: now,
-                });
+                items.push(empty_item_record(
+                    wid,
+                    neg_status,
+                    format!("Workshop #{wid}"),
+                    MetadataSource::CatalogServer,
+                    now,
+                ));
             } else {
                 truly_missing.push(wid);
             }
@@ -268,28 +253,15 @@ impl CatalogSyncCoordinator {
         ids: &[WorkshopId],
         deadline: Instant,
     ) -> anyhow::Result<()> {
-        let mut receivers = Vec::new();
-        let mut leaders = Vec::new();
-        {
-            let mut map = self.inflight.lock().await;
-            for &wid in ids {
-                if let Some(rx) = map.get(&wid).filter(|rx| !rx.is_closed()) {
-                    receivers.push(rx.resubscribe());
-                } else {
-                    let (tx, rx) = broadcast::channel(1);
-                    receivers.push(rx.resubscribe());
-                    map.insert(wid, rx);
-                    leaders.push((wid, tx));
-                }
-            }
-        }
-
-        for group in leaders.chunks(DETAILS_BATCH_SIZE) {
+        let (receivers, mut remaining) = self.inflight.acquire_many(ids).await;
+        while !remaining.is_empty() {
+            let split_at = remaining.len().min(DETAILS_BATCH_SIZE);
+            let tail = remaining.split_off(split_at);
+            let group = std::mem::replace(&mut remaining, tail);
             let coordinator = Arc::clone(self);
-            let group = group.to_vec();
             // Apply successful chunks independently of other chunks and of the HTTP deadline.
             tokio::spawn(async move {
-                let ids: Vec<_> = group.iter().map(|(wid, _)| *wid).collect();
+                let ids: Vec<_> = group.iter().map(|leader| *leader.key()).collect();
                 let result = async {
                     let outcomes = coordinator.upstream.fetch_details(&ids).await?;
                     let verified: HashSet<_> =
@@ -302,19 +274,16 @@ impl CatalogSyncCoordinator {
                 .await
                 .map_err(|err| err.to_string());
 
-                let mut map = coordinator.inflight.lock().await;
-                for (wid, sender) in group {
-                    map.remove(&wid);
-                    let signal = match &result {
-                        Ok(verified) if verified.contains(&wid) => Ok(()),
+                coordinator
+                    .inflight
+                    .finish_many(group, |wid| match &result {
+                        Ok(verified) if verified.contains(wid) => Ok(()),
                         Ok(_) => Err(format!("Steam CM 未核验条目 {wid}")),
                         Err(err) => Err(err.clone()),
-                    };
-                    let _ = sender.send(signal);
-                }
+                    })
+                    .await;
             });
         }
-        drop(leaders);
 
         tokio::time::timeout_at(deadline, async {
             let mut first_error = None;

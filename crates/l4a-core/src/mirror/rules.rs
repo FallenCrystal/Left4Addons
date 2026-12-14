@@ -46,10 +46,6 @@ pub struct ResolvedRequest {
 }
 
 impl ResolvedRequest {
-    pub(crate) fn has_mirror_overrides(&self, effective_insecure_tls: bool) -> bool {
-        effective_insecure_tls || self.original_host.is_some() || !self.headers.is_empty()
-    }
-
     pub(crate) fn rewrites_authority(&self, source: &url::Url) -> bool {
         self.matched_rule
             && url::Url::parse(&self.url)

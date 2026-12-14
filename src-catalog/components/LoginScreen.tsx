@@ -1,7 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Lock, Moon, Server, Sun } from 'lucide-react';
-import { loginAdmin, type AdminLoginResponse } from '../api';
-import { formatErrorMessage } from './shared/errorMessage';
+import { formatErrorMessage, loginAdmin, type AdminLoginResponse } from '../api';
 
 export interface LoginScreenProps {
   theme: 'dark' | 'light';

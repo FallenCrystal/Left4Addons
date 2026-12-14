@@ -1,30 +1,109 @@
-use l4a_protocol::{AddonSummary, MapEntry};
+use l4a_protocol::{
+    AddonDirType, AddonId, AddonSummary, InstallState, MapEntry, WorkshopDependency, WorkshopId,
+    WorkshopItemStatus,
+};
 use std::collections::BTreeMap;
 
-pub fn serialize_enum<T: serde::Serialize>(val: &T) -> String {
-    serde_json::to_string(val)
-        .unwrap_or_default()
-        .trim_matches('"')
-        .to_string()
+pub use l4a_protocol::sqlite::{
+    parse_json_enum as parse_enum, serialize_json_enum as serialize_enum,
+};
+
+pub(crate) fn addon_title_from_info(addon_info: &BTreeMap<String, String>) -> Option<String> {
+    clean_addon_title(addon_info.get("addontitle").map(String::as_str))
 }
 
-pub fn parse_enum<T: serde::de::DeserializeOwned>(raw: &str, fallback: T) -> T {
-    serde_json::from_value(serde_json::Value::String(raw.to_string())).unwrap_or(fallback)
+pub(crate) fn addon_author_from_info(addon_info: &BTreeMap<String, String>) -> Option<String> {
+    clean_author_name(
+        addon_info
+            .get("addonauthor")
+            .or_else(|| addon_info.get("author"))
+            .map(String::as_str),
+    )
 }
 
-pub(crate) fn strip_vpk_file_stem(raw_name: &str) -> String {
-    let trimmed = raw_name.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let cut = if lower.ends_with(".vpk.disabled") {
-        trimmed.len() - ".vpk.disabled".len()
-    } else if lower.ends_with(".disabled") {
-        trimmed.len() - ".disabled".len()
-    } else if lower.ends_with(".vpk") {
-        trimmed.len() - ".vpk".len()
-    } else {
-        trimmed.len()
-    };
-    trimmed[..cut].trim().to_string()
+pub(crate) fn addon_version_from_info(addon_info: &BTreeMap<String, String>) -> Option<String> {
+    addon_info
+        .get("addonversion")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub(crate) struct InstalledAddonSummaryInput<'a> {
+    pub id: AddonId,
+    pub workshop_id: Option<WorkshopId>,
+    pub workshop_title: Option<String>,
+    pub fallback_title: String,
+    pub author_override: Option<String>,
+    pub author_fallback: Option<String>,
+    pub primary_dir: AddonDirType,
+    pub enabled: bool,
+    pub current_file_name: Option<String>,
+    pub current_path: String,
+    pub file_size: u64,
+    pub local_cover: Option<String>,
+    pub remote_cover: Option<String>,
+    pub workshop_tags: &'a [String],
+    pub dependencies: Vec<WorkshopDependency>,
+    pub has_dummy_bypass: bool,
+    pub remote_status: WorkshopItemStatus,
+    pub local_time_updated: Option<i64>,
+    pub remote_time_updated: Option<i64>,
+    pub update_available: bool,
+    pub meta: l4a_vpk::AddonMetadata,
+}
+
+pub(crate) fn assemble_installed_addon_summary(
+    input: InstalledAddonSummaryInput<'_>,
+) -> AddonSummary {
+    let addon_title = addon_title_from_info(&input.meta.addon_info);
+    let title = input
+        .workshop_title
+        .clone()
+        .or_else(|| addon_title.clone())
+        .unwrap_or(input.fallback_title);
+    let author = input
+        .author_override
+        .or_else(|| addon_author_from_info(&input.meta.addon_info))
+        .or(input.author_fallback);
+    let version = addon_version_from_info(&input.meta.addon_info);
+    let categories = merge_categories(
+        &[],
+        &input.meta.addon_info,
+        &input.meta.maps,
+        input.workshop_tags,
+        &input.meta.content_tags,
+    );
+    let cover_image = input.remote_cover.or_else(|| input.local_cover.clone());
+
+    AddonSummary {
+        id: input.id,
+        workshop_id: input.workshop_id,
+        title,
+        addon_title,
+        workshop_title: input.workshop_title,
+        author,
+        version,
+        install_state: InstallState::Installed,
+        primary_dir: Some(input.primary_dir),
+        enabled: input.enabled,
+        current_file_name: input.current_file_name,
+        current_path: Some(input.current_path),
+        content_hash: Some(input.meta.content_hash),
+        file_size: input.file_size,
+        files_count: input.meta.files_count,
+        cover_image,
+        local_cover_image: input.local_cover,
+        categories,
+        content_tags: input.meta.content_tags,
+        maps: input.meta.maps,
+        dependencies: input.dependencies,
+        has_dummy_bypass: input.has_dummy_bypass,
+        remote_status: input.remote_status,
+        local_time_updated: input.local_time_updated,
+        remote_time_updated: input.remote_time_updated,
+        update_available: input.update_available,
+        addon_info: input.meta.addon_info,
+    }
 }
 
 pub fn clean_addon_title(raw: Option<&str>) -> Option<String> {

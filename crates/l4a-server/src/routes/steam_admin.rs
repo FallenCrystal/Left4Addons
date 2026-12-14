@@ -1,5 +1,5 @@
-use super::{err_resp, spawn_detached, AdminActor, ApiResult, RouteState};
-use axum::{extract::State, http::StatusCode, Json};
+use super::{bad_gateway, bad_request, spawn_detached, AdminActor, ApiResult, RouteState};
+use axum::{extract::State, Json};
 use l4a_protocol::{
     CatalogSteamStatus, SetRefreshTokenRequest, StartCredentialsAuthRequest, SteamAuthFlowStatus,
     SubmitSteamGuardRequest,
@@ -16,26 +16,26 @@ pub(super) async fn admin_steam_reconnect(
     State(state): State<RouteState>,
     _actor: AdminActor,
 ) -> ApiResult<CatalogSteamStatus> {
-    let status = state
+    state
         .server
         .upstream
         .reconnect()
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(status))
+        .map(Json)
+        .map_err(bad_gateway)
 }
 
 pub(super) async fn admin_steam_start_qr(
     State(state): State<RouteState>,
     _actor: AdminActor,
 ) -> ApiResult<SteamAuthFlowStatus> {
-    let flow = state
+    state
         .server
         .upstream
         .start_qr_auth()
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(flow))
+        .map(Json)
+        .map_err(bad_gateway)
 }
 
 pub(super) async fn admin_steam_start_credentials(
@@ -43,13 +43,13 @@ pub(super) async fn admin_steam_start_credentials(
     _actor: AdminActor,
     Json(req): Json<StartCredentialsAuthRequest>,
 ) -> ApiResult<SteamAuthFlowStatus> {
-    let flow = state
+    state
         .server
         .upstream
         .start_credentials_auth(req.account_name, req.password)
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(flow))
+        .map(Json)
+        .map_err(bad_request)
 }
 
 pub(super) async fn admin_steam_submit_guard(
@@ -57,13 +57,13 @@ pub(super) async fn admin_steam_submit_guard(
     _actor: AdminActor,
     Json(req): Json<SubmitSteamGuardRequest>,
 ) -> ApiResult<SteamAuthFlowStatus> {
-    let flow = state
+    state
         .server
         .upstream
         .submit_guard_code(&req.flow_id, &req.code)
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(flow))
+        .map(Json)
+        .map_err(bad_request)
 }
 
 pub(super) async fn admin_steam_set_token(
@@ -78,8 +78,7 @@ pub(super) async fn admin_steam_set_token(
             .upstream
             .set_refresh_token(req.account_name, req.refresh_token)
             .await
-            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-
+            .map_err(bad_request)?;
         state
             .audit(
                 actor,
@@ -103,8 +102,7 @@ pub(super) async fn admin_steam_switch_anonymous(
             .upstream
             .switch_anonymous()
             .await
-            .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
-
+            .map_err(bad_gateway)?;
         state
             .audit(
                 actor,

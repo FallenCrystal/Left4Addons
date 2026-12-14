@@ -133,9 +133,19 @@ impl SyncSection {
         }
     }
 
+    pub fn normalize(&mut self) {
+        self.item_ttl_secs = self.item_ttl_secs.max(MIN_ITEM_TTL_SECS);
+        // Persisted intervals may have been inherited from v2's item TTL.
+        self.listing_recheck_ttl_secs = self.listing_recheck_ttl_secs.max(MIN_ITEM_TTL_SECS);
+        self.incremental_interval_secs = self.incremental_interval_secs.max(30);
+        self.incremental_pages_per_tick = self.incremental_pages_per_tick.clamp(1, 20);
+        self.backfill_interval_secs = self.backfill_interval_secs.max(2);
+        self.backfill_batch_size = self.backfill_batch_size.clamp(1, 100);
+    }
+
     pub fn apply_patch(&mut self, patch: &CatalogSyncConfigPatch) {
         self.enable_read_through = patch.enable_read_through;
-        self.item_ttl_secs = patch.item_ttl_secs.max(MIN_ITEM_TTL_SECS);
+        self.item_ttl_secs = patch.item_ttl_secs;
         if let Some(ttl) = patch
             .listing_recheck_ttl_secs
             .filter(|&ttl| ttl != self.listing_recheck_ttl_secs)
@@ -144,11 +154,12 @@ impl SyncSection {
                 ttl.clamp(MIN_LISTING_RECHECK_TTL_SECS, MAX_LISTING_RECHECK_TTL_SECS);
         }
         self.enable_incremental_sync = patch.enable_incremental_sync;
-        self.incremental_interval_secs = patch.incremental_interval_secs.max(30);
-        self.incremental_pages_per_tick = patch.incremental_pages_per_tick.clamp(1, 20);
+        self.incremental_interval_secs = patch.incremental_interval_secs;
+        self.incremental_pages_per_tick = patch.incremental_pages_per_tick;
         self.enable_backfill = patch.enable_backfill;
-        self.backfill_interval_secs = patch.backfill_interval_secs.max(2);
-        self.backfill_batch_size = patch.backfill_batch_size.clamp(1, 100);
+        self.backfill_interval_secs = patch.backfill_interval_secs;
+        self.backfill_batch_size = patch.backfill_batch_size;
+        self.normalize();
     }
 }
 
@@ -248,14 +259,7 @@ impl CatalogConfig {
             self.steam.app_id = 550;
         }
         self.steam.request_concurrency = self.steam.request_concurrency.clamp(1, 16);
-        self.sync.item_ttl_secs = self.sync.item_ttl_secs.max(MIN_ITEM_TTL_SECS);
-        // Persisted intervals may have been inherited from v2's item TTL.
-        self.sync.listing_recheck_ttl_secs =
-            self.sync.listing_recheck_ttl_secs.max(MIN_ITEM_TTL_SECS);
-        self.sync.incremental_interval_secs = self.sync.incremental_interval_secs.max(30);
-        self.sync.incremental_pages_per_tick = self.sync.incremental_pages_per_tick.clamp(1, 20);
-        self.sync.backfill_interval_secs = self.sync.backfill_interval_secs.max(2);
-        self.sync.backfill_batch_size = self.sync.backfill_batch_size.clamp(1, 100);
+        self.sync.normalize();
         self.search.default_language = self.search.default_language.trim().to_string();
         if self.search.default_language.is_empty() {
             self.search.default_language = "english".to_string();

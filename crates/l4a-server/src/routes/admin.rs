@@ -1,7 +1,7 @@
 use super::{
-    err_resp, internal_err, spawn_detached, AdminActor, ApiResult, RouteState, MAX_BATCH_SIZE,
+    bad_gateway, err_resp, internal_err, spawn_detached, AdminActor, ApiResult, RouteState,
+    MAX_BATCH_SIZE,
 };
-use crate::db::ServerRepo;
 use axum::{
     extract::{Query, State},
     http::StatusCode,
@@ -22,14 +22,8 @@ pub(super) async fn admin_overview(
     State(state): State<RouteState>,
     _actor: AdminActor,
 ) -> ApiResult<CatalogOverviewResponse> {
-    let stats_fut = async {
-        match state.server.repo.try_cached_stats() {
-            Some(cached) => Ok(cached),
-            None => state.db_admin_read(ServerRepo::stats).await,
-        }
-    };
     let (stats_res, steam, sync_res) = tokio::join!(
-        stats_fut,
+        state.load_stats(),
         state.server.upstream.status(),
         state.server.sync.status(),
     );
@@ -57,11 +51,7 @@ pub(super) async fn admin_stats(
     State(state): State<RouteState>,
     _actor: AdminActor,
 ) -> ApiResult<CatalogStats> {
-    let stats = match state.server.repo.try_cached_stats() {
-        Some(cached) => cached,
-        None => state.db_admin_read(ServerRepo::stats).await?,
-    };
-    Ok(Json(stats))
+    Ok(Json(state.load_stats().await?))
 }
 
 pub(super) async fn admin_list_audit(
@@ -80,8 +70,7 @@ pub(super) async fn admin_sync_status(
     State(state): State<RouteState>,
     _actor: AdminActor,
 ) -> ApiResult<CatalogSyncStatus> {
-    let status = state.server.sync.status().await.map_err(internal_err)?;
-    Ok(Json(status))
+    state.sync_status().await
 }
 
 pub(super) async fn admin_update_sync_config(
@@ -117,14 +106,7 @@ pub(super) async fn admin_update_sync_config(
         Ok(())
     })
     .await?;
-
-    let status = state_for_status
-        .server
-        .sync
-        .status()
-        .await
-        .map_err(internal_err)?;
-    Ok(Json(status))
+    state_for_status.sync_status().await
 }
 
 pub(super) async fn admin_trigger_sync(
@@ -136,9 +118,8 @@ pub(super) async fn admin_trigger_sync(
         .sync
         .run_incremental_once()
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    let status = state.server.sync.status().await.map_err(internal_err)?;
-    Ok(Json(status))
+        .map_err(bad_gateway)?;
+    state.sync_status().await
 }
 
 pub(super) async fn admin_reset_backfill_cursor(
@@ -159,13 +140,7 @@ pub(super) async fn admin_reset_backfill_cursor(
         Ok(())
     })
     .await?;
-    let status = state_for_status
-        .server
-        .sync
-        .status()
-        .await
-        .map_err(internal_err)?;
-    Ok(Json(status))
+    state_for_status.sync_status().await
 }
 
 pub(super) async fn admin_fetch_upstream(
@@ -179,11 +154,11 @@ pub(super) async fn admin_fetch_upstream(
             format!("单次抓取最多支持 {MAX_BATCH_SIZE} 个 Workshop ID"),
         ));
     }
-    let resp = state
+    state
         .server
         .sync
         .admin_force_fetch(&req.ids)
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
-    Ok(Json(resp))
+        .map(Json)
+        .map_err(bad_gateway)
 }

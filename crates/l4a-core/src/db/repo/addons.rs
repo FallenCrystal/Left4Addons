@@ -1,11 +1,12 @@
 use super::metadata::{
-    clean_addon_title, clean_author_name, clean_workshop_title, is_valid_local_cover_key,
-    local_cover_for_db, merge_categories, normalize_valid_remote_cover_url, serialize_enum,
-    strip_vpk_file_stem,
+    addon_author_from_info, addon_title_from_info, clean_addon_title, clean_author_name,
+    clean_workshop_title, is_valid_local_cover_key, local_cover_for_db, merge_categories,
+    normalize_valid_remote_cover_url, serialize_enum,
 };
-use super::row_ext::RowExt;
+use super::RowExt;
 use super::{LocalDb, PhysicalFileRow};
 use crate::error::CoreError;
+use crate::ops::strip_vpk_stem;
 use chrono::Utc;
 use l4a_protocol::{
     AddonDirType, AddonId, AddonSummary, FileRole, InstallState, MapEntry, PhysicalFileRecord,
@@ -139,8 +140,7 @@ impl LocalDb {
                 let maps: Vec<MapEntry> = r.get_json(16, Vec::new)?;
                 let addon_info: BTreeMap<String, String> = r.get_json(17, BTreeMap::new)?;
 
-                let addon_title =
-                    clean_addon_title(addon_info.get("addontitle").map(String::as_str));
+                let addon_title = addon_title_from_info(&addon_info);
                 let workshop_title =
                     clean_workshop_title(r.get::<_, Option<String>>(23)?.as_deref());
                 let creator_name = r.get::<_, Option<String>>(24)?;
@@ -151,19 +151,12 @@ impl LocalDb {
                     .or_else(|| {
                         current_file_name
                             .as_deref()
-                            .map(strip_vpk_file_stem)
+                            .map(|name| strip_vpk_stem(name.trim()).trim().to_string())
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or(stored_title);
                 let author = clean_author_name(stored_author.as_deref())
-                    .or_else(|| {
-                        clean_author_name(
-                            addon_info
-                                .get("addonauthor")
-                                .or_else(|| addon_info.get("author"))
-                                .map(String::as_str),
-                        )
-                    })
+                    .or_else(|| addon_author_from_info(&addon_info))
                     .or_else(|| clean_author_name(creator_name.as_deref()));
                 let workshop_tags: Vec<String> = r.get_json(25, Vec::new)?;
                 let categories = merge_categories(

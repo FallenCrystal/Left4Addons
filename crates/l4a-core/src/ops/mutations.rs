@@ -13,23 +13,6 @@ use l4a_vpk::{inspect_dummy_vpk, DummyInspection, DummySpec};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub fn move_addons(
-    db: &LocalDb,
-    config: &AppConfig,
-    image_cache_dir: &Path,
-    addon_ids: &[AddonId],
-    target_dir_type: AddonDirType,
-) -> Result<AddonBatchReport, CoreError> {
-    move_addons_checked(
-        db,
-        config,
-        image_cache_dir,
-        addon_ids,
-        target_dir_type,
-        |_| Ok(()),
-    )
-}
-
 pub(crate) fn move_addons_checked(
     db: &LocalDb,
     config: &AppConfig,
@@ -195,23 +178,6 @@ pub(crate) fn move_addons_checked(
     }))
 }
 
-pub fn toggle_addons<'a>(
-    db: &LocalDb,
-    config: &AppConfig,
-    image_cache_dir: &Path,
-    toggles: impl IntoIterator<Item = (&'a AddonId, bool)>,
-    allow_workshop_dir: bool,
-) -> Result<AddonBatchReport, CoreError> {
-    toggle_addons_checked(
-        db,
-        config,
-        image_cache_dir,
-        toggles,
-        allow_workshop_dir,
-        |_| Ok(()),
-    )
-}
-
 pub(crate) fn toggle_addons_checked<'a>(
     db: &LocalDb,
     config: &AppConfig,
@@ -257,25 +223,6 @@ pub(crate) fn toggle_addons_checked<'a>(
     Ok(refresh_batch(items, || {
         scan_and_commit(db, config, image_cache_dir, changed, |_, _| Ok(()))
     }))
-}
-
-pub fn delete_addons(
-    db: &LocalDb,
-    config: &AppConfig,
-    image_cache_dir: &Path,
-    addon_ids: &[AddonId],
-    delete_disk_file: bool,
-    purge_known_record: bool,
-) -> Result<AddonBatchReport, CoreError> {
-    delete_addons_checked(
-        db,
-        config,
-        image_cache_dir,
-        addon_ids,
-        delete_disk_file,
-        purge_known_record,
-        |_| Ok(()),
-    )
 }
 
 pub(crate) fn delete_addons_checked(

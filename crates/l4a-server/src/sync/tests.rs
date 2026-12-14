@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::CatalogConfig;
 use crate::upstream::MockWorkshopUpstream;
-use l4a_protocol::{WorkshopFetchOutcome, WorkshopFileType};
+use l4a_protocol::WorkshopFetchOutcome;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 
@@ -107,26 +107,12 @@ async fn listing_recheck_wraps_cursor_within_a_single_tick_after_exact_batch_bou
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let old_time = Utc::now() - chrono::TimeDelta::hours(48);
     let item = WorkshopItemRecord {
-        workshop_id: WorkshopId(10),
-        file_type: WorkshopFileType::Item,
-        status: l4a_protocol::WorkshopItemStatus::Active,
-        title: "Needs Recheck".into(),
-        description: None,
-        creator_steam_id: None,
-        creator_name: None,
-        preview_url: None,
-        previews: Vec::new(),
-        file_url: None,
-        file_size: None,
-        time_created: Some(100),
-        time_updated: Some(200),
-        tags: Vec::new(),
-        dependencies: Vec::new(),
-        collection_children: Vec::new(),
-        subscriptions: Some(1),
-        favorites: None,
-        source: MetadataSource::SteamKit,
         fetched_at: old_time,
+        ..crate::test_sample_item(
+            10,
+            l4a_protocol::WorkshopItemStatus::Active,
+            "Needs Recheck",
+        )
     };
     repo.upsert_item(&item, false, true).unwrap();
     let mut refreshed = item.clone();

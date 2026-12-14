@@ -2,7 +2,7 @@ mod pool;
 mod redirect;
 mod rules;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use redirect::{RedirectHop, RedirectRequestOptions, RedirectSendError, RedirectedResponse};
 pub(crate) use rules::is_steam_cdn_image_host;

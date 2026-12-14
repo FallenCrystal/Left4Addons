@@ -3,7 +3,7 @@ mod common;
 use axum::http::StatusCode;
 use chrono::Utc;
 use common::{
-    catalog_default_state, json_request, sample_item,
+    catalog_default_state, get_json, json_request, post_json, request_json, sample_item,
     search::{search_result_ids, search_with_mode, steam_req},
 };
 use l4a_protocol::{
@@ -40,36 +40,22 @@ async fn restricted_details_stay_out_of_public_item_and_search_responses() {
     );
     private.status = WorkshopItemStatus::PrivateOrUnavailable;
     upstream.insert_item(private);
-    let (status, bytes) =
-        json_request(&app, "GET", "/api/v1/items/8201?refresh=true", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let item: WorkshopItemRecord = serde_json::from_slice(&bytes).unwrap();
+    let item: WorkshopItemRecord = get_json(&app, "/api/v1/items/8201?refresh=true").await;
     assert_eq!(item.status, WorkshopItemStatus::PrivateOrUnavailable);
     assert_eq!(item.source, MetadataSource::CatalogServer);
     assert_eq!(item.title, "Workshop #8201");
     assert!(item.file_url.is_none());
     assert!(item.preview_url.is_none());
 
-    let (status, bytes) =
-        json_request(&app, "GET", "/api/v1/items/search?q=8201", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let results: SearchResponse = serde_json::from_slice(&bytes).unwrap();
+    let results: SearchResponse = get_json(&app, "/api/v1/items/search?q=8201").await;
     assert_eq!(results.items.len(), 1);
     assert_eq!(results.items[0].source, MetadataSource::CatalogServer);
     assert_eq!(results.items[0].title, "Workshop #8201");
 
     // Scrubbed private metadata must not linger in the FTS5 search index either.
     for leaked in ["Public", "Account"] {
-        let (status, bytes) = json_request(
-            &app,
-            "GET",
-            &format!("/api/v1/items/search?q={leaked}"),
-            vec![],
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let results: SearchResponse = serde_json::from_slice(&bytes).unwrap();
+        let results: SearchResponse =
+            get_json(&app, &format!("/api/v1/items/search?q={leaked}")).await;
         assert_eq!(
             results.total, 0,
             "scrubbed term {leaked} leaked into search"
@@ -136,16 +122,12 @@ async fn public_search_keeps_indexed_items_past_ttl_and_excludes_read_through_an
     );
 
     // Client pulls installed addons via batch read-through and unlisted item via direct GET.
-    let (status, batch_bytes) = json_request(
+    let batch: BatchItemsResponse = post_json(
         &app,
-        "POST",
         "/api/v1/items/batch",
-        vec![],
-        Some(json!({ "ids": ["8504", "8505"] })),
+        json!({ "ids": ["8504", "8505"] }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let batch: BatchItemsResponse = serde_json::from_slice(&batch_bytes).unwrap();
     assert_eq!(batch.items.len(), 2);
     assert_eq!(upstream.fetch_count(WorkshopId(8504)), 1);
 
@@ -155,10 +137,7 @@ async fn public_search_keeps_indexed_items_past_ttl_and_excludes_read_through_an
     assert_eq!(upstream.fetch_count(WorkshopId(8504)), 1);
 
     // Direct lookup of unlisted item still works.
-    let (status, data) =
-        json_request(&app, "GET", "/api/v1/items/8503?refresh=true", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let unlisted_item: WorkshopItemRecord = serde_json::from_slice(&data).unwrap();
+    let unlisted_item: WorkshopItemRecord = get_json(&app, "/api/v1/items/8503?refresh=true").await;
     assert!(unlisted_item.file_url.is_some());
 
     // Public Workshop homepage (no query) shows ONLY catalog-indexed items (including >TTL item 8501),
@@ -184,7 +163,7 @@ async fn public_search_keeps_indexed_items_past_ttl_and_excludes_read_through_an
     assert_eq!(search_result_ids(&app, "").await, (2, vec![8501, 8502]));
 
     // Admin search still sees all cached rows (indexed + read-through + unlisted).
-    let (status, data) = json_request(
+    let items: SearchResponse = request_json(
         &app,
         "GET",
         "/api/v1/admin/items/search?q=map",
@@ -192,8 +171,6 @@ async fn public_search_keeps_indexed_items_past_ttl_and_excludes_read_through_an
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let items: SearchResponse = serde_json::from_slice(&data).unwrap();
     assert_eq!(items.total, 5);
 
     // Admin single-item refresh preserves cache-only status and does NOT leak read-through item onto homepage.
@@ -388,9 +365,7 @@ async fn steam_search_respects_admin_overrides_privacy_creator_enrichment_and_ca
 
     // Subsequent GET /items/5106 hits SQLite cache even when upstream fails
     upstream.set_fail_fetches(true);
-    let (status, bytes) = json_request(&app, "GET", "/api/v1/items/5106", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let cached_5106: WorkshopItemRecord = serde_json::from_slice(&bytes).unwrap();
+    let cached_5106: WorkshopItemRecord = get_json(&app, "/api/v1/items/5106").await;
     assert_eq!(
         cached_5106.file_url.as_deref(),
         Some("https://cdn.steamusercontent.com/ugc/5106.vpk")
@@ -919,10 +894,7 @@ async fn unlisted_observations_for_unknown_items_suppress_cached_search_hits_wit
             consumer_appid: Some(550),
         },
     );
-    let (get_status, get_bytes) =
-        json_request(&app, "GET", "/api/v1/items/9901", vec![], None).await;
-    assert_eq!(get_status, StatusCode::OK);
-    let by_id: WorkshopItemRecord = serde_json::from_slice(&get_bytes).unwrap();
+    let by_id: WorkshopItemRecord = get_json(&app, "/api/v1/items/9901").await;
     assert_eq!(
         by_id.file_url.as_deref(),
         Some("https://cdn.steamusercontent.com/ugc/9901_v2.vpk")

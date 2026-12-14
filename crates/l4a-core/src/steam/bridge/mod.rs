@@ -77,60 +77,6 @@ pub trait SteamBridge: Send + Sync {
     async fn shutdown(&self);
 }
 
-#[derive(Debug, Default)]
-pub struct NullSteamBridge {
-    reason: String,
-}
-
-impl NullSteamBridge {
-    pub fn new(reason: impl Into<String>) -> Self {
-        Self {
-            reason: reason.into(),
-        }
-    }
-}
-
-#[async_trait]
-impl SteamBridge for NullSteamBridge {
-    async fn capabilities(&self) -> SteamCapabilities {
-        SteamCapabilities {
-            bridge_available: false,
-            bridge_initialized: false,
-            bridge_version: None,
-            current_user_steam_id: None,
-            last_error: Some(self.reason.clone()),
-        }
-    }
-
-    async fn fetch_items(
-        &self,
-        _ids: &[WorkshopId],
-    ) -> Result<Vec<WorkshopFetchOutcome>, BridgeError> {
-        Err(BridgeError::Unavailable(self.reason.clone()))
-    }
-
-    async fn fetch_collection(
-        &self,
-        _collection_id: WorkshopId,
-    ) -> Result<WorkshopCollectionRecord, BridgeError> {
-        Err(BridgeError::Unavailable(self.reason.clone()))
-    }
-
-    async fn subscribed_items(&self) -> Result<Vec<SubscribedItemInfo>, BridgeError> {
-        Err(BridgeError::Unavailable(self.reason.clone()))
-    }
-
-    async fn request_download(&self, _id: WorkshopId) -> Result<(), BridgeError> {
-        Err(BridgeError::Unavailable(self.reason.clone()))
-    }
-
-    async fn download_status(&self, _id: WorkshopId) -> Result<BridgeDownloadStatus, BridgeError> {
-        Err(BridgeError::Unavailable(self.reason.clone()))
-    }
-
-    async fn shutdown(&self) {}
-}
-
 /// 按需加载 `l4a-steam-bridge` 动态库并隔离 FFI 调用 (支持显式 `shutdown` 以规避 VAC 信任冲突)。
 pub struct DynamicSteamBridge {
     state: Arc<DynamicBridgeState>,

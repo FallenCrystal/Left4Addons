@@ -15,6 +15,7 @@ pub enum IdParseError {
 ///
 /// 优先使用 `ws:<workshop_id>`，纯本地未知来源模组则使用 `hash:<content_sha256>`。
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(transparent)]
 pub struct AddonId(pub String);
 
@@ -43,6 +44,8 @@ impl fmt::Display for AddonId {
 /// 序列化为十进制字符串 (避免 JavaScript `Number.MAX_SAFE_INTEGER` 精度问题)。
 /// 反序列化接受字符串 (`"123456"`) 和整数 (`123456`)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(as = "String"))]
 pub struct WorkshopId(pub u64);
 
 impl WorkshopId {
@@ -119,6 +122,8 @@ impl<'de> Deserialize<'de> for WorkshopId {
 macro_rules! string_id_type {
     ($name:ident) => {
         #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(ts_rs::TS))]
+        #[cfg_attr(test, ts(type = "string"))]
         #[serde(transparent)]
         pub struct $name(pub String);
 

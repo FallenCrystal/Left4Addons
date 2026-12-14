@@ -1,3 +1,45 @@
+macro_rules! visibility_verified_epoch_sql {
+    (
+        indexed: $indexed:expr,
+        status: $status:expr,
+        not_override: $not_override:expr,
+        listed: $listed:expr,
+        epoch: $epoch:expr $(,)?
+    ) => {
+        concat!(
+            "CASE WHEN (",
+            $indexed,
+            ") = 1 AND (",
+            $status,
+            ") = 'active' AND (",
+            $not_override,
+            ") AND ((",
+            $listed,
+            ") IS NULL OR (",
+            $listed,
+            ") = 1) THEN CASE WHEN (",
+            $listed,
+            ") IS NULL THEN 0 ELSE ",
+            $epoch,
+            " END ELSE NULL END"
+        )
+    };
+}
+
+macro_rules! private_metadata_dirty_sql {
+    () => {
+        "title IS NOT 'Workshop #' || workshop_id
+         OR description IS NOT NULL
+         OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
+         OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
+         OR file_url IS NOT NULL OR file_size IS NOT NULL
+         OR time_created IS NOT NULL OR time_updated IS NOT NULL
+         OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
+         OR subscriptions IS NOT NULL OR favorites IS NOT NULL
+         OR visibility_verified_epoch IS NOT NULL"
+    };
+}
+
 mod admin_sync;
 mod cancel;
 mod codec;
@@ -24,7 +66,7 @@ pub(crate) use types::{
 
 pub(in crate::db) use schema::has_table;
 
-use self::cancel::{InterruptBinding, ProgressHandlerGuard};
+use self::cancel::{CancelOnDrop, InterruptBinding, ProgressHandlerGuard};
 use self::codec::{lock_unpoisoned, read_unpoisoned, write_unpoisoned};
 use self::counts::{CountsCacheEntry, CountsDelta};
 use self::pool::{
@@ -151,6 +193,7 @@ impl ServerRepo {
         self.readers.as_ref().map_or(1, |pool| pool.size)
     }
 
+    #[cfg(test)]
     pub(crate) fn read_gate(&self) -> &Arc<Semaphore> {
         &self.read_gate
     }
@@ -199,56 +242,60 @@ impl ServerRepo {
         .await?
     }
 
-    pub(crate) async fn run_cancellable_admin_read<T: Send + 'static>(
+    pub(crate) async fn run_cancellable_read<T: Send + 'static>(
         self: &Arc<Self>,
+        extra_gate: Option<&Arc<Semaphore>>,
+        admin_scope: bool,
         queue_wait: Duration,
         exec_timeout: Duration,
         op: impl FnOnce(&ServerRepo, &QueryCancelToken) -> anyhow::Result<T> + Send + 'static,
     ) -> anyhow::Result<T> {
-        let use_admin_scope = self.admin_reader.is_some();
-        let gate = if use_admin_scope {
-            Arc::clone(&self.admin_read_gate)
+        let use_admin_scope = admin_scope && self.admin_reader.is_some();
+        let extra_gate = extra_gate.cloned();
+        let read_gate = Arc::clone(if use_admin_scope {
+            &self.admin_read_gate
         } else {
-            Arc::clone(&self.read_gate)
-        };
-        let permit = tokio::time::timeout(queue_wait, gate.acquire_owned())
-            .await
-            .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?
-            .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?;
-
-        struct CancelOnDrop {
-            token: QueryCancelToken,
-            armed: bool,
-        }
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.token.cancel();
-                }
-            }
-        }
+            &self.read_gate
+        });
+        let permits = tokio::time::timeout(queue_wait, async move {
+            let extra_permit = match extra_gate {
+                Some(gate) => Some(
+                    gate.acquire_owned()
+                        .await
+                        .map_err(|_| QueryAbortedError::Busy)?,
+                ),
+                None => None,
+            };
+            let read_permit = read_gate
+                .acquire_owned()
+                .await
+                .map_err(|_| QueryAbortedError::Busy)?;
+            Ok::<_, QueryAbortedError>((extra_permit, read_permit))
+        })
+        .await
+        .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?
+        .map_err(anyhow::Error::new)?;
 
         let cancel = QueryCancelToken::new();
-        let mut cancel_guard = CancelOnDrop {
-            token: cancel.clone(),
-            armed: true,
-        };
+        let mut cancel_guard = CancelOnDrop::new(cancel.clone());
         let repo = Arc::clone(self);
         let cancel_for_blocking = cancel.clone();
+        // Hold permits inside the blocking closure so a timed-out or dropped HTTP request
+        // cannot admit a new scan or spawn extra threads before SQLite unwinds and returns its reader.
         let handle = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+            let _permits = permits;
             let _scope = use_admin_scope.then(AdminReadScopeGuard::enter);
             op(&repo, &cancel_for_blocking)
         });
 
         match tokio::time::timeout(exec_timeout, handle).await {
             Ok(join_res) => {
-                cancel_guard.armed = false;
+                cancel_guard.disarm();
                 join_res?
             }
             Err(_) => {
                 cancel.cancel();
-                cancel_guard.armed = false;
+                cancel_guard.disarm();
                 Err(QueryAbortedError::Timeout.into())
             }
         }
@@ -429,18 +476,31 @@ impl ServerRepo {
         }
     }
 
+    pub(in crate::db) fn with_immediate_tx<T, P>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> anyhow::Result<(T, P)>,
+        after_commit: impl FnOnce(&Self, P),
+    ) -> anyhow::Result<T> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (result, post) = f(&tx)?;
+        tx.commit()?;
+        after_commit(self, post);
+        Ok(result)
+    }
+
     /// Internal write transaction helper that preserves `cached_counts` via explicit `CountsDelta`.
     pub(in crate::db) fn with_write_tx<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut conn = self.lock_writer()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut delta = CountsDelta::default();
-        let result = f(&tx, &mut delta)?;
-        tx.commit()?;
-        self.apply_counts_delta(delta);
-        Ok(result)
+        self.with_immediate_tx(
+            |tx| {
+                let mut delta = CountsDelta::default();
+                Ok((f(tx, &mut delta)?, delta))
+            },
+            Self::apply_counts_delta,
+        )
     }
 
     pub(in crate::db) fn with_item_write_tx<T>(
@@ -448,25 +508,25 @@ impl ServerRepo {
         wid: WorkshopId,
         f: impl FnOnce(&Transaction<'_>, &mut CountsDelta) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut conn = self.lock_writer()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut delta = CountsDelta::default();
-        let result = f(&tx, &mut delta)?;
-        tx.commit()?;
-        self.apply_counts_delta(delta);
-        self.clear_negative_marker(wid);
-        Ok(result)
+        self.with_immediate_tx(
+            |tx| {
+                let mut delta = CountsDelta::default();
+                Ok((f(tx, &mut delta)?, delta))
+            },
+            |repo, delta| {
+                repo.apply_counts_delta(delta);
+                repo.clear_negative_marker(wid);
+            },
+        )
     }
 
     pub fn with_transaction<T>(
         &self,
         f: impl FnOnce(&Transaction<'_>) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut conn = self.lock_writer()?;
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let result = f(&tx)?;
-        tx.commit()?;
-        self.invalidate_counts_cache();
-        Ok(result)
+        self.with_immediate_tx(
+            |tx| Ok((f(tx)?, ())),
+            |repo, ()| repo.invalidate_counts_cache(),
+        )
     }
 }

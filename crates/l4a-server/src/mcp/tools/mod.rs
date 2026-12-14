@@ -67,10 +67,9 @@ fn arguments<T: DeserializeOwned>(args: Option<JsonObject>) -> Result<T, CallToo
 }
 
 pub(super) fn workshop_id(raw: &str) -> Option<WorkshopId> {
-    if raw.len() > 20 || !raw.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    raw.parse().ok()
+    (raw.len() <= 20 && raw.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| raw.parse().ok())
+        .flatten()
 }
 
 pub(super) fn tool_error(code: &str, message: &str) -> CallToolResult {

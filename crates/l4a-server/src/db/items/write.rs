@@ -142,7 +142,7 @@ impl ServerRepo {
         } else {
             let before = prev.count_bucket();
             let after = tx
-                .prepare_cached(
+                .prepare_cached(concat!(
                     "UPDATE workshop_items
                      SET fetched_at = ?2,
                          last_verified_at = ?2,
@@ -151,20 +151,17 @@ impl ServerRepo {
                          steam_version = COALESCE(?5, steam_version),
                          catalog_indexed = CASE WHEN ?6 = 1 THEN 1 ELSE catalog_indexed END,
                          consumer_appid = COALESCE(?7, consumer_appid),
-                         visibility_verified_epoch = CASE
-                             WHEN (CASE WHEN ?6 = 1 THEN 1 ELSE catalog_indexed END) = 1
-                              AND status = 'active'
-                              AND is_admin_override = 0
-                              AND (COALESCE(?4, is_listed) IS NULL OR COALESCE(?4, is_listed) = 1)
-                             THEN CASE
-                                 WHEN COALESCE(?4, is_listed) IS NULL THEN 0
-                                 ELSE COALESCE(?8, visibility_verified_epoch, unixepoch(visibility_verified_at), ?9)
-                             END
-                             ELSE NULL
-                         END
-                     WHERE workshop_id = ?1
-                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
-                )?
+                         visibility_verified_epoch = ",
+                    visibility_verified_epoch_sql!(
+                        indexed: "CASE WHEN ?6 = 1 THEN 1 ELSE catalog_indexed END",
+                        status: "status",
+                        not_override: "is_admin_override = 0",
+                        listed: "COALESCE(?4, is_listed)",
+                        epoch: "COALESCE(?8, visibility_verified_epoch, unixepoch(visibility_verified_at), ?9)",
+                    ),
+                    " WHERE workshop_id = ?1
+                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed"
+                ))?
                 .query_row(
                     params![
                         wid,
@@ -244,9 +241,8 @@ impl ServerRepo {
         let fetched_epoch = record.fetched_at.timestamp();
         let vis_epoch = visibility_verified_at.map(|dt| dt.timestamp());
 
-        let mut upsert = tx.prepare_cached(
-            r#"
-            INSERT INTO workshop_items (
+        let mut upsert = tx.prepare_cached(concat!(
+            "INSERT INTO workshop_items (
                 workshop_id, file_type, status, title, description, creator_steam_id,
                 creator_name, preview_url, previews_json, file_url, file_size,
                 time_created, time_updated, tags_json, collection_children_json,
@@ -257,19 +253,15 @@ impl ServerRepo {
             ) VALUES (
                 ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11,
                 ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?20, COALESCE(?25, ?20),
-                COALESCE(?22, CASE WHEN ?18 = 1 THEN 1 END), ?23, COALESCE(?24, ?18), ?26,
-                CASE
-                    WHEN COALESCE(?24, ?18) = 1
-                     AND ?3 = 'active'
-                     AND ?18 = 0
-                     AND (?22 IS NULL OR ?22 = 1)
-                    THEN CASE
-                        WHEN ?22 IS NULL THEN 0
-                        ELSE COALESCE(?27, ?28)
-                    END
-                    ELSE NULL
-                END
-            )
+                COALESCE(?22, CASE WHEN ?18 = 1 THEN 1 END), ?23, COALESCE(?24, ?18), ?26, ",
+            visibility_verified_epoch_sql!(
+                indexed: "COALESCE(?24, ?18)",
+                status: "?3",
+                not_override: "?18 = 0",
+                listed: "?22",
+                epoch: "COALESCE(?27, ?28)",
+            ),
+            ")
             ON CONFLICT(workshop_id) DO UPDATE SET
                 file_type = excluded.file_type,
                 status = excluded.status,
@@ -300,21 +292,17 @@ impl ServerRepo {
                     ELSE workshop_items.catalog_indexed
                 END,
                 consumer_appid = COALESCE(excluded.consumer_appid, workshop_items.consumer_appid),
-                visibility_verified_epoch = CASE
-                    WHEN (CASE WHEN ?24 = 1 THEN 1 ELSE workshop_items.catalog_indexed END) = 1
-                     AND excluded.status = 'active'
-                     AND excluded.is_admin_override = 0
-                     AND (COALESCE(?22, workshop_items.is_listed) IS NULL OR COALESCE(?22, workshop_items.is_listed) = 1)
-                    THEN CASE
-                        WHEN COALESCE(?22, workshop_items.is_listed) IS NULL THEN 0
-                        ELSE COALESCE(?27, workshop_items.visibility_verified_epoch, unixepoch(workshop_items.visibility_verified_at), ?28)
-                    END
-                    ELSE NULL
-                END
-            RETURNING title, creator_name, description, status, file_type,
-                      is_admin_override, catalog_indexed, is_listed
-            "#,
-        )?;
+                visibility_verified_epoch = ",
+            visibility_verified_epoch_sql!(
+                indexed: "CASE WHEN ?24 = 1 THEN 1 ELSE workshop_items.catalog_indexed END",
+                status: "excluded.status",
+                not_override: "excluded.is_admin_override = 0",
+                listed: "COALESCE(?22, workshop_items.is_listed)",
+                epoch: "COALESCE(?27, workshop_items.visibility_verified_epoch, unixepoch(workshop_items.visibility_verified_at), ?28)",
+            ),
+            " RETURNING title, creator_name, description, status, file_type,
+                        is_admin_override, catalog_indexed, is_listed"
+        ))?;
         let (updated_search_fields, after_bucket) = upsert.query_row(
             params![
                 wid,

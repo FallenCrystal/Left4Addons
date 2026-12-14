@@ -6,7 +6,9 @@ use super::{
 };
 use crate::{
     mcp::image,
-    search_service::{SearchExecutionMode, SearchServiceError},
+    search_service::{
+        is_direct_exact_query, SearchExecutionMode, SearchServiceError, SearchSort, SearchTarget,
+    },
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use l4a_protocol::{SearchQuery, SearchSource, WorkshopId, WorkshopItemRecord, WorkshopItemStatus};
@@ -65,28 +67,23 @@ impl CatalogTools {
     pub(super) async fn search(&self, args: SearchArgs) -> CallToolResult {
         let page = args.page.unwrap_or(1);
         let size = args.page_size.unwrap_or(10);
-        let valid_sort = args.sort.as_deref().is_none_or(|sort| {
-            matches!(
-                sort,
-                "relevance"
-                    | "trend"
-                    | "toprated"
-                    | "subscriptions"
-                    | "updated"
-                    | "newest"
-                    | "updated_asc"
-                    | "title"
-            )
-        });
-        let valid_search_target = args
-            .search_target
-            .as_deref()
-            .is_none_or(|target| matches!(target, "all" | "title" | "description"));
+        let sort = match args.sort.as_deref() {
+            Some(raw) => SearchSort::parse_strict(raw),
+            None => Some(SearchSort::Relevance),
+        };
+        let search_target = match args.search_target.as_deref() {
+            Some(raw) => SearchTarget::parse_strict(raw),
+            None => Some(SearchTarget::All),
+        };
+        let (Some(sort), Some(search_target)) = (sort, search_target) else {
+            return tool_error(
+                "invalid_arguments",
+                "Check search filters, input lengths and the configured page limit.",
+            );
+        };
         if page == 0
             || page > self.max_page
             || size == 0
-            || !valid_sort
-            || !valid_search_target
             || args.query.as_ref().is_some_and(|q| q.chars().count() > 512)
             || args
                 .tag
@@ -102,27 +99,16 @@ impl CatalogTools {
                 "Check search filters, input lengths and the configured page limit.",
             );
         }
-        let allows_hash_exact = matches!(args.search_target.as_deref(), None | Some("all"));
-        let direct_exact = args
-            .query
-            .as_deref()
-            .and_then(crate::search::parse_query)
-            .is_some_and(|parsed| {
-                parsed.exact_workshop_id.is_some()
-                    && (parsed.numeric_prefix.is_none()
-                        || (allows_hash_exact && parsed.raw_trimmed.starts_with('#')))
-            });
+        let parsed = args.query.as_deref().and_then(crate::search::parse_query);
+        let direct_exact = is_direct_exact_query(parsed.as_ref(), search_target);
         let effective_source = args
             .source
             .unwrap_or_else(|| self.config_store.get().search.default_source);
-        let requires_steam_ranking =
-            !direct_exact && matches!(args.sort.as_deref(), Some("trend" | "toprated"));
+        let requires_steam_ranking = !direct_exact && sort.is_steam_only();
         if requires_steam_ranking && effective_source != SearchSource::Steam {
             return steam_ranking_unavailable(effective_source);
         }
-        let requires_catalog_sort =
-            !direct_exact && matches!(args.sort.as_deref(), Some("updated_asc" | "title"));
-        if requires_catalog_sort && args.source == Some(SearchSource::Steam) {
+        if !direct_exact && sort.is_catalog_only() && args.source == Some(SearchSource::Steam) {
             return tool_error(
                 "sort_unavailable",
                 "This sort is only supported by the catalog search source.",

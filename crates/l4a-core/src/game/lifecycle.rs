@@ -48,6 +48,50 @@ impl InsecureStatusCtx {
 }
 
 impl GameInstanceManager {
+    fn apply_hooked_snapshot(
+        &self,
+        cfg: &AppConfig,
+        pid: u32,
+        exe_path: Option<String>,
+        snapshot: &HookRuntimeSnapshot,
+        publish: bool,
+    ) -> GameInstanceStatus {
+        self.record_hooked_snapshot(pid, snapshot);
+        self.clear_auto_attach_backoff(pid);
+        let status = self.status_from_snapshot(cfg, exe_path, snapshot);
+        if publish {
+            self.publish_status(status.clone());
+        }
+        status
+    }
+
+    fn fail_probe_status(
+        &self,
+        state: GameInstanceState,
+        pid: u32,
+        exe_path: Option<String>,
+        resolved_exe_path: Option<String>,
+        hook_dll_staged: bool,
+        last_error: Option<String>,
+    ) -> GameInstanceStatus {
+        {
+            let mut st = self.state.lock().unwrap();
+            st.launching_until = None;
+            st.auto_attach_backoff = None;
+            st.last_hooked_snapshot = None;
+        }
+        let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
+        GameInstanceStatus {
+            state,
+            pid: Some(pid),
+            exe_path,
+            resolved_exe_path,
+            hook_dll_staged,
+            last_error,
+            ..Default::default()
+        }
+    }
+
     pub fn refresh_status(&self, cfg: &AppConfig) -> GameInstanceStatus {
         self.refresh_status_with_capture(cfg, StartupLockedSet::default)
     }
@@ -114,10 +158,7 @@ impl GameInstanceManager {
                 let hook_dll_staged = self.bridge.is_hook_dll_staged();
                 match self.bridge.ensure_attached(pid) {
                     Ok(snapshot) => {
-                        self.record_hooked_snapshot(pid, &snapshot);
-                        let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
-                        self.publish_status(status.clone());
-                        Ok(status)
+                        Ok(self.apply_hooked_snapshot(cfg, pid, exe_path, &snapshot, true))
                     }
                     Err(err) => {
                         let msg = err.to_string();
@@ -283,18 +324,7 @@ impl GameInstanceManager {
             resolved_exe_path: resolved_exe_str,
             hook_dll_staged: self.bridge.is_hook_dll_staged(),
             insecure_mode: combined_has_insecure,
-            can_attach_hook: false,
-            hook_attached: false,
-            hook_protocol_version: None,
-            current_map: None,
-            current_game_mode: None,
-            sv_pure_level: 0,
-            server_vanilla_mode: false,
-            addons_restricted_by_server: false,
-            mounted_vpk_count: 0,
-            mounted_addon_vpks: Vec::new(),
-            pending_main_menu_sync: false,
-            last_error: None,
+            ..Default::default()
         };
         self.publish_status(status.clone());
         Ok(status)
@@ -308,10 +338,7 @@ impl GameInstanceManager {
         engine_ready: bool,
     ) -> (Option<(u32, HookRuntimeSnapshot)>, bool) {
         if let Some(snapshot) = self.bridge.query_attached(pid) {
-            self.record_hooked_snapshot(pid, &snapshot);
-            self.clear_auto_attach_backoff(pid);
-            let status = self.status_from_snapshot(cfg, exe_path.map(str::to_owned), &snapshot);
-            self.publish_status(status);
+            self.apply_hooked_snapshot(cfg, pid, exe_path.map(str::to_owned), &snapshot, true);
             return (Some((pid, snapshot)), false);
         }
 
@@ -363,10 +390,7 @@ impl GameInstanceManager {
             }
             match self.bridge.ensure_attached(pid) {
                 Ok(snapshot) => {
-                    self.record_hooked_snapshot(pid, &snapshot);
-                    self.clear_auto_attach_backoff(pid);
-                    let status = self.status_from_snapshot(cfg, exe_path, &snapshot);
-                    self.publish_status(status);
+                    self.apply_hooked_snapshot(cfg, pid, exe_path, &snapshot, true);
                     return Ok(Some((pid, snapshot)));
                 }
                 Err(err) => {
@@ -444,43 +468,23 @@ impl GameInstanceManager {
                     ..Default::default()
                 }
             }
-            DiscoveredGameProcess::ElevationRequired { pid, exe_path } => {
-                {
-                    let mut st = self.state.lock().unwrap();
-                    st.launching_until = None;
-                    st.auto_attach_backoff = None;
-                    st.last_hooked_snapshot = None;
-                }
-                let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
-                GameInstanceStatus {
-                    state: GameInstanceState::ElevationRequired,
-                    pid: Some(pid),
-                    exe_path,
-                    resolved_exe_path,
-                    hook_dll_staged,
-                    last_error: cfg
-                        .enable_hotplug
-                        .then(|| "game.errors.elevationRequired".into()),
-                    ..Default::default()
-                }
-            }
-            DiscoveredGameProcess::SecuredInstance { pid, exe_path } => {
-                {
-                    let mut st = self.state.lock().unwrap();
-                    st.launching_until = None;
-                    st.auto_attach_backoff = None;
-                    st.last_hooked_snapshot = None;
-                }
-                let resolved_exe_path = resolved_exe_path.or_else(|| exe_path.clone());
-                GameInstanceStatus {
-                    state: GameInstanceState::RunningSecured,
-                    pid: Some(pid),
-                    exe_path,
-                    resolved_exe_path,
-                    hook_dll_staged,
-                    ..Default::default()
-                }
-            }
+            DiscoveredGameProcess::ElevationRequired { pid, exe_path } => self.fail_probe_status(
+                GameInstanceState::ElevationRequired,
+                pid,
+                exe_path,
+                resolved_exe_path,
+                hook_dll_staged,
+                cfg.enable_hotplug
+                    .then(|| "game.errors.elevationRequired".into()),
+            ),
+            DiscoveredGameProcess::SecuredInstance { pid, exe_path } => self.fail_probe_status(
+                GameInstanceState::RunningSecured,
+                pid,
+                exe_path,
+                resolved_exe_path,
+                hook_dll_staged,
+                None,
+            ),
             DiscoveredGameProcess::InsecureInstance {
                 pid,
                 exe_path,
@@ -581,9 +585,7 @@ impl GameInstanceManager {
                         self.state.lock().unwrap().cached_status.clone()
                     }
                 } else if let Some(snapshot) = self.bridge.query_attached(pid) {
-                    self.record_hooked_snapshot(pid, &snapshot);
-                    self.clear_auto_attach_backoff(pid);
-                    self.status_from_snapshot(cfg, exe_path, &snapshot)
+                    self.apply_hooked_snapshot(cfg, pid, exe_path, &snapshot, false)
                 } else if let Some(grace_snap) = (!manually_detached)
                     .then(|| self.map_loading_grace_snapshot(pid, engine_ready))
                     .flatten()
@@ -607,9 +609,7 @@ impl GameInstanceManager {
                     } else {
                         match self.bridge.ensure_attached(pid) {
                             Ok(snapshot) => {
-                                self.record_hooked_snapshot(pid, &snapshot);
-                                self.clear_auto_attach_backoff(pid);
-                                self.status_from_snapshot(cfg, exe_path, &snapshot)
+                                self.apply_hooked_snapshot(cfg, pid, exe_path, &snapshot, false)
                             }
                             Err(err) => {
                                 let msg = err.to_string();

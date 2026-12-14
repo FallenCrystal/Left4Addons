@@ -9,15 +9,11 @@ use l4a_protocol::{SearchQuery, WorkshopId};
 use serde_json::json;
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
-use workshop_support::{seed_partial_with_etag_raw, start_counting_keep_alive_server};
-
-async fn settle_keep_alive_pool() {
-    tokio::task::yield_now().await;
-    tokio::time::sleep(Duration::from_millis(5)).await;
-}
+use workshop_support::{
+    seed_partial_with_etag_raw, settle_keep_alive_pool, start_counting_keep_alive_server,
+};
 
 #[tokio::test]
 async fn catalog_backend_reuses_tcp_keep_alive_connections() {

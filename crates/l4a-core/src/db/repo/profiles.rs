@@ -1,8 +1,8 @@
-use super::LocalDb;
+use super::{group_rows_by_parent, LocalDb};
 use crate::error::CoreError;
 use l4a_protocol::{AddonId, LoadoutProfile, ProfileId};
 use rusqlite::{params, Connection};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 impl LocalDb {
     pub fn list_profiles(&self) -> Result<Vec<LoadoutProfile>, CoreError> {
@@ -17,18 +17,17 @@ impl LocalDb {
                     enabled_addon_ids: Vec::new(),
                 })
             })?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         if profiles.is_empty() {
             return Ok(profiles);
         }
 
-        let mut by_profile: HashMap<String, Vec<AddonId>> = HashMap::new();
-        let mut mem_stmt =
-            conn.prepare("SELECT profile_id, addon_id FROM profile_addons ORDER BY addon_id ASC")?;
-        for row in mem_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?))))? {
-            let (pid, aid) = row?;
-            by_profile.entry(pid).or_default().push(aid);
-        }
+        let mut by_profile = group_rows_by_parent(
+            &conn,
+            "SELECT profile_id, addon_id FROM profile_addons ORDER BY addon_id ASC",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?))),
+        )?;
         for p in &mut profiles {
             if let Some(addons) = by_profile.remove(p.id.as_str()) {
                 p.enabled_addon_ids = addons;

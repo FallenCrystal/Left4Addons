@@ -1,13 +1,82 @@
 use std::collections::HashSet;
 
-use l4a_protocol::{head_mounted_vpks, strip_win_dir_prefix};
+use l4a_protocol::head_mounted_vpks;
 
 use super::{
-    normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend, HookStateMachine,
-    IN_GAME_SOUNDSCRIPT_RELOAD_CMD, MAIN_MENU_DEFERRED_HUD_SYNC_CMD, MAIN_MENU_SYNC_CMD,
+    collect_unmanaged_addons_dir_vpks, vpk_match_key, vpk_paths_equivalent, EngineBackend,
+    HookStateMachine, IN_GAME_SOUNDSCRIPT_RELOAD_CMD, MAIN_MENU_DEFERRED_HUD_SYNC_CMD,
+    MAIN_MENU_SYNC_CMD,
 };
 
+fn head_order_differs(head_now: &[String], expected_head: &[String]) -> bool {
+    head_now.len() < expected_head.len()
+        || expected_head
+            .iter()
+            .enumerate()
+            .any(|(idx, exp)| !vpk_paths_equivalent(&head_now[idx], exp))
+}
+
 impl<B: EngineBackend> HookStateMachine<B> {
+    fn strand_pending_unmounts(&mut self, pending_unmounts: Vec<String>) {
+        if !pending_unmounts.is_empty() {
+            for path in pending_unmounts {
+                self.add_session_unmounted(&path);
+            }
+            self.dirty_in_game = true;
+        }
+    }
+
+    fn reconcile_in_game_vpks(
+        &mut self,
+        restricted: bool,
+        is_in_game: bool,
+        only_if_head_drifted: bool,
+        force_reload: bool,
+    ) {
+        let obs = self.backend.observe();
+        let to_unmount = self.unmounts_for_reconcile(&obs, restricted);
+        let session_mounts = if restricted {
+            Vec::new()
+        } else {
+            self.override_mounts_for_reconcile()
+        };
+        let head_before = head_mounted_vpks(&obs.mounted_vpks);
+        let head_order = if restricted {
+            Vec::new()
+        } else {
+            self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount)
+        };
+        let has_reordering =
+            !restricted && self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
+        let should_reorder_head = (!session_mounts.is_empty() || has_reordering)
+            && !head_order.is_empty()
+            && (!only_if_head_drifted || head_order_differs(head_before, &head_order));
+
+        if !force_reload && to_unmount.is_empty() && !should_reorder_head {
+            self.pending_transition_reload = false;
+            return;
+        }
+
+        let mut scope = self.enter_mutation_scope(is_in_game);
+        let unmounted = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
+        let unmounted_from_head = unmounted
+            .iter()
+            .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
+        if should_reorder_head {
+            let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
+        }
+        if force_reload || unmounted_from_head || should_reorder_head {
+            if is_in_game {
+                scope.reload_models_materials_and_textures();
+                scope.pending_transition_reload = false;
+            } else {
+                scope.pending_transition_reload = true;
+            }
+        } else {
+            scope.pending_transition_reload = false;
+        }
+    }
+
     /// Periodic ~250ms main-thread reconciliation:
     /// 1. When returning to Main Menu (`!is_connected`) after in-game hotplugging (`dirty_in_game`),
     ///    runs `update_addon_paths; mission_reload` (outside any `IMaterialSystem` lock!) so
@@ -38,19 +107,11 @@ impl<B: EngineBackend> HookStateMachine<B> {
                     self.pending_in_game_soundemitter_reload = true;
                     self.reloaded_soundscripts_in_map = false;
                 }
-                self.dirty_in_game = false;
-                self.dirty_hud_in_game = false;
-                self.session_reordered = false;
-                self.pending_transition_reload = false;
                 self.pending_main_menu_post_sync = !self.desired_enabled_addon_vpks.is_empty()
                     || !self.session_unmounted_vpks.is_empty();
                 self.pending_main_menu_post_sync_model_reload = false;
                 self.pending_main_menu_unmounts = std::mem::take(&mut self.session_unmounted_vpks);
-                self.was_connected = false;
-                self.was_in_game = false;
-                self.last_restricted_in_game = false;
-                self.last_strict_purity = false;
-                self.last_level_name_short.clear();
+                self.reset_session_tracking();
                 // Retail `ExecuteClientCmd` (`VEngineClient013[103]`) runs `Cbuf_Execute` synchronously,
                 // so run Main Menu cleanup immediately rather than leaving a reconnect race window.
                 self.reconcile_post_main_menu_cmd();
@@ -68,144 +129,18 @@ impl<B: EngineBackend> HookStateMachine<B> {
             let entered_gameplay = state.is_in_game && (!self.was_in_game || !self.was_connected);
 
             if map_changed || restriction_changed {
-                let obs = self.backend.observe();
-                if restricted {
-                    let to_evict = self.unmounts_for_reconcile(&obs, true);
-                    if !to_evict.is_empty() {
-                        let head_before = head_mounted_vpks(&obs.mounted_vpks);
-                        let mut scope = self.enter_mutation_scope(state.is_in_game);
-                        let evicted =
-                            scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
-                        let evicted_from_head = evicted
-                            .iter()
-                            .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
-                        if evicted_from_head {
-                            if state.is_in_game {
-                                scope.reload_models_materials_and_textures();
-                                scope.pending_transition_reload = false;
-                            } else {
-                                scope.pending_transition_reload = true;
-                            }
-                        } else {
-                            scope.pending_transition_reload = false;
-                        }
-                    } else {
-                        self.pending_transition_reload = false;
-                    }
-                } else {
-                    let to_unmount = self.unmounts_for_reconcile(&obs, false);
-                    let session_mounts = self.override_mounts_for_reconcile();
-                    let has_reordering =
-                        self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
-                    if !to_unmount.is_empty() || !session_mounts.is_empty() || has_reordering {
-                        let head_before = head_mounted_vpks(&obs.mounted_vpks);
-                        let head_order = self.build_in_game_head_order(
-                            &session_mounts,
-                            &obs.mounted_vpks,
-                            &to_unmount,
-                        );
-                        let mut scope = self.enter_mutation_scope(state.is_in_game);
-                        let unmounted =
-                            scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                        let unmounted_from_head = unmounted
-                            .iter()
-                            .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
-                        let should_reorder_head = (!session_mounts.is_empty() || has_reordering)
-                            && !head_order.is_empty();
-                        if should_reorder_head {
-                            let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
-                        }
-                        if unmounted_from_head || should_reorder_head {
-                            if state.is_in_game {
-                                scope.reload_models_materials_and_textures();
-                                scope.pending_transition_reload = false;
-                            } else {
-                                scope.pending_transition_reload = true;
-                            }
-                        } else {
-                            scope.pending_transition_reload = false;
-                        }
-                    } else {
-                        self.pending_transition_reload = false;
-                    }
-                }
+                self.reconcile_in_game_vpks(restricted, state.is_in_game, false, false);
                 self.last_level_name_short = new_map.to_string();
                 self.last_restricted_in_game = restricted;
                 self.last_strict_purity = strict_purity;
             } else if self.pending_transition_reload && state.is_in_game {
-                let obs = self.backend.observe();
-                if restricted {
-                    let to_evict = self.unmounts_for_reconcile(&obs, true);
-                    {
-                        let mut scope = self.enter_mutation_scope(true);
-                        let _ = scope.unmount_paths_internal(&to_evict, &obs.mounted_vpks, false);
-                        scope.reload_models_materials_and_textures();
-                        scope.pending_transition_reload = false;
-                    }
-                } else {
-                    let to_unmount = self.unmounts_for_reconcile(&obs, false);
-                    let session_mounts = self.override_mounts_for_reconcile();
-                    let has_reordering =
-                        self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
-                    let head_order = self.build_in_game_head_order(
-                        &session_mounts,
-                        &obs.mounted_vpks,
-                        &to_unmount,
-                    );
-                    {
-                        let mut scope = self.enter_mutation_scope(true);
-                        let _ = scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                        if (!session_mounts.is_empty() || has_reordering) && !head_order.is_empty()
-                        {
-                            let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
-                        }
-                        scope.reload_models_materials_and_textures();
-                        scope.pending_transition_reload = false;
-                    }
-                }
+                self.reconcile_in_game_vpks(restricted, true, false, true);
                 self.last_restricted_in_game = restricted;
                 self.last_strict_purity = strict_purity;
             } else if entered_gameplay {
                 // Same-map restart or quick reconnect (`c1m1_hotel -> c1m1_hotel`) still triggers
                 // `ShouldLoadAddons`, which resets `m_VPKFiles` to stale `g_AddonInfo` state.
-                let obs = self.backend.observe();
-                let to_unmount = self.unmounts_for_reconcile(&obs, restricted);
-                let session_mounts = if restricted {
-                    Vec::new()
-                } else {
-                    self.override_mounts_for_reconcile()
-                };
-                let head_now = head_mounted_vpks(&obs.mounted_vpks);
-                let head_order = if restricted {
-                    Vec::new()
-                } else {
-                    self.build_in_game_head_order(&session_mounts, &obs.mounted_vpks, &to_unmount)
-                };
-                let has_reordering =
-                    self.session_reordered && !self.desired_enabled_addon_vpks.is_empty();
-                let should_reorder_head = !restricted
-                    && (!session_mounts.is_empty() || has_reordering)
-                    && !head_order.is_empty()
-                    && (head_now.len() < head_order.len()
-                        || head_order
-                            .iter()
-                            .enumerate()
-                            .any(|(idx, exp)| !vpk_paths_equivalent(&head_now[idx], exp)));
-                if !to_unmount.is_empty() || should_reorder_head {
-                    let head_before = head_now;
-                    let mut scope = self.enter_mutation_scope(true);
-                    let unmounted =
-                        scope.unmount_paths_internal(&to_unmount, &obs.mounted_vpks, false);
-                    let unmounted_from_head = unmounted
-                        .iter()
-                        .any(|u| head_before.iter().any(|h| vpk_paths_equivalent(h, u)));
-                    if should_reorder_head {
-                        let _ = scope.mount_ordered_at_head(&head_order, &obs.mounted_vpks);
-                    }
-                    if unmounted_from_head || should_reorder_head {
-                        scope.reload_models_materials_and_textures();
-                    }
-                }
+                self.reconcile_in_game_vpks(restricted, true, true, false);
                 if !new_map.is_empty() {
                     self.last_level_name_short = new_map.to_string();
                 }
@@ -215,13 +150,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
         } else if state.is_connected {
             self.pending_main_menu_post_sync = false;
             self.pending_main_menu_post_sync_model_reload = false;
-            if !self.pending_main_menu_unmounts.is_empty() {
-                let stranded = std::mem::take(&mut self.pending_main_menu_unmounts);
-                for path in stranded {
-                    self.add_session_unmounted(&path);
-                }
-                self.dirty_in_game = true;
-            }
+            let stranded = std::mem::take(&mut self.pending_main_menu_unmounts);
+            self.strand_pending_unmounts(stranded);
             let new_map = state.level_name_short.trim();
             if !new_map.is_empty() {
                 self.last_level_name_short = new_map.to_string();
@@ -269,12 +199,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
 
         let obs = self.backend.observe();
         if obs.is_connected {
-            if !pending_unmounts.is_empty() {
-                for path in pending_unmounts {
-                    self.add_session_unmounted(&path);
-                }
-                self.dirty_in_game = true;
-            }
+            self.strand_pending_unmounts(pending_unmounts);
             return;
         }
 
@@ -284,29 +209,12 @@ impl<B: EngineBackend> HookStateMachine<B> {
             .iter()
             .map(|p| vpk_match_key(p))
             .collect();
-        let addons_dir = if obs.mod_dir.trim().is_empty() {
-            String::new()
-        } else {
-            format!("{}\\addons", normalize_win_path(&obs.mod_dir))
-        };
 
-        let mut to_evict = Vec::new();
-        for u in &pending_unmounts {
-            if obs.mounted_vpks.iter().any(|m| vpk_paths_equivalent(m, u)) {
-                to_evict.push(u.clone());
-            }
-        }
-        if !addons_dir.is_empty() {
-            for mounted in head_now {
-                let norm_m = normalize_win_path(mounted);
-                if strip_win_dir_prefix(&norm_m, &addons_dir).is_some()
-                    && !desired_keys.contains(&vpk_match_key(&norm_m))
-                    && !to_evict.iter().any(|e| vpk_paths_equivalent(e, &norm_m))
-                {
-                    to_evict.push(norm_m);
-                }
-            }
-        }
+        let mut to_evict: Vec<String> = pending_unmounts
+            .into_iter()
+            .filter(|u| obs.mounted_vpks.iter().any(|m| vpk_paths_equivalent(m, u)))
+            .collect();
+        collect_unmanaged_addons_dir_vpks(&obs.mod_dir, head_now, &desired_keys, &mut to_evict);
 
         let expected_head: Vec<String> = self
             .desired_enabled_addon_vpks
@@ -314,12 +222,8 @@ impl<B: EngineBackend> HookStateMachine<B> {
             .filter(|p| self.backend.path_exists_on_disk(p) && self.backend.can_encode_vpk_path(p))
             .cloned()
             .collect();
-        let head_order_drifted = !expected_head.is_empty()
-            && (head_now.len() < expected_head.len()
-                || expected_head
-                    .iter()
-                    .enumerate()
-                    .any(|(idx, exp)| !vpk_paths_equivalent(&head_now[idx], exp)));
+        let head_order_drifted =
+            !expected_head.is_empty() && head_order_differs(head_now, &expected_head);
 
         if to_evict.is_empty() && !head_order_drifted {
             return;

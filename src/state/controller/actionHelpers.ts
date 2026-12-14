@@ -1,5 +1,6 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react';
 import type { AddonBatchReport, GameInstanceStatus, WorkshopItemRecord } from '../../api/ipc';
+import { formatErrorMessage } from '../../shared/format';
 import { summarizeBatchReport, translateBackendMessage } from '../../utils/format';
 import type { BatchDialogPayload, MissingDependencyPrompt, NotifyFn, TranslateFn } from './types';
 
@@ -30,7 +31,7 @@ export interface ToggleSummaryReport {
 }
 
 export function formatErr(err: unknown, t: TranslateFn): string {
-  return translateBackendMessage(err instanceof Error ? err.message : String(err), t);
+  return translateBackendMessage(formatErrorMessage(err), t);
 }
 
 export function formatUnhookedEnableToast(

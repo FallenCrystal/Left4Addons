@@ -165,26 +165,17 @@ pub(crate) fn map_user_list_order(sort: Option<&str>) -> UserListOrder {
 }
 
 pub(crate) fn item_state_strings(state: ItemState) -> Vec<&'static str> {
-    let mut values = Vec::new();
-    if state.contains(ItemState::SUBSCRIBED) {
-        values.push("subscribed");
-    }
-    if state.contains(ItemState::LEGACY_ITEM) {
-        values.push("legacy");
-    }
-    if state.contains(ItemState::INSTALLED) {
-        values.push("installed");
-    }
-    if state.contains(ItemState::NEEDS_UPDATE) {
-        values.push("needs-update");
-    }
-    if state.contains(ItemState::DOWNLOADING) {
-        values.push("downloading");
-    }
-    if state.contains(ItemState::DOWNLOAD_PENDING) {
-        values.push("download-pending");
-    }
-    values
+    [
+        (ItemState::SUBSCRIBED, "subscribed"),
+        (ItemState::LEGACY_ITEM, "legacy"),
+        (ItemState::INSTALLED, "installed"),
+        (ItemState::NEEDS_UPDATE, "needs-update"),
+        (ItemState::DOWNLOADING, "downloading"),
+        (ItemState::DOWNLOAD_PENDING, "download-pending"),
+    ]
+    .into_iter()
+    .filter_map(|(flag, label)| state.contains(flag).then_some(label))
+    .collect()
 }
 
 #[cfg(test)]

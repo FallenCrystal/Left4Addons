@@ -151,10 +151,10 @@ export function safeDeleteObsoleteDependency(
   return deleteAddons(ctx, [`ws:${workshopId}`], deleteDiskFile, purgeKnownRecord);
 }
 
-export function openExternalUrl(url: string): void {
+export function openExternalUrl(_ctx: PreviewContext, url: string): void {
   if (typeof window !== 'undefined') {
     window.open(url, '_blank', 'noopener,noreferrer');
   }
 }
 
-export function openInFileManager(_path: string): void {}
+export function openInFileManager(_ctx: PreviewContext, _path: string): void {}

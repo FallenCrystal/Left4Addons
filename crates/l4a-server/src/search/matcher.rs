@@ -7,6 +7,11 @@ pub(super) enum TermMatch {
     Prefix,
 }
 
+enum TokenRef<'a> {
+    Word(&'a str),
+    Cjk(char),
+}
+
 pub(super) fn find_contiguous_query_match(
     query: &ParsedQuery,
     text: &TokenizedText,
@@ -37,7 +42,11 @@ pub(super) fn find_contiguous_query_match(
                     best = pick_better_pos_match(best, hit);
                 }
                 if sub_tokens.len() >= 2 {
-                    if let Some(hit) = find_word_seq_in_tokens(sub_tokens, tokens, *exact_only) {
+                    let seq: Vec<_> = sub_tokens
+                        .iter()
+                        .map(|s| (TokenRef::Word(s.as_str()), *exact_only))
+                        .collect();
+                    if let Some(hit) = find_token_seq_in_tokens(&seq, tokens) {
                         best = pick_better_pos_match(best, hit);
                     }
                 }
@@ -47,62 +56,26 @@ pub(super) fn find_contiguous_query_match(
     }
 
     // 2. Multi-term contiguous sequence match (e.g. "Early Days", "Chernobyl Part 2", "广州 增城")
-    let mut flat_exact_or_prefix = Vec::new();
+    let mut seq = Vec::new();
     for term in &query.terms {
         match term {
             QueryTerm::Cjk(chars) => {
-                for &c in chars {
-                    flat_exact_or_prefix.push((Token::Cjk(c), true));
-                }
+                seq.extend(chars.iter().map(|&c| (TokenRef::Cjk(c), true)));
             }
             QueryTerm::Word {
                 sub_tokens,
                 exact_only,
                 ..
             } => {
-                for sub in sub_tokens {
-                    flat_exact_or_prefix.push((Token::Word(sub.clone()), *exact_only));
-                }
+                seq.extend(
+                    sub_tokens
+                        .iter()
+                        .map(|sub| (TokenRef::Word(sub.as_str()), *exact_only)),
+                );
             }
         }
     }
-
-    if flat_exact_or_prefix.is_empty() || flat_exact_or_prefix.len() > tokens.len() {
-        return None;
-    }
-
-    let mut best: Option<(usize, TermMatch)> = None;
-    for start in 0..=(tokens.len() - flat_exact_or_prefix.len()) {
-        let mut kind = TermMatch::Exact;
-        let mut ok = true;
-        for (offset, (qtok, exact_only)) in flat_exact_or_prefix.iter().enumerate() {
-            let dtok = &tokens[start + offset];
-            let is_last = offset + 1 == flat_exact_or_prefix.len();
-            match (qtok, dtok) {
-                (Token::Cjk(qc), Token::Cjk(dc)) if qc == dc => {}
-                (Token::Word(qw), Token::Word(dw)) if qw == dw => {}
-                (Token::Word(qw), Token::Word(dw))
-                    if is_last
-                        && !*exact_only
-                        && qw.chars().count() >= MIN_PREFIX_LEN
-                        && dw.starts_with(qw.as_str()) =>
-                {
-                    kind = TermMatch::Prefix;
-                }
-                _ => {
-                    ok = false;
-                    break;
-                }
-            }
-        }
-        if ok {
-            best = pick_better_pos_match(best, (start, kind));
-            if start == 0 && kind == TermMatch::Exact {
-                break;
-            }
-        }
-    }
-    best
+    find_token_seq_in_tokens(&seq, tokens)
 }
 
 fn pick_better_pos_match(
@@ -227,10 +200,9 @@ fn find_word_in_tokens(
     best
 }
 
-fn find_word_seq_in_tokens(
-    seq: &[String],
+fn find_token_seq_in_tokens(
+    seq: &[(TokenRef<'_>, bool)],
     tokens: &[Token],
-    exact_only: bool,
 ) -> Option<(usize, TermMatch)> {
     if seq.is_empty() || seq.len() > tokens.len() {
         return None;
@@ -239,24 +211,30 @@ fn find_word_seq_in_tokens(
     for start in 0..=(tokens.len() - seq.len()) {
         let mut kind = TermMatch::Exact;
         let mut ok = true;
-        for (off, q) in seq.iter().enumerate() {
-            let Some(dw) = tokens[start + off].as_word() else {
-                ok = false;
-                break;
-            };
-            let is_last = off + 1 == seq.len();
-            if dw == q {
-                continue;
+        for (offset, (qtok, exact_only)) in seq.iter().enumerate() {
+            let is_last = offset + 1 == seq.len();
+            match (qtok, &tokens[start + offset]) {
+                (TokenRef::Cjk(qc), Token::Cjk(dc)) if qc == dc => {}
+                (TokenRef::Word(qw), Token::Word(dw)) if *qw == dw => {}
+                (TokenRef::Word(qw), Token::Word(dw))
+                    if is_last
+                        && !*exact_only
+                        && qw.chars().count() >= MIN_PREFIX_LEN
+                        && dw.starts_with(qw) =>
+                {
+                    kind = TermMatch::Prefix;
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
             }
-            if is_last && !exact_only && q.chars().count() >= MIN_PREFIX_LEN && dw.starts_with(q) {
-                kind = TermMatch::Prefix;
-                continue;
-            }
-            ok = false;
-            break;
         }
         if ok {
             best = pick_better_pos_match(best, (start, kind));
+            if start == 0 && kind == TermMatch::Exact {
+                break;
+            }
         }
     }
     best

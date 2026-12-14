@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef } from 'react';
+import { useCallback, useMemo } from 'react';
 import { ArrowRight, Ban, Folder, Inbox, Layers, Package } from 'lucide-react';
 import type { AddonFolder } from '../../../api/ipc';
 import { DragGhostPortal } from './DragGhostPortal';
 import {
-  evaluateOrganizeDrop as evaluateOrganizeDropRule,
   resolveOrganizeDropTarget,
   type OrganizeDragSource,
   type OrganizeDropKind,
@@ -12,12 +11,6 @@ import {
 import { usePointerDragSession } from './usePointerDragSession';
 
 export type { OrganizeDragSource };
-
-export function evaluateOrganizeDrop(
-  ...args: Parameters<typeof evaluateOrganizeDropRule>
-): ReturnType<typeof evaluateOrganizeDropRule> {
-  return evaluateOrganizeDropRule(...args);
-}
 
 const AUTO_EXPAND_DELAY_MS = 520;
 
@@ -43,25 +36,6 @@ export function useOrganizeDragDrop({
   onDropAddonsToFolder: (addonIds: string[], targetFolderId: string | null) => void;
   onDropFolderToParent: (folderId: string, newParentId: string | null) => void;
 }) {
-  const latestRef = useRef({
-    folders,
-    expandedIds,
-    busy,
-    onExpandFolder,
-    onDropAddonsToFolder,
-    onDropFolderToParent,
-  });
-  useEffect(() => {
-    latestRef.current = {
-      folders,
-      expandedIds,
-      busy,
-      onExpandFolder,
-      onDropAddonsToFolder,
-      onDropFolderToParent,
-    };
-  });
-
   const {
     activeDrag,
     hoveredTarget,
@@ -69,9 +43,9 @@ export function useOrganizeDragDrop({
     startPointerDrag,
   } = usePointerDragSession<OrganizeDragSource, OrganizeHoverResult>({
     noDragSelector: INTERACTIVE_NO_DRAG_SELECTOR,
-    canStart: () => !latestRef.current.busy,
+    canStart: () => !busy,
     resolveTarget: (clientX, clientY, fallbackTarget, source) =>
-      resolveOrganizeDropTarget(clientX, clientY, fallbackTarget, source, latestRef.current.folders),
+      resolveOrganizeDropTarget(clientX, clientY, fallbackTarget, source, folders),
     areTargetsEqual: (a, b) => {
       const az = a?.zone ?? null;
       const bz = b?.zone ?? null;
@@ -86,20 +60,19 @@ export function useOrganizeDragDrop({
       delayMs: AUTO_EXPAND_DELAY_MS,
       getExpandId: (target) => target?.autoExpandId ?? null,
       canExpand: (id) =>
-        !latestRef.current.expandedIds.has(id) &&
-        latestRef.current.folders.some((f) => f.parentId === id),
-      onExpand: (id) => latestRef.current.onExpandFolder(id),
+        !expandedIds.has(id) && folders.some((f) => f.parentId === id),
+      onExpand: onExpandFolder,
     },
     onDrop: (source, target) => {
       const zone = target?.zone ?? null;
-      if (!zone || !zone.valid || latestRef.current.busy) return;
+      if (!zone || !zone.valid || busy) return;
       if (source.kind === 'addons') {
-        latestRef.current.onDropAddonsToFolder(
+        onDropAddonsToFolder(
           source.addonIds,
           zone.kind === 'unorganized' ? null : zone.folderId,
         );
       } else {
-        latestRef.current.onDropFolderToParent(
+        onDropFolderToParent(
           source.folderId,
           zone.kind === 'root' ? null : zone.folderId,
         );

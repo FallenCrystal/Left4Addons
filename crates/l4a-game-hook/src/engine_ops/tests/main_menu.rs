@@ -2,7 +2,7 @@ use l4a_protocol::{
     GameSessionPhase, HookRpcRequest, HookRpcResponse, HotplugApplyOptions, HotplugReloadHints,
 };
 
-use super::MockEngineBackend;
+use super::{addon_path, pak01_path, MockEngineBackend};
 use crate::engine_ops::{
     vpk_paths_equivalent, HookStateMachine, MAIN_MENU_EXTRA_RELOAD_CMD, MAIN_MENU_SYNC_CMD,
     MODEL_AND_MAT_RELOAD_PSEUDO_CMD,
@@ -42,15 +42,9 @@ fn unmount_vpks_matches_case_insensitively_and_tracks_session_unmounts() {
 
     // Temporary pre-unmount (`record_session_unmount = false`) must release file locks without
     // poisoning `session_unmounted_vpks` if the subsequent disk mutation is cancelled/rolled back!
-    let mut backend2 = MockEngineBackend::new_main_menu();
-    backend2.is_connected = true;
-    backend2.is_in_game = true;
-    backend2.level_name_short = "c1m1_hotel".to_string();
-    let mut machine2 = HookStateMachine::new(backend2, true);
+    let mut machine2 = HookStateMachine::new(MockEngineBackend::new_in_game("c1m1_hotel"), true);
     let resp2 = machine2.handle_request(HookRpcRequest::UnmountVpks {
-        paths: vec![
-            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk".into(),
-        ],
+        paths: vec![addon_path("old_mod.vpk")],
         record_session_unmount: false,
         expected_map: None,
     });
@@ -64,17 +58,10 @@ fn unmount_vpks_matches_case_insensitively_and_tracks_session_unmounts() {
 #[test]
 fn main_menu_post_sync_tick_evicts_remounted_dummy_vpks_after_deferred_cbuf_execute() {
     let mut backend = MockEngineBackend::new_main_menu();
-    let real_skin =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
-            .to_string();
-    let dummy_ws =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\workshop\12345.vpk"
-            .to_string();
-    let pak01 =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
-    backend.remove_disk_file(
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk",
-    );
+    let real_skin = addon_path("new_skin.vpk");
+    let dummy_ws = addon_path(r"workshop\12345.vpk");
+    let pak01 = pak01_path();
+    backend.remove_disk_file(&addon_path("old_mod.vpk"));
     backend.add_disk_file(&dummy_ws);
     let mut machine = HookStateMachine::new(backend, true);
 
@@ -89,7 +76,7 @@ fn main_menu_post_sync_tick_evicts_remounted_dummy_vpks_after_deferred_cbuf_exec
 
     // Simulate real L4D2 `CEngine::Frame -> Cbuf_Execute("update_addon_paths")` running *after*
     // `PollInputState` returns, which re-scans `addons\workshop\*.vpk` and mounts `dummy_ws`!
-    machine.backend_mut().mounted_vpks = vec![dummy_ws.clone(), real_skin.clone(), pak01.clone()];
+    machine.backend_mut().mounted_vpks = vec![dummy_ws.clone(), real_skin.clone(), pak01];
 
     machine.tick_reconcile();
     assert!(!machine.needs_periodic_reconcile());
@@ -99,11 +86,7 @@ fn main_menu_post_sync_tick_evicts_remounted_dummy_vpks_after_deferred_cbuf_exec
         &real_skin
     ));
     assert!(
-        !machine
-            .backend()
-            .mounted_vpks
-            .iter()
-            .any(|m| vpk_paths_equivalent(m, &dummy_ws)),
+        !machine.backend().is_mounted(&dummy_ws),
         "post-frame reconcile must evict Dummy VPKs remounted by asynchronous update_addon_paths"
     );
 }
@@ -111,15 +94,11 @@ fn main_menu_post_sync_tick_evicts_remounted_dummy_vpks_after_deferred_cbuf_exec
 #[test]
 fn main_menu_hotplug_runs_update_addon_paths_and_mounts_ahead_of_pak01() {
     let mut backend = MockEngineBackend::new_main_menu();
-    backend.remove_disk_file(
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk",
-    );
+    let old_vpk = addon_path("old_mod.vpk");
+    let new_vpk = addon_path("new_skin.vpk");
+    backend.remove_disk_file(&old_vpk);
 
     let mut machine = HookStateMachine::new(backend, true);
-    let new_vpk = r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
-        .to_string();
-    let old_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk".to_string();
 
     let resp = machine.handle_request(HookRpcRequest::ApplyHotplug {
         unmount_vpks: vec![old_vpk],
@@ -164,11 +143,8 @@ fn main_menu_hotplug_runs_update_addon_paths_and_mounts_ahead_of_pak01() {
 #[test]
 fn main_menu_disabling_all_addons_still_evicts_dummy_vpks_on_reconcile() {
     let mut backend = MockEngineBackend::new_main_menu();
-    let dummy_ws =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\workshop\99999.vpk"
-            .to_string();
-    let pak01 =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+    let dummy_ws = addon_path(r"workshop\99999.vpk");
+    let pak01 = pak01_path();
     backend.mounted_vpks = vec![pak01.clone()];
     let mut machine = HookStateMachine::new(backend, true);
 
@@ -179,7 +155,7 @@ fn main_menu_disabling_all_addons_still_evicts_dummy_vpks_on_reconcile() {
         hints: HotplugReloadHints::default(),
         options: HotplugApplyOptions::default(),
     });
-    machine.backend_mut().mounted_vpks = vec![dummy_ws.clone(), pak01.clone()];
+    machine.backend_mut().mounted_vpks = vec![dummy_ws, pak01.clone()];
     machine.tick_reconcile();
     // Post-sync reconcile evicts dummy VPKs even when zero real addons remain enabled.
     let snapshot = machine.current_snapshot();

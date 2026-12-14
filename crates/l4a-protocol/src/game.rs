@@ -228,6 +228,7 @@ pub fn strip_win_dir_prefix<'a>(norm_path: &'a str, norm_prefix: &str) -> Option
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum GameInstanceState {
     #[default]
@@ -243,6 +244,7 @@ pub enum GameInstanceState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum GameSessionPhase {
     #[default]
@@ -265,6 +267,7 @@ impl GameSessionPhase {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields = nullable))]
 #[serde(rename_all = "camelCase")]
 pub struct GameInstanceStatus {
     #[serde(default)]
@@ -292,10 +295,13 @@ pub struct GameInstanceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_game_mode: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<u8>", optional))]
     pub sv_pure_level: u8,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub server_vanilla_mode: bool,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub addons_restricted_by_server: bool,
     #[serde(default)]
     pub mounted_vpk_count: usize,
@@ -308,6 +314,7 @@ pub struct GameInstanceStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields = nullable))]
 #[serde(rename_all = "camelCase")]
 pub struct LaunchGameRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,6 +382,7 @@ impl HotplugReloadHints {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct HotplugSyncReport {
     #[serde(default)]

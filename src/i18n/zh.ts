@@ -32,7 +32,6 @@ export const zh = {
     edit: '编辑',
     delete: '删除',
     rename: '重命名',
-    move: '移动',
     download: '下载',
     update: '更新',
     retry: '重试',
@@ -303,7 +302,6 @@ export const zh = {
     batchDone: '已完成 {{ok}} 项对账处理',
     batchPartial: '成功 {{ok}} 项，失败 {{failed}} 项',
     selectAll: '全选',
-    help: '帮助',
     helpTitle: '目录对账与操作后果说明',
     helpIntro:
       '当手动安装目录 (addons) 与创意工坊目录 (addons/workshop) 的文件或 Dummy 占位包状态不一致时，会出现在此列表中。',

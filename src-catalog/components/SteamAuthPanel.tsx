@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, UserCheck, UserX } from 'lucide-react';
 import {
+  formatErrorMessage,
   getSteamStatus,
   reconnectSteam,
   setSteamRefreshToken,
@@ -10,7 +11,6 @@ import {
   switchSteamAnonymous,
   type CatalogSteamStatus,
 } from '../api';
-import { formatErrorMessage } from './shared/errorMessage';
 import { connectionTone } from './shared/statusTone';
 import { CredentialsAuthTab } from './steam/CredentialsAuthTab';
 import { QrAuthTab } from './steam/QrAuthTab';
@@ -67,10 +67,18 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
     };
   }, [flow?.state, flowActive, onNotify, onSteamUpdated]);
 
-  const runAction = async (action: () => Promise<void>) => {
+  const runSteamAction = async (
+    action: () => Promise<CatalogSteamStatus | unknown>,
+    options?: { refreshStatus?: boolean; toast?: string },
+  ) => {
     setBusy(true);
     try {
-      await action();
+      const result = await action();
+      const next = options?.refreshStatus
+        ? await getSteamStatus()
+        : (result as CatalogSteamStatus);
+      onSteamUpdated(next);
+      if (options?.toast) onNotify(options.toast);
     } catch (err) {
       onNotify(formatErrorMessage(err), 'error');
     } finally {
@@ -78,44 +86,19 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
     }
   };
 
-  const handleStartQr = () =>
-    runAction(async () => {
-      await startQrAuth();
-      onSteamUpdated(await getSteamStatus());
-    });
-
+  const handleStartQr = () => runSteamAction(() => startQrAuth(), { refreshStatus: true });
   const handleStartCredentials = (accountName: string, password: string) =>
-    runAction(async () => {
-      await startCredentialsAuth(accountName, password);
-      onSteamUpdated(await getSteamStatus());
-    });
-
+    runSteamAction(() => startCredentialsAuth(accountName, password), { refreshStatus: true });
   const handleSubmitGuard = (flowId: string, code: string) =>
-    runAction(async () => {
-      await submitSteamGuardCode(flowId, code);
-      onSteamUpdated(await getSteamStatus());
-    });
-
+    runSteamAction(() => submitSteamGuardCode(flowId, code), { refreshStatus: true });
   const handleSaveToken = (accountName: string, refreshToken: string) =>
-    runAction(async () => {
-      const next = await setSteamRefreshToken(accountName, refreshToken);
-      onSteamUpdated(next);
-      onNotify('Refresh Token 已验证并写入 catalog.toml');
+    runSteamAction(() => setSteamRefreshToken(accountName, refreshToken), {
+      toast: 'Refresh Token 已验证并写入 catalog.toml',
     });
-
   const handleAnonymous = () =>
-    runAction(async () => {
-      const next = await switchSteamAnonymous();
-      onSteamUpdated(next);
-      onNotify('已切换回匿名 SteamKit CM 会话');
-    });
-
+    runSteamAction(() => switchSteamAnonymous(), { toast: '已切换回匿名 SteamKit CM 会话' });
   const handleReconnect = () =>
-    runAction(async () => {
-      const next = await reconnectSteam();
-      onSteamUpdated(next);
-      onNotify('已重新建立 Steam CM 会话');
-    });
+    runSteamAction(() => reconnectSteam(), { toast: '已重新建立 Steam CM 会话' });
 
   return (
     <>

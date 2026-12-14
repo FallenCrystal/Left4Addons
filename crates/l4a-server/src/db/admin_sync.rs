@@ -53,29 +53,20 @@ impl ServerRepo {
                 r
             } else {
                 WorkshopItemRecord {
-                    workshop_id: wid,
-                    file_type: WorkshopFileType::Item,
-                    status: req.status,
-                    title: req
-                        .title
-                        .filter(|s| !s.trim().is_empty())
-                        .unwrap_or_else(|| format!("Workshop #{wid}")),
                     description: req.description,
-                    creator_steam_id: None,
-                    creator_name: None,
                     preview_url: req.preview_url.filter(|s| !s.trim().is_empty()),
-                    previews: Vec::new(),
                     file_url: req.file_url.filter(|s| !s.trim().is_empty()),
-                    file_size: None,
-                    time_created: None,
                     time_updated: Some(now.timestamp()),
-                    tags: Vec::new(),
                     dependencies: req.dependencies.unwrap_or_default(),
-                    collection_children: Vec::new(),
-                    subscriptions: None,
-                    favorites: None,
-                    source: MetadataSource::AdminOverride,
-                    fetched_at: now,
+                    ..crate::empty_item_record(
+                        wid,
+                        req.status,
+                        req.title
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| format!("Workshop #{wid}")),
+                        MetadataSource::AdminOverride,
+                        now,
+                    )
                 }
             };
 
@@ -116,21 +107,21 @@ impl ServerRepo {
             let before = Self::get_item_bucket_tx(tx, wid_i64)?;
             let after = tx
                 .query_row(
-                    "UPDATE workshop_items
-                     SET is_admin_override = 0,
-                         source = 'catalog_server',
-                         visibility_verified_epoch = CASE
-                             WHEN catalog_indexed = 1
-                              AND status = 'active'
-                              AND (is_listed IS NULL OR is_listed = 1)
-                             THEN CASE
-                                 WHEN is_listed IS NULL THEN 0
-                                 ELSE COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)
-                             END
-                             ELSE NULL
-                         END
-                     WHERE workshop_id = ?1
-                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
+                    concat!(
+                        "UPDATE workshop_items
+                         SET is_admin_override = 0,
+                             source = 'catalog_server',
+                             visibility_verified_epoch = ",
+                        visibility_verified_epoch_sql!(
+                            indexed: "catalog_indexed",
+                            status: "status",
+                            not_override: "1 = 1",
+                            listed: "is_listed",
+                            epoch: "COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)",
+                        ),
+                        " WHERE workshop_id = ?1
+                         RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed"
+                    ),
                     params![wid_i64],
                     |r| ItemCountBucket::from_row(r, 0),
                 )
@@ -221,13 +212,13 @@ impl ServerRepo {
         let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], |r| {
             Ok(AuditLogEntry {
                 id: r.get(0)?,
-                workshop_id: r.opt_workshop_id(1)?,
+                workshop_id: r.get_opt_wid(1)?,
                 actor: r.get(2)?,
                 action: r.get(3)?,
                 reason: r.get(4)?,
-                status: r.opt_json_enum(5, WorkshopItemStatus::Unknown)?,
+                status: r.get_opt_enum(5, WorkshopItemStatus::Unknown)?,
                 time_updated: r.get(6)?,
-                created_at: r.rfc3339_or(7, Utc::now())?,
+                created_at: r.get_rfc3339(7)?,
             })
         })?;
         let mut out = Vec::new();
@@ -366,10 +357,10 @@ impl ServerRepo {
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
-                    r.json_enum(0, WorkshopItemStatus::Unknown)?,
-                    r.json_enum(1, WorkshopFileType::Item)?,
-                    r.bool_col(2)?,
-                    r.opt_bool_col(3)?,
+                    r.get_enum(0, WorkshopItemStatus::Unknown)?,
+                    r.get_enum(1, WorkshopFileType::Item)?,
+                    r.get_bool(2)?,
+                    r.get_opt_bool(3)?,
                     r.get::<_, i64>(4)?.max(0) as u64,
                 ))
             })?;

@@ -144,10 +144,6 @@ impl AddonListFile {
         }
     }
 
-    pub fn reconcile_enabled_vpks(&mut self, on_disk_relative_vpks: &[String]) {
-        self.reconcile_vpks(on_disk_relative_vpks, &[]);
-    }
-
     /// Reorders existing `.vpk` entries by priority (`prioritized_relative_vpks[0]` = highest priority,
     /// mounted at `m_VPKFiles[0]` to override entries below it) while preserving:
     /// - each entry's existing `"0"` / `"1"` checkbox state and original casing;

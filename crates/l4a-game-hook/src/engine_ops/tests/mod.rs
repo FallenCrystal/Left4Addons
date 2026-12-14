@@ -49,31 +49,61 @@ pub(crate) struct MockEngineBackend {
     pub(super) mutation_ends: usize,
 }
 
+pub(super) const TEST_MOD_DIR: &str = r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2";
+
+pub(super) fn addon_path(name: &str) -> String {
+    format!(r"{TEST_MOD_DIR}\addons\{name}")
+}
+
+pub(super) fn pak01_path() -> String {
+    format!(r"{TEST_MOD_DIR}\pak01_dir.vpk")
+}
+
 impl MockEngineBackend {
     pub(crate) fn new_main_menu() -> Self {
+        let old_mod = addon_path("old_mod.vpk");
+        let new_skin = addon_path("new_skin.vpk");
         let mut b = Self {
             pid: 4242,
             is_connected: false,
             is_in_game: false,
             level_name: String::new(),
             level_name_short: String::new(),
-            mod_dir: r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2".to_string(),
+            mod_dir: TEST_MOD_DIR.to_string(),
             // Match real L4D2 ShouldLoadAddons order: custom addons at HEAD [0..k], pak01_dir.vpk after!
-            mounted_vpks: vec![
-                r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk"
-                    .to_string(),
-                r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk"
-                    .to_string(),
-            ],
+            mounted_vpks: vec![old_mod.clone(), pak01_path()],
             ..Default::default()
         };
-        b.add_disk_file(
-            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk",
-        );
-        b.add_disk_file(
-            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk",
-        );
+        b.add_disk_file(&old_mod);
+        b.add_disk_file(&new_skin);
         b
+    }
+
+    pub(super) fn new_in_game(level_short: &str) -> Self {
+        let mut b = Self::new_main_menu();
+        b.is_connected = true;
+        b.is_in_game = true;
+        b.set_map(level_short);
+        b
+    }
+
+    pub(super) fn set_map(&mut self, level_short: &str) {
+        self.level_name = format!("maps/{level_short}.bsp");
+        self.level_name_short = level_short.to_string();
+    }
+
+    pub(super) fn disconnect_to_menu(&mut self) {
+        self.is_connected = false;
+        self.is_in_game = false;
+        self.level_name.clear();
+        self.level_name_short.clear();
+        self.executed_cmds.clear();
+    }
+
+    pub(super) fn is_mounted(&self, path: &str) -> bool {
+        self.mounted_vpks
+            .iter()
+            .any(|m| vpk_paths_equivalent(m, path))
     }
 
     pub(super) fn add_disk_file(&mut self, p: &str) {
@@ -129,21 +159,6 @@ impl EngineBackend for MockEngineBackend {
         self.mutation_depth = 0;
         self.mutation_ends += 1;
         self.unlock_render_thread();
-    }
-
-    fn add_vpk_head(&mut self, path: &str) {
-        assert!(
-            self.mutation_depth > 0,
-            "add_vpk_head called outside filesystem mutation scope"
-        );
-        let norm = normalize_win_path(path);
-        if !self
-            .mounted_vpks
-            .iter()
-            .any(|m| vpk_paths_equivalent(m, &norm))
-        {
-            self.mounted_vpks.insert(0, norm);
-        }
     }
 
     fn reorder_or_add_vpk_head(&mut self, path: &str) {

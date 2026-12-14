@@ -6,6 +6,7 @@ import type {
   FilterEvaluationTarget,
   FilterItemVerdict,
 } from '../../api/ipc';
+import { formatErrorMessage } from '../../shared/format';
 import {
   buildAddonFilterTarget,
   isAutomaticFilterTargetEnabled,
@@ -262,7 +263,7 @@ export function useFilterEvaluationQueue({
               return;
             }
             const sig = policySigRef.current;
-            const error = err instanceof Error ? err.message : String(err);
+            const error = formatErrorMessage(err);
             if (
               !targetStillEligible(target.targetKey, target.revisionHint) ||
               isCurrentEvaluation(target.targetKey, reqRev)

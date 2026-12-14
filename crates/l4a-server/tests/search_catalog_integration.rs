@@ -1,15 +1,10 @@
 mod common;
 
-use axum::http::StatusCode;
-use chrono::Utc;
 use common::{
-    catalog_default_state, json_request, sample_item,
+    catalog_default_state, sample_item,
     search::{search_result_ids, search_with_mode},
 };
-use l4a_protocol::{
-    MetadataSource, SearchResponse, WorkshopFileType, WorkshopId, WorkshopItemRecord,
-    WorkshopItemStatus,
-};
+use l4a_protocol::{MetadataSource, WorkshopFileType, WorkshopId, WorkshopItemRecord};
 use l4a_server::{build_router, upstream::MockWorkshopUpstream, ServerState};
 use std::sync::Arc;
 
@@ -46,74 +41,50 @@ async fn search_items_supports_catalog_sorts_and_title_relevance() {
         ),
         (9007, "MissionX", None, Some(99), Some(75), Some(1)),
     ] {
-        state
-            .repo
-            .upsert_item(
-                &WorkshopItemRecord {
-                    workshop_id: WorkshopId(id),
-                    file_type: WorkshopFileType::Item,
-                    status: WorkshopItemStatus::Active,
-                    title: title.into(),
-                    description: description.map(str::to_owned),
-                    creator_steam_id: None,
-                    creator_name: None,
-                    preview_url: None,
-                    previews: vec![],
-                    file_url: None,
-                    file_size: None,
-                    time_created: created,
-                    time_updated: updated,
-                    tags: vec!["Campaign".into()],
-                    dependencies: vec![],
-                    collection_children: vec![],
-                    subscriptions,
-                    favorites: None,
-                    source: MetadataSource::AdminOverride,
-                    fetched_at: Utc::now(),
-                },
-                true,
-                false,
-            )
-            .unwrap();
+        let item = WorkshopItemRecord {
+            description: description.map(str::to_owned),
+            creator_steam_id: None,
+            creator_name: None,
+            preview_url: None,
+            previews: vec![],
+            file_size: None,
+            time_created: created,
+            time_updated: updated,
+            tags: vec!["Campaign".into()],
+            subscriptions,
+            favorites: None,
+            source: MetadataSource::AdminOverride,
+            ..sample_item(id, title, 0, None)
+        };
+        state.repo.upsert_item(&item, true, false).unwrap();
     }
     let app = build_router(state);
-    let search = async |params: &str| {
-        let (status, bytes) = json_request(
-            &app,
-            "GET",
-            &format!("/api/v1/items/search{params}"),
-            vec![],
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{params}");
-        let response: SearchResponse = serde_json::from_slice(&bytes).unwrap();
-        let ids: Vec<_> = response
-            .items
-            .iter()
-            .map(|item| item.workshop_id.0)
-            .collect();
-        (response.total, ids)
-    };
 
     for (params, expected) in [
         (
-            "?sort=updated_asc",
+            "sort=updated_asc",
             [9006, 9003, 9001, 9002, 9004, 9007, 9005],
         ),
-        ("?sort=title", [9004, 9005, 9006, 9001, 9003, 9002, 9007]),
+        ("sort=title", [9004, 9005, 9006, 9001, 9003, 9002, 9007]),
         (
-            "?sort=subscriptions",
+            "sort=subscriptions",
             [9004, 9005, 9006, 9002, 9003, 9007, 9001],
         ),
-        ("?sort=newest", [9007, 9003, 9002, 9006, 9004, 9001, 9005]),
-        ("?sort=updated", [9005, 9007, 9004, 9002, 9001, 9003, 9006]),
+        ("sort=newest", [9007, 9003, 9002, 9006, 9004, 9001, 9005]),
+        ("sort=updated", [9005, 9007, 9004, 9002, 9001, 9003, 9006]),
         ("", [9005, 9004, 9006, 9002, 9003, 9007, 9001]),
     ] {
-        assert_eq!(search(params).await, (7, expected.to_vec()), "{params}");
+        assert_eq!(
+            search_result_ids(&app, params).await,
+            (7, expected.to_vec()),
+            "{params}"
+        );
     }
-    for params in ["?q=%20MiSSIon_%20", "?q=mission_&sort=relevance"] {
-        assert_eq!(search(params).await, (4, vec![9001, 9002, 9003, 9004]));
+    for params in ["q=%20MiSSIon_%20", "q=mission_&sort=relevance"] {
+        assert_eq!(
+            search_result_ids(&app, params).await,
+            (4, vec![9001, 9002, 9003, 9004])
+        );
     }
     for (sort, expected) in [
         ("relevance", [9001, 9002, 9003, 9004]),
@@ -124,12 +95,16 @@ async fn search_items_supports_catalog_sorts_and_title_relevance() {
         ("newest", [9003, 9002, 9004, 9001]),
     ] {
         for (page, items) in [(1, &expected[..2]), (2, &expected[2..]), (3, &[][..])] {
-            let params = format!("?q=mission_&sort={sort}&page={page}&pageSize=2");
-            assert_eq!(search(&params).await, (4, items.to_vec()), "{params}");
+            let params = format!("q=mission_&sort={sort}&page={page}&pageSize=2");
+            assert_eq!(
+                search_result_ids(&app, &params).await,
+                (4, items.to_vec()),
+                "{params}"
+            );
         }
     }
     assert_eq!(
-        search("?q=in%20the%20description").await,
+        search_result_ids(&app, "q=in%20the%20description").await,
         (2, vec![9005, 9006])
     );
 }
@@ -373,35 +348,33 @@ async fn search_handles_spaceless_compounds_pinyin_and_avoids_description_noise(
     );
 
     let app = build_router(state);
-    let search_ids = async |params: &str| {
-        let (status, bytes) = json_request(
-            &app,
-            "GET",
-            &format!("/api/v1/items/search?{params}"),
-            vec![],
-            None,
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{params}");
-        let response: SearchResponse = serde_json::from_slice(&bytes).unwrap();
-        let ids: Vec<u64> = response.items.iter().map(|i| i.workshop_id.0).collect();
-        (response.total, ids)
-    };
 
     // DayBreak & lowercase daybreak find Day Break v2 and exclude Paradise of Doom & Friday Breaking
     for q in ["q=DayBreak", "q=daybreak", "q=Day%20Break", "q=day_break"] {
-        assert_eq!(search_ids(q).await, (1, vec![2750097524]), "{q}");
+        assert_eq!(
+            search_result_ids(&app, q).await,
+            (1, vec![2750097524]),
+            "{q}"
+        );
     }
 
     // EarlyDays & lowercase earlydays find all 6 parts and exclude Extended Subtitles
     let expected_early: Vec<u64> = (1..=6).map(|p| 3560883920 + p).collect();
     for q in ["q=EarlyDays", "q=earlydays", "q=Early%20Days"] {
-        assert_eq!(search_ids(q).await, (6, expected_early.clone()), "{q}");
+        assert_eq!(
+            search_result_ids(&app, q).await,
+            (6, expected_early.clone()),
+            "{q}"
+        );
     }
 
     // 增城 / zengcheng find 广州增城 without pulling in 宜昌市2 from description rant
     for q in ["q=zengcheng", "q=%E5%A2%9E%E5%9F%8E"] {
-        assert_eq!(search_ids(q).await, (1, vec![2396847377]), "{q}");
+        assert_eq!(
+            search_result_ids(&app, q).await,
+            (1, vec![2396847377]),
+            "{q}"
+        );
     }
 
     // 广州 / guangzhou / guang zhou find 广州增城 without pulling in Pearl River Rage or Kuro models
@@ -411,43 +384,51 @@ async fn search_handles_spaceless_compounds_pinyin_and_avoids_description_noise(
         "q=guang%20zhou",
         "q=guangzhouzengcheng",
     ] {
-        assert_eq!(search_ids(q).await, (1, vec![2396847377]), "{q}");
+        assert_eq!(
+            search_result_ids(&app, q).await,
+            (1, vec![2396847377]),
+            "{q}"
+        );
     }
 
     // Explicit Survivors tag with 广州 falls back to description and finds the survivor model
     assert_eq!(
-        search_ids("q=%E5%B9%BF%E5%B7%9E&tag=Survivors").await,
+        search_result_ids(&app, "q=%E5%B9%BF%E5%B7%9E&tag=Survivors").await,
         (1, vec![3087112386])
     );
 
     // yichang finds both 宜昌市2 (direct title) and 宜昌市V5.01 (pinyin title)
     assert_eq!(
-        search_ids("q=yichang").await,
+        search_result_ids(&app, "q=yichang").await,
         (2, vec![3578078027, 2802325803])
     );
 
     // Description fallback still works when primary fields have zero hits (map code, city in desc, company)
-    assert_eq!(search_ids("q=zc1_m1").await, (1, vec![2396847377]));
     assert_eq!(
-        search_ids("q=Liwan%20District").await,
+        search_result_ids(&app, "q=zc1_m1").await,
+        (1, vec![2396847377])
+    );
+    assert_eq!(
+        search_result_ids(&app, "q=Liwan%20District").await,
         (1, vec![3756711360])
     );
     assert_eq!(
-        search_ids("q=%E5%8D%97%E5%AE%81").await,
+        search_result_ids(&app, "q=%E5%8D%97%E5%AE%81").await,
         (1, vec![3115675033])
     );
     assert_eq!(
-        search_ids("q=%E5%BA%93%E6%B4%9B").await,
+        search_result_ids(&app, "q=%E5%BA%93%E6%B4%9B").await,
         (1, vec![3087112386])
     );
 
     // Creator search & Steam URL direct search
     assert_eq!(
-        search_ids("q=%E9%95%BF%E8%BF%9C%E7%9A%84%E6%A2%A6").await,
+        search_result_ids(&app, "q=%E9%95%BF%E8%BF%9C%E7%9A%84%E6%A2%A6").await,
         (1, vec![2396847377])
     );
     assert_eq!(
-        search_ids(
+        search_result_ids(
+            &app,
             "q=https%3A%2F%2Fsteamcommunity.com%2Fsharedfiles%2Ffiledetails%2F%3Fid%3D2396847377"
         )
         .await,

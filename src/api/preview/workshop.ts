@@ -35,7 +35,7 @@ export function syncWorkshop(ctx: PreviewContext): SyncReport {
   };
 }
 
-export function searchWorkshop(query: SearchQuery): SearchResponse {
+export function searchWorkshop(_ctx: PreviewContext, query: SearchQuery): SearchResponse {
   const rawQuery = (query.query ?? '').trim();
   const directId = extractWorkshopIdInput(rawQuery);
   const q = rawQuery.toLowerCase();
@@ -95,7 +95,7 @@ export function searchWorkshop(query: SearchQuery): SearchResponse {
   };
 }
 
-export function fetchWorkshopItem(workshopId: string): WorkshopItemRecord {
+export function fetchWorkshopItem(_ctx: PreviewContext, workshopId: string): WorkshopItemRecord {
   const item = PREVIEW_CATALOG.find((entry) => entry.workshopId === workshopId.trim());
   if (!item) {
     throw new IpcError('not_found', `Workshop item ${workshopId} not found`);
@@ -103,7 +103,10 @@ export function fetchWorkshopItem(workshopId: string): WorkshopItemRecord {
   return structuredClone(item);
 }
 
-export function checkWorkshopDependencies(workshopId: string): DependencyCheckResult {
+export function checkWorkshopDependencies(
+  _ctx: PreviewContext,
+  workshopId: string,
+): DependencyCheckResult {
   const item = PREVIEW_CATALOG.find((entry) => entry.workshopId === workshopId.trim());
   return {
     workshopId,
@@ -126,7 +129,7 @@ export function downloadWorkshopItem(
   if (existing && existing.installState === 'installed') {
     return structuredClone(existing);
   }
-  const meta = fetchWorkshopItem(workshopId);
+  const meta = fetchWorkshopItem(ctx, workshopId);
   const fileName = `[${meta.workshopId}] ${meta.title.replace(/\s+/g, '_')}.vpk`;
   const addon: AddonSummary = {
     ...(existing ?? {}),
@@ -185,7 +188,7 @@ export function updateWorkshopItem(
   return ctx.commitValue(existing);
 }
 
-export function cancelDownload(_workshopId: string): boolean {
+export function cancelDownload(_ctx: PreviewContext, _workshopId: string): boolean {
   return false;
 }
 

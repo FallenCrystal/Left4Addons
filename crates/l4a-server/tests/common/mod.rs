@@ -57,6 +57,30 @@ pub async fn json_request(
     (status, bytes)
 }
 
+pub async fn request_json<T: serde::de::DeserializeOwned>(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    headers: Vec<(&str, &str)>,
+    body: Option<serde_json::Value>,
+) -> T {
+    let (status, bytes) = json_request(app, method, uri, headers, body).await;
+    assert_eq!(status, StatusCode::OK, "{method} {uri}");
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+pub async fn get_json<T: serde::de::DeserializeOwned>(app: &axum::Router, uri: &str) -> T {
+    request_json(app, "GET", uri, vec![], None).await
+}
+
+pub async fn post_json<T: serde::de::DeserializeOwned>(
+    app: &axum::Router,
+    uri: &str,
+    body: serde_json::Value,
+) -> T {
+    request_json(app, "POST", uri, vec![], Some(body)).await
+}
+
 pub fn sample_item(
     id: u64,
     title: &str,

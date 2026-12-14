@@ -113,6 +113,12 @@ export function McpToolSpecCard({
     },
   ] as const;
 
+  const setToolDescription = (key: (typeof toolSpecs)[number]['key'], value?: string) =>
+    onUpdateDraft((curr) => ({
+      ...curr,
+      toolDescriptions: { ...(curr.toolDescriptions ?? {}), [key]: value },
+    }));
+
   return (
     <section className="cat-card">
       <div className="cat-card-header">
@@ -157,33 +163,9 @@ export function McpToolSpecCard({
             maxLength={2000}
             minHeight={74}
             containerClassName="cat-subcard"
-            onChange={(value) =>
-              onUpdateDraft((curr) => ({
-                ...curr,
-                toolDescriptions: {
-                  ...(curr.toolDescriptions ?? {}),
-                  [item.key]: value,
-                },
-              }))
-            }
-            onFillDefault={(defaultText) =>
-              onUpdateDraft((curr) => ({
-                ...curr,
-                toolDescriptions: {
-                  ...(curr.toolDescriptions ?? {}),
-                  [item.key]: defaultText,
-                },
-              }))
-            }
-            onReset={() =>
-              onUpdateDraft((curr) => ({
-                ...curr,
-                toolDescriptions: {
-                  ...(curr.toolDescriptions ?? {}),
-                  [item.key]: undefined,
-                },
-              }))
-            }
+            onChange={(value) => setToolDescription(item.key, value)}
+            onFillDefault={(defaultText) => setToolDescription(item.key, defaultText)}
+            onReset={() => setToolDescription(item.key, undefined)}
           />
         ))}
       </div>

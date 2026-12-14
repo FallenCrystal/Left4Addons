@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { ExternalLink, RefreshCw, Unlock, X } from 'lucide-react';
 import {
   clearItemOverride,
+  formatErrorMessage,
   getAdminItemDetail,
   overrideCatalogItem,
   refreshAdminItem,
@@ -11,7 +12,6 @@ import {
 import { ItemMetadataSection } from './inspector/ItemMetadataSection';
 import { ItemOverrideForm } from './inspector/ItemOverrideForm';
 import { ItemRevisionsTable } from './inspector/ItemRevisionsTable';
-import { formatErrorMessage } from './shared/errorMessage';
 import { itemStatusTone } from './shared/statusTone';
 import { useCopyToClipboard } from './shared/useCopyToClipboard';
 

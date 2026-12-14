@@ -1,6 +1,6 @@
 use super::metadata::{parse_enum, serialize_enum};
-use super::row_ext::RowExt;
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
 use chrono::Utc;
 use l4a_protocol::{
@@ -39,39 +39,37 @@ fn map_exclusion_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterExclusionR
 }
 
 impl LocalDb {
-    pub fn list_filter_exclusions(&self) -> Result<Vec<FilterExclusionRecord>, CoreError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+    fn query_filter_exclusions_tx(
+        conn: &Connection,
+        only_addon_id: Option<&AddonId>,
+    ) -> Result<Vec<FilterExclusionRecord>, CoreError> {
+        let mut stmt = conn.prepare_cached(
             "SELECT fe.addon_id, fe.display_level, fe.bind_fingerprint, fe.bound_fingerprint,
                     fe.note, fe.created_at, fe.updated_at, a.install_state, a.content_hash
              FROM filter_exclusions fe
              LEFT JOIN addons a ON a.id = fe.addon_id
+             WHERE (?1 IS NULL OR fe.addon_id = ?1)
              ORDER BY fe.updated_at DESC, fe.addon_id ASC",
         )?;
-        let rows = stmt.query_map([], map_exclusion_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
+        let out = stmt
+            .query_map(
+                params![only_addon_id.map(AddonId::as_str)],
+                map_exclusion_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(out)
+    }
+
+    pub fn list_filter_exclusions(&self) -> Result<Vec<FilterExclusionRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        Self::query_filter_exclusions_tx(&conn, None)
     }
 
     fn get_filter_exclusion_tx(
         tx: &Connection,
         addon_id: &AddonId,
     ) -> Result<Option<FilterExclusionRecord>, CoreError> {
-        let record = tx
-            .query_row(
-                "SELECT fe.addon_id, fe.display_level, fe.bind_fingerprint, fe.bound_fingerprint,
-                        fe.note, fe.created_at, fe.updated_at, a.install_state, a.content_hash
-                 FROM filter_exclusions fe
-                 LEFT JOIN addons a ON a.id = fe.addon_id
-                 WHERE fe.addon_id = ?1",
-                params![addon_id.as_str()],
-                map_exclusion_row,
-            )
-            .optional()?;
-        Ok(record)
+        Ok(Self::query_filter_exclusions_tx(tx, Some(addon_id))?.pop())
     }
 
     pub fn upsert_filter_exclusion(

@@ -1,6 +1,6 @@
 use crate::db::codec::RowExt;
 use crate::db::{OverlayItemMeta, ServerRepo, StoredItemMeta};
-use chrono::{DateTime, Utc};
+use chrono::DateTime;
 use l4a_protocol::{
     AdminItemDetailResponse, ItemRevisionEntry, MetadataSource, WorkshopCollectionRecord,
     WorkshopDependency, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
@@ -24,35 +24,35 @@ fn stored_item_meta_from_row(
 ) -> rusqlite::Result<StoredItemMeta> {
     let record = WorkshopItemRecord {
         workshop_id,
-        file_type: r.json_enum(offset, WorkshopFileType::Item)?,
-        status: r.json_enum(offset + 1, WorkshopItemStatus::Unknown)?,
+        file_type: r.get_enum(offset, WorkshopFileType::Item)?,
+        status: r.get_enum(offset + 1, WorkshopItemStatus::Unknown)?,
         title: r.get(offset + 2)?,
         description: r.get(offset + 3)?,
         creator_steam_id: r.get(offset + 4)?,
         creator_name: r.get(offset + 5)?,
         preview_url: r.get(offset + 6)?,
-        previews: r.json_or_default(offset + 7)?,
+        previews: r.get_json_or_default(offset + 7)?,
         file_url: r.get(offset + 8)?,
         file_size: r.get::<_, Option<i64>>(offset + 9)?.map(|v| v as u64),
         time_created: r.get(offset + 10)?,
         time_updated: r.get(offset + 11)?,
-        tags: r.json_or_default(offset + 12)?,
+        tags: r.get_json_or_default(offset + 12)?,
         dependencies: Vec::new(),
-        collection_children: r.json_or_default(offset + 13)?,
+        collection_children: r.get_json_or_default(offset + 13)?,
         subscriptions: r.get::<_, Option<i64>>(offset + 14)?.map(|v| v as u64),
         favorites: r.get::<_, Option<i64>>(offset + 15)?.map(|v| v as u64),
-        source: r.json_enum(offset + 17, MetadataSource::CatalogServer)?,
-        fetched_at: r.rfc3339_or(offset + 18, Utc::now())?,
+        source: r.get_enum(offset + 17, MetadataSource::CatalogServer)?,
+        fetched_at: r.get_rfc3339(offset + 18)?,
     };
     Ok(StoredItemMeta {
         record,
-        is_admin_override: r.bool_col(offset + 16)?,
-        last_verified_at: r.rfc3339_or(offset + 20, DateTime::UNIX_EPOCH)?,
-        visibility_verified_at: r.rfc3339_or(offset + 24, DateTime::UNIX_EPOCH)?,
-        removed_at: r.opt_rfc3339_or_now(offset + 19)?,
+        is_admin_override: r.get_bool(offset + 16)?,
+        last_verified_at: r.get_rfc3339_or(offset + 20, DateTime::UNIX_EPOCH)?,
+        visibility_verified_at: r.get_rfc3339_or(offset + 24, DateTime::UNIX_EPOCH)?,
+        removed_at: r.get_opt_rfc3339_or_now(offset + 19)?,
         steam_version: r.get(offset + 21)?,
-        catalog_indexed: r.bool_col(offset + 22)?,
-        is_listed: r.opt_bool_col(offset + 23)?,
+        catalog_indexed: r.get_bool(offset + 22)?,
+        is_listed: r.get_opt_bool(offset + 23)?,
         consumer_appid: r.get(offset + 25)?,
     })
 }
@@ -120,7 +120,7 @@ impl ServerRepo {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
                 let raw_id: i64 = r.get(0)?;
-                let wid = r.workshop_id(0)?;
+                let wid = r.get_wid(0)?;
                 Ok((raw_id, wid, stored_item_meta_from_row(wid, r, 1)?))
             })?;
             for row in rows {
@@ -149,11 +149,11 @@ impl ServerRepo {
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
                 Ok((
-                    r.workshop_id(0)?,
+                    r.get_wid(0)?,
                     WorkshopDependency {
-                        workshop_id: r.workshop_id(1)?,
+                        workshop_id: r.get_wid(1)?,
                         title: r.get(2)?,
-                        required: r.bool_col(3)?,
+                        required: r.get_bool(3)?,
                     },
                 ))
             })?;
@@ -186,9 +186,9 @@ impl ServerRepo {
         )?;
         let rows = stmt.query_map(params![parent_i64], |r| {
             Ok(WorkshopDependency {
-                workshop_id: r.workshop_id(0)?,
+                workshop_id: r.get_wid(0)?,
                 title: r.get(1)?,
-                required: r.bool_col(2)?,
+                required: r.get_bool(2)?,
             })
         })?;
         let mut out = Vec::new();
@@ -241,14 +241,14 @@ impl ServerRepo {
                 let mut stmt = snapshot.prepare(&sql)?;
                 let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
                     Ok((
-                        r.workshop_id(0)?,
+                        r.get_wid(0)?,
                         OverlayItemMeta {
-                            status: r.json_enum(1, WorkshopItemStatus::Unknown)?,
-                            is_admin_override: r.bool_col(2)?,
-                            visibility_verified_at: r.rfc3339_or(3, DateTime::UNIX_EPOCH)?,
+                            status: r.get_enum(1, WorkshopItemStatus::Unknown)?,
+                            is_admin_override: r.get_bool(2)?,
+                            visibility_verified_at: r.get_rfc3339_or(3, DateTime::UNIX_EPOCH)?,
                             steam_version: r.get(4)?,
-                            catalog_indexed: r.bool_col(5)?,
-                            is_listed: r.opt_bool_col(6)?,
+                            catalog_indexed: r.get_bool(5)?,
+                            is_listed: r.get_opt_bool(6)?,
                             creator_name: r.get(7)?,
                             override_record: None,
                         },
@@ -353,12 +353,12 @@ impl ServerRepo {
         let rows = stmt.query_map(params![wid], |r| {
             Ok(ItemRevisionEntry {
                 id: r.get(0)?,
-                status: r.json_enum(1, WorkshopItemStatus::Unknown)?,
+                status: r.get_enum(1, WorkshopItemStatus::Unknown)?,
                 title: r.get(2)?,
                 time_updated: r.get(3)?,
-                dependencies: r.json_or_default(4)?,
-                source: r.json_enum(5, MetadataSource::SteamKit)?,
-                recorded_at: r.rfc3339_or(6, Utc::now())?,
+                dependencies: r.get_json_or_default(4)?,
+                source: r.get_enum(5, MetadataSource::SteamKit)?,
+                recorded_at: r.get_rfc3339(6)?,
             })
         })?;
         let mut out = Vec::new();

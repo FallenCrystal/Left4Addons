@@ -197,14 +197,25 @@ export function useSettingsDraft({
     [config, configsEqual, onSaveConfig],
   );
 
+  const pickGameFields = (
+    src: AppConfig,
+    enableHotplug = src.enableHotplug,
+  ): Pick<
+    AppConfig,
+    'enableHotplug' | 'enableLiveHotplug' | 'inheritSteamLaunchArgs' | 'gameExePath' | 'gameLaunchArgs'
+  > => ({
+    enableHotplug,
+    enableLiveHotplug: src.enableLiveHotplug,
+    inheritSteamLaunchArgs: src.inheritSteamLaunchArgs,
+    gameExePath: src.gameExePath ?? null,
+    gameLaunchArgs: src.gameLaunchArgs,
+  });
+
   const mergeGameFields = useCallback(
     (curr: AppConfig, saved: AppConfig): AppConfig => ({
       ...curr,
-      enableHotplug: saved.enableHotplug,
-      enableLiveHotplug: saved.enableLiveHotplug,
-      inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
+      ...pickGameFields(saved),
       gameExePath: saved.gameExePath,
-      gameLaunchArgs: saved.gameLaunchArgs,
     }),
     [],
   );
@@ -212,14 +223,7 @@ export function useSettingsDraft({
   const flushGameDraft = useCallback(async (): Promise<AppConfig | null> => {
     if (!draft) return config;
     return savePartialDraft({
-      nextConfig: {
-        ...config,
-        enableHotplug: draft.enableHotplug,
-        enableLiveHotplug: draft.enableLiveHotplug,
-        inheritSteamLaunchArgs: draft.inheritSteamLaunchArgs,
-        gameExePath: draft.gameExePath ?? null,
-        gameLaunchArgs: draft.gameLaunchArgs,
-      },
+      nextConfig: { ...config, ...pickGameFields(draft) },
       blocked: busy || filterStatusBusy || gameBusy,
       mergeSaved: mergeGameFields,
     });
@@ -228,14 +232,7 @@ export function useSettingsDraft({
   const setHotplugEnabled = useCallback(
     async (enabled: boolean): Promise<boolean> => {
       const saved = await savePartialDraft({
-        nextConfig: {
-          ...config,
-          enableHotplug: enabled,
-          enableLiveHotplug: effective.enableLiveHotplug,
-          inheritSteamLaunchArgs: effective.inheritSteamLaunchArgs,
-          gameExePath: effective.gameExePath ?? null,
-          gameLaunchArgs: effective.gameLaunchArgs,
-        },
+        nextConfig: { ...config, ...pickGameFields(effective, enabled) },
         blocked: busy || filterStatusBusy || gameBusy,
         skipIfEqual: false,
         mergeSaved: mergeGameFields,
@@ -272,13 +269,7 @@ export function useSettingsDraft({
     return () => onRegisterFlushGameDraft?.(null);
   }, [onRegisterFlushGameDraft]);
 
-  const gameDirty =
-    draft !== null &&
-    (draft.enableHotplug !== config.enableHotplug ||
-      draft.enableLiveHotplug !== config.enableLiveHotplug ||
-      draft.inheritSteamLaunchArgs !== config.inheritSteamLaunchArgs ||
-      (draft.gameExePath ?? null) !== (config.gameExePath ?? null) ||
-      draft.gameLaunchArgs !== config.gameLaunchArgs);
+  const gameDirty = draft !== null && !dequal(pickGameFields(draft), pickGameFields(config));
 
   const filterDirty =
     draft !== null &&

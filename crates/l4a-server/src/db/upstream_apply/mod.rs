@@ -1,23 +1,24 @@
 mod restrictions;
 mod tombstone;
 
+use self::restrictions::check_observation_freshness;
 use super::codec::{workshop_id_to_i64, RowExt};
 use super::counts::{CountsDelta, ItemCountBucket};
 use super::items::dependency_requirements;
 use super::{
-    is_stale_steam_version, CatalogIndexPolicy, RestrictionKind, RestrictionMarker, ServerRepo,
+    is_stale_steam_version, CatalogIndexPolicy, RestrictionMarker, ServerRepo,
     UpstreamApplySummary, STATE_BACKFILL_CURSOR, STATE_BACKFILL_SYNCED_TOTAL,
     STATE_REMOTE_WORKSHOP_TOTAL,
 };
 use crate::upstream::WorkshopObservation;
 use chrono::DateTime;
 use l4a_protocol::{WorkshopFetchOutcome, WorkshopId, WorkshopItemStatus};
-use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
+use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::HashMap;
 use std::sync::Arc;
 
 impl ServerRepo {
-    fn with_upstream_write_tx<T>(
+    pub(super) fn with_upstream_write_tx<T>(
         &self,
         f: impl FnOnce(
             &Transaction<'_>,
@@ -25,15 +26,20 @@ impl ServerRepo {
             &mut HashMap<WorkshopId, Option<RestrictionMarker>>,
         ) -> anyhow::Result<T>,
     ) -> anyhow::Result<T> {
-        let mut writer = self.lock_writer()?;
-        let tx = writer.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut delta = CountsDelta::default();
-        let mut pending_negatives = HashMap::new();
-        let result = f(&tx, &mut delta, &mut pending_negatives)?;
-        tx.commit()?;
-        self.apply_counts_delta(delta);
-        self.apply_pending_negatives(pending_negatives);
-        Ok(result)
+        self.with_immediate_tx(
+            |tx| {
+                let mut delta = CountsDelta::default();
+                let mut pending_negatives = HashMap::new();
+                Ok((
+                    f(tx, &mut delta, &mut pending_negatives)?,
+                    (delta, pending_negatives),
+                ))
+            },
+            |repo, (delta, pending_negatives)| {
+                repo.apply_counts_delta(delta);
+                repo.apply_pending_negatives(pending_negatives);
+            },
+        )
     }
 
     /// 将 SteamKit CM 上游拉取结果原子写入缓存库（默认纳入公开目录索引）。
@@ -132,11 +138,11 @@ impl ServerRepo {
                 let prior = lookup
                     .query_row([wid], |row| {
                         Ok((
-                            row.bool_col(0)?,
-                            row.bool_col(1)?,
-                            row.bool_col(2)?,
-                            row.bool_col(3)?,
-                            row.rfc3339_or(4, DateTime::UNIX_EPOCH)?,
+                            row.get_bool(0)?,
+                            row.get_bool(1)?,
+                            row.get_bool(2)?,
+                            row.get_bool(3)?,
+                            row.get_rfc3339_or(4, DateTime::UNIX_EPOCH)?,
                             row.get::<_, Option<i64>>(5)?,
                         ))
                     })
@@ -261,33 +267,15 @@ impl ServerRepo {
                     summary.skipped_overrides += 1;
                     continue;
                 }
-                let incoming_version = match &observation.outcome {
-                    WorkshopFetchOutcome::Found { item }
-                        if item.status != WorkshopItemStatus::PrivateOrUnavailable =>
-                    {
-                        item.time_updated
-                    }
-                    _ => None,
-                };
-                let latest_negative = pending_negatives
-                    .get(&wid)
-                    .copied()
-                    .unwrap_or_else(|| negatives.get(&wid).copied());
-                let stale_version = existing
-                    .as_ref()
-                    .is_some_and(|prev| is_stale_steam_version(prev.steam_version, incoming_version))
-                    || latest_negative.is_some_and(|prev| {
-                        is_stale_steam_version(prev.steam_version, incoming_version)
-                    });
-                let stale_hard_negative = latest_negative.is_some_and(|prev| {
-                    prev.kind != RestrictionKind::UnlistedSearchOnly
-                        && observed_at <= prev.observed_at
-                });
-                if existing
-                    .as_ref()
-                    .is_some_and(|prev| observed_at <= prev.last_verified_at)
-                    || stale_hard_negative
-                    || stale_version
+                let freshness = check_observation_freshness(
+                    observation,
+                    existing.as_ref(),
+                    &negatives,
+                    pending_negatives,
+                );
+                if freshness.metadata_stale_on_existing
+                    || freshness.stale_hard_negative
+                    || freshness.stale_version
                 {
                     let can_promote_existing = promote_catalog
                         && observation.listed
@@ -305,17 +293,20 @@ impl ServerRepo {
                         let prev = existing.as_ref().expect("checked above");
                         let before = prev.count_bucket();
                         let after = tx
-                            .prepare_cached(
+                            .prepare_cached(concat!(
                                 "UPDATE workshop_items
                                  SET catalog_indexed = 1,
-                                     visibility_verified_epoch = CASE
-                                         WHEN status = 'active' AND is_admin_override = 0
-                                         THEN COALESCE(visibility_verified_epoch, unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)
-                                         ELSE NULL
-                                     END
-                                 WHERE workshop_id = ?1 AND catalog_indexed = 0 AND is_listed = 1
-                                 RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
-                            )?
+                                     visibility_verified_epoch = ",
+                                visibility_verified_epoch_sql!(
+                                    indexed: "1",
+                                    status: "status",
+                                    not_override: "is_admin_override = 0",
+                                    listed: "1",
+                                    epoch: "COALESCE(visibility_verified_epoch, unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)",
+                                ),
+                                " WHERE workshop_id = ?1 AND catalog_indexed = 0 AND is_listed = 1
+                                 RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed"
+                            ))?
                             .query_row(params![workshop_id_to_i64(wid)?], |r| {
                                 ItemCountBucket::from_row(r, 0)
                             })
@@ -337,12 +328,7 @@ impl ServerRepo {
                     continue;
                 }
 
-                let stale_unlisted_marker = existing.is_none()
-                    && latest_negative.is_some_and(|prev| {
-                        prev.kind == RestrictionKind::UnlistedSearchOnly
-                            && observed_at <= prev.observed_at
-                    });
-                if stale_unlisted_marker {
+                if freshness.stale_unlisted_marker {
                     let allow_unlisted_detail_cache = !observation.listed
                         && matches!(
                             &observation.outcome,
@@ -355,14 +341,8 @@ impl ServerRepo {
                     }
                 }
 
-                let visibility_stale_on_existing = existing
-                    .as_ref()
-                    .is_some_and(|prev| observed_at <= prev.visibility_verified_at);
-
-                let (status, source, reason) = match &observation.outcome {
-                    WorkshopFetchOutcome::Found { item }
-                        if item.status != WorkshopItemStatus::PrivateOrUnavailable =>
-                    {
+                if let WorkshopFetchOutcome::Found { item } = &observation.outcome {
+                    if item.status != WorkshopItemStatus::PrivateOrUnavailable {
                         if i64::try_from(wid.as_u64()).is_err() {
                             continue;
                         }
@@ -375,10 +355,10 @@ impl ServerRepo {
                                     != dependency_requirements(&item.dependencies)
                         });
                         let (next_listed, next_vis_at, next_steam_ver, next_indexed) =
-                            if visibility_stale_on_existing {
+                            if freshness.visibility_stale_on_existing {
                                 (None, None, item.time_updated, None)
-                            } else if stale_unlisted_marker {
-                                let marker = latest_negative.expect("checked above");
+                            } else if freshness.stale_unlisted_marker {
+                                let marker = freshness.latest_negative.expect("checked above");
                                 (
                                     Some(false),
                                     Some(marker.observed_at),
@@ -428,42 +408,29 @@ impl ServerRepo {
                                 delta,
                             )?;
                         }
-                        if latest_negative.is_some() || pending_negatives.contains_key(&wid) {
+                        if freshness.latest_negative.is_some()
+                            || pending_negatives.contains_key(&wid)
+                        {
                             pending_negatives.insert(wid, None);
                         }
                         summary.active_upserted += 1;
                         continue;
                     }
-                    WorkshopFetchOutcome::Found { item } => {
-                        (item.status, item.source, "Steam CM 上游标记私密或不可用")
-                    }
-                    WorkshopFetchOutcome::Removed { source, reason, .. } => (
-                        WorkshopItemStatus::Removed,
-                        *source,
-                        reason.as_deref().unwrap_or("Steam CM 上游标记已下架"),
-                    ),
-                    WorkshopFetchOutcome::PrivateOrUnavailable { source, reason, .. } => (
-                        WorkshopItemStatus::PrivateOrUnavailable,
-                        *source,
-                        reason.as_deref().unwrap_or("Steam CM 上游标记私密或不可用"),
-                    ),
-                };
-                if visibility_stale_on_existing {
+                }
+
+                if freshness.visibility_stale_on_existing {
                     summary.skipped_stale += 1;
                     continue;
                 }
-                if Self::apply_restricted_observation_tx(
+                if Self::apply_non_active_observation_tx(
                     tx,
-                    wid,
+                    observation,
                     existing.as_ref(),
-                    latest_negative,
-                    observed_at,
-                    status,
-                    source,
-                    reason,
+                    freshness.latest_negative,
                     pending_negatives,
                     delta,
-                )? {
+                )? == Some(true)
+                {
                     summary.tombstoned += 1;
                 }
             }
@@ -496,7 +463,7 @@ impl ServerRepo {
         };
         let rows = stmt.query_map(
             params![verified_before, after_epoch, after_id, limit as i64],
-            |row| Ok((row.get(0)?, row.workshop_id(1)?)),
+            |row| Ok((row.get(0)?, row.get_wid(1)?)),
         )?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
     }

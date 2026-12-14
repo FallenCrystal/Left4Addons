@@ -53,11 +53,11 @@ pub(super) struct ItemCountBucket {
 impl ItemCountBucket {
     pub(super) fn from_row(row: &Row<'_>, offset: usize) -> rusqlite::Result<Self> {
         Ok(Self {
-            status: row.json_enum(offset, WorkshopItemStatus::Unknown)?,
-            file_type: row.json_enum(offset + 1, WorkshopFileType::Item)?,
-            is_admin_override: row.bool_col(offset + 2)?,
-            catalog_indexed: row.bool_col(offset + 3)?,
-            is_listed: row.opt_bool_col(offset + 4)?,
+            status: row.get_enum(offset, WorkshopItemStatus::Unknown)?,
+            file_type: row.get_enum(offset + 1, WorkshopFileType::Item)?,
+            is_admin_override: row.get_bool(offset + 2)?,
+            catalog_indexed: row.get_bool(offset + 3)?,
+            is_listed: row.get_opt_bool(offset + 4)?,
         })
     }
 

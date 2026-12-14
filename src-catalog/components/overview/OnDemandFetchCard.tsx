@@ -2,10 +2,10 @@ import { useState } from 'react';
 import { DownloadCloud } from 'lucide-react';
 import {
   fetchUpstreamItems,
+  formatErrorMessage,
   parseWorkshopIdsInput,
   type AdminFetchUpstreamResponse,
 } from '../../api';
-import { formatErrorMessage } from '../shared/errorMessage';
 
 export interface OnDemandFetchCardProps {
   onRefresh: () => Promise<void>;

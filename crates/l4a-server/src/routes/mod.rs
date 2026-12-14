@@ -96,6 +96,22 @@ impl RouteState {
             .db_write(move |repo| repo.append_audit_log(None, &actor, action, &reason, None, None))
             .await;
     }
+
+    pub(super) async fn load_stats(&self) -> Result<l4a_protocol::CatalogStats, ApiError> {
+        match self.server.repo.try_cached_stats() {
+            Some(cached) => Ok(cached),
+            None => self.db_admin_read(ServerRepo::stats).await,
+        }
+    }
+
+    pub(super) async fn sync_status(&self) -> ApiResult<l4a_protocol::CatalogSyncStatus> {
+        self.server
+            .sync
+            .status()
+            .await
+            .map(Json)
+            .map_err(internal_err)
+    }
 }
 
 #[derive(Debug)]
@@ -131,6 +147,14 @@ pub(super) fn err_resp(status: StatusCode, message: impl Into<String>) -> ApiErr
     ApiError::new(status, message)
 }
 
+pub(super) fn bad_request(err: impl std::fmt::Display) -> ApiError {
+    err_resp(StatusCode::BAD_REQUEST, err.to_string())
+}
+
+pub(super) fn bad_gateway(err: impl std::fmt::Display) -> ApiError {
+    err_resp(StatusCode::BAD_GATEWAY, err.to_string())
+}
+
 pub(super) fn internal_err(err: anyhow::Error) -> ApiError {
     tracing::error!(error = %err, "l4a-server internal error");
     err_resp(StatusCode::INTERNAL_SERVER_ERROR, "服务端内部错误")
@@ -164,8 +188,7 @@ impl<S: Send + Sync> FromRequestParts<S> for WorkshopIdPath {
         let Path(raw) = Path::<String>::from_request_parts(parts, state)
             .await
             .map_err(|err| err_resp(StatusCode::BAD_REQUEST, err.body_text()))?;
-        let wid = WorkshopId::from_str(&raw)
-            .map_err(|err| err_resp(StatusCode::BAD_REQUEST, err.to_string()))?;
+        let wid = WorkshopId::from_str(&raw).map_err(bad_request)?;
         Ok(Self(wid))
     }
 }
@@ -208,6 +231,21 @@ pub(super) async fn guard_admin_api(
     Ok(response)
 }
 
+pub(super) fn admin_ui_and_auth_routes<S>() -> Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+    AuthRouteState: FromRef<S>,
+{
+    Router::new()
+        .route("/", get(web_assets::redirect_root_to_admin))
+        .route("/admin", get(web_assets::serve_admin_index))
+        .route("/admin/", get(web_assets::serve_admin_index))
+        .route("/admin/{*path}", get(web_assets::serve_admin_asset))
+        .route("/api/v1/admin/auth/login", post(auth::admin_login))
+        .route("/api/v1/admin/auth/logout", post(auth::admin_logout))
+        .route("/api/v1/admin/auth/me", get(auth::admin_session_me))
+}
+
 pub fn router(state: ServerState) -> Router {
     let state = RouteState { server: state };
     let search_route = Router::new()
@@ -225,14 +263,7 @@ pub fn router(state: ServerState) -> Router {
         )
         .layer(CorsLayer::permissive());
 
-    let admin_routes = Router::new()
-        .route("/", get(web_assets::redirect_root_to_admin))
-        .route("/admin", get(web_assets::serve_admin_index))
-        .route("/admin/", get(web_assets::serve_admin_index))
-        .route("/admin/{*path}", get(web_assets::serve_admin_asset))
-        .route("/api/v1/admin/auth/login", post(auth::admin_login))
-        .route("/api/v1/admin/auth/logout", post(auth::admin_logout))
-        .route("/api/v1/admin/auth/me", get(auth::admin_session_me))
+    let admin_routes = admin_ui_and_auth_routes()
         .route(
             "/api/v1/admin/auth/password",
             post(auth::admin_change_password),

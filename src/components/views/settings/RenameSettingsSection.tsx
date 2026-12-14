@@ -7,29 +7,9 @@ import {
   type InvalidCharReplace,
   type RenameRuleConfig,
 } from '../../../api/ipc';
-import { previewFilenameByRules } from '../../../utils/format';
+import { RENAME_BOOL_RULE_OPTIONS, previewFilenameByRules } from '../../../utils/format';
 import { Button, SegmentedButton, Switch, TextField } from '../../m3/primitives';
 import { SettingRow } from './SettingPrimitives';
-
-export type RenameBoolRuleKey =
-  | 'enableWorkshopIdPrefix'
-  | 'enableGroupPrefix'
-  | 'convertFullwidthToHalfwidth'
-  | 'replaceDots'
-  | 'cleanNonAscii'
-  | 'enableRemoveDoubleSpaces';
-
-export const RENAME_BOOL_RULE_OPTIONS: ReadonlyArray<{
-  key: RenameBoolRuleKey;
-  labelKey: string;
-}> = [
-  { key: 'enableWorkshopIdPrefix', labelKey: 'settings.workshopIdPrefix' },
-  { key: 'enableGroupPrefix', labelKey: 'settings.groupPrefix' },
-  { key: 'convertFullwidthToHalfwidth', labelKey: 'settings.convertFullwidthToHalfwidth' },
-  { key: 'replaceDots', labelKey: 'settings.replaceDots' },
-  { key: 'cleanNonAscii', labelKey: 'settings.cleanNonAscii' },
-  { key: 'enableRemoveDoubleSpaces', labelKey: 'settings.removeDoubleSpaces' },
-];
 
 const DEFAULT_RENAME_PREVIEW_SAMPLE = {
   workshopId: '2814104912',

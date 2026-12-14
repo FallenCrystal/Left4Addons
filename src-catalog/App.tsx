@@ -14,6 +14,7 @@ import {
 import {
   ApiError,
   DEFAULT_MCP_STATUS,
+  formatErrorMessage,
   getAdminSession,
   getOverview,
   logoutAdmin,
@@ -29,7 +30,6 @@ import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsAuditPanel } from './components/SettingsAuditPanel';
 import { SteamAuthPanel } from './components/SteamAuthPanel';
 import { WorkshopCachePanel } from './components/WorkshopCachePanel';
-import { formatErrorMessage } from './components/shared/errorMessage';
 import { connectionTone } from './components/shared/statusTone';
 
 type NavTab = 'overview' | 'cache' | 'steam' | 'mcp' | 'settings';

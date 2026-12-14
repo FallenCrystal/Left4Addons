@@ -1,6 +1,6 @@
 use super::metadata::serialize_enum;
-use super::row_ext::RowExt;
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
 use chrono::Utc;
 use l4a_protocol::{
@@ -22,17 +22,10 @@ impl LocalDb {
         tx: &Connection,
         detected: &[(ReconcileIssue, String)],
     ) -> Result<(), CoreError> {
-        let mut resolved_fps: HashMap<String, String> = HashMap::new();
-        {
-            let mut stmt = tx
-                .prepare("SELECT id, state_fingerprint FROM reconcile_issues WHERE resolved = 1")?;
-            let rows =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
-            for row in rows {
-                let (id, fp) = row?;
-                resolved_fps.insert(id, fp);
-            }
-        }
+        let resolved_fps: HashMap<String, String> = tx
+            .prepare("SELECT id, state_fingerprint FROM reconcile_issues WHERE resolved = 1")?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
         let mut current_ids: HashSet<&str> = HashSet::with_capacity(detected.len());
         tx.execute("DELETE FROM reconcile_issues WHERE resolved = 0", [])?;
@@ -87,29 +80,27 @@ impl LocalDb {
                     recommended_action, available_actions_json, resolved, detected_at, state_fingerprint
              FROM reconcile_issues WHERE resolved = 0 ORDER BY detected_at DESC, id ASC",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(ReconcileIssue {
-                id: IssueId(format!(
-                    "{}@{}",
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(11)?
-                )),
-                kind: r.get_enum(1, ReconcileIssueKind::OrphanDummy)?,
-                workshop_id: r.get_opt_wid(2)?,
-                addon_id: r.get::<_, Option<String>>(3)?.map(AddonId),
-                loading_path: r.get(4)?,
-                workshop_path: r.get(5)?,
-                summary: r.get(6)?,
-                recommended_action: r.get_enum(7, ReconcileAction::Ignore)?,
-                available_actions: r.get_json(8, Vec::new)?,
-                resolved: r.get_bool(9)?,
-                detected_at: r.get_rfc3339(10)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
+        let out = stmt
+            .query_map([], |r| {
+                Ok(ReconcileIssue {
+                    id: IssueId(format!(
+                        "{}@{}",
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(11)?
+                    )),
+                    kind: r.get_enum(1, ReconcileIssueKind::OrphanDummy)?,
+                    workshop_id: r.get_opt_wid(2)?,
+                    addon_id: r.get::<_, Option<String>>(3)?.map(AddonId),
+                    loading_path: r.get(4)?,
+                    workshop_path: r.get(5)?,
+                    summary: r.get(6)?,
+                    recommended_action: r.get_enum(7, ReconcileAction::Ignore)?,
+                    available_actions: r.get_json(8, Vec::new)?,
+                    resolved: r.get_bool(9)?,
+                    detected_at: r.get_rfc3339(10)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(out)
     }
 
@@ -175,24 +166,22 @@ impl LocalDb {
             "SELECT id, kind, status, target_id, target_title, progress_percent, message, error, created_at, updated_at
              FROM tasks ORDER BY created_at DESC LIMIT 500",
         )?;
-        let rows = stmt.query_map([], |r| {
-            Ok(TaskRecord {
-                id: TaskId(r.get(0)?),
-                kind: r.get_enum(1, TaskKind::Scan)?,
-                status: r.get_enum(2, TaskStatus::Queued)?,
-                target_id: r.get(3)?,
-                target_title: r.get(4)?,
-                progress_percent: r.get::<_, i64>(5)?.clamp(0, 100) as u8,
-                message: r.get(6)?,
-                error: r.get(7)?,
-                created_at: r.get_rfc3339(8)?,
-                updated_at: r.get_rfc3339(9)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
+        let out = stmt
+            .query_map([], |r| {
+                Ok(TaskRecord {
+                    id: TaskId(r.get(0)?),
+                    kind: r.get_enum(1, TaskKind::Scan)?,
+                    status: r.get_enum(2, TaskStatus::Queued)?,
+                    target_id: r.get(3)?,
+                    target_title: r.get(4)?,
+                    progress_percent: r.get::<_, i64>(5)?.clamp(0, 100) as u8,
+                    message: r.get(6)?,
+                    error: r.get(7)?,
+                    created_at: r.get_rfc3339(8)?,
+                    updated_at: r.get_rfc3339(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(out)
     }
 

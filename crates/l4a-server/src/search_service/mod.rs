@@ -6,12 +6,13 @@ mod tests;
 mod types;
 
 pub use language::{parse_accept_language, parse_steam_language_tag, resolve_steam_language};
-pub(crate) use types::is_steam_only_sort;
+pub(crate) use types::{is_direct_exact_query, SearchSort, SearchTarget};
 pub use types::{CatalogSearchOutput, SearchExecutionMode, SearchServiceError};
 
 use crate::config::{CatalogConfigStore, SyncSection};
-use crate::db::{QueryAbortedError, QueryCancelToken, ServerRepo};
+use crate::db::ServerRepo;
 use crate::search;
+use crate::singleflight::Singleflight;
 use crate::upstream::{
     SteamSearchRequest, WorkshopUpstream, MATCHING_FILE_TYPE_COLLECTIONS, MATCHING_FILE_TYPE_ITEMS,
 };
@@ -19,13 +20,11 @@ use l4a_protocol::{SearchQuery, SearchResponse, SearchSource, WorkshopFileType, 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
-use steam_fetch::{
-    CachedSteamPage, SharedExactResult, SharedPageResult, SingleflightMap, MAX_SEARCH_CACHE_ENTRIES,
-};
-use tokio::sync::{mpsc, Mutex, Semaphore};
+use steam_fetch::{CachedSteamPage, SharedExactResult, SharedPageResult, MAX_SEARCH_CACHE_ENTRIES};
+use tokio::sync::{mpsc, Semaphore};
 use types::{
-    parsed_steam_target, resolve_sort_plan, steam_incompatible_reason, steam_total, ExactLookup,
-    Pagination, SteamFetchCtx, SteamSearchError, WarmBatch,
+    steam_incompatible_reason, steam_total, ExactLookup, Pagination, SteamFetchCtx,
+    SteamSearchError, WarmBatch,
 };
 
 const MAX_WARM_QUEUE_BATCHES: usize = 16;
@@ -37,36 +36,13 @@ const VISIBILITY_WRITE_QUEUE_WAIT: Duration = Duration::from_secs(1);
 const VISIBILITY_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const ADMIN_SEARCH_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct CancelOnDrop {
-    token: QueryCancelToken,
-    armed: bool,
-}
-
-impl CancelOnDrop {
-    fn new(token: QueryCancelToken) -> Self {
-        Self { token, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        if self.armed {
-            self.token.cancel();
-        }
-    }
-}
-
 pub struct CatalogSearchService {
     config_store: Arc<CatalogConfigStore>,
     repo: Arc<ServerRepo>,
     upstream: Arc<dyn WorkshopUpstream>,
     page_cache: moka::sync::Cache<SteamSearchRequest, CachedSteamPage>,
-    inflight_pages: Arc<Mutex<SingleflightMap<SteamSearchRequest, SharedPageResult>>>,
-    inflight_exact: Arc<Mutex<SingleflightMap<WorkshopId, SharedExactResult>>>,
+    inflight_pages: Singleflight<SteamSearchRequest, SharedPageResult>,
+    inflight_exact: Singleflight<WorkshopId, SharedExactResult>,
     steam_rpc_gate: Arc<Semaphore>,
     local_search_gate: Arc<Semaphore>,
     visibility_write_gate: Arc<Semaphore>,
@@ -99,8 +75,8 @@ impl CatalogSearchService {
             repo,
             upstream,
             page_cache: moka::sync::Cache::new(MAX_SEARCH_CACHE_ENTRIES),
-            inflight_pages: Arc::new(Mutex::new(SingleflightMap::default())),
-            inflight_exact: Arc::new(Mutex::new(SingleflightMap::default())),
+            inflight_pages: Singleflight::default(),
+            inflight_exact: Singleflight::default(),
             steam_rpc_gate: Arc::new(Semaphore::new(search_steam_permits)),
             local_search_gate: Arc::new(Semaphore::new(local_search_permits)),
             visibility_write_gate: Arc::new(Semaphore::new(MAX_CONCURRENT_VISIBILITY_WRITES)),
@@ -121,59 +97,12 @@ impl CatalogSearchService {
         self.repo.read_async(op).await
     }
 
-    async fn run_cancellable_local_search<T: Send + 'static>(
-        &self,
-        queue_wait: Duration,
-        exec_timeout: Duration,
-        op: impl FnOnce(&ServerRepo, &QueryCancelToken) -> anyhow::Result<T> + Send + 'static,
-    ) -> anyhow::Result<T> {
-        let local_gate = Arc::clone(&self.local_search_gate);
-        let read_gate = Arc::clone(self.repo.read_gate());
-        let (search_permit, reader_permit) = tokio::time::timeout(queue_wait, async move {
-            let s_permit = local_gate
-                .acquire_owned()
-                .await
-                .map_err(|_| QueryAbortedError::Busy)?;
-            let r_permit = read_gate
-                .acquire_owned()
-                .await
-                .map_err(|_| QueryAbortedError::Busy)?;
-            Ok::<_, QueryAbortedError>((s_permit, r_permit))
-        })
-        .await
-        .map_err(|_| anyhow::Error::new(QueryAbortedError::Busy))?
-        .map_err(anyhow::Error::new)?;
-
-        let cancel = QueryCancelToken::new();
-        let mut cancel_guard = CancelOnDrop::new(cancel.clone());
-        let repo = Arc::clone(&self.repo);
-        let cancel_for_blocking = cancel.clone();
-
-        // Hold both permits inside the blocking closure so a timed-out or dropped HTTP request
-        // cannot admit a new scan or spawn extra threads before SQLite unwinds and returns its reader.
-        let handle = tokio::task::spawn_blocking(move || {
-            let _search_permit = search_permit;
-            let _reader_permit = reader_permit;
-            op(&repo, &cancel_for_blocking)
-        });
-
-        match tokio::time::timeout(exec_timeout, handle).await {
-            Ok(join_res) => {
-                cancel_guard.disarm();
-                join_res?
-            }
-            Err(_) => {
-                cancel.cancel();
-                cancel_guard.disarm();
-                Err(QueryAbortedError::Timeout.into())
-            }
-        }
-    }
-
     pub async fn search_admin(&self, query: &SearchQuery) -> anyhow::Result<SearchResponse> {
         let query = query.clone();
         self.repo
-            .run_cancellable_admin_read(
+            .run_cancellable_read(
+                None,
+                true,
                 self.local_search_queue_wait,
                 self.admin_search_timeout,
                 move |repo, cancel| repo.search_cancellable(&query, false, cancel),
@@ -195,17 +124,11 @@ impl CatalogSearchService {
         let allow_fallback = explicit_source.is_none();
 
         let parsed = query.query.as_deref().and_then(search::parse_query);
-        let is_pure_url = parsed
-            .as_ref()
-            .is_some_and(|p| p.exact_workshop_id.is_some() && p.numeric_prefix.is_none());
         let explicit_file_type = query.file_type.is_some();
-        let search_target = parsed_steam_target(query.search_target.as_deref());
-        let is_hash_exact_id = search_target.is_none()
-            && parsed
-                .as_ref()
-                .is_some_and(|p| p.raw_trimmed.starts_with('#') && p.exact_workshop_id.is_some());
-        let is_direct_exact = is_pure_url || is_hash_exact_id;
-        let bare_long_exact_id = (!is_direct_exact && search_target.is_none())
+        let search_target = SearchTarget::parse_lenient(query.search_target.as_deref());
+        let sort = SearchSort::parse_lenient(query.sort.as_deref());
+        let is_direct_exact = is_direct_exact_query(parsed.as_ref(), search_target);
+        let bare_long_exact_id = (!is_direct_exact && search_target == SearchTarget::All)
             .then(|| {
                 parsed
                     .as_ref()
@@ -228,7 +151,7 @@ impl CatalogSearchService {
         }
 
         if target_source == SearchSource::Catalog {
-            if !is_direct_exact && is_steam_only_sort(&query) {
+            if !is_direct_exact && sort.is_steam_only() {
                 return Err(SearchServiceError::UnsupportedForSource(
                     "catalog 搜索源不支持 trend / toprated 排序，请改用 steam 搜索源或其它排序"
                         .to_owned(),
@@ -240,7 +163,7 @@ impl CatalogSearchService {
                 .await;
         }
 
-        if let Some(reason) = steam_incompatible_reason(&query, is_direct_exact) {
+        if let Some(reason) = steam_incompatible_reason(&query, sort, is_direct_exact) {
             if allow_fallback {
                 return self
                     .run_local_only(&query, exact_untyped_id, SearchExecutionMode::Catalog)
@@ -288,7 +211,7 @@ impl CatalogSearchService {
         };
 
         let mut exact_lookup_unavailable: Option<String> = None;
-        let exact_item = if pagination.page == 1 && !is_steam_only_sort(&query) {
+        let exact_item = if pagination.page == 1 && !sort.is_steam_only() {
             if let Some(wid) = bare_long_exact_id {
                 match self
                     .lookup_exact(wid, ctx, &cfg.sync, allow_fallback)
@@ -326,7 +249,7 @@ impl CatalogSearchService {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let sort_plan = resolve_sort_plan(query.sort.as_deref(), search_text.is_some());
+        let sort_plan = sort.steam_plan(search_text.is_some());
         let required_tags = query
             .tag
             .as_deref()
@@ -342,7 +265,7 @@ impl CatalogSearchService {
             },
             page: pagination.page,
             num_per_page: pagination.size,
-            search_text_target: search_text.as_ref().and(search_target),
+            search_text_target: search_text.as_ref().and(search_target.to_steam()),
             search_text: search_text.clone(),
             required_tags,
             language: resolve_steam_language(
@@ -547,7 +470,10 @@ impl CatalogSearchService {
     ) -> anyhow::Result<CatalogSearchOutput> {
         let query = query.clone();
         let resp = self
-            .run_cancellable_local_search(
+            .repo
+            .run_cancellable_read(
+                Some(&self.local_search_gate),
+                false,
                 self.local_search_queue_wait,
                 self.local_search_timeout,
                 move |r, cancel| {

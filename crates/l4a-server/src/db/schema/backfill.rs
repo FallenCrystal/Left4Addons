@@ -23,15 +23,14 @@ fn run_legacy_backfill_chunks(
     progress: Option<&MigrationProgress>,
     state_key: &str,
     phase_msg: &str,
-    first_sql: &str,
-    next_sql: &str,
+    chunk_sql: &str,
     done_log: &str,
 ) -> anyhow::Result<()> {
     if ServerRepo::get_sync_state_with_conn(conn, state_key)?.is_none() {
         return Ok(());
     }
     set_phase(progress, phase_msg);
-    let mut after: Option<i64> = None;
+    let mut after = i64::MIN;
     let mut chunks = 0usize;
     let mut dirty_chunks = 0usize;
     loop {
@@ -42,12 +41,9 @@ fn run_legacy_backfill_chunks(
             tx.commit()?;
             break;
         };
-        let changed = match after {
-            Some(prev) => tx.prepare_cached(next_sql)?.execute(params![prev, hi])?,
-            None => tx.prepare_cached(first_sql)?.execute(params![hi])?,
-        };
+        let changed = tx.prepare_cached(chunk_sql)?.execute(params![after, hi])?;
         tx.commit()?;
-        after = Some(hi);
+        after = hi;
         chunks += 1;
         if changed > 0 {
             dirty_chunks += 1;
@@ -81,11 +77,6 @@ impl ServerRepo {
             "正在迁移旧版条目可见性校验时间…",
             "UPDATE workshop_items
              SET visibility_verified_at = last_verified_at
-             WHERE workshop_id <= ?1
-               AND is_listed IS NOT NULL
-               AND visibility_verified_at IS NULL",
-            "UPDATE workshop_items
-             SET visibility_verified_at = last_verified_at
              WHERE workshop_id > ?1 AND workshop_id <= ?2
                AND is_listed IS NOT NULL
                AND visibility_verified_at IS NULL",
@@ -99,13 +90,6 @@ impl ServerRepo {
             progress,
             STATE_LEGACY_BACKFILL_STEAM_VERSION,
             "正在迁移旧版 Steam 更新版本水位…",
-            "UPDATE workshop_items
-             SET steam_version = time_updated
-             WHERE workshop_id <= ?1
-               AND is_admin_override = 0
-               AND source != 'admin_override'
-               AND steam_version IS NULL
-               AND time_updated IS NOT NULL",
             "UPDATE workshop_items
              SET steam_version = time_updated
              WHERE workshop_id > ?1 AND workshop_id <= ?2
@@ -164,26 +148,19 @@ impl ServerRepo {
         check_migration_aborted(progress)?;
         set_phase(progress, "正在检查并清理私密工坊条目历史缓存…");
         let mut private_ids: Vec<i64> = {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare(concat!(
                 "SELECT workshop_id FROM workshop_items
                  WHERE status = 'private_or_unavailable'
                    AND is_admin_override = 0
                    AND source != 'admin_override'
-                   AND (title IS NOT 'Workshop #' || workshop_id
-                        OR description IS NOT NULL
-                        OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
-                        OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
-                        OR file_url IS NOT NULL OR file_size IS NOT NULL
-                        OR time_created IS NOT NULL OR time_updated IS NOT NULL
-                        OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
-                        OR subscriptions IS NOT NULL OR favorites IS NOT NULL
-                        OR visibility_verified_epoch IS NOT NULL
-                        OR EXISTS (
-                            SELECT 1 FROM workshop_item_dependencies d
-                            WHERE d.parent_workshop_id = workshop_items.workshop_id
-                               OR (d.dep_workshop_id = workshop_items.workshop_id AND d.dep_title IS NOT NULL)
-                        ))",
-            )?;
+                   AND (",
+                private_metadata_dirty_sql!(),
+                " OR EXISTS (
+                       SELECT 1 FROM workshop_item_dependencies d
+                       WHERE d.parent_workshop_id = workshop_items.workshop_id
+                          OR (d.dep_workshop_id = workshop_items.workshop_id AND d.dep_title IS NOT NULL)
+                   ))"
+            ))?;
             let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
@@ -231,28 +208,15 @@ impl ServerRepo {
         announce: bool,
         progress: Option<&MigrationProgress>,
     ) -> anyhow::Result<()> {
-        const EPOCH_EXPR: &str = "CASE
-            WHEN catalog_indexed = 1
-             AND status = 'active'
-             AND is_admin_override = 0
-             AND source != 'admin_override'
-             AND (is_listed IS NULL OR is_listed = 1)
-            THEN CASE
-                WHEN is_listed IS NULL THEN 0
-                ELSE COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)
-            END
-            ELSE NULL
-        END";
-
-        let first_sql = format!(
-            "UPDATE workshop_items
-             SET is_admin_override = CASE WHEN source = 'admin_override' THEN 1 ELSE is_admin_override END,
-                 visibility_verified_epoch = {EPOCH_EXPR}
-             WHERE workshop_id <= ?1
-               AND ((source = 'admin_override' AND is_admin_override = 0)
-                    OR visibility_verified_epoch IS NOT ({EPOCH_EXPR}))"
+        const EPOCH_EXPR: &str = visibility_verified_epoch_sql!(
+            indexed: "catalog_indexed",
+            status: "status",
+            not_override: "is_admin_override = 0 AND source != 'admin_override'",
+            listed: "is_listed",
+            epoch: "COALESCE(unixepoch(COALESCE(visibility_verified_at, last_verified_at)), 0)",
         );
-        let next_sql = format!(
+
+        let chunk_sql = format!(
             "UPDATE workshop_items
              SET is_admin_override = CASE WHEN source = 'admin_override' THEN 1 ELSE is_admin_override END,
                  visibility_verified_epoch = {EPOCH_EXPR}
@@ -263,7 +227,7 @@ impl ServerRepo {
 
         set_phase(progress, "正在回填目录可见性校验索引…");
         let started = Instant::now();
-        let mut after: Option<i64> = None;
+        let mut after = i64::MIN;
         let mut chunks = 0usize;
         let mut dirty_chunks = 0usize;
         let mut scanned_rows = 0u64;
@@ -279,13 +243,10 @@ impl ServerRepo {
                 tx.commit()?;
                 break;
             };
-            let changed = match after {
-                Some(prev) => tx.prepare_cached(&next_sql)?.execute(params![prev, hi])?,
-                None => tx.prepare_cached(&first_sql)?.execute(params![hi])?,
-            };
+            let changed = tx.prepare_cached(&chunk_sql)?.execute(params![after, hi])?;
             tx.commit()?;
 
-            after = Some(hi);
+            after = hi;
             chunks += 1;
             scanned_rows += chunk_count;
             updated_rows += changed as u64;

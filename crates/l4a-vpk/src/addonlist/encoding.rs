@@ -267,30 +267,6 @@ pub(super) fn decode_with_encoding_rs_strict(
     Some(decoded.into_owned())
 }
 
-fn decode_utf16_addonlist(rest: &[u8], read_unit: fn([u8; 2]) -> u16) -> io::Result<String> {
-    if rest.is_empty() || !rest.len().is_multiple_of(2) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "addonlist.txt contains truncated UTF-16 data",
-        ));
-    }
-    let (pairs, _) = rest.as_chunks::<2>();
-    let units: Vec<u16> = pairs.iter().copied().map(read_unit).collect();
-    let decoded = String::from_utf16(&units).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "addonlist.txt contains invalid UTF-16 data",
-        )
-    })?;
-    if contains_disallowed_control(&decoded) || !has_valid_addonlist_structure(&decoded) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "addonlist.txt does not contain a valid AddonList block",
-        ));
-    }
-    Ok(decoded)
-}
-
 enum DecodedLine<'a> {
     Resolved {
         text: String,
@@ -334,21 +310,36 @@ fn best_group_legacy_decode<F: Fn(&str) -> bool>(
     best.map(|(_, decoded)| decoded)
 }
 
-fn best_single_line_legacy_decode<F: Fn(&str) -> bool>(
-    raw_line: &[u8],
+fn resolve_group_with_legacy<F: Fn(&str) -> bool>(
+    lines: &mut [DecodedLine<'_>],
+    include_zero_hit_acp: bool,
     key_exists: &F,
-) -> Option<String> {
-    let mut best: Option<(usize, String)> = None;
-    for &enc in LEGACY_FALLBACK_ENCODINGS {
-        let Some(decoded) = decode_with_encoding_rs_strict(enc, raw_line) else {
-            continue;
-        };
-        let hits = count_disk_hits(&decoded, key_exists);
-        if hits > 0 && best.as_ref().is_none_or(|(best_hits, _)| hits > *best_hits) {
-            best = Some((hits, decoded));
-        }
+) -> bool {
+    let indices: Vec<(usize, &[u8])> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, line)| match line {
+            DecodedLine::Unresolved { raw } => Some((idx, *raw)),
+            DecodedLine::AcpOnly {
+                raw, acp_hits: 0, ..
+            } if include_zero_hit_acp => Some((idx, *raw)),
+            _ => None,
+        })
+        .collect();
+    if indices.is_empty() {
+        return true;
     }
-    best.map(|(_, decoded)| decoded)
+    let group_raw: Vec<&[u8]> = indices.iter().map(|(_, raw)| *raw).collect();
+    let Some(decoded_group) = best_group_legacy_decode(&group_raw, key_exists) else {
+        return false;
+    };
+    for ((idx, _), text) in indices.into_iter().zip(decoded_group) {
+        lines[idx] = DecodedLine::Resolved {
+            text,
+            non_utf8: true,
+        };
+    }
+    true
 }
 
 pub(super) fn decode_addonlist_bytes_with_codec<C, F>(
@@ -364,23 +355,43 @@ where
         return Ok(String::from_utf8(raw.to_vec()).expect("ASCII is valid UTF-8"));
     }
 
-    let body = if let Some(rest) = raw.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        if rest.contains(&0) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "addonlist.txt contains NUL bytes",
-            ));
+    let body = match encoding_rs::Encoding::for_bom(raw) {
+        Some((enc, bom_len)) if enc == encoding_rs::UTF_8 => {
+            let rest = &raw[bom_len..];
+            if rest.contains(&0) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "addonlist.txt contains NUL bytes",
+                ));
+            }
+            if let Ok(text) = std::str::from_utf8(rest) {
+                return Ok(text.to_owned());
+            }
+            rest
         }
-        if let Ok(text) = std::str::from_utf8(rest) {
-            return Ok(text.to_owned());
+        Some((enc, bom_len)) => {
+            let rest = &raw[bom_len..];
+            if rest.is_empty() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "addonlist.txt contains truncated UTF-16 data",
+                ));
+            }
+            let decoded = decode_with_encoding_rs_strict(enc, rest).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "addonlist.txt contains invalid UTF-16 data",
+                )
+            })?;
+            if !has_valid_addonlist_structure(&decoded) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "addonlist.txt does not contain a valid AddonList block",
+                ));
+            }
+            return Ok(decoded);
         }
-        rest
-    } else if let Some(rest) = raw.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16_addonlist(rest, u16::from_le_bytes);
-    } else if let Some(rest) = raw.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16_addonlist(rest, u16::from_be_bytes);
-    } else {
-        raw
+        None => raw,
     };
 
     if body.contains(&0) {
@@ -433,70 +444,22 @@ where
     // First try a single disk-verified legacy encoding across all unresolved and zero-hit ACP
     // lines (covers legacy GBK/Shift_JIS/Big5/etc. files on Windows UTF-8 Beta, Linux/Proton,
     // or a different system locale such as CP1252).
-    let unresolved_and_zero_hit_indices: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, line)| match line {
-            DecodedLine::Unresolved { .. } | DecodedLine::AcpOnly { acp_hits: 0, .. } => Some(idx),
-            _ => None,
-        })
-        .collect();
-    if !unresolved_and_zero_hit_indices.is_empty() {
-        let group_raw: Vec<&[u8]> = unresolved_and_zero_hit_indices
-            .iter()
-            .map(|&idx| match &lines[idx] {
-                DecodedLine::Unresolved { raw } | DecodedLine::AcpOnly { raw, .. } => *raw,
-                _ => unreachable!(),
-            })
-            .collect();
-        if let Some(decoded_group) = best_group_legacy_decode(&group_raw, key_exists) {
-            for (idx, text) in unresolved_and_zero_hit_indices
-                .into_iter()
-                .zip(decoded_group)
-            {
-                lines[idx] = DecodedLine::Resolved {
-                    text,
-                    non_utf8: true,
-                };
-            }
-        }
-    }
+    resolve_group_with_legacy(&mut lines, true, key_exists);
 
     // If any unresolved lines remain, try a single legacy encoding across just those lines,
     // then per-line disk-verified legacy decoding. Fail closed if any line remains unresolved.
-    let unresolved_indices: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, line)| matches!(line, DecodedLine::Unresolved { .. }).then_some(idx))
-        .collect();
-    if !unresolved_indices.is_empty() {
-        let group_raw: Vec<&[u8]> = unresolved_indices
-            .iter()
-            .map(|&idx| match &lines[idx] {
-                DecodedLine::Unresolved { raw } => *raw,
-                _ => unreachable!(),
-            })
-            .collect();
-        if let Some(decoded_group) = best_group_legacy_decode(&group_raw, key_exists) {
-            for (idx, text) in unresolved_indices.into_iter().zip(decoded_group) {
-                lines[idx] = DecodedLine::Resolved {
-                    text,
-                    non_utf8: true,
-                };
-            }
-        } else {
-            for idx in unresolved_indices {
-                let raw_line = match &lines[idx] {
-                    DecodedLine::Unresolved { raw } => *raw,
-                    _ => unreachable!(),
-                };
-                let Some(text) = best_single_line_legacy_decode(raw_line, key_exists) else {
+    if !resolve_group_with_legacy(&mut lines, false, key_exists) {
+        for line in &mut lines {
+            if let DecodedLine::Unresolved { raw } = *line {
+                let Some(text) =
+                    best_group_legacy_decode(&[raw], key_exists).and_then(|mut v| v.pop())
+                else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "stream did not contain valid UTF-8 or system ANSI text",
                     ));
                 };
-                lines[idx] = DecodedLine::Resolved {
+                *line = DecodedLine::Resolved {
                     text,
                     non_utf8: true,
                 };
@@ -509,9 +472,11 @@ where
     for line in &mut lines {
         if let DecodedLine::AcpOnly {
             raw, acp_hits: 0, ..
-        } = line
+        } = *line
         {
-            if let Some(text) = best_single_line_legacy_decode(raw, key_exists) {
+            if let Some(text) =
+                best_group_legacy_decode(&[raw], key_exists).and_then(|mut v| v.pop())
+            {
                 *line = DecodedLine::Resolved {
                     text,
                     non_utf8: true,

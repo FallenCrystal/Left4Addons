@@ -12,7 +12,6 @@ pub(crate) const MAX_CUSTOM_TIMEOUT_CLIENTS: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum RedirectMode {
-    Follow,
     SameOriginOnly,
     None,
 }
@@ -75,18 +74,12 @@ impl MirrorRouter {
         &self,
         resolved: &ResolvedRequest,
         https_only: bool,
-        requested_redirect: RedirectMode,
+        redirect_mode: RedirectMode,
         timeout: Option<Duration>,
         connect_timeout: Option<Duration>,
         read_timeout: Option<Duration>,
     ) -> ClientPoolKey {
         let insecure_tls = resolved.insecure_tls && !https_only;
-        let redirect_mode = match requested_redirect {
-            RedirectMode::Follow if resolved.has_mirror_overrides(insecure_tls) => {
-                RedirectMode::SameOriginOnly
-            }
-            other => other,
-        };
         // Preserve the configured HTTP/1.1 Host override when TLS could negotiate HTTP/2.
         let http1_only = resolved.url.starts_with("https://")
             && (resolved.original_host.is_some()
@@ -106,7 +99,8 @@ impl MirrorRouter {
         }
     }
 
-    fn resolve_and_client(
+    #[cfg(test)]
+    pub(super) fn resolve_and_client(
         &self,
         url: &str,
         https_only: bool,
@@ -128,78 +122,6 @@ impl MirrorRouter {
         Ok((client, resolved))
     }
 
-    /// 返回按策略缓存复用的流式下载 `reqwest::Client`（绑定 `connect_timeout` 与 `read_timeout`）。
-    pub fn streaming_client_for(
-        &self,
-        url: &str,
-        connect_timeout: Duration,
-        read_timeout: Duration,
-    ) -> Result<(Client, ResolvedRequest), MirrorError> {
-        let https_only = self.https_only.load(Ordering::Relaxed);
-        self.resolve_and_client(
-            url,
-            https_only,
-            RedirectMode::Follow,
-            None,
-            Some(connect_timeout),
-            Some(read_timeout),
-        )
-    }
-
-    /// 一次性完成镜像校验、客户端复用与请求构造，并按单次请求应用可选 `timeout`。
-    pub fn request(
-        &self,
-        method: Method,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        let https_only = self.https_only.load(Ordering::Relaxed);
-        self.build_request_with_policy(method, url, timeout, https_only, RedirectMode::Follow)
-    }
-
-    pub fn get(
-        &self,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        self.request(Method::GET, url, timeout)
-    }
-
-    pub fn post(
-        &self,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        self.request(Method::POST, url, timeout)
-    }
-
-    /// 与 [`Self::request`] 相同，但复用禁用自动重定向 (`Policy::none()`) 的客户端池。
-    pub fn request_no_redirect(
-        &self,
-        method: Method,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        let https_only = self.https_only.load(Ordering::Relaxed);
-        self.build_request_with_policy(method, url, timeout, https_only, RedirectMode::None)
-    }
-
-    pub fn get_no_redirect(
-        &self,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        self.request_no_redirect(Method::GET, url, timeout)
-    }
-
-    pub fn post_no_redirect(
-        &self,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        self.request_no_redirect(Method::POST, url, timeout)
-    }
-
     /// Preserve same-origin redirects for insecure mirrors used by existing routed endpoints.
     pub fn request_with_insecure_mirror_redirects(
         &self,
@@ -214,29 +136,6 @@ impl MirrorRouter {
         } else {
             RedirectMode::None
         };
-        self.build_resolved_request(method, resolved, timeout, https_only, redirect_mode)
-    }
-
-    fn build_request_with_policy(
-        &self,
-        method: Method,
-        url: &str,
-        timeout: Option<Duration>,
-        https_only: bool,
-        redirect_mode: RedirectMode,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
-        let resolved = self.validate_url_with_policy(url, https_only)?;
-        self.build_resolved_request(method, resolved, timeout, https_only, redirect_mode)
-    }
-
-    fn build_resolved_request(
-        &self,
-        method: Method,
-        resolved: ResolvedRequest,
-        timeout: Option<Duration>,
-        https_only: bool,
-        redirect_mode: RedirectMode,
-    ) -> Result<(RequestBuilder, ResolvedRequest), MirrorError> {
         let key =
             self.pool_key_for_resolved(&resolved, https_only, redirect_mode, None, None, None);
         let client = self.get_or_build_client(key)?;
@@ -245,16 +144,6 @@ impl MirrorRouter {
             req = req.timeout(t);
         }
         Ok((req, resolved))
-    }
-
-    /// 兼容旧调用点：返回按策略（含可选客户端默认超时）缓存复用的 `Client`。
-    pub fn build_client_for(
-        &self,
-        url: &str,
-        timeout: Option<Duration>,
-    ) -> Result<(Client, ResolvedRequest), MirrorError> {
-        let https_only = self.https_only.load(Ordering::Relaxed);
-        self.resolve_and_client(url, https_only, RedirectMode::Follow, timeout, None, None)
     }
 
     pub(crate) fn get_or_build_client(&self, key: ClientPoolKey) -> Result<Client, MirrorError> {
@@ -273,7 +162,6 @@ impl MirrorRouter {
             builder = builder.http1_only();
         }
         match key.redirect_mode {
-            RedirectMode::Follow => {}
             RedirectMode::None => {
                 builder = builder.redirect(reqwest::redirect::Policy::none());
             }
@@ -297,14 +185,6 @@ impl MirrorRouter {
             tracing::warn!("Mirror rule enables insecure-tls; certificate verification is skipped");
         }
         Ok(entry.into_value())
-    }
-
-    pub fn prepare_resolved_get(
-        &self,
-        client: &Client,
-        resolved: &ResolvedRequest,
-    ) -> RequestBuilder {
-        apply_resolved_headers(client.get(&resolved.url), resolved)
     }
 
     #[cfg(test)]

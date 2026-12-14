@@ -1,6 +1,7 @@
 mod launch;
 mod lifecycle;
 mod manager;
+#[cfg(any(test, feature = "test-support"))]
 pub mod mock;
 pub mod pe_exports;
 #[cfg(windows)]

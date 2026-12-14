@@ -1,92 +1,32 @@
-import type { AddonBatchReport, AddonSummary, MapEntry } from './addons';
-import { cmd, cmd0, type AddonId } from './core';
+import { cmd, cmd0 } from './core';
+import type {
+  AddonFolder,
+  AddonSummary,
+  BundleRecord,
+  FolderDeletePolicy,
+  FolderToggleReport,
+  LoadoutProfile,
+  LoadPriorityApplyReport,
+  LoadPriorityState,
+  ProfileApplyReport,
+  SaveFolderRequest,
+  TrackedCollectionRecord,
+} from '../../shared/protocol.generated';
 
-export type BundleKind = 'dependency_graph' | 'campaign_parts' | 'manual';
-
-export interface BundleRecord {
-  id: string;
-  name: string;
-  kind: BundleKind;
-  locked: boolean;
-  memberAddonIds: string[];
-  maps: MapEntry[];
-  coverImage?: string;
-}
-
-export interface TrackedCollectionRecord {
-  collectionId: string;
-  title: string;
-  description?: string;
-  autoSync: boolean;
-  memberWorkshopIds: string[];
-  removedUpstreamIds: string[];
-  lastSyncedAt?: string;
-}
-
-export type FolderMode = 'normal' | 'single' | 'single_random' | 'lockstep';
-export type FolderDeletePolicy = 'promote_children' | 'ungroup_subtree';
-
-export interface AddonFolder {
-  id: string;
-  parentId?: string | null;
-  name: string;
-  mode: FolderMode;
-  color?: string;
-  note: string;
-  sortOrder: number;
-  addonIds: string[];
-}
-
-export interface SaveFolderRequest {
-  id?: string | null;
-  parentId?: string | null;
-  name: string;
-  mode: FolderMode;
-  color?: string | null;
-  note: string;
-  sortOrder?: number | null;
-}
-
-export interface FolderToggleReport {
-  folderId: string;
-  enabledCount: number;
-  disabledCount: number;
-  selectedAddonIds: string[];
-  skippedWorkshopOnly: string[];
-  batch: AddonBatchReport;
-}
-
-export interface LoadoutProfile {
-  id: string;
-  name: string;
-  description: string;
-  enabledAddonIds: string[];
-}
-
-export interface ProfileApplyReport {
-  profileId: string;
-  enabledCount: number;
-  disabledCount: number;
-  skippedWorkshopOnly: string[];
-  missingAddons: string[];
-  batch: AddonBatchReport;
-}
-
-export interface LoadPriorityState {
-  customOrderActive: boolean;
-  orderedAddonIds: AddonId[];
-  addonlistFound: boolean;
-  addonlistOutOfSync: boolean;
-  addonlistDisabledAddonIds: AddonId[];
-}
-
-export interface LoadPriorityApplyReport {
-  orderedCount: number;
-  addonlistSynced: boolean;
-  appliedLive: boolean;
-  requiresRestart: boolean;
-  warnings: string[];
-}
+export type {
+  AddonFolder,
+  BundleKind,
+  BundleRecord,
+  FolderDeletePolicy,
+  FolderMode,
+  FolderToggleReport,
+  LoadoutProfile,
+  LoadPriorityApplyReport,
+  LoadPriorityState,
+  ProfileApplyReport,
+  SaveFolderRequest,
+  TrackedCollectionRecord,
+} from '../../shared/protocol.generated';
 
 export const rebuildBundles = cmd0<BundleRecord[]>('rebuild_bundles');
 

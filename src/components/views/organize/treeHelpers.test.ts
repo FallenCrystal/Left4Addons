@@ -11,7 +11,7 @@ import {
   partitionBatchToggleTargets,
   resolveBundleFolderId,
 } from './treeHelpers';
-import { evaluateOrganizeDrop } from './useOrganizeDragDrop';
+import { evaluateOrganizeDrop } from './dragRules';
 
 function makeAddon(id: string, overrides: Partial<AddonSummary> = {}): AddonSummary {
   return {

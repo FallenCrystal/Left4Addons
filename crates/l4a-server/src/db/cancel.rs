@@ -125,3 +125,26 @@ impl Drop for ProgressHandlerGuard<'_> {
         self.conn.progress_handler(0, None::<fn() -> bool>);
     }
 }
+
+pub(super) struct CancelOnDrop {
+    token: QueryCancelToken,
+    armed: bool,
+}
+
+impl CancelOnDrop {
+    pub(super) fn new(token: QueryCancelToken) -> Self {
+        Self { token, armed: true }
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            self.token.cancel();
+        }
+    }
+}

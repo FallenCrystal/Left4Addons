@@ -1,4 +1,4 @@
-use super::{make_addon, make_ws_snapshot};
+use super::{make_addon, seed_local_addon, seed_local_desc, seed_ws, seed_ws_addon};
 use crate::db::LocalDb;
 use crate::grouping::rebuild_auto_bundles;
 use l4a_protocol::{AddonId, BundleKind};
@@ -9,136 +9,104 @@ fn excludes_yama_missing_texture_fix_and_survivor_expression_dependencies() {
     let db = LocalDb::open_in_memory().unwrap();
 
     // Yama Part 1 + Part 2 (same author) + third-party "地图缺失材质修复" & "Yama 缺失材质修复"
-    db.upsert_addon(&make_addon(
-        "ws:101",
-        Some(101),
+    seed_ws_addon(
+        &db,
+        101,
         "[101] Yama_Part1.vpk",
         Some("Yama"),
         Some("Kuroda"),
         &["Campaign"],
         &["l4d_yama_1"],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
-        "ws:102",
-        Some(102),
-        "[102] Yama_Part2.vpk",
-        None, // Part 2 VPK missing addoninfo.txt!
-        None,
-        &[],
-        &[],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
-        "ws:103",
-        Some(103),
+    );
+    seed_ws_addon(&db, 102, "[102] Yama_Part2.vpk", None, None, &[], &[]); // Part 2 VPK missing addoninfo.txt!
+    seed_ws_addon(
+        &db,
+        103,
         "[103] Map_Missing_Texture_Fix.vpk",
         Some("地图缺失材质修复"),
         Some("Fixer"),
         &["Campaign"],
         &[],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
-        "ws:104",
-        Some(104),
+    );
+    seed_ws_addon(
+        &db,
+        104,
         "[104] Yama_Texture_Fix.vpk",
         Some("Yama 缺失材质修复"),
         Some("Kuroda"),
         &["Campaign"],
         &[],
-    ))
-    .unwrap();
+    );
 
     // Survivor facial expression depending on survivor base model -> must NEVER bundle
-    db.upsert_addon(&make_addon(
-        "ws:201",
-        Some(201),
+    seed_ws_addon(
+        &db,
+        201,
         "201.vpk",
         Some("Zoey Facial Expressions"),
         Some("ModelerA"),
         &["Survivor"],
         &[],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
-        "ws:202",
-        Some(202),
+    );
+    seed_ws_addon(
+        &db,
+        202,
         "202.vpk",
         Some("Zoey Base Model"),
         Some("ModelerA"),
         &["Survivor"],
         &[],
-    ))
-    .unwrap();
+    );
 
-    db.upsert_workshop_snapshot(
-        &make_ws_snapshot(
-            101,
-            "Yama (Part 1 - Maps)",
-            "76561198000000001",
-            &["Campaigns"],
-            &[102],
-        ),
-        true,
-    )
-    .unwrap();
-    db.upsert_workshop_snapshot(
-        &make_ws_snapshot(
-            102,
-            "Yama (Part 2 - Materials)",
-            "76561198000000001",
-            &["Campaigns"],
-            &[],
-        ),
-        true,
-    )
-    .unwrap();
+    seed_ws(
+        &db,
+        101,
+        "Yama (Part 1 - Maps)",
+        "76561198000000001",
+        &["Campaigns"],
+        &[102],
+    );
+    seed_ws(
+        &db,
+        102,
+        "Yama (Part 2 - Materials)",
+        "76561198000000001",
+        &["Campaigns"],
+        &[],
+    );
     // Fix mods declare Yama (101) as required dependency on Workshop
-    db.upsert_workshop_snapshot(
-        &make_ws_snapshot(
-            103,
-            "地图缺失材质修复",
-            "76561198000000099",
-            &["Campaigns"],
-            &[101],
-        ),
-        true,
-    )
-    .unwrap();
-    db.upsert_workshop_snapshot(
-        &make_ws_snapshot(
-            104,
-            "Yama 缺失材质修复",
-            "76561198000000001",
-            &["Campaigns"],
-            &[101],
-        ),
-        true,
-    )
-    .unwrap();
-    db.upsert_workshop_snapshot(
-        &make_ws_snapshot(
-            201,
-            "Zoey Facial Expressions",
-            "76561198000000055",
-            &["Survivors"],
-            &[202],
-        ),
-        true,
-    )
-    .unwrap();
-    db.upsert_workshop_snapshot(
-        &make_ws_snapshot(
-            202,
-            "Zoey Base Model",
-            "76561198000000055",
-            &["Survivors"],
-            &[],
-        ),
-        true,
-    )
-    .unwrap();
+    seed_ws(
+        &db,
+        103,
+        "地图缺失材质修复",
+        "76561198000000099",
+        &["Campaigns"],
+        &[101],
+    );
+    seed_ws(
+        &db,
+        104,
+        "Yama 缺失材质修复",
+        "76561198000000001",
+        &["Campaigns"],
+        &[101],
+    );
+    seed_ws(
+        &db,
+        201,
+        "Zoey Facial Expressions",
+        "76561198000000055",
+        &["Survivors"],
+        &[202],
+    );
+    seed_ws(
+        &db,
+        202,
+        "Zoey Base Model",
+        "76561198000000055",
+        &["Survivors"],
+        &[],
+    );
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(bundles.len(), 1);
@@ -174,11 +142,7 @@ fn shared_dependency_cannot_bridge_campaign_releases() {
         );
         addon.version = None;
         db.upsert_addon(&addon).unwrap();
-        db.upsert_workshop_snapshot(
-            &make_ws_snapshot(wid, title, "76561198000000001", &[], dependencies),
-            true,
-        )
-        .unwrap();
+        seed_ws(&db, wid, title, "76561198000000001", &[], dependencies);
     }
 
     assert!(rebuild_auto_bundles(&db).unwrap().is_empty());
@@ -224,32 +188,28 @@ fn shared_dependency_cannot_bridge_different_campaigns() {
             &[][..],
         ),
     ] {
-        db.upsert_addon(&make_addon(
-            &format!("ws:{wid}"),
-            Some(wid),
+        seed_ws_addon(
+            &db,
+            wid,
             &format!("{wid}.vpk"),
             Some(addon_title),
             Some("Mapper"),
             &[],
             maps,
-        ))
-        .unwrap();
-        db.upsert_workshop_snapshot(
-            &make_ws_snapshot(wid, workshop_title, "76561198000000001", &[], dependencies),
-            true,
-        )
-        .unwrap();
+        );
+        seed_ws(
+            &db,
+            wid,
+            workshop_title,
+            "76561198000000001",
+            &[],
+            dependencies,
+        );
     }
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
-    let harbor = bundles
-        .iter()
-        .find(|bundle| bundle.name == "Harbor Run")
-        .unwrap();
-    let forest = bundles
-        .iter()
-        .find(|bundle| bundle.name == "Forest Run")
-        .unwrap();
+    let harbor = bundles.iter().find(|b| b.name == "Harbor Run").unwrap();
+    let forest = bundles.iter().find(|b| b.name == "Forest Run").unwrap();
     for (bundle, parts) in [
         (harbor, ["ws:401", "ws:404"]),
         (forest, ["ws:402", "ws:405"]),
@@ -268,21 +228,16 @@ fn workshop_fix_title_excludes_a_vpk_with_copied_campaign_metadata() {
         (402, "City Escape", &[][..]),
         (403, "City Escape Missing Textures Fix", &[][..]),
     ] {
-        db.upsert_addon(&make_addon(
-            &format!("ws:{wid}"),
-            Some(wid),
+        seed_ws_addon(
+            &db,
+            wid,
             &format!("{wid}.vpk"),
             Some("City Escape"),
             Some("Mapper"),
             &[],
             maps,
-        ))
-        .unwrap();
-        db.upsert_workshop_snapshot(
-            &make_ws_snapshot(wid, workshop_title, "76561198000000001", &[], &[]),
-            true,
-        )
-        .unwrap();
+        );
+        seed_ws(&db, wid, workshop_title, "76561198000000001", &[], &[]);
     }
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
@@ -330,16 +285,15 @@ fn orders_roman_parts_beyond_ten() {
         ("hash:b", "City Escape (Part XIV)", &[][..]),
         ("hash:c", "City Escape Part XI", &["ce_eleventh"][..]),
     ] {
-        db.upsert_addon(&make_addon(
+        seed_local_addon(
+            &db,
             id,
-            None,
             &format!("{}.vpk", &id[5..]),
             Some(title),
             Some("Mapper"),
             &[],
             maps,
-        ))
-        .unwrap();
+        );
     }
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
@@ -354,21 +308,16 @@ fn orders_roman_parts_beyond_ten() {
 fn equal_length_shared_titles_choose_a_stable_bundle_name() {
     let db = LocalDb::open_in_memory().unwrap();
     for (wid, maps) in [(501, &["alpha_first"][..]), (502, &[][..])] {
-        db.upsert_addon(&make_addon(
-            &format!("ws:{wid}"),
-            Some(wid),
+        seed_ws_addon(
+            &db,
+            wid,
             &format!("{wid}.vpk"),
             Some("Alpha Town"),
             Some("Mapper"),
             &[],
             maps,
-        ))
-        .unwrap();
-        db.upsert_workshop_snapshot(
-            &make_ws_snapshot(wid, "Bravo Town", "76561198000000001", &[], &[]),
-            true,
-        )
-        .unwrap();
+        );
+        seed_ws(&db, wid, "Bravo Town", "76561198000000001", &[], &[]);
     }
 
     for _ in 0..16 {
@@ -383,106 +332,88 @@ fn groups_local_attachment_campaign_parts_and_ignores_sdk_boilerplate_templates(
     let db = LocalDb::open_in_memory().unwrap();
 
     // Case 1: Local 3-part campaign where all VPKs copied identical addoninfo.txt ("寂静岭")
-    let mut sh1 = make_addon(
+    let sh_desc = "Classic Silent Hill custom campaign";
+    seed_local_desc(
+        &db,
         "hash:sh1",
-        None,
         "silenthill_part1.vpk",
         Some("寂静岭"),
         Some("MapperSH"),
+        sh_desc,
         &["Campaign"],
         &["sh_m1", "sh_m2"],
     );
-    sh1.addon_info.insert(
-        "addondescription".into(),
-        "Classic Silent Hill custom campaign".into(),
-    );
-    let mut sh2 = make_addon(
+    seed_local_desc(
+        &db,
         "hash:sh2",
-        None,
         "silenthill_part2.vpk",
         Some("寂静岭"),
         Some("MapperSH"),
-        &[], // Part 2 only has models/materials!
+        sh_desc,
         &[],
-    );
-    sh2.addon_info.insert(
-        "addondescription".into(),
-        "Classic Silent Hill custom campaign".into(),
-    );
-    let sh3 = make_addon(
+        &[],
+    ); // Part 2 only has models/materials!
+    seed_local_addon(
+        &db,
         "hash:sh3",
-        None,
         "silenthill_part3.vpk",
-        None, // Part 3 has NO addoninfo.txt at all!
+        None,
         None,
         &[],
         &[],
-    );
-    db.upsert_addon(&sh1).unwrap();
-    db.upsert_addon(&sh2).unwrap();
-    db.upsert_addon(&sh3).unwrap();
+    ); // Part 3 has NO addoninfo.txt at all!
 
     // Case 2: Versioned root + Part 1 + Part 2 (v1 广西-南宁 regression test)
-    db.upsert_addon(&make_addon(
+    seed_local_addon(
+        &db,
         "hash:nn_root",
-        None,
         "nn_main.vpk",
         Some("广西-南宁 V1.15.1"),
         Some("HerobrineAce"),
         &["Campaign", "Map"],
         &["nn_m1"],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
+    );
+    seed_local_addon(
+        &db,
         "hash:nn_p1",
-        None,
         "nn_1.vpk",
         Some("广西-南宁 V1.15.1 Part 1"),
         Some("HerobrineAce"),
         &[],
         &[],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
+    );
+    seed_local_addon(
+        &db,
         "hash:nn_p2",
-        None,
         "nn_2.vpk",
         Some("广西-南宁 V1.15.1 Part 2"),
         Some("HerobrineAce"),
         &[],
         &[],
-    ))
-    .unwrap();
+    );
 
     // Case 3: Two unrelated maps leaving Valve SDK sample "Dead Line" / "AUTHOR_NAME" untouched -> must NOT group!
-    let mut sdk_a = make_addon(
+    let sdk_desc = "Same copied SDK description text";
+    seed_local_desc(
+        &db,
         "hash:sdk_a",
-        None,
         "alpha_custom.vpk",
         Some("Dead Line"),
         Some("AUTHOR_NAME"),
+        sdk_desc,
         &["Campaign"],
         &["alpha_m1"],
     );
-    sdk_a.addon_info.insert(
-        "addondescription".into(),
-        "Same copied SDK description text".into(),
-    );
-    let mut sdk_b = make_addon(
+    seed_local_desc(
+        &db,
         "hash:sdk_b",
-        None,
         "omega_custom.vpk",
         Some("Dead Line"),
         Some("AUTHOR_NAME"),
+        sdk_desc,
         &["Campaign"],
         &["omega_m1"],
     );
-    sdk_b.addon_info.insert(
-        "addondescription".into(),
-        "Same copied SDK description text".into(),
-    );
-    db.upsert_addon(&sdk_a).unwrap();
-    db.upsert_addon(&sdk_b).unwrap();
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(bundles.len(), 2);
@@ -519,34 +450,27 @@ fn groups_identical_local_campaign_packages_with_different_filenames() {
     let db = LocalDb::open_in_memory().unwrap();
 
     // Local campaign split into arbitrary filenames (a.vpk, b.vpk) with identical addoninfo
-    let mut a = make_addon(
+    let desc = "Five-chapter gothic moorland survival campaign.";
+    seed_local_desc(
+        &db,
         "hash:loc_a",
-        None,
         "archive_main.vpk",
         Some("Bloody Moors"),
         Some(" MoorsTeam "),
+        desc,
         &["Campaign"],
         &["bm_m1", "bm_m2"],
     );
-    a.addon_info.insert(
-        "addondescription".into(),
-        "Five-chapter gothic moorland survival campaign.".into(),
-    );
-    let mut b = make_addon(
+    seed_local_desc(
+        &db,
         "hash:loc_b",
-        None,
         "extra_pack.vpk",
         Some("Bloody Moors"),
         Some("MoorsTeam"),
+        desc,
         &[],
         &[],
     );
-    b.addon_info.insert(
-        "addondescription".into(),
-        "Five-chapter gothic moorland survival campaign.".into(),
-    );
-    db.upsert_addon(&a).unwrap();
-    db.upsert_addon(&b).unwrap();
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(bundles.len(), 1);
@@ -562,100 +486,91 @@ fn covers_compound_assets_trailing_versions_cjk_roots_and_fix_annotated_campaign
     let db = LocalDb::open_in_memory().unwrap();
 
     // 1. Compound asset qualifier `(Models & Materials)` + `Weapon`/`Infected` content flags on Part 2
-    db.upsert_addon(&make_addon(
-        "ws:5001",
-        Some(5001),
+    seed_ws_addon(
+        &db,
+        5001,
         "[5001] Yama_Maps.vpk",
         Some("Yama (Maps)"),
         Some("Kuroda"),
         &["Campaign", "Map"],
         &["l4d_yama_1"],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
-        "ws:5002",
-        Some(5002),
+    );
+    seed_ws_addon(
+        &db,
+        5002,
         "[5002] Yama_Assets.vpk",
         Some("Yama (Models & Materials)"),
         Some("Kuroda"),
         &["Infected", "Weapon"],
         &[],
-    ))
-    .unwrap();
+    );
 
     // 2. Trailing version after `Part N` + English number words `Chapter One` / `Chapter Two`
-    db.upsert_addon(&make_addon(
+    seed_local_addon(
+        &db,
         "hash:ch1",
-        None,
         "pripyat_ch1.vpk",
         Some("Pripyat: Chapter One v2.1"),
         Some("ZoneTeam"),
         &["Campaign", "Map"],
         &["pr_m1"],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
+    );
+    seed_local_addon(
+        &db,
         "hash:ch2",
-        None,
         "pripyat_ch2.vpk",
         Some("Pripyat: Chapter Two v2.1"),
         Some("ZoneTeam"),
         &["Campaign", "Map"],
         &["pr_m2"],
-    ))
-    .unwrap();
+    );
 
     // 3. 2-char CJK campaign (`樱花_1.vpk` + `樱花_2.vpk`) with `汉化修复版` in shared campaign title + hotfix version split
-    let mut yh1 = make_addon(
-        "hash:yh1",
-        None,
-        "樱花_1.vpk",
-        Some("樱花 (汉化修复版)"),
-        Some("SakuraDev"),
-        &["Campaign", "Map"],
-        &["yh_m1"],
-    );
-    yh1.version = Some("1.2".into());
-    let mut yh2 = make_addon(
-        "hash:yh2",
-        None,
-        "樱花_2.vpk",
-        Some("樱花 (汉化修复版)"),
-        Some("SakuraDev"),
-        &[],
-        &[],
-    );
-    yh2.version = Some("1.0".into());
-    db.upsert_addon(&yh1).unwrap();
-    db.upsert_addon(&yh2).unwrap();
+    for (id, file, ver, cats, maps) in [
+        (
+            "hash:yh1",
+            "樱花_1.vpk",
+            "1.2",
+            &["Campaign", "Map"][..],
+            &["yh_m1"][..],
+        ),
+        ("hash:yh2", "樱花_2.vpk", "1.0", &[][..], &[][..]),
+    ] {
+        let mut addon = make_addon(
+            id,
+            None,
+            file,
+            Some("樱花 (汉化修复版)"),
+            Some("SakuraDev"),
+            cats,
+            maps,
+        );
+        addon.version = Some(ver.into());
+        db.upsert_addon(&addon).unwrap();
+    }
 
     // 4. Generic standalone fix titles (`地图缺失材质修复`) must still NEVER merge!
-    let mut fix_a = make_addon(
+    let fix_desc = "Same generic fix desc";
+    seed_local_desc(
+        &db,
         "hash:fix_a",
-        None,
         "missing_tex_a.vpk",
         Some("地图缺失材质修复"),
         Some("Fixer"),
+        fix_desc,
         &["Campaign"],
         &["fix_m1"],
     );
-    fix_a
-        .addon_info
-        .insert("addondescription".into(), "Same generic fix desc".into());
-    let mut fix_b = make_addon(
+    seed_local_desc(
+        &db,
         "hash:fix_b",
-        None,
         "missing_tex_b.vpk",
         Some("地图缺失材质修复"),
         Some("Fixer"),
+        fix_desc,
         &[],
         &[],
     );
-    fix_b
-        .addon_info
-        .insert("addondescription".into(), "Same generic fix desc".into());
-    db.upsert_addon(&fix_a).unwrap();
-    db.upsert_addon(&fix_b).unwrap();
 
     let bundles = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(bundles.len(), 3);
@@ -668,26 +583,24 @@ fn covers_compound_assets_trailing_versions_cjk_roots_and_fix_annotated_campaign
 #[test]
 fn preserves_locked_bundle_ids_and_members_when_later_parts_share_root_and_author() {
     let db = LocalDb::open_in_memory().unwrap();
-    db.upsert_addon(&make_addon(
+    seed_local_addon(
+        &db,
         "hash:ag1",
-        None,
         "afterglow_1.vpk",
         None,
         Some("Mapper"),
         &["Campaign", "Map"],
         &["ag_m1"],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
+    );
+    seed_local_addon(
+        &db,
         "hash:ag2",
-        None,
         "afterglow_2.vpk",
         None,
         Some("Mapper"),
         &[],
         &[],
-    ))
-    .unwrap();
+    );
 
     let initial = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(initial.len(), 1);
@@ -695,26 +608,24 @@ fn preserves_locked_bundle_ids_and_members_when_later_parts_share_root_and_autho
     db.set_bundle_locked(&locked_id, true).unwrap();
 
     // Scan two new parts with the exact same root ("afterglow") and author ("Mapper")
-    db.upsert_addon(&make_addon(
+    seed_local_addon(
+        &db,
         "hash:ag3",
-        None,
         "afterglow_3.vpk",
         None,
         Some("Mapper"),
         &["Campaign", "Map"],
         &["ag_m3"],
-    ))
-    .unwrap();
-    db.upsert_addon(&make_addon(
+    );
+    seed_local_addon(
+        &db,
         "hash:ag4",
-        None,
         "afterglow_4.vpk",
         None,
         Some("Mapper"),
         &[],
         &[],
-    ))
-    .unwrap();
+    );
 
     let rebuilt = rebuild_auto_bundles(&db).unwrap();
     assert_eq!(rebuilt.len(), 2);

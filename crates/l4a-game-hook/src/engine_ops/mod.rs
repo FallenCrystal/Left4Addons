@@ -132,9 +132,6 @@ pub trait EngineBackend {
     /// Releases `IMaterialSystem::Unlock(token)` (if still locked) and `EndMapAccess()`.
     fn end_filesystem_mutation(&mut self);
 
-    /// Mounts `path` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`) ahead of `pak01_dir.vpk`.
-    fn add_vpk_head(&mut self, path: &str);
-
     /// Moves or mounts `path` at `m_VPKFiles` HEAD (`PATH_ADD_TO_HEAD = 0`) ahead of `pak01_dir.vpk`.
     fn reorder_or_add_vpk_head(&mut self, path: &str);
 
@@ -370,6 +367,49 @@ impl<B: EngineBackend> HookStateMachine<B> {
             }
         }
     }
+
+    pub(super) fn reset_session_tracking(&mut self) {
+        self.dirty_in_game = false;
+        self.dirty_hud_in_game = false;
+        self.session_reordered = false;
+        self.pending_transition_reload = false;
+        self.was_connected = false;
+        self.was_in_game = false;
+        self.last_restricted_in_game = false;
+        self.last_strict_purity = false;
+        self.last_level_name_short.clear();
+    }
+}
+
+pub(super) fn collect_unmanaged_addons_dir_vpks(
+    mod_dir: &str,
+    head_mounted: &[String],
+    desired_keys: &std::collections::HashSet<String>,
+    out: &mut Vec<String>,
+) {
+    if mod_dir.trim().is_empty() {
+        return;
+    }
+    let addons_dir = format!("{}\\addons", normalize_win_path(mod_dir));
+    for mounted in head_mounted {
+        let norm_m = normalize_win_path(mounted);
+        if strip_win_dir_prefix(&norm_m, &addons_dir).is_some()
+            && !desired_keys.contains(&vpk_match_key(&norm_m))
+            && !out.iter().any(|e| vpk_paths_equivalent(e, &norm_m))
+        {
+            out.push(norm_m);
+        }
+    }
+}
+
+/// Serializes a `HookRpcResponse::Error` JSON line (without trailing `\n`), falling back to a
+/// minimal static JSON frame if serialization fails.
+pub(crate) fn hook_error_json(code: &str, message: impl Into<String>) -> String {
+    serde_json::to_string(&HookRpcResponse::Error {
+        code: code.to_string(),
+        message: message.into(),
+    })
+    .unwrap_or_else(|_| format!(r#"{{"status":"error","code":"{code}","message":"error"}}"#))
 }
 
 /// Parses a single newline-delimited JSON RPC request frame and returns the serialized JSON line
@@ -383,23 +423,16 @@ pub fn dispatch_rpc_json_line<B: EngineBackend>(
         Ok(req) => {
             let is_shutdown = matches!(req, HookRpcRequest::Shutdown);
             let resp = machine.handle_request(req);
-            let json = serde_json::to_string(&resp).unwrap_or_else(|err| {
-                format!(
-                    r#"{{"status":"error","code":"serialize_error","message":{}}}"#,
-                    serde_json::to_string(&err.to_string()).unwrap_or_else(|_| "\"error\"".into())
-                )
-            });
+            let json = serde_json::to_string(&resp)
+                .unwrap_or_else(|err| hook_error_json("serialize_error", err.to_string()));
             (json, is_shutdown)
         }
-        Err(err) => {
-            let resp = HookRpcResponse::Error {
-                code: "invalid_request".to_string(),
-                message: format!("invalid HookRpcRequest JSON: {err}"),
-            };
-            let json = serde_json::to_string(&resp).unwrap_or_else(|_| {
-                r#"{"status":"error","code":"invalid_request","message":"invalid JSON"}"#.into()
-            });
-            (json, false)
-        }
+        Err(err) => (
+            hook_error_json(
+                "invalid_request",
+                format!("invalid HookRpcRequest JSON: {err}"),
+            ),
+            false,
+        ),
     }
 }

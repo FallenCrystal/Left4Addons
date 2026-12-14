@@ -30,6 +30,11 @@ pub fn direct_resource_fingerprint(url: &str) -> String {
     format!("{:x}", Sha256::digest(resource))
 }
 
+pub async fn settle_keep_alive_pool() {
+    tokio::task::yield_now().await;
+    tokio::time::sleep(Duration::from_millis(5)).await;
+}
+
 pub fn seed_partial(
     cache: &Path,
     request: &DownloadRequest,
@@ -37,22 +42,15 @@ pub fn seed_partial(
     total_size: Option<u64>,
     etag: Option<&str>,
 ) {
-    let id = request.workshop_id;
-    std::fs::create_dir_all(cache).unwrap();
-    std::fs::write(cache.join(format!("{id}.vpk.part")), bytes).unwrap();
-    std::fs::write(
-        cache.join(format!("{id}.part.meta.json")),
-        serde_json::to_vec(&json!({
-            "workshopId": id,
-            "resolvedUrl": request.url,
-            "resourceFingerprint": direct_resource_fingerprint(&request.url),
-            "destFileName": request.dest_path.file_name().unwrap().to_str().unwrap(),
-            "totalSize": total_size,
-            "etag": etag,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+    seed_partial_with_etag_raw(
+        cache,
+        request.workshop_id,
+        &request.url,
+        request.dest_path.file_name().unwrap().to_str().unwrap(),
+        bytes,
+        total_size,
+        etag,
+    );
 }
 
 pub fn seed_partial_with_etag_raw(

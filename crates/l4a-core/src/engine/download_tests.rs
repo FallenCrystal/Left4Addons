@@ -1,14 +1,12 @@
-use super::{EventSink, L4aEngine, NullEventSink};
+use super::{L4aEngine, NullEventSink};
 use crate::config::AppPaths;
 use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::game::mock::{MockGameHookBridge, MockHookCall};
 use crate::game::{DiscoveredGameProcess, GameInstanceManager};
-use crate::mirror::MirrorRouter;
 use crate::steam::MockSteamBridge;
 use crate::workshop::{
-    DownloadProgress, DownloadRequest, DownloadResult, ProgressSink, SourceRoutingPolicy,
-    SteamBridgeProvider, WorkshopError, WorkshopResolver,
+    DownloadProgress, DownloadRequest, DownloadResult, ProgressSink, WorkshopError,
 };
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AddonSummary, AppConfig, BundleRecord, CoreEvent,

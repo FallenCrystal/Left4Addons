@@ -1,5 +1,5 @@
-use super::{addon_summary, audited_sync};
-use crate::audit::{audited, search_summary, sync_summary, OP_TARGET};
+use super::addon_summary;
+use crate::audit::{search_summary, sync_summary, OP_TARGET};
 use crate::TauriState;
 use l4a_protocol::{
     AddonSummary, DependencyCheckResult, DesktopError, SearchQuery, SearchResponse, SyncReport,
@@ -7,113 +7,51 @@ use l4a_protocol::{
 };
 use tauri::State;
 
-#[tauri::command]
-pub async fn get_subscribed_workshop_ids(
-    state: State<'_, TauriState>,
-) -> Result<Vec<WorkshopId>, DesktopError> {
-    audited(
-        "get_subscribed_workshop_ids",
-        String::new(),
-        |ids: &Vec<WorkshopId>| format!("count={}", ids.len()),
-        state.engine.subscribed_workshop_ids(),
-    )
-    .await
-}
+tauri_cmds! {
+    async get_subscribed_workshop_ids() -> Vec<WorkshopId>,
+        summary: |ids| format!("count={}", ids.len())
+        => |engine| engine.subscribed_workshop_ids();
 
-#[tauri::command]
-pub async fn sync_workshop(state: State<'_, TauriState>) -> Result<SyncReport, DesktopError> {
-    audited(
-        "sync_workshop",
-        String::new(),
-        sync_summary,
-        state.engine.sync_workshop(),
-    )
-    .await
-}
+    async sync_workshop() -> SyncReport,
+        summary: sync_summary
+        => |engine| engine.sync_workshop();
 
-#[tauri::command]
-pub async fn search_workshop(
-    query: SearchQuery,
-    state: State<'_, TauriState>,
-) -> Result<SearchResponse, DesktopError> {
-    audited(
-        "search_workshop",
-        format!(
+    async search_workshop(query: SearchQuery) -> SearchResponse,
+        detail: format!(
             "query={:?} tag={:?} sort={:?} source={:?} page={} page_size={}",
             query.query, query.tag, query.sort, query.search_source, query.page, query.page_size
         ),
-        search_summary,
-        state.engine.search_workshop(&query),
-    )
-    .await
-}
+        summary: search_summary
+        => |engine| engine.search_workshop(&query);
 
-#[tauri::command]
-pub async fn fetch_workshop_item(
-    workshop_id: WorkshopId,
-    state: State<'_, TauriState>,
-) -> Result<WorkshopItemRecord, DesktopError> {
-    audited(
-        "fetch_workshop_item",
-        format!("workshop_id={workshop_id}"),
-        |item: &WorkshopItemRecord| format!("title={:?}", item.title),
-        state.engine.fetch_workshop_item(workshop_id),
-    )
-    .await
-}
+    async fetch_workshop_item(workshop_id: WorkshopId) -> WorkshopItemRecord,
+        detail: format!("workshop_id={workshop_id}"),
+        summary: |item| format!("title={:?}", item.title)
+        => |engine| engine.fetch_workshop_item(workshop_id);
 
-#[tauri::command]
-pub async fn check_workshop_dependencies(
-    workshop_id: WorkshopId,
-    state: State<'_, TauriState>,
-) -> Result<DependencyCheckResult, DesktopError> {
-    audited(
-        "check_workshop_dependencies",
-        format!("workshop_id={workshop_id}"),
-        |res: &DependencyCheckResult| {
-            format!(
-                "deps={} authoritative={}",
-                res.dependencies.len(),
-                res.authoritative
-            )
-        },
-        state.engine.check_workshop_dependencies(workshop_id),
-    )
-    .await
-}
+    async check_workshop_dependencies(workshop_id: WorkshopId) -> DependencyCheckResult,
+        detail: format!("workshop_id={workshop_id}"),
+        summary: |res| format!("deps={} authoritative={}", res.dependencies.len(), res.authoritative)
+        => |engine| engine.check_workshop_dependencies(workshop_id);
 
-#[tauri::command]
-pub async fn download_workshop_item(
-    workshop_id: WorkshopId,
-    title_hint: Option<String>,
-    state: State<'_, TauriState>,
-) -> Result<AddonSummary, DesktopError> {
-    audited(
-        "download_workshop_item",
-        format!("workshop_id={workshop_id} title={title_hint:?}"),
-        addon_summary,
-        state
-            .engine
-            .download_workshop_item_with_title(workshop_id, title_hint.as_deref()),
-    )
-    .await
-}
+    async download_workshop_item(workshop_id: WorkshopId, title_hint: Option<String>) -> AddonSummary,
+        detail: format!("workshop_id={workshop_id} title={title_hint:?}"),
+        summary: addon_summary
+        => |engine| engine.download_workshop_item_with_title(workshop_id, title_hint.as_deref());
 
-#[tauri::command]
-pub async fn update_workshop_item(
-    workshop_id: WorkshopId,
-    title_hint: Option<String>,
-    state: State<'_, TauriState>,
-) -> Result<AddonSummary, DesktopError> {
-    audited(
-        "update_workshop_item",
-        format!("workshop_id={workshop_id} title={title_hint:?}"),
-        addon_summary,
-        state
-            .engine
-            .update_workshop_item_with_title(workshop_id, title_hint.as_deref()),
-    )
-    .await
+    async update_workshop_item(workshop_id: WorkshopId, title_hint: Option<String>) -> AddonSummary,
+        detail: format!("workshop_id={workshop_id} title={title_hint:?}"),
+        summary: addon_summary
+        => |engine| engine.update_workshop_item_with_title(workshop_id, title_hint.as_deref());
+
+    sync clear_task(task_id: TaskId) -> bool,
+        detail: format!("task_id={task_id:?}"),
+        summary: |removed| format!("removed={removed}")
+        => |engine| engine.clear_task(&task_id);
+
+    sync clear_finished_tasks() -> usize,
+        summary: |cleared| format!("cleared={cleared}")
+        => |engine| engine.clear_finished_tasks();
 }
 
 #[tauri::command]
@@ -130,31 +68,4 @@ pub async fn cancel_download(
         "Download cancel requested"
     );
     Ok(cancelled)
-}
-
-#[tauri::command]
-pub async fn clear_task(
-    task_id: TaskId,
-    state: State<'_, TauriState>,
-) -> Result<bool, DesktopError> {
-    audited_sync(
-        "clear_task",
-        format!("task_id={task_id:?}"),
-        |removed: &bool| format!("removed={removed}"),
-        &state,
-        |engine| engine.clear_task(&task_id),
-    )
-    .await
-}
-
-#[tauri::command]
-pub async fn clear_finished_tasks(state: State<'_, TauriState>) -> Result<usize, DesktopError> {
-    audited_sync(
-        "clear_finished_tasks",
-        String::new(),
-        |cleared: &usize| format!("cleared={cleared}"),
-        &state,
-        |engine| engine.clear_finished_tasks(),
-    )
-    .await
 }

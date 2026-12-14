@@ -33,25 +33,23 @@ pub(super) const OBSOLETE_INDEXES: [&str; 6] = [
     "idx_workshop_items_subscriptions",
 ];
 
-pub(super) const PRE_SCRUB_INDEXES: [(&str, &str); 2] = [
-    (
-        "idx_dependencies_child",
-        "CREATE INDEX IF NOT EXISTS idx_dependencies_child
-             ON workshop_item_dependencies(dep_workshop_id)",
-    ),
-    (
-        "idx_workshop_items_counts_v1",
-        "CREATE INDEX IF NOT EXISTS idx_workshop_items_counts_v1
-             ON workshop_items(status, file_type, catalog_indexed, is_listed)",
-    ),
-];
+const IDX_DEPENDENCIES_CHILD: (&str, &str) = (
+    "idx_dependencies_child",
+    "CREATE INDEX IF NOT EXISTS idx_dependencies_child
+         ON workshop_item_dependencies(dep_workshop_id)",
+);
+
+const IDX_WORKSHOP_ITEMS_COUNTS_V1: (&str, &str) = (
+    "idx_workshop_items_counts_v1",
+    "CREATE INDEX IF NOT EXISTS idx_workshop_items_counts_v1
+         ON workshop_items(status, file_type, catalog_indexed, is_listed)",
+);
+
+pub(super) const PRE_SCRUB_INDEXES: [(&str, &str); 2] =
+    [IDX_DEPENDENCIES_CHILD, IDX_WORKSHOP_ITEMS_COUNTS_V1];
 
 pub(super) const REQUIRED_INDEXES: [(&str, &str); 14] = [
-    (
-        "idx_dependencies_child",
-        "CREATE INDEX IF NOT EXISTS idx_dependencies_child
-             ON workshop_item_dependencies(dep_workshop_id)",
-    ),
+    IDX_DEPENDENCIES_CHILD,
     (
         "idx_revisions_wid",
         "CREATE INDEX IF NOT EXISTS idx_revisions_wid
@@ -67,11 +65,7 @@ pub(super) const REQUIRED_INDEXES: [(&str, &str); 14] = [
         "CREATE INDEX IF NOT EXISTS idx_workshop_items_file_type
              ON workshop_items(file_type)",
     ),
-    (
-        "idx_workshop_items_counts_v1",
-        "CREATE INDEX IF NOT EXISTS idx_workshop_items_counts_v1
-             ON workshop_items(status, file_type, catalog_indexed, is_listed)",
-    ),
+    IDX_WORKSHOP_ITEMS_COUNTS_V1,
     (
         "idx_workshop_items_admin_override_v1",
         "CREATE INDEX IF NOT EXISTS idx_workshop_items_admin_override_v1

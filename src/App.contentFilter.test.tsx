@@ -3,17 +3,74 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   createDefaultGameInstanceStatus,
   type AppConfig,
+  type ExclusionDisplayLevel,
   type FilterEvaluationTarget,
+  type FilterExclusionRecord,
+  type LocalFilterStatus,
   type UpsertFilterExclusionRequest,
+  type WorkshopItemRecord,
 } from './api/ipc';
 import { previewEngine } from './api/previewStore';
 import { App } from './App';
-import { emitCoreEvent, invokeMock, setTauriMode, setupAppTestHooks } from './test/appHarness';
+import {
+  createFlaggedVerdict,
+  createSafeVerdict,
+  emitCoreEvent,
+  invokeMock,
+  makeEvaluateBatchResponse,
+  setTauriMode,
+  setupAppTestHooks,
+} from './test/appHarness';
 import { buildAddonRevisionHint, computeFilterPolicySignature } from './utils/contentFilter';
 
 vi.mock('@tauri-apps/api/core', async () => (await import('./test/appHarness')).tauriCoreMock);
 vi.mock('@tauri-apps/api/window', async () => (await import('./test/appHarness')).tauriWindowMock);
 vi.mock('@tauri-apps/api/event', async () => (await import('./test/appHarness')).tauriEventMock);
+
+const TEST_ISO = '2026-11-26T00:00:00Z';
+
+function makeExclusion(
+  addonId: string,
+  displayLevel: ExclusionDisplayLevel,
+  contentHash?: string,
+  overrides: Partial<FilterExclusionRecord> = {},
+): FilterExclusionRecord {
+  return {
+    addonId,
+    displayLevel,
+    bindFingerprint: true,
+    boundFingerprint: contentHash,
+    currentFingerprint: contentHash,
+    fingerprintValid: true,
+    createdAt: TEST_ISO,
+    updatedAt: TEST_ISO,
+    ...overrides,
+  };
+}
+
+function makeFilterStatus(overrides: Partial<LocalFilterStatus> = {}): LocalFilterStatus {
+  return {
+    configured: true,
+    serviceState: 'stopped',
+    cacheGeneration: 0,
+    ...overrides,
+  };
+}
+
+function makeWorkshopSearchItem(
+  item: Pick<WorkshopItemRecord, 'workshopId' | 'title'> & Partial<WorkshopItemRecord>,
+): WorkshopItemRecord {
+  return {
+    fileType: 'item',
+    status: 'active',
+    tags: [],
+    dependencies: [],
+    collectionChildren: [],
+    source: 'catalog_server',
+    fetchedAt: TEST_ISO,
+    ...item,
+  };
+}
 
 describe('Left4Addons v2 — Content filter flows', () => {
   setupAppTestHooks();
@@ -55,28 +112,9 @@ describe('Left4Addons v2 — Content filter flows', () => {
     snapshot.config.filter.applyToLibrary = true;
     snapshot.addons[2].localCoverImage = 'yama_lazy_cover.jpg';
     snapshot.addons[3].localCoverImage = 'm4a1_hidden_cover.jpg';
-    const nowIso = '2026-11-25T00:00:00Z';
     snapshot.filterExclusions = [
-      {
-        addonId: snapshot.addons[2].id,
-        displayLevel: 'lazy_load',
-        bindFingerprint: true,
-        boundFingerprint: snapshot.addons[2].contentHash,
-        currentFingerprint: snapshot.addons[2].contentHash,
-        fingerprintValid: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
-      {
-        addonId: snapshot.addons[3].id,
-        displayLevel: 'hide_image',
-        bindFingerprint: true,
-        boundFingerprint: snapshot.addons[3].contentHash,
-        currentFingerprint: snapshot.addons[3].contentHash,
-        fingerprintValid: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
+      makeExclusion(snapshot.addons[2].id, 'lazy_load', snapshot.addons[2].contentHash),
+      makeExclusion(snapshot.addons[3].id, 'hide_image', snapshot.addons[3].contentHash),
     ];
 
     const requestedCacheKeys: string[] = [];
@@ -90,30 +128,7 @@ describe('Left4Addons v2 — Content filter flows', () => {
           return [0xff, 0xd8, 0xff];
         }
         if (cmd === 'evaluate_filter_items') {
-          return {
-            policySignature: snapshot.filterPolicySignature ?? '',
-            items: (args?.targets ?? []).map((t) => ({
-              targetKey: t.targetKey,
-              status: 'completed' as const,
-              complete: true,
-              verdict: {
-                targetKey: t.targetKey,
-                revisionHint: t.revisionHint,
-                flagged: false,
-                decisionSource: 'model_safe' as const,
-                evaluatedScore: 0.01,
-                probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-                textSensitive: false,
-                titleSensitive: false,
-                descriptionSensitive: false,
-                imageSensitive: false,
-                evaluatedImageIndices: [],
-                sensitiveImageIndices: [],
-                complete: true,
-                evaluatedAt: nowIso,
-              },
-            })),
-          };
+          return makeEvaluateBatchResponse(snapshot.filterPolicySignature ?? '', args?.targets ?? []);
         }
         return snapshot;
       },
@@ -165,21 +180,12 @@ describe('Left4Addons v2 — Content filter flows', () => {
       }
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
-        return {
-          policySignature: policySig,
-          cacheGeneration: 0,
-          items: targets.map((t) => {
-            if (t.targetKey === 'ws:3410887766') {
-              return {
-                targetKey: t.targetKey,
-                status: 'completed' as const,
-                complete: true,
-                verdict: {
-                  targetKey: t.targetKey,
-                  revisionHint: t.revisionHint,
-                  flagged: true,
-                  decisionSource: 'model_direct_flag' as const,
-                  evaluatedScore: 0.88,
+        return makeEvaluateBatchResponse(
+          policySig,
+          targets,
+          (t) =>
+            t.targetKey === 'ws:3410887766'
+              ? createFlaggedVerdict(t, {
                   probabilities: {
                     prob: 0.88,
                     goreProb: 0.88,
@@ -190,40 +196,12 @@ describe('Left4Addons v2 — Content filter flows', () => {
                     imageProb: 0.88,
                     perImageProbs: [0.02, 0.88, 0.02],
                   },
-                  textSensitive: true,
-                  titleSensitive: true,
-                  descriptionSensitive: true,
-                  imageSensitive: true,
                   evaluatedImageIndices: [0, 1, 2],
                   sensitiveImageIndices: [1],
-                  complete: true,
-                  evaluatedAt: '2026-11-26T00:00:00Z',
-                },
-              };
-            }
-            return {
-              targetKey: t.targetKey,
-              status: 'completed' as const,
-              complete: true,
-              verdict: {
-                targetKey: t.targetKey,
-                revisionHint: t.revisionHint,
-                flagged: false,
-                decisionSource: 'model_safe' as const,
-                evaluatedScore: 0.01,
-                probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-                textSensitive: false,
-                titleSensitive: false,
-                descriptionSensitive: false,
-                imageSensitive: false,
-                evaluatedImageIndices: t.imageSources.map((_, idx) => idx),
-                sensitiveImageIndices: [],
-                complete: true,
-                evaluatedAt: '2026-11-26T00:00:00Z',
-              },
-            };
-          }),
-        };
+                })
+              : createSafeVerdict(t, { evaluatedImageIndices: t.imageSources.map((_, idx) => idx) }),
+          0,
+        );
       }
       return structuredClone(snapshot);
     });
@@ -311,17 +289,12 @@ describe('Left4Addons v2 — Content filter flows', () => {
             : req.bindFingerprint
               ? addon.contentHash
               : undefined;
-        const now = '2026-11-26T00:00:00Z';
-        const next = {
-          addonId: req.addonId,
-          displayLevel: req.displayLevel,
+        const next = makeExclusion(req.addonId, req.displayLevel, addon.contentHash, {
           bindFingerprint,
           boundFingerprint,
-          currentFingerprint: addon.contentHash,
           fingerprintValid: !bindFingerprint || boundFingerprint === addon.contentHash,
-          createdAt: existing?.createdAt ?? now,
-          updatedAt: now,
-        };
+          createdAt: existing?.createdAt ?? TEST_ISO,
+        });
         if (existingIdx >= 0) snapshot.filterExclusions[existingIdx] = next;
         else snapshot.filterExclusions.unshift(next);
         return structuredClone(snapshot);
@@ -341,36 +314,22 @@ describe('Left4Addons v2 — Content filter flows', () => {
       }
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
-        return {
-          policySignature: policySig,
-          cacheGeneration: 0,
-          items: targets.map((t) => {
-            const isSandbox = t.targetKey.startsWith('sandbox:');
-            return {
-              targetKey: t.targetKey,
-              status: 'completed' as const,
-              complete: true,
-              verdict: {
-                targetKey: t.targetKey,
-                revisionHint: t.revisionHint,
-                flagged: isSandbox,
-                decisionSource: isSandbox ? ('model_direct_flag' as const) : ('model_safe' as const),
-                evaluatedScore: isSandbox ? 0.89 : 0.01,
-                probabilities: isSandbox
-                  ? { prob: 0.89, goreProb: 0.01, nsfwProb: 0.89 }
-                  : { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-                textSensitive: isSandbox,
-                titleSensitive: isSandbox,
-                descriptionSensitive: false,
-                imageSensitive: false,
-                evaluatedImageIndices: t.imageSources.map((_, idx) => idx),
-                sensitiveImageIndices: [],
-                complete: true,
-                evaluatedAt: '2026-11-26T00:00:00Z',
-              },
-            };
-          }),
-        };
+        return makeEvaluateBatchResponse(
+          policySig,
+          targets,
+          (t) =>
+            t.targetKey.startsWith('sandbox:')
+              ? createFlaggedVerdict(t, {
+                  evaluatedScore: 0.89,
+                  probabilities: { prob: 0.89, goreProb: 0.01, nsfwProb: 0.89 },
+                  descriptionSensitive: false,
+                  imageSensitive: false,
+                  evaluatedImageIndices: t.imageSources.map((_, idx) => idx),
+                  sensitiveImageIndices: [],
+                })
+              : createSafeVerdict(t, { evaluatedImageIndices: t.imageSources.map((_, idx) => idx) }),
+          0,
+        );
       }
       return structuredClone(snapshot);
     });
@@ -466,28 +425,9 @@ describe('Left4Addons v2 — Content filter flows', () => {
       'data:image/svg+xml;utf8,<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="100%25" height="100%25" fill="%23991111"/></svg>';
     snapshot.addons[0].coverImage = explicitCoverSvg;
     snapshot.bundles[0].coverImage = explicitCoverSvg;
-    const nowIso = '2026-11-25T00:00:00Z';
     snapshot.filterExclusions = [
-      {
-        addonId: 'ws:2814104912',
-        displayLevel: 'hide_image',
-        bindFingerprint: true,
-        boundFingerprint: snapshot.addons[0].contentHash,
-        currentFingerprint: snapshot.addons[0].contentHash,
-        fingerprintValid: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
-      {
-        addonId: 'ws:3120481120',
-        displayLevel: 'hide_text',
-        bindFingerprint: true,
-        boundFingerprint: snapshot.addons[3].contentHash,
-        currentFingerprint: snapshot.addons[3].contentHash,
-        fingerprintValid: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
+      makeExclusion('ws:2814104912', 'hide_image', snapshot.addons[0].contentHash),
+      makeExclusion('ws:3120481120', 'hide_text', snapshot.addons[3].contentHash),
     ];
 
     invokeMock.mockImplementation(async (cmd: string) => {
@@ -495,17 +435,7 @@ describe('Left4Addons v2 — Content filter flows', () => {
         return { policySignature: snapshot.filterPolicySignature ?? '', items: [] };
       }
       if (cmd === 'get_local_filter_status') {
-        return {
-          configured: false,
-          serviceState: 'stopped',
-          runningPid: null,
-          modelName: null,
-          modelVersion: null,
-          visionProvider: null,
-          stageMessage: null,
-          lastError: null,
-          cacheGeneration: 0,
-        };
+        return makeFilterStatus({ configured: false });
       }
       return snapshot;
     });
@@ -599,43 +529,12 @@ describe('Left4Addons v2 — Content filter flows', () => {
       });
     }
 
-    const nowIso = '2026-11-26T00:00:00Z';
     const validAddon1Rev = buildAddonRevisionHint(snapshot.addons[1]);
     snapshot.cachedFilterVerdicts = [
-      {
-        // Stale revisionHint for addons[0] (ws:2814104912) -> MUST be ignored and re-evaluated!
-        targetKey: 'addon:ws:2814104912',
-        revisionHint: 'stale_outdated_revision_000',
-        flagged: false,
-        decisionSource: 'model_safe',
-        evaluatedScore: 0.01,
-        probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-        textSensitive: false,
-        titleSensitive: false,
-        descriptionSensitive: false,
-        imageSensitive: false,
-        evaluatedImageIndices: [],
-        sensitiveImageIndices: [],
-        complete: true,
-        evaluatedAt: nowIso,
-      },
-      {
-        // Matching current revisionHint for addons[1] (ws:2814105100) -> hydrated without re-evaluation!
-        targetKey: 'addon:ws:2814105100',
-        revisionHint: validAddon1Rev,
-        flagged: false,
-        decisionSource: 'model_safe',
-        evaluatedScore: 0.01,
-        probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-        textSensitive: false,
-        titleSensitive: false,
-        descriptionSensitive: false,
-        imageSensitive: false,
-        evaluatedImageIndices: [],
-        sensitiveImageIndices: [],
-        complete: true,
-        evaluatedAt: nowIso,
-      },
+      // Stale revisionHint for addons[0] -> MUST be ignored and re-evaluated!
+      createSafeVerdict({ targetKey: 'addon:ws:2814104912', revisionHint: 'stale_outdated_revision_000' }),
+      // Matching current revisionHint for addons[1] -> hydrated without re-evaluation!
+      createSafeVerdict({ targetKey: 'addon:ws:2814105100', revisionHint: validAddon1Rev }),
     ];
 
     let inFlightEvalCount = 0;
@@ -681,11 +580,7 @@ describe('Left4Addons v2 — Content filter flows', () => {
                   targetKey: t.targetKey,
                   status: 'completed' as const,
                   complete: false,
-                  verdict: {
-                    targetKey: t.targetKey,
-                    revisionHint: t.revisionHint,
-                    flagged: true,
-                    decisionSource: 'model_direct_flag' as const,
+                  verdict: createFlaggedVerdict(t, {
                     evaluatedScore: 0.93,
                     probabilities: { prob: 0.93, goreProb: 0.01, nsfwProb: 0.92 },
                     textSensitive: false,
@@ -695,8 +590,7 @@ describe('Left4Addons v2 — Content filter flows', () => {
                     evaluatedImageIndices: [],
                     sensitiveImageIndices: [],
                     complete: false,
-                    evaluatedAt: nowIso,
-                  },
+                  }),
                 };
               }
               if (evalRound === 0 && t.targetKey === 'addon:ws:3011942811') {
@@ -710,22 +604,7 @@ describe('Left4Addons v2 — Content filter flows', () => {
                 targetKey: t.targetKey,
                 status: 'completed' as const,
                 complete: true,
-                verdict: {
-                  targetKey: t.targetKey,
-                  revisionHint: t.revisionHint,
-                  flagged: false,
-                  decisionSource: 'model_safe' as const,
-                  evaluatedScore: 0.01,
-                  probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-                  textSensitive: false,
-                  titleSensitive: false,
-                  descriptionSensitive: false,
-                  imageSensitive: false,
-                  evaluatedImageIndices: [],
-                  sensitiveImageIndices: [],
-                  complete: true,
-                  evaluatedAt: nowIso,
-                },
+                verdict: createSafeVerdict(t),
               };
             }),
           };
@@ -826,22 +705,17 @@ describe('Left4Addons v2 — Content filter flows', () => {
           type: 'filter_verdicts_updated',
           policySignature: canonicalSig,
           verdicts: [
-            {
-              targetKey: 'addon:ws:3120481120',
-              revisionHint: buildAddonRevisionHint(snapshot.addons[3]),
-              flagged: true,
-              decisionSource: 'model_direct_flag',
-              evaluatedScore: 0.93,
-              probabilities: { prob: 0.93, goreProb: 0.92, nsfwProb: 0.01 },
-              textSensitive: true,
-              titleSensitive: true,
-              descriptionSensitive: false,
-              imageSensitive: true,
-              evaluatedImageIndices: [],
-              sensitiveImageIndices: [],
-              complete: true,
-              evaluatedAt: '2026-11-26T00:01:00Z',
-            },
+            createFlaggedVerdict(
+              { targetKey: 'addon:ws:3120481120', revisionHint: buildAddonRevisionHint(snapshot.addons[3]) },
+              {
+                evaluatedScore: 0.93,
+                probabilities: { prob: 0.93, goreProb: 0.92, nsfwProb: 0.01 },
+                descriptionSensitive: false,
+                evaluatedImageIndices: [],
+                sensitiveImageIndices: [],
+                evaluatedAt: '2026-11-26T00:01:00Z',
+              },
+            ),
           ],
         });
     });
@@ -866,56 +740,21 @@ describe('Left4Addons v2 — Content filter flows', () => {
           return cloned;
         }
         if (cmd === 'start_local_filter_service') {
-          return {
-            configured: true,
+          return makeFilterStatus({
             serviceState: 'running',
             runningPid: 12345,
             modelName: 'Left4FiltersModel',
             modelVersion: '1.1.0',
             visionProvider: 'CPUExecutionProvider',
             stageMessage: 'Local filter worker running',
-            lastError: null,
-            cacheGeneration: 0,
-          };
+          });
         }
-        if (cmd === 'get_local_filter_status') {
-          return {
-            configured: true,
-            serviceState: 'stopped',
-            runningPid: null,
-            modelName: null,
-            modelVersion: null,
-            visionProvider: null,
-            stageMessage: null,
-            lastError: null,
-            cacheGeneration: 0,
-          };
-        }
+        if (cmd === 'get_local_filter_status') return makeFilterStatus();
         if (cmd === 'evaluate_filter_items') {
-          return {
-            policySignature: computeFilterPolicySignature(snapshot.config.filter),
-            items: (args?.targets ?? []).map((t) => ({
-              targetKey: t.targetKey,
-              status: 'completed' as const,
-              complete: true,
-              verdict: {
-                targetKey: t.targetKey,
-                revisionHint: t.revisionHint,
-                flagged: false,
-                decisionSource: 'model_safe' as const,
-                evaluatedScore: 0.01,
-                probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-                textSensitive: false,
-                titleSensitive: false,
-                descriptionSensitive: false,
-                imageSensitive: false,
-                evaluatedImageIndices: [],
-                sensitiveImageIndices: [],
-                complete: true,
-                evaluatedAt: '2026-11-26T00:00:00Z',
-              },
-            })),
-          };
+          return makeEvaluateBatchResponse(
+            computeFilterPolicySignature(snapshot.config.filter),
+            args?.targets ?? [],
+          );
         }
         return snapshot;
       },
@@ -1005,39 +844,15 @@ describe('Left4Addons v2 — Content filter flows', () => {
     invokeMock.mockImplementation(
       async (cmd: string, args?: { targets?: FilterEvaluationTarget[] }) => {
         if (cmd === 'evaluate_filter_items') {
-          return {
-            policySignature: sig,
-            items: (args?.targets ?? []).map((t) => {
-              const isFlagged = t.targetKey === 'addon:ws:2814105100';
-              return {
-                targetKey: t.targetKey,
-                status: 'completed' as const,
-                complete: true,
-                verdict: {
-                  targetKey: t.targetKey,
-                  revisionHint: t.revisionHint,
-                  flagged: isFlagged,
-                  decisionSource: isFlagged
-                    ? ('model_direct_flag' as const)
-                    : ('model_safe' as const),
-                  evaluatedScore: isFlagged ? 0.94 : 0.01,
-                  probabilities: {
-                    prob: isFlagged ? 0.94 : 0.01,
-                    goreProb: 0.01,
-                    nsfwProb: isFlagged ? 0.94 : 0.005,
-                  },
-                  textSensitive: isFlagged,
-                  titleSensitive: isFlagged,
+          return makeEvaluateBatchResponse(sig, args?.targets ?? [], (t) =>
+            t.targetKey === 'addon:ws:2814105100'
+              ? createFlaggedVerdict(t, {
+                  evaluatedScore: 0.94,
+                  probabilities: { prob: 0.94, goreProb: 0.01, nsfwProb: 0.94 },
                   descriptionSensitive: false,
-                  imageSensitive: isFlagged,
-                  evaluatedImageIndices: isFlagged ? [0] : [],
-                  sensitiveImageIndices: isFlagged ? [0] : [],
-                  complete: true,
-                  evaluatedAt: '2026-11-26T00:00:00Z',
-                },
-              };
-            }),
-          };
+                })
+              : createSafeVerdict(t),
+          );
         }
         return initial;
       },
@@ -1093,15 +908,10 @@ describe('Left4Addons v2 — Content filter flows', () => {
     initial.addons = [targetAddon];
     initial.bundles = [];
     initial.filterExclusions = [
-      {
-        addonId: targetAddon.id,
-        displayLevel: 'hide_text',
-        bindFingerprint: true,
+      makeExclusion(targetAddon.id, 'hide_text', undefined, {
         boundFingerprint: 'hash-v1-original',
         fingerprintValid: false,
-        createdAt: '2026-11-26T00:00:00Z',
-        updatedAt: '2026-11-26T00:00:00Z',
-      },
+      }),
     ];
     initial.config = {
       ...initial.config,
@@ -1114,22 +924,11 @@ describe('Left4Addons v2 — Content filter flows', () => {
     };
     // Mark addon flagged with titleSensitive so even with invalidated exclusion it stays title-redacted
     initial.cachedFilterVerdicts = [
-      {
-        targetKey: `addon:${targetAddon.id}`,
-        revisionHint: undefined,
-        flagged: true,
-        decisionSource: 'model_direct_flag',
+      createFlaggedVerdict(`addon:${targetAddon.id}`, {
         evaluatedScore: 0.95,
         probabilities: { prob: 0.95, goreProb: 0.01, nsfwProb: 0.95 },
-        textSensitive: true,
-        titleSensitive: true,
         descriptionSensitive: false,
-        imageSensitive: true,
-        evaluatedImageIndices: [0],
-        sensitiveImageIndices: [0],
-        complete: true,
-        evaluatedAt: '2026-11-26T00:00:00Z',
-      },
+      }),
     ];
 
     const upsertCalls: Array<Record<string, unknown>> = [];
@@ -1149,21 +948,13 @@ describe('Left4Addons v2 — Content filter flows', () => {
         };
       }
       if (cmd === 'evaluate_filter_items') {
-        const targets = (args?.targets as Array<{ targetKey: string; revisionHint?: string }>) ?? [];
-        return {
-          policySignature: initial.filterPolicySignature ?? 'pol_test',
-          cacheGeneration: 0,
-          items: targets.map((t) => ({
-            targetKey: t.targetKey,
-            status: 'completed',
-            complete: true,
-            verdict: {
-              ...initial.cachedFilterVerdicts![0],
-              targetKey: t.targetKey,
-              revisionHint: t.revisionHint,
-            },
-          })),
-        };
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
+        return makeEvaluateBatchResponse(
+          initial.filterPolicySignature ?? 'pol_test',
+          targets,
+          (t) => ({ ...initial.cachedFilterVerdicts![0], targetKey: t.targetKey, revisionHint: t.revisionHint }),
+          0,
+        );
       }
       if (cmd === 'upsert_filter_exclusion') {
         const req = (args?.request as Record<string, unknown>) ?? {};
@@ -1238,89 +1029,40 @@ describe('Left4Addons v2 — Content filter flows', () => {
         return snapshot.config;
       }
       if (cmd === 'start_local_filter_service') {
-        return {
-          configured: true,
+        return makeFilterStatus({
           serviceState: 'running',
           runningPid: 4242,
           modelName: 'Left4FiltersModel',
           modelVersion: '1.1.0',
           visionProvider: 'CPUExecutionProvider',
           stageMessage: 'Running',
-          lastError: null,
           cacheGeneration: 5,
-        };
+        });
       }
-      if (cmd === 'get_local_filter_status') {
-        return {
-          configured: true,
-          serviceState: 'stopped',
-          runningPid: null,
-          modelName: null,
-          modelVersion: null,
-          visionProvider: null,
-          stageMessage: null,
-          lastError: null,
-          cacheGeneration: 0,
-        };
-      }
+      if (cmd === 'get_local_filter_status') return makeFilterStatus();
       if (cmd === 'search_workshop') {
         const searchQuery = args?.query as { query?: string } | undefined;
-        if (searchQuery?.query === '99887766') {
-          return {
-            items: [
-              {
-                workshopId: '99887766',
-                fileType: 'item',
-                status: 'active',
-                title: 'Unverified Explicit Mod Title',
-                description: 'Unverified Explicit Description Body',
-                creatorName: 'SecretAuthorName',
-                tags: ['Survivors'],
-                dependencies: [],
-                collectionChildren: [],
-                source: 'catalog_server',
-                fetchedAt: '2026-11-26T00:00:00Z',
-              },
-            ],
-            total: 1,
-            page: 1,
-            pageSize: 24,
-            source: 'catalog_server',
-          };
-        }
-        return { items: [], total: 0, page: 1, pageSize: 24, source: 'catalog_server' };
+        const items =
+          searchQuery?.query === '99887766'
+            ? [
+                makeWorkshopSearchItem({
+                  workshopId: '99887766',
+                  title: 'Unverified Explicit Mod Title',
+                  description: 'Unverified Explicit Description Body',
+                  creatorName: 'SecretAuthorName',
+                  tags: ['Survivors'],
+                }),
+              ]
+            : [];
+        return { items, total: items.length, page: 1, pageSize: 24, source: 'catalog_server' };
       }
       if (cmd === 'evaluate_filter_items') {
-        const targets = (args?.targets as Array<{ targetKey: string; revisionHint?: string }>) ?? [];
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
         if (targets.some((t) => t.targetKey === 'ws:99887766')) {
           // Keep evaluation pending so card renders while unverified!
           return new Promise(() => {});
         }
-        return {
-          policySignature: snapshot.filterPolicySignature ?? 'pol_test',
-          cacheGeneration: 0,
-          items: targets.map((t) => ({
-            targetKey: t.targetKey,
-            status: 'completed',
-            complete: true,
-            verdict: {
-              targetKey: t.targetKey,
-              revisionHint: t.revisionHint,
-              flagged: false,
-              decisionSource: 'model_safe',
-              evaluatedScore: 0.01,
-              probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-              textSensitive: false,
-              titleSensitive: false,
-              descriptionSensitive: false,
-              imageSensitive: false,
-              evaluatedImageIndices: [],
-              sensitiveImageIndices: [],
-              complete: true,
-              evaluatedAt: '2026-11-26T00:00:00Z',
-            },
-          })),
-        };
+        return makeEvaluateBatchResponse(snapshot.filterPolicySignature ?? 'pol_test', targets, undefined, 0);
       }
       return snapshot;
     });
@@ -1401,59 +1143,36 @@ describe('Left4Addons v2 — Content filter flows', () => {
       if (cmd === 'get_local_filter_status') return previewEngine.getLocalFilterStatus();
       if (cmd === 'search_workshop') {
         const query = (args?.query as { query?: string } | undefined)?.query;
-        if (query === workshopId) {
-          return {
-            items: [
-              {
-                workshopId,
-                fileType: 'item',
-                status: 'active',
-                title,
-                description,
-                previewUrl: 'https://example.test/gore-cover.jpg',
-                previews: [{ previewType: 0, url: 'error://gallery-unavailable' }],
-                tags: [],
-                dependencies: [],
-                collectionChildren: [],
-                source: 'catalog_server',
-                fetchedAt: '2026-11-26T00:00:00Z',
-              },
-            ],
-            total: 1,
-            page: 1,
-            pageSize: 24,
-            source: 'catalog_server',
-          };
-        }
-        return { items: [], total: 0, page: 1, pageSize: 24, source: 'catalog_server' };
+        const items =
+          query === workshopId
+            ? [
+                makeWorkshopSearchItem({
+                  workshopId,
+                  title,
+                  description,
+                  previewUrl: 'https://example.test/gore-cover.jpg',
+                  previews: [{ previewType: 0, url: 'error://gallery-unavailable' }],
+                }),
+              ]
+            : [];
+        return { items, total: items.length, page: 1, pageSize: 24, source: 'catalog_server' };
       }
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
-        return {
-          policySignature: policySig,
-          cacheGeneration: 0,
-          items: targets.map((t) => ({
-            targetKey: t.targetKey,
-            status: 'completed' as const,
-            complete: false,
-            verdict: {
-              targetKey: t.targetKey,
-              revisionHint: t.revisionHint,
-              flagged: true,
-              decisionSource: 'model_direct_flag' as const,
+        return makeEvaluateBatchResponse(
+          policySig,
+          targets,
+          (t) =>
+            createFlaggedVerdict(t, {
               evaluatedScore: 0.87,
               probabilities: { prob: 0.87, goreProb: 0.87, nsfwProb: 0.01 },
               textSensitive: false,
               titleSensitive: false,
               descriptionSensitive: false,
-              imageSensitive: true,
-              evaluatedImageIndices: [0],
-              sensitiveImageIndices: [0],
               complete: false,
-              evaluatedAt: '2026-11-26T00:00:00Z',
-            },
-          })),
-        };
+            }),
+          0,
+        );
       }
       return structuredClone(snapshot);
     });
@@ -1502,64 +1221,34 @@ describe('Left4Addons v2 — Content filter flows', () => {
         args?: { targets?: FilterEvaluationTarget[]; query?: { query?: string } },
       ) => {
         if (cmd === 'search_workshop') {
-          if (args?.query?.query?.includes('66778899')) {
-            return {
-              items: [
-                {
+          const items = args?.query?.query?.includes('66778899')
+            ? [
+                makeWorkshopSearchItem({
                   workshopId: '66778899',
-                  fileType: 'item',
-                  status: 'active',
                   title: 'Explicit Flagged Direct Mod',
                   description: 'Explicit Flagged Direct Description',
                   creatorName: 'ExplicitCreator',
                   tags: ['ExplicitTag'],
-                  dependencies: [],
-                  collectionChildren: [],
-                  source: 'catalog_server',
-                  fetchedAt: '2026-11-26T00:00:00Z',
-                },
-              ],
-              total: 1,
-              page: 1,
-              pageSize: 24,
-              source: 'catalog_server',
-            };
-          }
-          return { items: [], total: 0, page: 1, pageSize: 24, source: 'catalog_server' };
+                }),
+              ]
+            : [];
+          return { items, total: items.length, page: 1, pageSize: 24, source: 'catalog_server' };
         }
         if (cmd === 'evaluate_filter_items') {
-          const targets = args?.targets ?? [];
-          return {
-            policySignature: sig,
-            cacheGeneration: 0,
-            items: targets.map((t) => {
-              const isFlagged =
-                t.targetKey === 'ws:66778899' || t.targetKey === `addon:${snapshot.addons[3].id}`;
-              return {
-                targetKey: t.targetKey,
-                status: 'completed' as const,
-                complete: true,
-                verdict: {
-                  targetKey: t.targetKey,
-                  revisionHint: t.revisionHint,
-                  flagged: isFlagged,
-                  decisionSource: isFlagged
-                    ? ('model_direct_flag' as const)
-                    : ('model_safe' as const),
-                  evaluatedScore: isFlagged ? 0.96 : 0.01,
-                  probabilities: { prob: isFlagged ? 0.96 : 0.01, goreProb: 0.01, nsfwProb: isFlagged ? 0.96 : 0.01 },
-                  textSensitive: isFlagged,
-                  titleSensitive: isFlagged,
-                  descriptionSensitive: isFlagged,
-                  imageSensitive: isFlagged,
-                  evaluatedImageIndices: [],
-                  sensitiveImageIndices: [],
-                  complete: true,
-                  evaluatedAt: '2026-11-26T00:00:00Z',
-                },
-              };
-            }),
-          };
+          return makeEvaluateBatchResponse(
+            sig,
+            args?.targets ?? [],
+            (t) =>
+              t.targetKey === 'ws:66778899' || t.targetKey === `addon:${snapshot.addons[3].id}`
+                ? createFlaggedVerdict(t, {
+                    evaluatedScore: 0.96,
+                    probabilities: { prob: 0.96, goreProb: 0.01, nsfwProb: 0.96 },
+                    evaluatedImageIndices: [],
+                    sensitiveImageIndices: [],
+                  })
+                : createSafeVerdict(t),
+            0,
+          );
         }
         return snapshot;
       },
@@ -1621,19 +1310,9 @@ describe('Left4Addons v2 — Content filter flows', () => {
     setTauriMode(true);
     const snapshot = await previewEngine.getDashboardSnapshot();
     snapshot.config.collapseCampaignBundles = true;
-    const nowIso = '2026-11-25T00:00:00Z';
     // Redact text on member addons[0] ("Chernobyl: Chapter One"), leaving sibling addons[1] ("Chernobyl Assets Pack") clean
     snapshot.filterExclusions = [
-      {
-        addonId: 'ws:2814104912',
-        displayLevel: 'hide_text',
-        bindFingerprint: true,
-        boundFingerprint: snapshot.addons[0].contentHash,
-        currentFingerprint: snapshot.addons[0].contentHash,
-        fingerprintValid: true,
-        createdAt: nowIso,
-        updatedAt: nowIso,
-      },
+      makeExclusion('ws:2814104912', 'hide_text', snapshot.addons[0].contentHash),
     ];
     invokeMock.mockResolvedValue(snapshot);
 
@@ -1670,35 +1349,22 @@ describe('Left4Addons v2 — Content filter flows', () => {
     invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
       if (cmd === 'evaluate_filter_items') {
         const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
-        return {
+        return makeEvaluateBatchResponse(
           policySignature,
-          cacheGeneration: 0,
-          items: targets.map(({ targetKey, revisionHint }) => {
-            const flagged = targetKey === `addon:${target.id}`;
-            const score = flagged ? 0.94 : 0.01;
-            return {
-              targetKey,
-              status: 'completed' as const,
-              complete: true,
-              verdict: {
-                targetKey,
-                revisionHint,
-                flagged,
-                decisionSource: flagged ? ('model_direct_flag' as const) : ('model_safe' as const),
-                evaluatedScore: score,
-                probabilities: { prob: score, goreProb: 0.01, nsfwProb: flagged ? 0.94 : 0.005 },
-                textSensitive: false,
-                titleSensitive: false,
-                descriptionSensitive: false,
-                imageSensitive: flagged,
-                sensitiveImageIndices: flagged ? [0] : [],
-                evaluatedImageIndices: flagged ? [0] : [],
-                complete: true,
-                evaluatedAt,
-              },
-            };
-          }),
-        };
+          targets,
+          (t) =>
+            t.targetKey === `addon:${target.id}`
+              ? createFlaggedVerdict(t, {
+                  evaluatedScore: 0.94,
+                  probabilities: { prob: 0.94, goreProb: 0.01, nsfwProb: 0.94 },
+                  textSensitive: false,
+                  titleSensitive: false,
+                  descriptionSensitive: false,
+                  evaluatedAt,
+                })
+              : createSafeVerdict(t, { evaluatedAt }),
+          0,
+        );
       }
       if (cmd === 'get_game_instance_status') return createDefaultGameInstanceStatus();
       return structuredClone(snapshot);

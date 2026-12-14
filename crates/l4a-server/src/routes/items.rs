@@ -1,4 +1,7 @@
-use super::{err_resp, internal_err, AdminActor, ApiError, ApiResult, RouteState, WorkshopIdPath};
+use super::{
+    bad_gateway, err_resp, internal_err, AdminActor, ApiError, ApiResult, RouteState,
+    WorkshopIdPath,
+};
 use crate::search_service::SearchServiceError;
 use axum::{
     extract::{Query, Request, State},
@@ -14,51 +17,42 @@ use l4a_protocol::{
     AdminItemDetailResponse, AdminItemOverrideRequest, SearchQuery, SearchResponse, SearchSource,
     WorkshopFileType, WorkshopItemRecord, WorkshopItemStatus,
 };
-use serde::Deserialize;
-use serde_json::Value;
+use serde::{
+    de::{DeserializeOwned, IntoDeserializer},
+    Deserialize,
+};
 use std::str::FromStr;
 
 const MAX_SEARCH_QUERY_CHARS: usize = 512;
 const MAX_SEARCH_TAG_CHARS: usize = 128;
 
-fn parse_non_empty_query<'de, D, T>(
-    deserializer: D,
-    parse: impl FnOnce(&str) -> Result<T, String>,
-) -> Result<Option<T>, D::Error>
+fn empty_as_none_enum<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
+    T: DeserializeOwned,
 {
-    let Some(raw) = Option::<String>::deserialize(deserializer)? else {
-        return Ok(None);
-    };
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Ok(None);
+    match Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => Ok(None),
+        Some(s) => T::deserialize(s.into_deserializer()).map(Some),
     }
-    parse(trimmed).map(Some).map_err(serde::de::Error::custom)
 }
 
-fn empty_string_as_none<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::de::DeserializeOwned,
-{
-    parse_non_empty_query(deserializer, |trimmed| {
-        serde_json::from_value(Value::String(trimmed.to_string()))
-            .or_else(|_| serde_json::from_str(trimmed))
-            .map_err(|err| err.to_string())
-    })
-}
-
-fn empty_string_as_none_from_str<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+fn empty_as_none_from_str<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: FromStr,
     T::Err: std::fmt::Display,
 {
-    parse_non_empty_query(deserializer, |trimmed| {
-        T::from_str(trimmed).map_err(|err| err.to_string())
-    })
+    match Option::<String>::deserialize(deserializer)?
+        .as_deref()
+        .map(str::trim)
+    {
+        None | Some("") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -66,12 +60,12 @@ where
 pub(super) struct SearchParams {
     q: Option<String>,
     tag: Option<String>,
-    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[serde(default, deserialize_with = "empty_as_none_enum")]
     status: Option<WorkshopItemStatus>,
     sort: Option<String>,
-    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[serde(default, deserialize_with = "empty_as_none_from_str")]
     page: Option<u32>,
-    #[serde(default, deserialize_with = "empty_string_as_none")]
+    #[serde(default, deserialize_with = "empty_as_none_from_str")]
     page_size: Option<u32>,
     #[serde(alias = "language")]
     lang: Option<String>,
@@ -81,14 +75,14 @@ pub(super) struct SearchParams {
         default,
         alias = "filetype",
         alias = "file_type",
-        deserialize_with = "empty_string_as_none"
+        deserialize_with = "empty_as_none_enum"
     )]
     file_type: Option<WorkshopFileType>,
     #[serde(
         default,
         alias = "source",
         alias = "search_source",
-        deserialize_with = "empty_string_as_none_from_str"
+        deserialize_with = "empty_as_none_from_str"
     )]
     search_source: Option<SearchSource>,
 }
@@ -264,7 +258,7 @@ pub(super) async fn admin_refresh_item(
         .sync
         .admin_refresh_cached(&[wid])
         .await
-        .map_err(|e| err_resp(StatusCode::BAD_GATEWAY, e.to_string()))?;
+        .map_err(bad_gateway)?;
 
     let detail = state
         .db_admin_read(move |repo| repo.get_admin_item_detail(wid))

@@ -1,4 +1,5 @@
 use crate::db::{CatalogIndexPolicy, QueryAbortedError};
+use crate::search::ParsedQuery;
 use crate::sync::with_catalog_source;
 use crate::upstream::{
     SteamSearchTarget, WorkshopObservation, WorkshopQueryPage,
@@ -35,6 +36,130 @@ impl SearchExecutionMode {
             Self::Catalog | Self::CatalogFallback => SearchSource::Catalog,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchTarget {
+    All,
+    Title,
+    Description,
+}
+
+impl SearchTarget {
+    pub(crate) fn parse_lenient(raw: Option<&str>) -> Self {
+        match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("title" | "1") => Self::Title,
+            Some("description" | "desc" | "2") => Self::Description,
+            _ => Self::All,
+        }
+    }
+
+    pub(crate) fn parse_strict(raw: &str) -> Option<Self> {
+        match raw {
+            "all" => Some(Self::All),
+            "title" => Some(Self::Title),
+            "description" => Some(Self::Description),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_steam(self) -> Option<SteamSearchTarget> {
+        match self {
+            Self::All => None,
+            Self::Title => Some(SteamSearchTarget::Title),
+            Self::Description => Some(SteamSearchTarget::Description),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SearchSort {
+    Relevance,
+    Trend,
+    TopRated,
+    Subscriptions,
+    Updated,
+    UpdatedAscending,
+    Newest,
+    Title,
+}
+
+impl SearchSort {
+    pub(crate) fn parse_lenient(sort: Option<&str>) -> Self {
+        match sort.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("trend") => Self::Trend,
+            Some("toprated") => Self::TopRated,
+            Some("subscriptions" | "totalprofiles" | "popular") => Self::Subscriptions,
+            Some("updated" | "lastupdated") => Self::Updated,
+            Some("updated_asc") => Self::UpdatedAscending,
+            Some("newest" | "mostrecent") => Self::Newest,
+            Some("title") => Self::Title,
+            _ => Self::Relevance,
+        }
+    }
+
+    pub(crate) fn parse_strict(raw: &str) -> Option<Self> {
+        match raw {
+            "relevance" => Some(Self::Relevance),
+            "trend" => Some(Self::Trend),
+            "toprated" => Some(Self::TopRated),
+            "subscriptions" => Some(Self::Subscriptions),
+            "updated" => Some(Self::Updated),
+            "updated_asc" => Some(Self::UpdatedAscending),
+            "newest" => Some(Self::Newest),
+            "title" => Some(Self::Title),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_steam_only(self) -> bool {
+        matches!(self, Self::Trend | Self::TopRated)
+    }
+
+    pub(crate) fn is_catalog_only(self) -> bool {
+        matches!(self, Self::UpdatedAscending | Self::Title)
+    }
+
+    pub(super) fn steam_plan(self, has_query: bool) -> SteamSortPlan {
+        match self {
+            Self::Trend => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_TREND,
+                days: Some(7),
+            },
+            Self::TopRated => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_VOTE,
+                days: None,
+            },
+            Self::Subscriptions => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
+                days: None,
+            },
+            Self::Updated => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+                days: None,
+            },
+            Self::Newest => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+                days: None,
+            },
+            Self::Relevance | Self::UpdatedAscending | Self::Title if has_query => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+                days: None,
+            },
+            Self::Relevance | Self::UpdatedAscending | Self::Title => SteamSortPlan {
+                query_type: QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
+                days: None,
+            },
+        }
+    }
+}
+
+pub(crate) fn is_direct_exact_query(parsed: Option<&ParsedQuery>, target: SearchTarget) -> bool {
+    parsed.is_some_and(|p| {
+        p.exact_workshop_id.is_some()
+            && (p.numeric_prefix.is_none()
+                || (target == SearchTarget::All && p.raw_trimmed.starts_with('#')))
+    })
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -153,20 +278,9 @@ pub(super) fn steam_total(page: &WorkshopQueryPage) -> u64 {
     page.total.max(page.outcomes.len() as u64)
 }
 
-pub(crate) fn is_steam_only_sort(query: &SearchQuery) -> bool {
-    matches!(
-        query
-            .sort
-            .as_deref()
-            .map(str::trim)
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("trend" | "toprated")
-    )
-}
-
 pub(super) fn steam_incompatible_reason(
     query: &SearchQuery,
+    sort: SearchSort,
     is_direct_exact: bool,
 ) -> Option<&'static str> {
     if query
@@ -175,62 +289,10 @@ pub(super) fn steam_incompatible_reason(
     {
         return Some("steam 搜索源仅支持查询 active 状态的公开条目，请改用 catalog 搜索源");
     }
-    if is_direct_exact {
-        return None;
+    if !is_direct_exact && sort.is_catalog_only() {
+        return Some("steam 搜索源不支持 updated_asc / title 排序，请改用 catalog 搜索源");
     }
-    match query
-        .sort
-        .as_deref()
-        .map(str::trim)
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("updated_asc" | "title") => {
-            Some("steam 搜索源不支持 updated_asc / title 排序，请改用 catalog 搜索源")
-        }
-        _ => None,
-    }
-}
-
-pub(super) fn resolve_sort_plan(sort: Option<&str>, has_query: bool) -> SteamSortPlan {
-    match sort.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("trend") => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_TREND,
-            days: Some(7),
-        },
-        Some("toprated") => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_VOTE,
-            days: None,
-        },
-        Some("subscriptions" | "totalprofiles" | "popular") => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-            days: None,
-        },
-        Some("updated" | "lastupdated") => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
-            days: None,
-        },
-        Some("newest" | "mostrecent") => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
-            days: None,
-        },
-        _ if has_query => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            days: None,
-        },
-        _ => SteamSortPlan {
-            query_type: QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-            days: None,
-        },
-    }
-}
-
-pub(super) fn parsed_steam_target(raw: Option<&str>) -> Option<SteamSearchTarget> {
-    match raw.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
-        Some("title" | "1") => Some(SteamSearchTarget::Title),
-        Some("description" | "desc" | "2") => Some(SteamSearchTarget::Description),
-        _ => None,
-    }
+    None
 }
 
 pub(super) fn is_public_active_for_app(obs: &WorkshopObservation, app_id: u32) -> bool {

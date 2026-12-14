@@ -8,13 +8,13 @@ import type {
   RenameRuleConfig,
 } from '../../api/ipc';
 import {
+  RENAME_BOOL_RULE_OPTIONS,
   isWindowsHost,
   normalizeRenameRules,
   resolveAddonMetadataTitle,
   stripLeadingBracketPrefixes,
 } from '../../utils/format';
 import { Button, Dialog, FilterChip, LinearProgress, TextField } from '../m3/primitives';
-import { RENAME_BOOL_RULE_OPTIONS } from '../views/settings/RenameSettingsSection';
 
 export interface SingleRenameDialogProps {
   addon: AddonSummary | null;

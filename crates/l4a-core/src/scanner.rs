@@ -1,7 +1,7 @@
-use crate::db::repo::{clean_addon_title, clean_author_name, merge_categories, PhysicalFileRow};
+use crate::db::repo::{merge_categories, PhysicalFileRow};
 use crate::db::LocalDb;
 use crate::error::CoreError;
-use crate::ops::strip_suffix_ascii_case;
+use crate::ops::{strip_suffix_ascii_case, strip_vpk_stem};
 use l4a_protocol::{
     AddonDirType, AddonId, AddonSummary, AppConfig, FileRole, InstallState, PhysicalFileRecord,
     WorkshopId,
@@ -252,8 +252,8 @@ pub(crate) fn scan_and_commit<T>(
                 .as_deref()
                 .is_none_or(is_sidecar_cover)
             {
-                let file_stem = strip_suffix_ascii_case(&vpk_name, ".vpk").unwrap_or(&vpk_name);
-                if let Some(sidecar) = cache_sidecar_jpg(
+                let file_stem = strip_vpk_stem(&vpk_name);
+                if let Some(sidecar) = cache_sidecar_cover(
                     &path,
                     file_stem,
                     next.workshop_id,
@@ -267,9 +267,7 @@ pub(crate) fn scan_and_commit<T>(
                 }
             }
             if next.workshop_title.is_none() && next.addon_title.is_none() {
-                next.title = strip_suffix_ascii_case(&vpk_name, ".vpk")
-                    .unwrap_or(&vpk_name)
-                    .to_string();
+                next.title = strip_vpk_stem(&vpk_name).to_string();
             }
             next
         } else {
@@ -535,32 +533,12 @@ fn build_addon_summary(
             None => AddonId::from_content_hash(&meta.content_hash),
         });
     let prev = existing_addons.get(&id);
-    let addon_title = clean_addon_title(meta.addon_info.get("addontitle").map(String::as_str));
-    let workshop_title = prev.and_then(|p| p.workshop_title.clone());
-    let file_stem = strip_suffix_ascii_case(vpk_name, ".vpk")
-        .unwrap_or(vpk_name)
-        .to_string();
-    let title = workshop_title
-        .clone()
-        .or_else(|| addon_title.clone())
-        .unwrap_or_else(|| file_stem.clone());
-    let author = clean_author_name(
-        meta.addon_info
-            .get("addonauthor")
-            .or_else(|| meta.addon_info.get("author"))
-            .map(String::as_str),
-    )
-    .or_else(|| prev.and_then(|p| p.author.clone()));
-    let version = meta
-        .addon_info
-        .get("addonversion")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let categories = merge_categories(&[], &meta.addon_info, &meta.maps, &[], &meta.content_tags);
+    let file_stem = crate::ops::strip_vpk_stem(vpk_name).to_string();
     let local_cover = meta
         .image_path
+        .clone()
         .or_else(|| {
-            cache_sidecar_jpg(
+            cache_sidecar_cover(
                 Path::new(path_str),
                 &file_stem,
                 workshop_id,
@@ -576,37 +554,33 @@ fn build_addon_summary(
         .and_then(|p| p.cover_image.as_deref())
         .and_then(crate::db::repo::normalize_valid_remote_cover_url);
 
-    AddonSummary {
-        id,
-        workshop_id,
-        title,
-        addon_title,
-        workshop_title,
-        author,
-        version,
-        install_state: InstallState::Installed,
-        primary_dir: Some(dir_type),
-        enabled,
-        current_file_name: Some(vpk_name.to_string()),
-        current_path: Some(path_str.to_string()),
-        content_hash: Some(meta.content_hash),
-        file_size,
-        files_count: meta.files_count,
-        cover_image: remote_cover.or_else(|| local_cover.clone()),
-        local_cover_image: local_cover,
-        categories,
-        content_tags: meta.content_tags,
-        maps: meta.maps,
-        dependencies: prev.map(|p| p.dependencies.clone()).unwrap_or_default(),
-        has_dummy_bypass: false,
-        remote_status: prev
-            .map(|p| p.remote_status)
-            .unwrap_or(l4a_protocol::WorkshopItemStatus::Unknown),
-        local_time_updated: prev.and_then(|p| p.local_time_updated),
-        remote_time_updated: prev.and_then(|p| p.remote_time_updated),
-        update_available: prev.is_some_and(|p| p.update_available),
-        addon_info: meta.addon_info,
-    }
+    crate::db::repo::metadata::assemble_installed_addon_summary(
+        crate::db::repo::metadata::InstalledAddonSummaryInput {
+            id,
+            workshop_id,
+            workshop_title: prev.and_then(|p| p.workshop_title.clone()),
+            fallback_title: file_stem,
+            author_override: None,
+            author_fallback: prev.and_then(|p| p.author.clone()),
+            primary_dir: dir_type,
+            enabled,
+            current_file_name: Some(vpk_name.to_string()),
+            current_path: path_str.to_string(),
+            file_size,
+            local_cover,
+            remote_cover,
+            workshop_tags: &[],
+            dependencies: prev.map(|p| p.dependencies.clone()).unwrap_or_default(),
+            has_dummy_bypass: false,
+            remote_status: prev
+                .map(|p| p.remote_status)
+                .unwrap_or(l4a_protocol::WorkshopItemStatus::Unknown),
+            local_time_updated: prev.and_then(|p| p.local_time_updated),
+            remote_time_updated: prev.and_then(|p| p.remote_time_updated),
+            update_available: prev.is_some_and(|p| p.update_available),
+            meta,
+        },
+    )
 }
 
 fn is_sidecar_cover(key: &str) -> bool {
@@ -614,7 +588,7 @@ fn is_sidecar_cover(key: &str) -> bool {
         .is_some_and(|(stem, _)| stem.ends_with("_sidecar"))
 }
 
-fn cache_sidecar_jpg(
+fn cache_sidecar_cover(
     vpk_path: &Path,
     file_stem: &str,
     workshop_id: Option<WorkshopId>,
@@ -641,22 +615,14 @@ fn cache_sidecar_jpg(
         let Ok(bytes) = fs::read(&candidate) else {
             continue;
         };
-        let Ok(fmt) = image::guess_format(&bytes) else {
-            continue;
-        };
-        let ext = match fmt {
-            image::ImageFormat::Png => "png",
-            image::ImageFormat::WebP => "webp",
-            image::ImageFormat::Jpeg => "jpg",
-            _ => continue,
-        };
-        let digest = Sha256::digest(&bytes);
-        let cache_name = format!("{}_sidecar.{ext}", hex::encode(&digest[..16]));
-        let dest = image_cache_dir.join(&cache_name);
-        if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
-            return Some(cache_name);
-        }
-        if crate::config::atomic_write_bytes(&dest, &bytes).is_ok() {
+        let cache_stem = format!("{}_sidecar", hex::encode(&Sha256::digest(&bytes)[..16]));
+        if let Some(cache_name) = crate::engine::write_cached_cover(
+            image_cache_dir,
+            &cache_stem,
+            image::guess_format(&bytes).ok(),
+            &bytes,
+            false,
+        ) {
             return Some(cache_name);
         }
     }
@@ -664,8 +630,7 @@ fn cache_sidecar_jpg(
 }
 
 pub fn extract_workshop_id_from_filename(vpk_name: &str) -> Option<WorkshopId> {
-    let base = strip_suffix_ascii_case(vpk_name, ".disabled").unwrap_or(vpk_name);
-    let base = strip_suffix_ascii_case(base, ".vpk").unwrap_or(base);
+    let base = crate::ops::strip_vpk_stem(vpk_name);
 
     if base.chars().all(|c| c.is_ascii_digit()) && !base.is_empty() {
         return WorkshopId::from_str(base).ok();

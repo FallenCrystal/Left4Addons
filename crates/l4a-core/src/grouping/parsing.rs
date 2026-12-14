@@ -1,5 +1,5 @@
 use super::candidate::PartParse;
-use crate::ops::strip_suffix_ascii_case;
+use crate::ops::{strip_leading_bracket_prefixes, strip_vpk_stem};
 use regex::Regex;
 use std::sync::OnceLock;
 
@@ -47,6 +47,20 @@ pub(super) fn parse_part_from_title(raw: &str, allow_bare_numeric: bool) -> Opti
     None
 }
 
+pub(super) const PART_WORDS_PAT: &str = "part|pt|partie|pts|pack|vol|volume|chapter|ch|ep|episode";
+pub(super) const NUM_WORDS_EN_PAT: &str = "one|two|three|four|five|six|seven|eight|nine|ten";
+pub(super) const ASSET_FULL_PAT: &str = r"textures?|materials?|models?|sounds?|audio|music|assets?(?:\s+pack)?|resources?(?:\s+pack)?|maps?(?:\s+pack)?|main|props|media";
+const ASSET_SHORT_PAT: &str =
+    "maps?|models?|materials?|textures?|sounds?|audio|music|assets?|resources?|main|props|media";
+const ASSET_ROLE_PAT: &str =
+    r"textures?|materials?|models?|sounds?|audio|assets(?:\s+pack)?|resources(?:\s+pack)?";
+pub(super) const CN_ASSET_OPT_PACK_PAT: &str =
+    "材质包?|贴图包?|模型包?|音效包?|音频包?|资源包?|地图包?|主包";
+const CN_ASSET_PACK_PAT: &str = "主包|地图包|材质包|贴图包|模型包|音效包|音频包|资源包";
+const EN_SEP_PAT: &str = r"&|and|/|\+";
+pub(super) const CN_SEP_PAT: &str = "&|/|、|与|及";
+pub(super) const MIXED_SEP_PAT: &str = r"&|and|/|\+|、|与|及";
+
 fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
     static RE_BRACKET_PART: OnceLock<Regex> = OnceLock::new();
     static RE_WORD_PART: OnceLock<Regex> = OnceLock::new();
@@ -55,9 +69,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
 
     // 1. 括号/方括号包裹的分包后缀：`Yama (Part 1 - Maps)`、`Yama (Models & Materials)`、`Campaign [1/3]`、`战役 (第1部分)`
     let re_bracket = RE_BRACKET_PART.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(.*?)[\s\-_#:]*[\(\[\{]\s*(?:(?:part|pt|partie|pts|pack|vol|volume|chapter|ch|ep|episode)\s*(\d+|[ivx]+|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s*[/\-]\s*\d+)?(?:\s*[-:–]\s*[^\)\]\}]*)?|(\d+)\s*/\s*\d+|(?:textures?|materials?|models?|sounds?|audio|music|assets?(?:\s+pack)?|resources?(?:\s+pack)?|maps?(?:\s+pack)?|main|props|media)(?:\s*(?:&|and|/|\+|、|与|及)\s*(?:textures?|materials?|models?|sounds?|audio|music|assets?(?:\s+pack)?|resources?(?:\s+pack)?|maps?(?:\s+pack)?|main|props|media))*|分[包卷]\s*(\d*)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|(?:材质包?|贴图包?|模型包?|音效包?|音频包?|资源包?|地图包?|主包)(?:\s*(?:&|/|、|与|及)\s*(?:材质包?|贴图包?|模型包?|音效包?|音频包?|资源包?|地图包?|主包))*)\s*[\)\]\}]\s*$",
-        )
+        Regex::new(&format!(
+            r"(?i)^(.*?)[\s\-_#:]*[\(\[\{{]\s*(?:(?:{PART_WORDS_PAT})\s*(\d+|[ivx]+|{NUM_WORDS_EN_PAT})(?:\s*[/\-]\s*\d+)?(?:\s*[-:–]\s*[^\)\]\}}]*)?|(\d+)\s*/\s*\d+|(?:{ASSET_FULL_PAT})(?:\s*(?:{MIXED_SEP_PAT})\s*(?:{ASSET_FULL_PAT}))*|分[包卷]\s*(\d*)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|(?:{CN_ASSET_OPT_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_OPT_PACK_PAT}))*)\s*[\)\]\}}]\s*$"
+        ))
         .unwrap()
     });
     if let Some(caps) = re_bracket.captures(trimmed) {
@@ -87,9 +101,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
 
     // 2. 显式英文分包词：`Part 1`、`Pt. II`、`Chapter One`、`Part 2 - Models & Materials`
     let re_word = RE_WORD_PART.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(.*?)(?:[\s\-_#/:,]+|\s+)(?:part|pt|partie|pts|pack|vol|volume|chapter|ch|ep|episode)\.?\s*(\d+|[ivx]+|one|two|three|four|five|six|seven|eight|nine|ten)(?:\s*/\s*\d+)?(?:\s*[-:–(]\s*(?:(?:maps?|models?|materials?|textures?|sounds?|audio|music|assets?|resources?|main|props|media)(?:\s*(?:&|and|/|\+)\s*(?:maps?|models?|materials?|textures?|sounds?|audio|music|assets?|resources?|main|props|media))*)[\)\s]*)?$",
-        )
+        Regex::new(&format!(
+            r"(?i)^(.*?)(?:[\s\-_#/:,]+|\s+)(?:{PART_WORDS_PAT})\.?\s*(\d+|[ivx]+|{NUM_WORDS_EN_PAT})(?:\s*/\s*\d+)?(?:\s*[-:–(]\s*(?:(?:{ASSET_SHORT_PAT})(?:\s*(?:{EN_SEP_PAT})\s*(?:{ASSET_SHORT_PAT}))*)[\)\s]*)?$"
+        ))
         .unwrap()
     });
     if let Some(caps) = re_word.captures(trimmed) {
@@ -105,9 +119,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
 
     // 3. 中文分包词：`分包1`、`第1部分`、`材质包`、`模型包`、`音效包`、`主包`
     let re_cn = RE_CN_PART.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(.*?)[\s\-_#:：]*(?:分[包卷]\s*(\d+|[一二三四五六七八九十]+)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|((?:主包|地图包|材质包|贴图包|模型包|音效包|音频包|资源包)(?:\s*(?:&|/|、|与|及)\s*(?:主包|地图包|材质包|贴图包|模型包|音效包|音频包|资源包))*))$",
-        )
+        Regex::new(&format!(
+            r"(?i)^(.*?)[\s\-_#:：]*(?:分[包卷]\s*(\d+|[一二三四五六七八九十]+)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|((?:{CN_ASSET_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_PACK_PAT}))*))$"
+        ))
         .unwrap()
     });
     if let Some(caps) = re_cn.captures(trimmed) {
@@ -127,9 +141,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
 
     // 4. 英文资源角色后缀：`Northshore Textures`、`Chernobyl Assets Pack`、`Yama - Materials and Models`
     let re_asset = RE_ASSET_PART.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(.*?)(?:[\s\-_:]+)((?:textures?|materials?|models?|sounds?|audio|assets(?:\s+pack)?|resources(?:\s+pack)?)(?:\s*(?:&|and|/|\+)\s*(?:textures?|materials?|models?|sounds?|audio|assets(?:\s+pack)?|resources(?:\s+pack)?))*)(?:[\s\-_]*(\d+))?$",
-        )
+        Regex::new(&format!(
+            r"(?i)^(.*?)(?:[\s\-_:]+)((?:{ASSET_ROLE_PAT})(?:\s*(?:{EN_SEP_PAT})\s*(?:{ASSET_ROLE_PAT}))*)(?:[\s\-_]*(\d+))?$"
+        ))
         .unwrap()
     });
     if let Some(caps) = re_asset.captures(trimmed) {
@@ -268,21 +282,7 @@ pub(super) fn strip_trailing_version(raw: &str) -> String {
 }
 
 pub(super) fn strip_filename_decorations(file_name: &str) -> String {
-    let mut s = strip_suffix_ascii_case(file_name.trim(), ".disabled").unwrap_or(file_name.trim());
-    s = strip_suffix_ascii_case(s, ".vpk").unwrap_or(s);
-    let mut rest = s.trim();
-    // 剥离重命名规则添加的前缀如 `[2814104912] [Campaigns] Title`
-    while let Some(after_open) = rest.strip_prefix('[') {
-        if let Some((_, tail)) = after_open.split_once(']') {
-            let trimmed_tail = tail.trim();
-            if !trimmed_tail.is_empty() {
-                rest = trimmed_tail;
-                continue;
-            }
-        }
-        break;
-    }
-    rest.trim().to_string()
+    strip_leading_bracket_prefixes(strip_vpk_stem(file_name.trim())).to_string()
 }
 
 pub(super) fn strip_texture_group_root_key(title_key: &str) -> Option<String> {
@@ -394,30 +394,27 @@ pub(super) fn is_generic_file_stem(root_key: &str) -> bool {
     )
 }
 
+const CN_FIX_MARKERS: &[&str] = &[
+    "缺失材质",
+    "材质修复",
+    "贴图修复",
+    "修复",
+    "补丁",
+    "汉化",
+    "字幕",
+    "本地化",
+    "魔改",
+];
+const EN_FIX_MARKERS_PAT: &str = r"missing\s+textures?|missing\s+materials?|nav\s*fix|skybox\s+fix|hotfix|bugfix|fixes|fixed|fix|patched|patch|translation|localization|subtitles?";
+
 pub(super) fn contains_fix_marker(text: &str) -> bool {
     static RE_FIX_EN: OnceLock<Regex> = OnceLock::new();
     let norm = normalize_comparison_text(text);
-    for kw in [
-        "修复",
-        "补丁",
-        "缺失材质",
-        "材质修复",
-        "贴图修复",
-        "汉化",
-        "字幕",
-        "本地化",
-        "魔改",
-    ] {
-        if norm.contains(kw) {
-            return true;
-        }
+    if CN_FIX_MARKERS.iter().any(|kw| norm.contains(kw)) {
+        return true;
     }
-    let re = RE_FIX_EN.get_or_init(|| {
-        Regex::new(
-            r"(?i)\b(?:fix|fixed|fixes|hotfix|bugfix|patch|patched|missing\s+textures?|missing\s+materials?|nav\s*fix|skybox\s+fix|translation|localization|subtitles?)\b",
-        )
-        .unwrap()
-    });
+    let re = RE_FIX_EN
+        .get_or_init(|| Regex::new(&format!(r"(?i)\b(?:{EN_FIX_MARKERS_PAT})\b")).unwrap());
     re.is_match(&norm)
 }
 
@@ -428,9 +425,10 @@ pub(super) fn is_standalone_fix_title(raw: &str) -> bool {
     }
     static RE_STRIP_FIX: OnceLock<Regex> = OnceLock::new();
     let re = RE_STRIP_FIX.get_or_init(|| {
-        Regex::new(
-            r"(?i)(?:缺失材质|材质修复|贴图修复|修复|补丁|汉化|字幕|本地化|魔改|\b(?:missing\s+textures?|missing\s+materials?|nav\s*fix|skybox\s+fix|hotfix|bugfix|fixes|fixed|fix|patched|patch|translation|localization|subtitles?|maps?|campaign|addon|mod|for|of|the|版)\b|地图|战役|模组)",
-        )
+        let cn_joined = CN_FIX_MARKERS.join("|");
+        Regex::new(&format!(
+            r"(?i)(?:{cn_joined}|\b(?:{EN_FIX_MARKERS_PAT}|maps?|campaign|addon|mod|for|of|the|版)\b|地图|战役|模组)"
+        ))
         .unwrap()
     });
     let normalized = normalize_comparison_text(raw);

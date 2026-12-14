@@ -147,12 +147,14 @@ async fn real_tls_blocks_cross_origin_insecure_leak() {
         "Server B must not receive an HTTP request after TLS rejection"
     );
 
-    // 2. Direct raw `.get().send()` on insecure mirror stops on cross-origin redirect instead of leaking TLS bypass.
+    // 2. Direct routed request on insecure mirror stops on cross-origin redirect instead of leaking TLS bypass.
     let (raw_req, _) = fixture
         .router
-        .get(
+        .request_with_insecure_mirror_redirects(
+            reqwest::Method::GET,
             "https://mirror.insecure.test/cross",
             Some(Duration::from_secs(5)),
+            false,
         )
         .unwrap();
     let raw_resp = raw_req.send().await.unwrap();

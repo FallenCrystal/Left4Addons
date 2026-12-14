@@ -1,5 +1,4 @@
-use super::{audited_blocking, run_engine_blocking};
-use crate::audit::{audited, no_summary, OP_TARGET};
+use crate::audit::OP_TARGET;
 use crate::TauriState;
 use l4a_core::steam::SteamCapabilities;
 use l4a_core::CoreError;
@@ -8,40 +7,32 @@ use l4a_protocol::{AppConfig, DashboardSnapshot, DesktopError};
 use std::io;
 use tauri::State;
 
-#[tauri::command]
-pub async fn get_dashboard_snapshot(
-    state: State<'_, TauriState>,
-) -> Result<DashboardSnapshot, DesktopError> {
-    run_engine_blocking(&state, |engine| engine.snapshot())
-        .await
-        .map_err(Into::into)
-}
+tauri_cmds! {
+    plain blocking get_dashboard_snapshot() -> DashboardSnapshot
+        => |engine| engine.snapshot();
 
-#[tauri::command]
-pub async fn scan_workspace(
-    state: State<'_, TauriState>,
-) -> Result<DashboardSnapshot, DesktopError> {
-    let snapshot = audited_blocking(
-        "scan_workspace",
-        String::new(),
-        |snapshot: &DashboardSnapshot| format!("addons={}", snapshot.addons.len()),
-        &state,
-        |engine| engine.scan(),
-    )
-    .await?;
-    crate::spawn_workshop_hydration(&state.engine);
-    Ok(snapshot)
-}
+    blocking scan_workspace() -> DashboardSnapshot,
+        summary: |snapshot| format!("addons={}", snapshot.addons.len()),
+        hydrate
+        => |engine| engine.scan();
 
-#[tauri::command]
-pub async fn read_cached_image(
-    cache_key: String,
-    state: State<'_, TauriState>,
-) -> Result<Vec<u8>, DesktopError> {
-    state
-        .engine
-        .read_cached_image(&cache_key)
-        .map_err(Into::into)
+    plain sync read_cached_image(cache_key: String) -> Vec<u8>
+        => |engine| engine.read_cached_image(&cache_key);
+
+    async save_config(config: AppConfig) -> AppConfig,
+        detail: format!(
+            "loading_dir={:?} workshop_dir={:?} catalog_server={:?} https_only={} steamworks_disabled={}",
+            config.loading_dir,
+            config.workshop_dir,
+            config.catalog_server_url.as_deref().map(redact_url_str),
+            config.https_only,
+            config.disable_steamworks_sdk
+        ),
+        hydrate
+        => |engine| {
+            let engine = engine.clone();
+            async move { engine.save_config_nonblocking(config).await }
+        };
 }
 
 #[tauri::command]
@@ -65,30 +56,6 @@ pub async fn open_in_file_manager(
         .await
         .map_err(|err| CoreError::Io(io::Error::other(err)))??;
     Ok(())
-}
-
-#[tauri::command]
-pub async fn save_config(
-    config: AppConfig,
-    state: State<'_, TauriState>,
-) -> Result<AppConfig, DesktopError> {
-    let engine = state.engine.clone();
-    let saved = audited(
-        "save_config",
-        format!(
-            "loading_dir={:?} workshop_dir={:?} catalog_server={:?} https_only={} steamworks_disabled={}",
-            config.loading_dir,
-            config.workshop_dir,
-            config.catalog_server_url.as_deref().map(redact_url_str),
-            config.https_only,
-            config.disable_steamworks_sdk
-        ),
-        no_summary,
-        async move { engine.save_config_nonblocking(config).await },
-    )
-    .await?;
-    crate::spawn_workshop_hydration(&state.engine);
-    Ok(saved)
 }
 
 #[tauri::command]

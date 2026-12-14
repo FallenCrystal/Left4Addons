@@ -1,10 +1,7 @@
-use super::steam_fetch::{
-    CachedSteamPage, InflightGuard, SharedExactResult, SharedPageResult, SharedSteamPage,
-    SingleflightMap, MAX_SEARCH_CACHE_ENTRIES,
-};
-use super::types::{parsed_steam_target, resolve_sort_plan, SteamFetchCtx};
+use super::steam_fetch::{CachedSteamPage, SharedSteamPage, MAX_SEARCH_CACHE_ENTRIES};
+use super::types::SteamFetchCtx;
 use super::*;
-use crate::db::CatalogIndexPolicy;
+use crate::db::{CatalogIndexPolicy, QueryAbortedError};
 use crate::upstream::{
     SteamSearchRequest, SteamSearchTarget, WorkshopObservation, WorkshopQueryPage,
     MATCHING_FILE_TYPE_ITEMS, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
@@ -12,12 +9,37 @@ use crate::upstream::{
     QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS, QUERY_TYPE_RANKED_BY_TREND,
     QUERY_TYPE_RANKED_BY_VOTE,
 };
+use axum::{
+    body::{to_bytes, Body},
+    http::{header::AUTHORIZATION, Request, StatusCode},
+    response::Response,
+};
 use chrono::Utc;
 use l4a_protocol::{
     MetadataSource, SearchResponse, SearchSource, WorkshopFetchOutcome, WorkshopFileType,
     WorkshopItemRecord, WorkshopItemStatus,
 };
-use tokio::sync::{broadcast, Mutex, OnceCell};
+use serde::de::DeserializeOwned;
+use tokio::sync::OnceCell;
+use tower::ServiceExt;
+
+async fn oneshot_get(app: &axum::Router, uri: &str, bearer: Option<&str>) -> Response {
+    let mut req = Request::builder().uri(uri);
+    if let Some(token) = bearer {
+        req = req.header(AUTHORIZATION, format!("Bearer {token}"));
+    }
+    app.clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn oneshot_json<T: DeserializeOwned>(app: &axum::Router, uri: &str) -> (StatusCode, T) {
+    let resp = oneshot_get(app, uri, None).await;
+    let status = resp.status();
+    let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+    (status, serde_json::from_slice(&body).unwrap())
+}
 
 #[test]
 fn resolves_steam_language_from_query_accept_header_and_default() {
@@ -65,71 +87,57 @@ fn resolves_steam_language_from_query_accept_header_and_default() {
 
 #[test]
 fn maps_search_targets_and_sort_plans() {
-    assert_eq!(parsed_steam_target(None), None);
-    assert_eq!(parsed_steam_target(Some("all")), None);
+    assert_eq!(SearchTarget::parse_lenient(None).to_steam(), None);
+    assert_eq!(SearchTarget::parse_lenient(Some("all")).to_steam(), None);
     assert_eq!(
-        parsed_steam_target(Some("title")),
+        SearchTarget::parse_lenient(Some("title")).to_steam(),
         Some(SteamSearchTarget::Title)
     );
     assert_eq!(
-        parsed_steam_target(Some("1")),
+        SearchTarget::parse_lenient(Some("1")).to_steam(),
         Some(SteamSearchTarget::Title)
     );
     assert_eq!(
-        parsed_steam_target(Some("description")),
+        SearchTarget::parse_lenient(Some("description")).to_steam(),
         Some(SteamSearchTarget::Description)
     );
     assert_eq!(
-        parsed_steam_target(Some("2")),
+        SearchTarget::parse_lenient(Some("2")).to_steam(),
         Some(SteamSearchTarget::Description)
     );
 
-    let text_rel = resolve_sort_plan(None, true);
+    let text_rel = SearchSort::parse_lenient(None).steam_plan(true);
     assert_eq!(text_rel.query_type, QUERY_TYPE_RANKED_BY_TEXT_SEARCH);
     assert_eq!(text_rel.days, None);
 
-    let browse_rel = resolve_sort_plan(None, false);
+    let browse_rel = SearchSort::parse_lenient(None).steam_plan(false);
     assert_eq!(
         browse_rel.query_type,
         QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS
     );
 
-    let trend = resolve_sort_plan(Some("trend"), true);
+    let trend = SearchSort::parse_lenient(Some("trend")).steam_plan(true);
     assert_eq!(trend.query_type, QUERY_TYPE_RANKED_BY_TREND);
     assert_eq!(trend.days, Some(7));
 
-    let toprated = resolve_sort_plan(Some("toprated"), false);
+    let toprated = SearchSort::parse_lenient(Some("toprated")).steam_plan(false);
     assert_eq!(toprated.query_type, QUERY_TYPE_RANKED_BY_VOTE);
 
-    let updated = resolve_sort_plan(Some("updated"), true);
+    let updated = SearchSort::parse_lenient(Some("updated")).steam_plan(true);
     assert_eq!(updated.query_type, QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE);
 
-    let newest = resolve_sort_plan(Some("newest"), false);
+    let newest = SearchSort::parse_lenient(Some("newest")).steam_plan(false);
     assert_eq!(newest.query_type, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE);
 }
 
 fn unit_sample_item(id: u64, title: &str) -> WorkshopItemRecord {
     WorkshopItemRecord {
-        workshop_id: WorkshopId(id),
-        file_type: WorkshopFileType::Item,
-        status: WorkshopItemStatus::Active,
-        title: title.to_string(),
         description: Some(format!("Description for {title}")),
-        creator_steam_id: None,
-        creator_name: None,
-        preview_url: None,
-        previews: Vec::new(),
         file_url: Some(format!("https://cdn.steamusercontent.com/ugc/{id}.vpk")),
         file_size: Some(1024),
-        time_created: Some(1_700_000_000),
-        time_updated: Some(1_700_000_100),
         tags: vec!["Campaigns".to_string()],
-        dependencies: Vec::new(),
-        collection_children: Vec::new(),
-        subscriptions: Some(100),
         favorites: Some(10),
-        source: MetadataSource::SteamKit,
-        fetched_at: Utc::now(),
+        ..crate::test_sample_item(id, WorkshopItemStatus::Active, title)
     }
 }
 
@@ -368,91 +376,6 @@ async fn evicting_search_restrictions_invalidates_cached_pages_and_queued_warmin
 async fn abandoned_queued_steam_search_skips_upstream_rpc() {
     use crate::config::CatalogConfig;
     use crate::upstream::MockWorkshopUpstream;
-    use async_trait::async_trait;
-    use l4a_protocol::{CatalogSteamStatus, SteamAuthFlowStatus};
-
-    struct GatedUpstream {
-        inner: Arc<MockWorkshopUpstream>,
-        hold_entered: tokio::sync::Notify,
-        hold_release: tokio::sync::Notify,
-    }
-
-    #[async_trait]
-    impl WorkshopUpstream for GatedUpstream {
-        async fn fetch_details(
-            &self,
-            ids: &[WorkshopId],
-        ) -> anyhow::Result<Vec<WorkshopObservation>> {
-            self.inner.fetch_details(ids).await
-        }
-
-        async fn query_files(
-            &self,
-            query_type: u32,
-            file_type: u32,
-            cursor: &str,
-            num_per_page: u32,
-        ) -> anyhow::Result<WorkshopQueryPage> {
-            self.inner
-                .query_files(query_type, file_type, cursor, num_per_page)
-                .await
-        }
-
-        async fn search_files(
-            &self,
-            req: &SteamSearchRequest,
-        ) -> anyhow::Result<WorkshopQueryPage> {
-            if req.search_text.as_deref() == Some("HoldSlot") {
-                self.hold_entered.notify_one();
-                self.hold_release.notified().await;
-            }
-            self.inner.search_files(req).await
-        }
-
-        async fn status(&self) -> CatalogSteamStatus {
-            self.inner.status().await
-        }
-
-        async fn reconnect(&self) -> anyhow::Result<CatalogSteamStatus> {
-            self.inner.reconnect().await
-        }
-
-        async fn start_qr_auth(&self) -> anyhow::Result<SteamAuthFlowStatus> {
-            self.inner.start_qr_auth().await
-        }
-
-        async fn start_credentials_auth(
-            &self,
-            account_name: String,
-            password: String,
-        ) -> anyhow::Result<SteamAuthFlowStatus> {
-            self.inner
-                .start_credentials_auth(account_name, password)
-                .await
-        }
-
-        async fn submit_guard_code(
-            &self,
-            flow_id: &str,
-            code: &str,
-        ) -> anyhow::Result<SteamAuthFlowStatus> {
-            self.inner.submit_guard_code(flow_id, code).await
-        }
-
-        async fn set_refresh_token(
-            &self,
-            account_name: String,
-            refresh_token: String,
-        ) -> anyhow::Result<CatalogSteamStatus> {
-            self.inner
-                .set_refresh_token(account_name, refresh_token)
-                .await
-        }
-
-        async fn switch_anonymous(&self) -> anyhow::Result<CatalogSteamStatus> {
-            self.inner.switch_anonymous().await
-        }
-    }
 
     let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
     let mut cfg = CatalogConfig::default();
@@ -486,12 +409,8 @@ async fn abandoned_queued_steam_search_skips_upstream_rpc() {
         );
     }
 
-    let gated = Arc::new(GatedUpstream {
-        inner: mock.clone(),
-        hold_entered: tokio::sync::Notify::new(),
-        hold_release: tokio::sync::Notify::new(),
-    });
-    let svc = Arc::new(CatalogSearchService::new(config_store, repo, gated.clone()));
+    let (hold_entered, hold_release) = mock.gate_search_keyword("HoldSlot");
+    let svc = Arc::new(CatalogSearchService::new(config_store, repo, mock.clone()));
 
     let make_query = |kw: &str| SearchQuery {
         query: Some(kw.to_string()),
@@ -502,7 +421,7 @@ async fn abandoned_queued_steam_search_skips_upstream_rpc() {
     let svc1 = Arc::clone(&svc);
     let q1 = make_query("HoldSlot");
     let hold_task = tokio::spawn(async move { svc1.search(&q1, None).await.unwrap() });
-    gated.hold_entered.notified().await;
+    hold_entered.notified().await;
 
     let svc2 = Arc::clone(&svc);
     let q2 = make_query("DropWhileQueued");
@@ -513,10 +432,7 @@ async fn abandoned_queued_steam_search_skips_upstream_rpc() {
     let wait_task = tokio::spawn(async move { svc3.search(&q3, None).await.unwrap() });
 
     tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if svc.inflight_pages.lock().await.len() == 3 {
-                break;
-            }
+        while svc.inflight_pages.len().await != 3 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -527,17 +443,14 @@ async fn abandoned_queued_steam_search_skips_upstream_rpc() {
     let _ = drop_task.await;
     tokio::task::yield_now().await;
 
-    gated.hold_release.notify_one();
+    hold_release.notify_one();
     let out1 = hold_task.await.unwrap();
     let out3 = wait_task.await.unwrap();
     assert_eq!(out1.mode, SearchExecutionMode::Steam);
     assert_eq!(out3.mode, SearchExecutionMode::Steam);
 
     tokio::time::timeout(Duration::from_secs(2), async {
-        loop {
-            if svc.inflight_pages.lock().await.is_empty() {
-                break;
-            }
+        while !svc.inflight_pages.is_empty().await {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -558,71 +471,10 @@ async fn abandoned_queued_steam_search_skips_upstream_rpc() {
 }
 
 #[tokio::test]
-async fn stale_inflight_guard_drop_does_not_remove_replacement_entry() {
-    let page_map = Arc::new(Mutex::new(SingleflightMap::<
-        SteamSearchRequest,
-        SharedPageResult,
-    >::default()));
-    let exact_map = Arc::new(Mutex::new(
-        SingleflightMap::<WorkshopId, SharedExactResult>::default(),
-    ));
-    let req = SteamSearchRequest {
-        query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-        file_type: MATCHING_FILE_TYPE_ITEMS,
-        page: 1,
-        num_per_page: 30,
-        search_text: Some("Replace".to_string()),
-        required_tags: Vec::new(),
-        language: 0,
-        days: None,
-        search_text_target: None,
-    };
-    let wid = WorkshopId(9901);
-
-    let (_tx1, rx1) = broadcast::channel(1);
-    let (_tx2, rx2) = broadcast::channel(1);
-    let (_etx1, erx1) = broadcast::channel(1);
-    let (_etx2, erx2) = broadcast::channel(1);
-
-    let (id1, id2, eid1, eid2) = {
-        let mut page_guard = page_map.lock().await;
-        let id1 = page_guard.next_id();
-        page_guard.insert(req.clone(), (id1, rx1));
-        let id2 = page_guard.next_id();
-        page_guard.insert(req.clone(), (id2, rx2));
-        let mut exact_guard = exact_map.lock().await;
-        let eid1 = exact_guard.next_id();
-        exact_guard.insert(wid, (eid1, erx1));
-        let eid2 = exact_guard.next_id();
-        exact_guard.insert(wid, (eid2, erx2));
-        (id1, id2, eid1, eid2)
-    };
-
-    let page_lock = page_map.lock().await;
-    let exact_lock = exact_map.lock().await;
-    drop(InflightGuard::new(Arc::clone(&page_map), req.clone(), id1));
-    drop(InflightGuard::new(Arc::clone(&exact_map), wid, eid1));
-    drop(page_lock);
-    drop(exact_lock);
-    for _ in 0..4 {
-        tokio::task::yield_now().await;
-    }
-    tokio::time::sleep(Duration::from_millis(10)).await;
-
-    let page_guard = page_map.lock().await;
-    let exact_guard = exact_map.lock().await;
-    assert_eq!(page_guard.get(&req).map(|(id, _)| *id), Some(id2));
-    assert_eq!(exact_guard.get(&wid).map(|(id, _)| *id), Some(eid2));
-}
-
-#[tokio::test]
 async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent() {
     use crate::config::CatalogConfig;
     use crate::upstream::MockWorkshopUpstream;
     use crate::{build_router, ServerState};
-    use axum::body::Body;
-    use axum::http::{header::AUTHORIZATION, Request, StatusCode};
-    use tower::ServiceExt;
 
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
@@ -708,30 +560,26 @@ async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent
     state.search = Arc::clone(&svc);
     let app = build_router(state);
 
-    let search_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/search?q=Saturated&source=catalog")
-                .body(Body::empty())
-                .unwrap(),
+    assert_eq!(
+        oneshot_get(
+            &app,
+            "/api/v1/items/search?q=Saturated&source=catalog",
+            None
         )
         .await
-        .unwrap();
-    assert_eq!(search_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-    let admin_search_isolated_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/admin/items/search?q=Saturated")
-                .header(AUTHORIZATION, format!("Bearer {admin_token}"))
-                .body(Body::empty())
-                .unwrap(),
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(
+        oneshot_get(
+            &app,
+            "/api/v1/admin/items/search?q=Saturated",
+            Some(&admin_token)
         )
         .await
-        .unwrap();
-    assert_eq!(admin_search_isolated_resp.status(), StatusCode::OK);
+        .status(),
+        StatusCode::OK
+    );
 
     let (admin_entered_tx, admin_entered_rx) = tokio::sync::oneshot::channel();
     let (admin_release_tx, admin_release_rx) = tokio::sync::oneshot::channel();
@@ -747,47 +595,28 @@ async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent
     });
     admin_entered_rx.await.unwrap();
 
-    let admin_search_busy_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/admin/items/search?q=Saturated")
-                .header(AUTHORIZATION, format!("Bearer {admin_token}"))
-                .body(Body::empty())
-                .unwrap(),
+    assert_eq!(
+        oneshot_get(
+            &app,
+            "/api/v1/admin/items/search?q=Saturated",
+            Some(&admin_token)
         )
         .await
-        .unwrap();
-    assert_eq!(
-        admin_search_busy_resp.status(),
+        .status(),
         StatusCode::SERVICE_UNAVAILABLE
     );
 
     let _ = admin_release_tx.send(());
     held_admin.await.unwrap().unwrap();
 
-    let health_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(health_resp.status(), StatusCode::OK);
-
-    let item_resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/8301")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(item_resp.status(), StatusCode::OK);
+    assert_eq!(
+        oneshot_get(&app, "/api/v1/health", None).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        oneshot_get(&app, "/api/v1/items/8301", None).await.status(),
+        StatusCode::OK
+    );
 
     drop(held);
 
@@ -813,16 +642,16 @@ async fn local_search_bulkhead_sheds_overload_fast_while_steam_stays_independent
     let mut timeout_state = ServerState::with_components(config_store, timeout_repo, upstream);
     timeout_state.search = Arc::new(timeout_svc);
     let timeout_app = build_router(timeout_state);
-    let timeout_resp = timeout_app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/search?q=Saturated&source=catalog")
-                .body(Body::empty())
-                .unwrap(),
+    assert_eq!(
+        oneshot_get(
+            &timeout_app,
+            "/api/v1/items/search?q=Saturated&source=catalog",
+            None
         )
         .await
-        .unwrap();
-    assert_eq!(timeout_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        .status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
 
     let _ = lock_release_tx.send(());
     blocker.join().unwrap();
@@ -833,9 +662,6 @@ async fn visibility_write_gate_bounds_pending_sqlite_writes_and_fails_closed() {
     use crate::config::CatalogConfig;
     use crate::upstream::MockWorkshopUpstream;
     use crate::{build_router, ServerState};
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt;
 
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
@@ -902,46 +728,31 @@ async fn visibility_write_gate_bounds_pending_sqlite_writes_and_fails_closed() {
     for idx in 0..8u32 {
         let app_clone = app.clone();
         tasks.push(tokio::spawn(async move {
-            app_clone
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/api/v1/items/search?q=ShouldNotLeak_{idx}"))
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap()
+            oneshot_get(
+                &app_clone,
+                &format!("/api/v1/items/search?q=ShouldNotLeak_{idx}"),
+                None,
+            )
+            .await
         }));
     }
 
     let read_started = Instant::now();
-    let health_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/health")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(health_resp.status(), StatusCode::OK);
-    let item_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/8401")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(item_resp.status(), StatusCode::OK);
+    assert_eq!(
+        oneshot_get(&app, "/api/v1/health", None).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        oneshot_get(&app, "/api/v1/items/8401", None).await.status(),
+        StatusCode::OK
+    );
     assert!(read_started.elapsed() < Duration::from_secs(2));
 
     for task in tasks {
-        let resp = task.await.unwrap();
-        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            task.await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     assert!(svc.visibility_write_gate.available_permits() <= MAX_CONCURRENT_VISIBILITY_WRITES);
@@ -959,16 +770,12 @@ async fn visibility_write_gate_bounds_pending_sqlite_writes_and_fails_closed() {
         Some(false)
     );
 
-    let after_recover = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/search?q=ShouldNotLeak_0")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(after_recover.status(), StatusCode::OK);
+    assert_eq!(
+        oneshot_get(&app, "/api/v1/items/search?q=ShouldNotLeak_0", None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]
@@ -976,9 +783,6 @@ async fn hash_prefixed_id_and_schemeless_steam_url_resolve_untyped_exact_collect
     use crate::config::CatalogConfig;
     use crate::upstream::MockWorkshopUpstream;
     use crate::{build_router, ServerState};
-    use axum::body::{to_bytes, Body};
-    use axum::http::{Request, StatusCode};
-    use tower::ServiceExt;
 
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
@@ -997,46 +801,24 @@ async fn hash_prefixed_id_and_schemeless_steam_url_resolve_untyped_exact_collect
         "/api/v1/items/search?q=%2342",
         "/api/v1/items/search?q=steamcommunity.com/sharedfiles/filedetails/?id=42",
     ] {
-        let resp = app
-            .clone()
-            .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK, "uri={uri}");
-        let body = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
-        let parsed: SearchResponse = serde_json::from_slice(&body).unwrap();
+        let (status, parsed): (_, SearchResponse) = oneshot_json(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "uri={uri}");
         assert_eq!(parsed.total, 1, "uri={uri}");
         assert_eq!(parsed.items[0].workshop_id, WorkshopId(42));
         assert_eq!(parsed.items[0].file_type, WorkshopFileType::Collection);
     }
 
-    let filtered_resp = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/search?q=%2342&fileType=item")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(filtered_resp.status(), StatusCode::OK);
-    let filtered_body = to_bytes(filtered_resp.into_body(), 64 * 1024)
-        .await
-        .unwrap();
-    let filtered_parsed: SearchResponse = serde_json::from_slice(&filtered_body).unwrap();
-    assert_eq!(filtered_parsed.total, 0);
+    let (status, filtered): (_, SearchResponse) =
+        oneshot_json(&app, "/api/v1/items/search?q=%2342&fileType=item").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(filtered.total, 0);
 
-    let zero_resp = app
-        .oneshot(
-            Request::builder()
-                .uri("/api/v1/items/search?q=%230")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(zero_resp.status(), StatusCode::OK);
+    assert_eq!(
+        oneshot_get(&app, "/api/v1/items/search?q=%230", None)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

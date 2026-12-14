@@ -1,6 +1,6 @@
 import { useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Download, ExternalLink, Eye, ShieldAlert } from 'lucide-react';
+import { Download, ExternalLink, Eye } from 'lucide-react';
 import type { AddonSummary, WorkshopItemRecord } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../../state/useAppController';
@@ -22,7 +22,7 @@ import {
   formatTimestamp,
 } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { FilterFailureBadge } from '../../m3/ContentFilterIndicators';
+import { FilterFailureBadge, FlaggedVerdictCallout } from '../../m3/ContentFilterIndicators';
 import { WorkshopDependenciesSection } from '../../m3/WorkshopDependenciesSection';
 import type { WorkshopDependencyCheckController } from '../../m3/useWorkshopDependencyCheck';
 import { Button, SideSheet } from '../../m3/primitives';
@@ -167,6 +167,7 @@ export function WorkshopDetailSheet({
               isTracking={trackingCollectionIds.has(activeItem.workshopId)}
               busy={busy}
               showingFilteredCards={showingFilteredCards}
+              cardFilter={activeCardFilter ?? undefined}
               onDownload={onDownload}
               onUpdate={onUpdate}
               onCancelDownload={onCancelDownload}
@@ -179,40 +180,7 @@ export function WorkshopDetailSheet({
       {activeItem && (
         <div key={activeItem.workshopId} className="md-sheet-body">
           {activeDetailFilter.flagged && activeVerdict && (
-            <div className="l4a-callout">
-              <ShieldAlert
-                size={16}
-                style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-              />
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                  <span className="md-label-large">{t('filter.flaggedBannerTitle')}</span>
-                  <span className="md-pill" data-tone="tertiary">
-                    {t(`filter.decisionSource.${activeVerdict.decisionSource}`)}
-                  </span>
-                  {activeDetailFilter.imageSensitive && (
-                    <span className="md-pill" data-tone="secondary">
-                      [{t('filter.modImageShort')}]
-                    </span>
-                  )}
-                  {activeDetailFilter.textSensitive && (
-                    <span className="md-pill" data-tone="secondary">
-                      [{t('filter.modTextShort')}]
-                    </span>
-                  )}
-                </div>
-                <span
-                  className="md-body-small"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('filter.scoreSummary', {
-                    score: activeVerdict.evaluatedScore.toFixed(2),
-                    nsfw: activeVerdict.probabilities.nsfwProb.toFixed(2),
-                    gore: activeVerdict.probabilities.goreProb.toFixed(2),
-                  })}
-                </span>
-              </div>
-            </div>
+            <FlaggedVerdictCallout verdict={activeVerdict} state={activeDetailFilter} />
           )}
 
           {activeKey && activeDetailTextShielded && !activeDetailFilter.pendingEvaluation && (

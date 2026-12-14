@@ -1,84 +1,15 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
-import type { AddonNamePreference, AddonSummary, RenameRuleConfig } from './addons';
-import type { ClientFilterConfig, FilterExclusionRecord, FilterItemVerdict } from './filter';
-import type {
-  AddonFolder,
-  BundleRecord,
-  LoadoutProfile,
-  LoadPriorityState,
-  TrackedCollectionRecord,
-} from './organize';
-import type { ReconcileIssue } from './reconcile';
-import type { TaskRecord } from './workshop';
+import type { AppConfig, DashboardSnapshot } from '../../shared/protocol.generated';
 
-export type AddonId = string;
-export type WorkshopId = string;
-
-export type DesktopErrorCode =
-  | 'invalid_input'
-  | 'not_found'
-  | 'conflict'
-  | 'io'
-  | 'database'
-  | 'config'
-  | 'vpk'
-  | 'network'
-  | 'unsupported'
-  | 'cancelled'
-  | 'workshop'
-  | 'recovery_required';
-
-export interface DesktopError {
-  code: DesktopErrorCode;
-  message: string;
-}
-
-export type GameUpdateDummyPolicy =
-  | 'ask'
-  | 'auto_adopt_keep_customizations'
-  | 'auto_keep_local_regenerate_dummy';
-
-export interface AppConfig {
-  loadingDir: string;
-  workshopDir: string;
-  gameExePath?: string | null;
-  gameLaunchArgs: string;
-  inheritSteamLaunchArgs: boolean;
-  enableHotplug: boolean;
-  enableLiveHotplug: boolean;
-  downloadConcurrency: number;
-  maxDownloadRetries: number;
-  enableDummyBypass: boolean;
-  autoAdoptNewWorkshopDownloads: boolean;
-  gameUpdateDummyPolicy: GameUpdateDummyPolicy;
-  disableSteamworksSdk: boolean;
-  forceSteamworksSdkDownload: boolean;
-  httpsOnly: boolean;
-  catalogServerUrl?: string | null;
-  sourceOrder: string[];
-  renameRules: RenameRuleConfig;
-  addonNamePreference?: AddonNamePreference;
-  collapseCampaignBundles?: boolean;
-  useIdiomaticWeaponNames?: boolean;
-  filter: ClientFilterConfig;
-}
-
-export interface DashboardSnapshot {
-  hostOs?: string;
-  config: AppConfig;
-  addons: AddonSummary[];
-  bundles: BundleRecord[];
-  collections: TrackedCollectionRecord[];
-  folders: AddonFolder[];
-  profiles: LoadoutProfile[];
-  loadPriority?: LoadPriorityState;
-  openIssues: ReconcileIssue[];
-  tasks: TaskRecord[];
-  filterExclusions: FilterExclusionRecord[];
-  cachedFilterVerdicts?: FilterItemVerdict[];
-  filterPolicySignature?: string;
-  filterCacheGeneration?: number;
-}
+export type {
+  AddonId,
+  AppConfig,
+  DashboardSnapshot,
+  DesktopError,
+  DesktopErrorCode,
+  GameUpdateDummyPolicy,
+  WorkshopId,
+} from '../../shared/protocol.generated';
 
 export interface SteamCapabilities {
   bridgeAvailable: boolean;

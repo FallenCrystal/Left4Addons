@@ -55,25 +55,6 @@ impl ToolDescriptionsConfig {
         self.catalog_get_image = normalize_multiline_opt(self.catalog_get_image.as_deref());
     }
 
-    fn validate(&self) -> Result<()> {
-        validate_multiline_text(
-            self.catalog_search.as_deref(),
-            MAX_TOOL_DESCRIPTION_CHARS,
-            "catalog_search description",
-        )?;
-        validate_multiline_text(
-            self.catalog_get_item.as_deref(),
-            MAX_TOOL_DESCRIPTION_CHARS,
-            "catalog_get_item description",
-        )?;
-        validate_multiline_text(
-            self.catalog_get_image.as_deref(),
-            MAX_TOOL_DESCRIPTION_CHARS,
-            "catalog_get_image description",
-        )?;
-        Ok(())
-    }
-
     fn to_dto(&self) -> CatalogMcpToolDescriptionsDto {
         CatalogMcpToolDescriptionsDto {
             catalog_search: self.catalog_search.clone(),
@@ -133,17 +114,16 @@ impl Default for McpConfig {
     }
 }
 
-fn validate_display_name(raw: Option<&str>, kind: &str) -> Result<()> {
-    if let Some(value) = raw {
-        let trimmed = value.trim();
-        ensure!(
-            !trimmed.is_empty()
-                && trimmed.chars().count() <= MAX_DISPLAY_NAME_CHARS
-                && !trimmed.chars().any(char::is_control),
-            "invalid MCP {kind}"
-        );
-    }
-    Ok(())
+fn is_valid_text(raw: Option<&str>, max_chars: usize, allow_multiline: bool) -> bool {
+    let Some(value) = raw else {
+        return true;
+    };
+    let trimmed = value.trim();
+    !trimmed.is_empty()
+        && trimmed.chars().count() <= max_chars
+        && !trimmed
+            .chars()
+            .any(|c| c.is_control() && !(allow_multiline && matches!(c, '\n' | '\r' | '\t')))
 }
 
 fn normalize_trimmed_opt(raw: Option<&str>) -> Option<String> {
@@ -157,21 +137,6 @@ fn normalize_multiline_opt(raw: Option<&str>) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-fn validate_multiline_text(raw: Option<&str>, max_chars: usize, kind: &str) -> Result<()> {
-    if let Some(value) = raw {
-        let trimmed = value.trim();
-        ensure!(
-            !trimmed.is_empty()
-                && trimmed.chars().count() <= max_chars
-                && !trimmed
-                    .chars()
-                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t')),
-            "invalid MCP {kind} (max {max_chars} chars, no control characters)"
-        );
-    }
-    Ok(())
-}
-
 impl McpConfig {
     pub(crate) fn normalize(&mut self) {
         self.origin = normalize_trimmed_opt(self.origin.as_deref());
@@ -183,28 +148,32 @@ impl McpConfig {
     pub(super) fn effective_server_name(&self) -> String {
         self.server_name
             .as_deref()
-            .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or(DEFAULT_MCP_SERVER_NAME)
             .to_owned()
     }
 
     pub(super) fn effective_tool_spec(&self) -> EffectiveToolSpec {
+        let or_default = |opt: &Option<String>, fallback: &str| {
+            opt.as_deref()
+                .filter(|s| !s.is_empty())
+                .unwrap_or(fallback)
+                .to_owned()
+        };
         EffectiveToolSpec {
-            instructions: normalize_multiline_opt(self.instructions.as_deref())
-                .unwrap_or_else(|| DEFAULT_MCP_INSTRUCTIONS.to_owned()),
-            search_description: normalize_multiline_opt(
-                self.tool_descriptions.catalog_search.as_deref(),
-            )
-            .unwrap_or_else(|| DEFAULT_SEARCH_TOOL_DESCRIPTION.to_owned()),
-            detail_description: normalize_multiline_opt(
-                self.tool_descriptions.catalog_get_item.as_deref(),
-            )
-            .unwrap_or_else(|| DEFAULT_DETAIL_TOOL_DESCRIPTION.to_owned()),
-            image_description: normalize_multiline_opt(
-                self.tool_descriptions.catalog_get_image.as_deref(),
-            )
-            .unwrap_or_else(|| DEFAULT_IMAGE_TOOL_DESCRIPTION.to_owned()),
+            instructions: or_default(&self.instructions, DEFAULT_MCP_INSTRUCTIONS),
+            search_description: or_default(
+                &self.tool_descriptions.catalog_search,
+                DEFAULT_SEARCH_TOOL_DESCRIPTION,
+            ),
+            detail_description: or_default(
+                &self.tool_descriptions.catalog_get_item,
+                DEFAULT_DETAIL_TOOL_DESCRIPTION,
+            ),
+            image_description: or_default(
+                &self.tool_descriptions.catalog_get_image,
+                DEFAULT_IMAGE_TOOL_DESCRIPTION,
+            ),
         }
     }
 
@@ -222,59 +191,67 @@ impl McpConfig {
         }
     }
 
-    pub(crate) fn apply_admin_dto(&mut self, dto: &CatalogMcpConfigDto) -> Result<()> {
-        let mut next = self.clone();
-        next.enabled = dto.enabled;
-        next.origin = dto.origin.clone();
-        next.server_name = dto.server_name.clone();
-        next.instructions = dto.instructions.clone();
-        next.tool_descriptions = ToolDescriptionsConfig {
-            catalog_search: dto.tool_descriptions.catalog_search.clone(),
-            catalog_get_item: dto.tool_descriptions.catalog_get_item.clone(),
-            catalog_get_image: dto.tool_descriptions.catalog_get_image.clone(),
-        };
-        next.allow_images = dto.allow_images;
-        next.max_results = dto.max_results;
-        next.max_page = dto.max_page;
-        next.image_max_bytes = dto.image_max_bytes;
-        next.normalize();
-
-        if next.enabled && next.origin.is_none() {
+    fn validate_fields(&self) -> Result<()> {
+        if self.enabled && self.origin.is_none() {
             anyhow::bail!(
                 "启用 MCP 前请填写有效的 HTTPS 源地址（例如 https://catalog.example.com）"
             );
         }
-        if let Some(raw_origin) = next.origin.as_deref() {
+        if let Some(raw_origin) = self.origin.as_deref() {
             parse_origin(raw_origin).map_err(|_| {
                 anyhow::anyhow!(
                     "公开 HTTPS 源地址无效，例如 https://catalog.example.com（不能包含路径）"
                 )
             })?;
         }
-        validate_display_name(next.server_name.as_deref(), "server name")
-            .map_err(|_| anyhow::anyhow!("MCP 服务名称无效（最多 80 字符且不含控制字符）"))?;
-        validate_multiline_text(
-            next.instructions.as_deref(),
-            MAX_INSTRUCTIONS_CHARS,
-            "instructions",
-        )
-        .map_err(|_| {
-            anyhow::anyhow!("MCP 全局引导 instructions 无效（最多 4000 字符且不含非法控制字符）")
-        })?;
-        next.tool_descriptions.validate().map_err(|_| {
-            anyhow::anyhow!("MCP 工具描述无效（单项最多 2000 字符且不含非法控制字符）")
-        })?;
-
         ensure!(
-            (1..=100).contains(&next.max_results),
+            is_valid_text(self.server_name.as_deref(), MAX_DISPLAY_NAME_CHARS, false),
+            "MCP 服务名称无效（最多 80 字符且不含控制字符）"
+        );
+        ensure!(
+            is_valid_text(self.instructions.as_deref(), MAX_INSTRUCTIONS_CHARS, true),
+            "MCP 全局引导 instructions 无效（最多 4000 字符且不含非法控制字符）"
+        );
+        ensure!(
+            [
+                self.tool_descriptions.catalog_search.as_deref(),
+                self.tool_descriptions.catalog_get_item.as_deref(),
+                self.tool_descriptions.catalog_get_image.as_deref(),
+            ]
+            .into_iter()
+            .all(|desc| is_valid_text(desc, MAX_TOOL_DESCRIPTION_CHARS, true)),
+            "MCP 工具描述无效（单项最多 2000 字符且不含非法控制字符）"
+        );
+        ensure!(
+            (1..=100).contains(&self.max_results),
             "单页最多条数必须在 1 至 100 之间"
         );
-        ensure!(next.max_page > 0, "最大翻页页码必须大于 0");
+        ensure!(self.max_page > 0, "最大翻页页码必须大于 0");
         ensure!(
-            (1..=16 * 1024 * 1024).contains(&next.image_max_bytes),
+            (1..=16 * 1024 * 1024).contains(&self.image_max_bytes),
             "单张预览图大小上限必须在 1 B 至 16 MiB 之间"
         );
+        Ok(())
+    }
 
+    pub(crate) fn apply_admin_dto(&mut self, dto: &CatalogMcpConfigDto) -> Result<()> {
+        let mut next = Self {
+            enabled: dto.enabled,
+            origin: dto.origin.clone(),
+            server_name: dto.server_name.clone(),
+            instructions: dto.instructions.clone(),
+            allow_images: dto.allow_images,
+            max_results: dto.max_results,
+            max_page: dto.max_page,
+            image_max_bytes: dto.image_max_bytes,
+            tool_descriptions: ToolDescriptionsConfig {
+                catalog_search: dto.tool_descriptions.catalog_search.clone(),
+                catalog_get_item: dto.tool_descriptions.catalog_get_item.clone(),
+                catalog_get_image: dto.tool_descriptions.catalog_get_image.clone(),
+            },
+        };
+        next.normalize();
+        next.validate_fields()?;
         *self = next;
         Ok(())
     }
@@ -283,25 +260,7 @@ impl McpConfig {
         if !self.enabled {
             return Ok(());
         }
-        let origin = self.origin()?;
-        ensure!(origin.starts_with("https://"), "MCP origin must use HTTPS");
-        validate_display_name(self.server_name.as_deref(), "server name")?;
-        validate_multiline_text(
-            self.instructions.as_deref(),
-            MAX_INSTRUCTIONS_CHARS,
-            "instructions",
-        )?;
-        self.tool_descriptions.validate()?;
-        ensure!(
-            (1..=100).contains(&self.max_results),
-            "MCP max_results must be in 1..=100"
-        );
-        ensure!(self.max_page > 0, "MCP max_page must be positive");
-        ensure!(
-            (1..=16 * 1024 * 1024).contains(&self.image_max_bytes),
-            "MCP image_max_bytes must be in 1..=16777216"
-        );
-        Ok(())
+        self.validate_fields()
     }
 
     pub(super) fn origin(&self) -> Result<String> {

@@ -44,13 +44,24 @@ export function resolveLookupVerdict(
   targetKey: string,
   filterCtx: Pick<FilterLookupSource, 'verdicts' | 'evaluatedRevisions'>,
   expectedRevision?: string,
+  allowUnpinnedVerdict = false,
 ): FilterItemVerdict | null | undefined {
   const verdict = filterCtx.verdicts[targetKey];
-  if (verdict && (expectedRevision === undefined || verdict.revisionHint === expectedRevision)) {
-    return verdict;
+  if (verdict) {
+    if (
+      expectedRevision === undefined ||
+      verdict.revisionHint === expectedRevision ||
+      (allowUnpinnedVerdict && verdict.revisionHint === undefined)
+    ) {
+      return verdict;
+    }
+    if (allowUnpinnedVerdict) return undefined;
   }
   const completedRevision = filterCtx.evaluatedRevisions?.[targetKey];
-  if (completedRevision !== undefined && (expectedRevision === undefined || completedRevision === expectedRevision)) {
+  if (
+    completedRevision !== undefined &&
+    (expectedRevision === undefined || completedRevision === expectedRevision)
+  ) {
     return null;
   }
   return undefined;
@@ -71,20 +82,12 @@ export function resolveAddonVerdict(
   addon: AddonSummary,
   filterCtx: Pick<FilterLookupSource, 'verdicts' | 'evaluatedRevisions'>,
 ): FilterItemVerdict | null | undefined {
-  const targetKey = addonFilterKey(addon.id);
-  const expectedRevision = buildAddonRevisionHint(addon);
-  const verdict = filterCtx.verdicts[targetKey];
-  if (verdict) {
-    if (verdict.revisionHint === undefined || verdict.revisionHint === expectedRevision) {
-      return verdict;
-    }
-    return undefined;
-  }
-  const completedRevision = filterCtx.evaluatedRevisions?.[targetKey];
-  if (completedRevision !== undefined && completedRevision === expectedRevision) {
-    return null;
-  }
-  return undefined;
+  return resolveLookupVerdict(
+    addonFilterKey(addon.id),
+    filterCtx,
+    buildAddonRevisionHint(addon),
+    true,
+  );
 }
 
 export function resolveLibraryAddonCardFilter(
@@ -195,21 +198,32 @@ export function isAddonTitleRedacted(addon: AddonSummary, filterCtx: FilterLooku
   return Boolean(getAddonSearchRedaction(addon, filterCtx).redactTitle);
 }
 
+function resolveWorkshopKeyCardFilter(
+  workshopId: string,
+  rawTitle: string | undefined,
+  filterCtx: FilterLookupSource,
+  verdict: FilterItemVerdict | null | undefined = resolveLookupVerdict(
+    workshopFilterKey(workshopId),
+    filterCtx,
+  ),
+): CardFilterState {
+  const wsKey = workshopFilterKey(workshopId);
+  return resolveCardFilterState({
+    config: filterCtx.filterConfig,
+    scope: 'workshop',
+    verdict,
+    revealed: filterCtx.revealedCardIds?.has(wsKey) ?? false,
+    hasTargetFailed: filterCtx.failedTargetKeys?.has(wsKey),
+    hasContent: Boolean(rawTitle?.trim()),
+  });
+}
+
 export function isWorkshopKeyTitleRedacted(
   workshopId: string,
   rawTitle: string | undefined,
   filterCtx: FilterLookupSource,
 ): boolean {
-  const wsKey = workshopFilterKey(workshopId);
-  const wsState = resolveCardFilterState({
-    config: filterCtx.filterConfig,
-    scope: 'workshop',
-    verdict: resolveLookupVerdict(wsKey, filterCtx),
-    revealed: filterCtx.revealedCardIds?.has(wsKey) ?? false,
-    hasTargetFailed: filterCtx.failedTargetKeys?.has(wsKey),
-    hasContent: Boolean(rawTitle?.trim()),
-  });
-  return isCardTitleRedacted(wsState);
+  return isCardTitleRedacted(resolveWorkshopKeyCardFilter(workshopId, rawTitle, filterCtx));
 }
 
 export function matchesEvaluatedAddonTitle(addon: AddonSummary, candidate: string): boolean {
@@ -245,8 +259,7 @@ export function isLinkedWorkshopTitleRedacted(
 
   const addonVerdict = resolveAddonVerdict(addon, filterCtx);
   const addonFailed = filterCtx.failedTargetKeys?.has(addonKey) ?? false;
-  const wsKey = workshopFilterKey(workshopId);
-  const wsVerdict = resolveLookupVerdict(wsKey, filterCtx);
+  const wsVerdict = resolveLookupVerdict(workshopFilterKey(workshopId), filterCtx);
 
   // Freshly downloaded Workshop item already verified safe in Workshop before library eval runs:
   // avoid falsely redacting the completion toast when the title matches the verified Workshop title.
@@ -282,14 +295,12 @@ export function isLinkedWorkshopTitleRedacted(
   }
 
   if (wsVerdict?.flagged) {
-    const wsState = resolveCardFilterState({
-      config: filterCtx.filterConfig,
-      scope: 'workshop',
-      verdict: wsVerdict,
-      revealed: filterCtx.revealedCardIds?.has(wsKey) ?? false,
-      hasTargetFailed: filterCtx.failedTargetKeys?.has(wsKey),
-      hasContent: Boolean((rawTitle ?? addon.title).trim()),
-    });
+    const wsState = resolveWorkshopKeyCardFilter(
+      workshopId,
+      rawTitle ?? addon.title,
+      filterCtx,
+      wsVerdict,
+    );
     return (
       wsState.redactTitle ||
       ((wsState.blurWholeCard || wsState.hiddenCard) && wsState.titleSensitive)

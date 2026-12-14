@@ -11,13 +11,13 @@ use crate::db::{
     DbSnapshotVersion, ServerRepo, STATE_BACKFILL_CURSOR, STATE_BACKFILL_SYNCED_TOTAL,
     STATE_INCREMENTAL_SCAN, STATE_REMOTE_WORKSHOP_TOTAL,
 };
+use crate::singleflight::Singleflight;
 use crate::upstream::WorkshopUpstream;
 use chrono::{DateTime, Utc};
 use l4a_protocol::{CatalogSyncStatus, MetadataSource, WorkshopId, WorkshopItemRecord};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use tokio::sync::{broadcast, Mutex, Notify};
+use tokio::sync::{Mutex, Notify};
 
 // The desktop HTTP client gives the Catalog 15 seconds, including transfer.
 pub(super) const PUBLIC_REFRESH_BUDGET: Duration = Duration::from_secs(10);
@@ -45,7 +45,7 @@ pub struct CatalogSyncCoordinator {
     pub(super) config_store: Arc<CatalogConfigStore>,
     pub(super) repo: Arc<ServerRepo>,
     pub(super) upstream: Arc<dyn WorkshopUpstream>,
-    pub(super) inflight: Mutex<HashMap<WorkshopId, broadcast::Receiver<Result<(), String>>>>,
+    pub(super) inflight: Singleflight<WorkshopId, Result<(), String>>,
     pub(super) metrics: StdMutex<SyncRuntimeMetrics>,
     pub(super) incremental_lock: Mutex<()>,
     pub(super) backfill_lock: Arc<Mutex<()>>,
@@ -62,7 +62,7 @@ impl CatalogSyncCoordinator {
             config_store,
             repo,
             upstream,
-            inflight: Mutex::new(HashMap::new()),
+            inflight: Singleflight::default(),
             metrics: StdMutex::new(SyncRuntimeMetrics::default()),
             incremental_lock: Mutex::new(()),
             backfill_lock: Arc::new(Mutex::new(())),

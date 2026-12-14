@@ -155,26 +155,15 @@ fn cancellable_search_and_unbounded_sort_match_bounded_results() {
     let now = Utc::now();
     for i in 1..=20u64 {
         let record = WorkshopItemRecord {
-            workshop_id: WorkshopId(1000 + i),
-            file_type: l4a_protocol::WorkshopFileType::Item,
-            status: WorkshopItemStatus::Active,
-            title: format!("BroadKeyword Map {i}"),
-            description: None,
-            creator_steam_id: None,
-            creator_name: None,
-            preview_url: None,
-            previews: Vec::new(),
-            file_url: None,
-            file_size: None,
             time_created: Some(1_700_000_000 + i as i64),
             time_updated: Some(1_700_000_100 + ((21 - i) as i64)),
-            tags: Vec::new(),
-            dependencies: Vec::new(),
-            collection_children: Vec::new(),
             subscriptions: Some(i * 10),
-            favorites: None,
-            source: l4a_protocol::MetadataSource::SteamKit,
             fetched_at: now,
+            ..crate::test_sample_item(
+                1000 + i,
+                WorkshopItemStatus::Active,
+                format!("BroadKeyword Map {i}"),
+            )
         };
         repo.upsert_item(&record, false, true).unwrap();
     }

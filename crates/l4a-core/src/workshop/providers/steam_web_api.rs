@@ -1,15 +1,15 @@
-use crate::mirror::{MirrorRouter, RedirectRequestOptions};
+use super::{i64_from_str_or_num, send_json, u64_from_str_or_num};
+use crate::mirror::MirrorRouter;
 use crate::workshop::error::WorkshopError;
 use crate::workshop::provider::{ProviderCapabilities, WorkshopProvider};
 use async_trait::async_trait;
 use chrono::{TimeZone, Utc};
-use l4a_logging::http;
 use l4a_protocol::{
     MetadataSource, WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopFileType, WorkshopId,
     WorkshopItemRecord, WorkshopItemStatus,
 };
 use reqwest::Method;
-use serde_json::Value;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -17,6 +17,108 @@ use std::time::Duration;
 
 const DEFAULT_STEAM_API_BASE: &str = "https://api.steampowered.com";
 const STEAM_WEB_API_BATCH_SIZE: usize = 100;
+
+#[derive(Deserialize)]
+struct PublishedFileDetailsEnvelope {
+    response: Option<PublishedFileDetailsResponse>,
+}
+
+#[derive(Deserialize)]
+struct PublishedFileDetailsResponse {
+    publishedfiledetails: Option<Vec<SteamPublishedFileDetail>>,
+}
+
+#[derive(Deserialize)]
+struct CollectionDetailsEnvelope {
+    response: Option<CollectionDetailsResponse>,
+}
+
+#[derive(Deserialize)]
+struct CollectionDetailsResponse {
+    collectiondetails: Option<Vec<SteamCollectionDetail>>,
+}
+
+#[derive(Deserialize)]
+struct SteamCollectionDetail {
+    result: Option<i64>,
+    #[serde(default)]
+    children: Option<Vec<PublishedFileRef>>,
+}
+
+#[derive(Deserialize)]
+struct PublishedFileRef {
+    publishedfileid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SteamTag {
+    tag: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FileTypeField {
+    Num(u64),
+    Str(String),
+    Other(serde::de::IgnoredAny),
+}
+
+impl FileTypeField {
+    fn is_collection(&self) -> bool {
+        match self {
+            Self::Num(n) => *n == 2,
+            Self::Str(s) => s == "2" || s.eq_ignore_ascii_case("collection"),
+            Self::Other(_) => false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SteamPublishedFileDetail {
+    publishedfileid: Option<String>,
+    result: Option<i64>,
+    #[serde(default, deserialize_with = "u64_from_str_or_num")]
+    consumer_app_id: Option<u64>,
+    #[serde(default, deserialize_with = "u64_from_str_or_num")]
+    consumer_appid: Option<u64>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    creator: Option<String>,
+    #[serde(default)]
+    preview_url: Option<String>,
+    #[serde(default)]
+    file_url: Option<String>,
+    #[serde(default, deserialize_with = "u64_from_str_or_num")]
+    file_size: Option<u64>,
+    #[serde(default, deserialize_with = "i64_from_str_or_num")]
+    time_created: Option<i64>,
+    #[serde(default, deserialize_with = "i64_from_str_or_num")]
+    time_updated: Option<i64>,
+    #[serde(default)]
+    tags: Option<Vec<SteamTag>>,
+    #[serde(default)]
+    filetype: Option<FileTypeField>,
+    #[serde(default)]
+    file_type: Option<FileTypeField>,
+    #[serde(default)]
+    children: Option<Vec<PublishedFileRef>>,
+    #[serde(default, deserialize_with = "u64_from_str_or_num")]
+    subscriptions: Option<u64>,
+    #[serde(default, deserialize_with = "u64_from_str_or_num")]
+    favorited: Option<u64>,
+}
+
+fn parse_child_ids(children: Option<Vec<PublishedFileRef>>) -> Vec<WorkshopId> {
+    children
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|c| c.publishedfileid)
+        .filter_map(|s| WorkshopId::from_str(&s).ok())
+        .collect()
+}
 
 pub struct SteamWebApiProvider {
     base_url: String,
@@ -73,6 +175,10 @@ impl WorkshopProvider for SteamWebApiProvider {
         );
 
         let now = Utc::now();
+        let fetched_at = Utc
+            .timestamp_opt(now.timestamp(), 0)
+            .single()
+            .unwrap_or(now);
         let mut outcomes = Vec::with_capacity(ids.len());
         let mut had_transient_failure = false;
 
@@ -83,63 +189,39 @@ impl WorkshopProvider for SteamWebApiProvider {
                 params.push((format!("publishedfileids[{idx}]"), id.to_string()));
             }
 
-            let resp = self
-                .mirror
-                .send_with_redirects(
-                    Method::POST,
-                    &url,
-                    RedirectRequestOptions {
-                        timeout: Some(self.timeout),
-                        ..Default::default()
-                    },
-                    |req, _, method| {
-                        if *method == Method::POST {
-                            req.form(&params)
-                        } else {
-                            req
-                        }
-                    },
-                    |_| Ok::<(), WorkshopError>(()),
-                    |req, hop| http::send_redirect_hop(req, "steam_web_api.item_details", hop),
-                )
-                .await
-                .map_err(|e| WorkshopError::Network(e.to_string()))?
-                .response;
-
-            let status = resp.status();
-            if !status.is_success() {
-                let body = resp.text().await.unwrap_or_default();
-                return Err(WorkshopError::HttpStatus {
-                    status: status.as_u16(),
-                    body,
-                });
-            }
-
-            let json: Value = resp
-                .json()
-                .await
-                .map_err(|e| WorkshopError::Parse(e.to_string()))?;
-            let details = json
-                .get("response")
-                .and_then(|r| r.get("publishedfiledetails"))
-                .and_then(Value::as_array)
+            let envelope: PublishedFileDetailsEnvelope = send_json(
+                &self.mirror,
+                Method::POST,
+                &url,
+                self.timeout,
+                "steam_web_api.item_details",
+                false,
+                |req, _, method| {
+                    if *method == Method::POST {
+                        req.form(&params)
+                    } else {
+                        req
+                    }
+                },
+            )
+            .await?;
+            let details = envelope
+                .response
+                .and_then(|r| r.publishedfiledetails)
                 .ok_or_else(|| WorkshopError::Parse("缺少 publishedfiledetails 字段".into()))?;
 
             for entry in details {
                 let Some(wid) = entry
-                    .get("publishedfileid")
-                    .and_then(Value::as_str)
+                    .publishedfileid
+                    .as_deref()
                     .and_then(|s| WorkshopId::from_str(s).ok())
                 else {
                     continue;
                 };
 
-                match entry.get("result").and_then(Value::as_i64) {
+                match entry.result {
                     Some(1) => {
-                        let consumer_app_id = entry
-                            .get("consumer_app_id")
-                            .or_else(|| entry.get("consumer_appid"))
-                            .and_then(|v| v.as_u64().or_else(|| v.as_str()?.parse::<u64>().ok()));
+                        let consumer_app_id = entry.consumer_app_id.or(entry.consumer_appid);
                         if let Some(app_id) = consumer_app_id.filter(|&id| id > 0) {
                             if app_id != u64::from(l4a_protocol::L4D2_APP_ID) {
                                 outcomes.push(WorkshopFetchOutcome::Removed {
@@ -154,119 +236,52 @@ impl WorkshopProvider for SteamWebApiProvider {
                             }
                         }
 
-                        let title = entry
-                            .get("title")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let description = entry
-                            .get("description")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string);
-                        let creator_steam_id = entry
-                            .get("creator")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
-                        let preview_url = entry
-                            .get("preview_url")
-                            .and_then(Value::as_str)
-                            .and_then(crate::workshop::resolver::normalize_workshop_url);
-                        let file_url = entry
-                            .get("file_url")
-                            .and_then(Value::as_str)
-                            .and_then(crate::workshop::resolver::normalize_workshop_url);
-                        let file_size =
-                            entry.get("file_size").and_then(Value::as_u64).or_else(|| {
-                                entry.get("file_size").and_then(Value::as_str)?.parse().ok()
-                            });
-                        let time_created = entry
-                            .get("time_created")
-                            .and_then(Value::as_i64)
-                            .or_else(|| {
-                                entry
-                                    .get("time_created")
-                                    .and_then(Value::as_str)?
-                                    .parse()
-                                    .ok()
-                            });
-                        let time_updated = entry
-                            .get("time_updated")
-                            .and_then(Value::as_i64)
-                            .or_else(|| {
-                                entry
-                                    .get("time_updated")
-                                    .and_then(Value::as_str)?
-                                    .parse()
-                                    .ok()
-                            });
-                        let tags = entry
-                            .get("tags")
-                            .and_then(Value::as_array)
-                            .map(|arr| {
-                                arr.iter()
-                                    .filter_map(|v| v.get("tag").and_then(Value::as_str))
-                                    .map(ToString::to_string)
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-
                         let is_collection = entry
-                            .get("filetype")
-                            .or_else(|| entry.get("file_type"))
-                            .is_some_and(|v| {
-                                v.as_u64() == Some(2)
-                                    || v.as_str().is_some_and(|s| {
-                                        s == "2" || s.eq_ignore_ascii_case("collection")
-                                    })
-                            });
+                            .filetype
+                            .or(entry.file_type)
+                            .is_some_and(|ft| ft.is_collection());
                         let file_type = if is_collection {
                             WorkshopFileType::Collection
                         } else {
                             WorkshopFileType::Item
                         };
                         let collection_children = if is_collection {
-                            entry
-                                .get("children")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|c| {
-                                            c.get("publishedfileid").and_then(Value::as_str)
-                                        })
-                                        .filter_map(|s| WorkshopId::from_str(s).ok())
-                                        .collect()
-                                })
-                                .unwrap_or_default()
+                            parse_child_ids(entry.children)
                         } else {
                             Vec::new()
                         };
-
-                        let fetched_at = Utc
-                            .timestamp_opt(now.timestamp(), 0)
-                            .single()
-                            .unwrap_or(now);
 
                         outcomes.push(WorkshopFetchOutcome::Found {
                             item: WorkshopItemRecord {
                                 workshop_id: wid,
                                 file_type,
                                 status: WorkshopItemStatus::Active,
-                                title,
-                                description,
-                                creator_steam_id,
+                                title: entry.title.unwrap_or_default(),
+                                description: entry.description,
+                                creator_steam_id: entry.creator.filter(|s| !s.is_empty()),
                                 creator_name: None,
-                                preview_url,
+                                preview_url: entry
+                                    .preview_url
+                                    .as_deref()
+                                    .and_then(crate::workshop::resolver::normalize_workshop_url),
                                 previews: Vec::new(),
-                                file_url,
-                                file_size,
-                                time_created,
-                                time_updated,
-                                tags,
+                                file_url: entry
+                                    .file_url
+                                    .as_deref()
+                                    .and_then(crate::workshop::resolver::normalize_workshop_url),
+                                file_size: entry.file_size,
+                                time_created: entry.time_created,
+                                time_updated: entry.time_updated,
+                                tags: entry
+                                    .tags
+                                    .unwrap_or_default()
+                                    .into_iter()
+                                    .filter_map(|t| t.tag)
+                                    .collect(),
                                 dependencies: Vec::new(),
                                 collection_children,
-                                subscriptions: entry.get("subscriptions").and_then(Value::as_u64),
-                                favorites: entry.get("favorited").and_then(Value::as_u64),
+                                subscriptions: entry.subscriptions,
+                                favorites: entry.favorited,
                                 source: MetadataSource::SteamWebApi,
                                 fetched_at,
                             },
@@ -314,52 +329,30 @@ impl WorkshopProvider for SteamWebApiProvider {
             ("publishedfileids[0]".to_string(), collection_id.to_string()),
         ];
 
-        let resp = self
-            .mirror
-            .send_with_redirects(
-                Method::POST,
-                &url,
-                RedirectRequestOptions {
-                    timeout: Some(self.timeout),
-                    ..Default::default()
-                },
-                |req, _, method| {
-                    if *method == Method::POST {
-                        req.form(&params)
-                    } else {
-                        req
-                    }
-                },
-                |_| Ok::<(), WorkshopError>(()),
-                |req, hop| http::send_redirect_hop(req, "steam_web_api.collection_details", hop),
-            )
-            .await
-            .map_err(|e| WorkshopError::Network(e.to_string()))?
-            .response;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(WorkshopError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let json: Value = resp
-            .json()
-            .await
-            .map_err(|e| WorkshopError::Parse(e.to_string()))?;
-        let details = json
-            .get("response")
-            .and_then(|r| r.get("collectiondetails"))
-            .and_then(Value::as_array)
-            .and_then(|a| a.first())
+        let envelope: CollectionDetailsEnvelope = send_json(
+            &self.mirror,
+            Method::POST,
+            &url,
+            self.timeout,
+            "steam_web_api.collection_details",
+            false,
+            |req, _, method| {
+                if *method == Method::POST {
+                    req.form(&params)
+                } else {
+                    req
+                }
+            },
+        )
+        .await?;
+        let details = envelope
+            .response
+            .and_then(|r| r.collectiondetails)
+            .and_then(|mut a| a.drain(..).next())
             .ok_or_else(|| WorkshopError::Parse("缺少 collectiondetails".into()))?;
 
         let result_code = details
-            .get("result")
-            .and_then(Value::as_i64)
+            .result
             .ok_or_else(|| WorkshopError::Parse("collectiondetails 缺少 result 字段".into()))?;
         let col_status = match result_code {
             1 => WorkshopItemStatus::Active,
@@ -367,18 +360,7 @@ impl WorkshopProvider for SteamWebApiProvider {
             _ => WorkshopItemStatus::PrivateOrUnavailable,
         };
 
-        let child_ids: Vec<WorkshopId> = details
-            .get("children")
-            .and_then(Value::as_array)
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|c| c.get("publishedfileid").and_then(Value::as_str))
-                    .filter_map(|s| WorkshopId::from_str(s).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        Ok((col_status, child_ids))
+        Ok((col_status, parse_child_ids(details.children)))
     }
 
     async fn fetch_collection(

@@ -19,7 +19,11 @@ import {
   resolveWorkshopVerdict,
   workshopFilterKey,
 } from '../../../utils/contentFilter';
-import { extractWorkshopIdInput, extractWorkshopLinkId } from '../../../utils/format';
+import {
+  extractWorkshopIdInput,
+  extractWorkshopLinkId,
+  formatErrorMessage,
+} from '../../../utils/format';
 
 const STEAM_ONLY_SORTS = new Set(['trend', 'toprated']);
 const CATALOG_ONLY_SORTS = new Set(['updated_asc', 'title']);
@@ -142,7 +146,7 @@ export function useWorkshopSearch(onSearch: (query: SearchQuery) => Promise<Sear
           response: null,
           error: {
             unsupported,
-            message: err instanceof Error ? err.message : String(err),
+            message: formatErrorMessage(err),
           },
         });
       });

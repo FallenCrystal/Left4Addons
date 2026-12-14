@@ -3,7 +3,7 @@ use l4a_protocol::{
     HotplugReloadHints, HotplugVpkScope, HotplugVpkScopeEntry,
 };
 
-use super::{global_vpk_scopes, MockEngineBackend};
+use super::{addon_path, global_vpk_scopes, pak01_path, MockEngineBackend};
 use crate::engine_ops::{
     vpk_paths_equivalent, HookStateMachine, IN_GAME_MISSION_RELOAD_CMD,
     IN_GAME_POST_RELOAD_BASE_CMD, IN_GAME_SCRIPTS_HUD_RELOAD_CMD, IN_GAME_SOUNDS_RELOAD_CMD,
@@ -12,20 +12,11 @@ use crate::engine_ops::{
 
 #[test]
 fn in_game_hotplug_preserves_head_priority_order_reloads_models_live_and_survives_transition() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name = "maps/c1m1_hotel.bsp".to_string();
-    backend.level_name_short = "c1m1_hotel".to_string();
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
 
-    let old_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk".to_string();
-    let high_prio_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\high_prio_gl.vpk"
-            .to_string();
-    let low_prio_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
-            .to_string();
+    let old_vpk = addon_path("old_mod.vpk");
+    let high_prio_vpk = addon_path("high_prio_gl.vpk");
+    let low_prio_vpk = addon_path("new_skin.vpk");
     backend.add_disk_file(&high_prio_vpk);
 
     let mut machine = HookStateMachine::new(backend, true);
@@ -111,12 +102,8 @@ fn in_game_hotplug_preserves_head_priority_order_reloads_models_live_and_survive
     // re-mounts old_vpk at head and drops hotplugged addons from stale g_AddonInfo.
     {
         let b = machine.backend_mut();
-        b.level_name = "maps/c1m2_streets.bsp".to_string();
-        b.level_name_short = "c1m2_streets".to_string();
-        b.mounted_vpks = vec![
-            old_vpk.clone(),
-            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string(),
-        ];
+        b.set_map("c1m2_streets");
+        b.mounted_vpks = vec![old_vpk.clone(), pak01_path()];
     }
 
     machine.tick_reconcile();
@@ -139,11 +126,7 @@ fn in_game_hotplug_preserves_head_priority_order_reloads_models_live_and_survive
     {
         let b = machine.backend_mut();
         b.remove_disk_file(&old_vpk);
-        b.is_connected = false;
-        b.is_in_game = false;
-        b.level_name.clear();
-        b.level_name_short.clear();
-        b.executed_cmds.clear();
+        b.disconnect_to_menu();
     }
 
     machine.tick_reconcile();
@@ -159,22 +142,12 @@ fn in_game_hotplug_preserves_head_priority_order_reloads_models_live_and_survive
 
 #[test]
 fn in_game_hotplug_and_chapter_transition_never_force_mount_unmounted_campaign_vpks() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name = "maps/c2m1_highway.bsp".to_string();
-    backend.level_name_short = "c2m1_highway".to_string();
+    let mut backend = MockEngineBackend::new_in_game("c2m1_highway");
 
-    let existing_skin =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk".to_string();
-    let yichang_campaign =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\[2802325803]宜昌市V5.01.vpk"
-            .to_string();
-    let new_rifle =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_rifle.vpk"
-            .to_string();
-    let pak01 =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+    let existing_skin = addon_path("old_mod.vpk");
+    let yichang_campaign = addon_path("[2802325803]宜昌市V5.01.vpk");
+    let new_rifle = addon_path("new_rifle.vpk");
+    let pak01 = pak01_path();
 
     // Both `yichang_campaign` and `new_rifle` exist on disk, while `ShouldLoadAddons` intentionally
     // left `yichang_campaign` unmounted when entering `c2m1_highway`.
@@ -220,17 +193,12 @@ fn in_game_hotplug_and_chapter_transition_never_force_mount_unmounted_campaign_v
     // Chapter transition c2m1_highway -> c2m2_fairgrounds: `yichang_campaign` must STILL stay unmounted!
     {
         let b = machine.backend_mut();
-        b.level_name = "maps/c2m2_fairgrounds.bsp".to_string();
-        b.level_name_short = "c2m2_fairgrounds".to_string();
+        b.set_map("c2m2_fairgrounds");
         b.mounted_vpks = vec![existing_skin.clone(), pak01.clone()];
     }
     machine.tick_reconcile();
     assert!(
-        !machine
-            .backend()
-            .mounted_vpks
-            .iter()
-            .any(|m| vpk_paths_equivalent(m, &yichang_campaign)),
+        !machine.backend().is_mounted(&yichang_campaign),
         "chapter transition must NOT force-mount unmounted campaign VPKs from desired_enabled_addon_vpks!"
     );
     assert!(vpk_paths_equivalent(
@@ -242,8 +210,7 @@ fn in_game_hotplug_and_chapter_transition_never_force_mount_unmounted_campaign_v
     // `yichang_campaign`: `tick_reconcile` must preserve `yichang_campaign` alongside `new_rifle`!
     {
         let b = machine.backend_mut();
-        b.level_name = "maps/yichang01.bsp".to_string();
-        b.level_name_short = "yichang01".to_string();
+        b.set_map("yichang01");
         b.mounted_vpks = vec![yichang_campaign.clone(), existing_skin.clone(), pak01];
     }
     machine.tick_reconcile();
@@ -259,24 +226,14 @@ fn in_game_hotplug_and_chapter_transition_never_force_mount_unmounted_campaign_v
 
 #[test]
 fn singleplayer_tail_mounted_campaigns_never_hoist_ahead_of_pak01_or_trigger_spurious_reloads() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name = "maps/c1m1_hotel.bsp".to_string();
-    backend.level_name_short = "c1m1_hotel".to_string();
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
 
     let update_pak =
         r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\update\pak01_dir.vpk".to_string();
-    let base_pak =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
-    let skin_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\ak_skin.vpk".to_string();
-    let dormant_campaign_a =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\yichang_campaign.vpk"
-            .to_string();
-    let dormant_campaign_b =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\bts_campaign.vpk"
-            .to_string();
+    let base_pak = pak01_path();
+    let skin_vpk = addon_path("ak_skin.vpk");
+    let dormant_campaign_a = addon_path("yichang_campaign.vpk");
+    let dormant_campaign_b = addon_path("bts_campaign.vpk");
 
     backend.add_disk_file(&skin_vpk);
     backend.add_disk_file(&dormant_campaign_a);
@@ -326,11 +283,7 @@ fn singleplayer_tail_mounted_campaigns_never_hoist_ahead_of_pak01_or_trigger_spu
     // 2. Now reset to a clean session and only unmount a tail-mounted dormant campaign (`dormant_campaign_b`),
     //    then transition chapters `c1m1_hotel -> c1m2_streets` where `ShouldLoadAddons` re-appends `dormant_campaign_b`
     //    at TAIL: `tick_reconcile` must re-unmount `dormant_campaign_b` WITHOUT running `r_flushlod`!
-    let mut backend2 = MockEngineBackend::new_main_menu();
-    backend2.is_connected = true;
-    backend2.is_in_game = true;
-    backend2.level_name = "maps/c1m1_hotel.bsp".to_string();
-    backend2.level_name_short = "c1m1_hotel".to_string();
+    let mut backend2 = MockEngineBackend::new_in_game("c1m1_hotel");
     backend2.add_disk_file(&dormant_campaign_b);
     backend2.mounted_vpks = vec![base_pak.clone(), dormant_campaign_b.clone()];
 
@@ -355,8 +308,7 @@ fn singleplayer_tail_mounted_campaigns_never_hoist_ahead_of_pak01_or_trigger_spu
 
     {
         let b = machine2.backend_mut();
-        b.level_name = "maps/c1m2_streets.bsp".to_string();
-        b.level_name_short = "c1m2_streets".to_string();
+        b.set_map("c1m2_streets");
         // Simulate ShouldLoadAddons re-appending dormant_campaign_b at tail behind pak01_dir.vpk
         b.mounted_vpks = vec![base_pak.clone(), dormant_campaign_b.clone()];
     }
@@ -371,20 +323,11 @@ fn singleplayer_tail_mounted_campaigns_never_hoist_ahead_of_pak01_or_trigger_spu
 
 #[test]
 fn in_game_priority_only_reorder_survives_chapter_transition() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name = "maps/c1m1_hotel.bsp".to_string();
-    backend.level_name_short = "c1m1_hotel".to_string();
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
 
-    let first_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\first_skin.vpk"
-            .to_string();
-    let second_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\second_skin.vpk"
-            .to_string();
-    let pak01 =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+    let first_vpk = addon_path("first_skin.vpk");
+    let second_vpk = addon_path("second_skin.vpk");
+    let pak01 = pak01_path();
 
     backend.add_disk_file(&first_vpk);
     backend.add_disk_file(&second_vpk);
@@ -420,8 +363,7 @@ fn in_game_priority_only_reorder_survives_chapter_transition() {
     // back to stale g_AddonInfo [first_vpk, second_vpk, pak01]: tick_reconcile must restore [second_vpk, first_vpk]!
     {
         let b = machine.backend_mut();
-        b.level_name = "maps/c1m2_streets.bsp".to_string();
-        b.level_name_short = "c1m2_streets".to_string();
+        b.set_map("c1m2_streets");
         b.mounted_vpks = vec![first_vpk.clone(), second_vpk.clone(), pak01.clone()];
     }
 
@@ -440,10 +382,7 @@ fn in_game_priority_only_reorder_survives_chapter_transition() {
 
 #[test]
 fn unmount_checks_the_expected_map_on_the_game_thread() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name_short = "next_chapter".into();
+    let backend = MockEngineBackend::new_in_game("next_chapter");
     let mounted = backend.mounted_vpks.clone();
     let mut machine = HookStateMachine::new(backend, true);
 
@@ -464,10 +403,7 @@ fn unmount_checks_the_expected_map_on_the_game_thread() {
 
 #[test]
 fn apply_hotplug_checks_the_map_before_unmounting() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name_short = "next_chapter".into();
+    let backend = MockEngineBackend::new_in_game("next_chapter");
     let mounted = backend.mounted_vpks.clone();
     let mut machine = HookStateMachine::new(backend, true);
 
@@ -501,12 +437,9 @@ fn apply_hotplug_checks_the_map_before_unmounting() {
 
 #[test]
 fn temporary_restore_rejects_a_mode_change_on_the_same_chapter() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    let mode = format!(r"{}\addons\mode.vpk", backend.mod_dir);
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
+    let mode = addon_path("mode.vpk");
     backend.add_disk_file(&mode);
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name_short = "c1m1_hotel".into();
     backend.game_mode = "mutation15".into();
     let mut machine = HookStateMachine::new(backend, true);
     let response = machine.handle_request(HookRpcRequest::ApplyHotplug {
@@ -525,10 +458,6 @@ fn temporary_restore_rejects_a_mode_change_on_the_same_chapter() {
         },
     });
     assert!(matches!(response, HookRpcResponse::MapChanged));
-    assert!(machine
-        .backend()
-        .mounted_vpks
-        .iter()
-        .all(|path| !vpk_paths_equivalent(path, &mode)));
+    assert!(!machine.backend().is_mounted(&mode));
     assert_eq!(machine.backend().mutation_begins, 0);
 }

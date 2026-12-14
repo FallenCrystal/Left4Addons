@@ -60,39 +60,52 @@ fn cleanup_converts_fullwidth_replaces_dots_and_cleans_non_ascii() {
     .is_ok());
 }
 
-#[test]
-fn rename_move_and_delete_preserve_and_cleanup_companion_dir_chunks() {
-    let dir = tempfile::tempdir().unwrap();
-    let loading = dir.path().join("loading");
-    let workshop = dir.path().join("workshop");
-    let cache = dir.path().join("cache");
-    fs::create_dir_all(&loading).unwrap();
-    fs::create_dir_all(&workshop).unwrap();
-    fs::create_dir_all(&cache).unwrap();
-
-    let dir_vpk = loading.join("multi_dir.vpk");
+fn setup_multi_volume_workspace(
+    root: &Path,
+    loading: &Path,
+    prefix: &str,
+    title: &str,
+    chunks: usize,
+) -> (LocalDb, AppConfig, std::path::PathBuf, std::path::PathBuf) {
+    let workshop = root.join("workshop");
+    let cache = root.join("cache");
+    for d in [loading, &workshop, &cache] {
+        fs::create_dir_all(d).unwrap();
+    }
     l4a_vpk::write_vpk(
-        &dir_vpk,
+        loading.join(format!("{prefix}_dir.vpk")),
         &[l4a_vpk::VpkFileToWrite {
             ext: "txt".into(),
             path: "".into(),
             filename: "addoninfo".into(),
-            content: br#""AddonInfo" { "addontitle" "Multi Volume" }"#.to_vec(),
+            content: format!("\"AddonInfo\" {{ \"addontitle\" \"{title}\" }}").into_bytes(),
         }],
     )
     .unwrap();
-    fs::write(loading.join("multi_000.vpk"), b"CHUNK0").unwrap();
-    fs::write(loading.join("multi_001.vpk"), b"CHUNK1").unwrap();
-
-    let db = LocalDb::open(&dir.path().join("ops.db")).unwrap();
+    for i in 0..chunks {
+        fs::write(
+            loading.join(format!("{prefix}_{i:03}.vpk")),
+            format!("CHUNK{i}"),
+        )
+        .unwrap();
+    }
+    let db = LocalDb::open(&root.join("ops.db")).unwrap();
     let cfg = AppConfig {
         loading_dir: loading.to_string_lossy().into_owned(),
         workshop_dir: workshop.to_string_lossy().into_owned(),
         enable_dummy_bypass: false,
         ..Default::default()
     };
-
     scan_workspace(&db, &cfg, &cache).unwrap();
+    (db, cfg, workshop, cache)
+}
+
+#[test]
+fn rename_move_and_delete_preserve_and_cleanup_companion_dir_chunks() {
+    let dir = tempfile::tempdir().unwrap();
+    let loading = dir.path().join("loading");
+    let (db, cfg, workshop, cache) =
+        setup_multi_volume_workspace(dir.path(), &loading, "multi", "Multi Volume", 2);
     let addon_id = db
         .list_addons()
         .unwrap()
@@ -101,11 +114,12 @@ fn rename_move_and_delete_preserve_and_cleanup_companion_dir_chunks() {
         .unwrap()
         .id;
 
-    let rename_report = apply_renames(
+    let rename_report = apply_renames_checked(
         &db,
         &cfg,
         &cache,
         &[(addon_id.clone(), "renamed_dir.vpk".into())],
+        |_| Ok(()),
     )
     .unwrap();
     assert_eq!(rename_report.items.len(), 1);
@@ -113,42 +127,42 @@ fn rename_move_and_delete_preserve_and_cleanup_companion_dir_chunks() {
         rename_report.items[0].outcome,
         AddonOperationOutcome::Applied
     );
-    assert!(loading.join("renamed_dir.vpk").is_file());
-    assert!(loading.join("renamed_000.vpk").is_file());
-    assert!(loading.join("renamed_001.vpk").is_file());
-    assert!(!loading.join("multi_dir.vpk").exists());
-    assert!(!loading.join("multi_000.vpk").exists());
-    assert!(!loading.join("multi_001.vpk").exists());
+    for name in ["renamed_dir.vpk", "renamed_000.vpk", "renamed_001.vpk"] {
+        assert!(loading.join(name).is_file());
+    }
+    for name in ["multi_dir.vpk", "multi_000.vpk", "multi_001.vpk"] {
+        assert!(!loading.join(name).exists());
+    }
 
-    let move_report = move_addons(
+    let move_report = move_addons_checked(
         &db,
         &cfg,
         &cache,
         std::slice::from_ref(&addon_id),
         AddonDirType::Workshop,
+        |_| Ok(()),
     )
     .unwrap();
     assert_eq!(move_report.items[0].outcome, AddonOperationOutcome::Applied);
-    assert!(workshop.join("renamed_dir.vpk").is_file());
-    assert!(workshop.join("renamed_000.vpk").is_file());
-    assert!(workshop.join("renamed_001.vpk").is_file());
-    assert!(!loading.join("renamed_dir.vpk").exists());
-    assert!(!loading.join("renamed_000.vpk").exists());
-    assert!(!loading.join("renamed_001.vpk").exists());
+    for name in ["renamed_dir.vpk", "renamed_000.vpk", "renamed_001.vpk"] {
+        assert!(workshop.join(name).is_file());
+        assert!(!loading.join(name).exists());
+    }
 
-    let del_report = delete_addons(
+    let del_report = delete_addons_checked(
         &db,
         &cfg,
         &cache,
         std::slice::from_ref(&addon_id),
         true,
         true,
+        |_| Ok(()),
     )
     .unwrap();
     assert_eq!(del_report.items[0].outcome, AddonOperationOutcome::Applied);
-    assert!(!workshop.join("renamed_dir.vpk").exists());
-    assert!(!workshop.join("renamed_000.vpk").exists());
-    assert!(!workshop.join("renamed_001.vpk").exists());
+    for name in ["renamed_dir.vpk", "renamed_000.vpk", "renamed_001.vpk"] {
+        assert!(!workshop.join(name).exists());
+    }
 }
 
 #[test]
@@ -225,37 +239,19 @@ fn apply_renames_preserves_dir_suffix_when_clamping_multi_volume_vpk() {
     } else {
         dir.path().join("addons")
     };
-    let workshop = dir.path().join("workshop");
-    let cache = dir.path().join("cache");
-    fs::create_dir_all(&nested).unwrap();
-    fs::create_dir_all(&workshop).unwrap();
-    fs::create_dir_all(&cache).unwrap();
-
-    let dir_vpk = nested.join("m_dir.vpk");
-    l4a_vpk::write_vpk(
-        &dir_vpk,
-        &[l4a_vpk::VpkFileToWrite {
-            ext: "txt".into(),
-            path: "".into(),
-            filename: "addoninfo".into(),
-            content: br#""AddonInfo" { "addontitle" "Multi" }"#.to_vec(),
-        }],
-    )
-    .unwrap();
-    fs::write(nested.join("m_000.vpk"), b"CHUNK0").unwrap();
-
-    let db = LocalDb::open(&dir.path().join("ops.db")).unwrap();
-    let cfg = AppConfig {
-        loading_dir: nested.to_string_lossy().into_owned(),
-        workshop_dir: workshop.to_string_lossy().into_owned(),
-        enable_dummy_bypass: false,
-        ..Default::default()
-    };
-    scan_workspace(&db, &cfg, &cache).unwrap();
+    let (db, cfg, _workshop, cache) =
+        setup_multi_volume_workspace(dir.path(), &nested, "m", "Multi", 1);
     let addon_id = db.list_addons().unwrap()[0].id.clone();
 
     let long_target = format!("{}_dir.vpk", "campaign".repeat(10));
-    let report = apply_renames(&db, &cfg, &cache, &[(addon_id.clone(), long_target)]).unwrap();
+    let report = apply_renames_checked(
+        &db,
+        &cfg,
+        &cache,
+        &[(addon_id.clone(), long_target)],
+        |_| Ok(()),
+    )
+    .unwrap();
     assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
 
     let updated = &db.list_addons().unwrap()[0];
@@ -272,11 +268,12 @@ fn apply_renames_preserves_dir_suffix_when_clamping_multi_volume_vpk() {
     // Also ensure max_filename_length preserves _dir when renaming a multi-volume VPK.
     let mut max_len_cfg = cfg.clone();
     max_len_cfg.rename_rules.max_filename_length = 16;
-    let clamped_report = apply_renames(
+    let clamped_report = apply_renames_checked(
         &db,
         &max_len_cfg,
         &cache,
         &[(addon_id, "very_long_campaign_dir.vpk".into())],
+        |_| Ok(()),
     )
     .unwrap();
     assert_eq!(

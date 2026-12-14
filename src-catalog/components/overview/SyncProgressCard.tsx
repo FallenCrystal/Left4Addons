@@ -1,13 +1,13 @@
 import { useState } from 'react';
 import { Activity, Play, RotateCcw } from 'lucide-react';
 import {
+  formatErrorMessage,
   formatIsoTime,
   formatUnixSeconds,
   resetBackfillCursor,
   triggerIncrementalSync,
   type CatalogSyncStatus,
 } from '../../api';
-import { formatErrorMessage } from '../shared/errorMessage';
 
 export interface SyncProgressCardProps {
   sync: CatalogSyncStatus;

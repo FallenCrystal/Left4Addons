@@ -168,82 +168,34 @@ struct MeleeMaterialRule {
     tokens: &'static [&'static str],
 }
 
+const fn melee_rule(
+    tag: Tag,
+    substrings: &'static [&'static str],
+    tokens: &'static [&'static str],
+) -> MeleeMaterialRule {
+    MeleeMaterialRule {
+        tag,
+        substrings,
+        tokens,
+    }
+}
+
 const MELEE_MATERIAL_RULES: &[MeleeMaterialRule] = &[
-    MeleeMaterialRule {
-        tag: Tag::WeaponChainsaw,
-        substrings: &["chainsaw"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeFireaxe,
-        substrings: &["fireaxe"],
-        tokens: &["axe"],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeKatana,
-        substrings: &["katana"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeMachete,
-        substrings: &["machete"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeCrowbar,
-        substrings: &["crowbar"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeCricketBat,
-        substrings: &["cricket"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeBat,
-        substrings: &["baseball"],
-        tokens: &["bat"],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeFryingPan,
-        substrings: &["frying_pan"],
-        tokens: &["pan"],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeGuitar,
-        substrings: &["guitar"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeTonfa,
-        substrings: &["tonfa", "nightstick"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeGolfclub,
-        substrings: &["golf"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeKnife,
-        substrings: &["knife"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleePitchfork,
-        substrings: &["pitchfork"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeShovel,
-        substrings: &["shovel"],
-        tokens: &[],
-    },
-    MeleeMaterialRule {
-        tag: Tag::WeaponMeleeRiotshield,
-        substrings: &["riotshield", "shield"],
-        tokens: &[],
-    },
+    melee_rule(Tag::WeaponChainsaw, &["chainsaw"], &[]),
+    melee_rule(Tag::WeaponMeleeFireaxe, &["fireaxe"], &["axe"]),
+    melee_rule(Tag::WeaponMeleeKatana, &["katana"], &[]),
+    melee_rule(Tag::WeaponMeleeMachete, &["machete"], &[]),
+    melee_rule(Tag::WeaponMeleeCrowbar, &["crowbar"], &[]),
+    melee_rule(Tag::WeaponMeleeCricketBat, &["cricket"], &[]),
+    melee_rule(Tag::WeaponMeleeBat, &["baseball"], &["bat"]),
+    melee_rule(Tag::WeaponMeleeFryingPan, &["frying_pan"], &["pan"]),
+    melee_rule(Tag::WeaponMeleeGuitar, &["guitar"], &[]),
+    melee_rule(Tag::WeaponMeleeTonfa, &["tonfa", "nightstick"], &[]),
+    melee_rule(Tag::WeaponMeleeGolfclub, &["golf"], &[]),
+    melee_rule(Tag::WeaponMeleeKnife, &["knife"], &[]),
+    melee_rule(Tag::WeaponMeleePitchfork, &["pitchfork"], &[]),
+    melee_rule(Tag::WeaponMeleeShovel, &["shovel"], &[]),
+    melee_rule(Tag::WeaponMeleeRiotshield, &["riotshield", "shield"], &[]),
 ];
 
 pub(super) fn normalize_vpk_path_into(raw: &str, out: &mut String) {

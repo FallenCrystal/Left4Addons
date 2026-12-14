@@ -52,20 +52,39 @@ pub fn parse_steam_language_tag(raw: &str) -> Option<i32> {
     if normalized.is_empty() {
         return None;
     }
-    if let Some(exact) = match normalized.as_str() {
+    match normalized.as_str() {
+        "es-419" | "es-mx" | "es-ar" | "es-cl" | "es-co" | "es-pe" | "latam" => return Some(27),
+        "pt-br" | "brazilian" => return Some(22),
+        "schinese" => return Some(6),
+        "tchinese" => return Some(7),
+        _ => {}
+    }
+
+    let mut parts = normalized.split('-');
+    let base = parts.next().unwrap_or("");
+    if base == "zh" {
+        let mut is_trad = false;
+        for sub in parts {
+            if sub == "hans" {
+                return Some(6);
+            }
+            if matches!(sub, "hant" | "tw" | "hk" | "mo") {
+                is_trad = true;
+            }
+        }
+        return Some(if is_trad { 7 } else { 6 });
+    }
+
+    match base {
         "en" | "english" => Some(0),
         "de" | "german" => Some(1),
         "fr" | "french" => Some(2),
         "it" | "italian" => Some(3),
         "ko" | "kr" | "koreana" | "korean" => Some(4),
-        "es-419" | "es-mx" | "es-ar" | "es-cl" | "es-co" | "es-pe" | "latam" => Some(27),
         "es" | "spanish" => Some(5),
-        "zh-tw" | "zh-hk" | "zh-mo" | "zh-hant" | "tchinese" => Some(7),
-        "zh" | "zh-cn" | "zh-sg" | "zh-hans" | "schinese" => Some(6),
         "ru" | "russian" => Some(8),
         "th" | "thai" => Some(9),
         "ja" | "jp" | "japanese" => Some(10),
-        "pt-br" | "brazilian" => Some(22),
         "pt" | "portuguese" => Some(11),
         "pl" | "polish" => Some(12),
         "da" | "danish" => Some(13),
@@ -82,53 +101,6 @@ pub fn parse_steam_language_tag(raw: &str) -> Option<i32> {
         "uk" | "ukrainian" => Some(26),
         "vi" | "vietnamese" => Some(28),
         "id" | "indonesian" => Some(30),
-        _ => None,
-    } {
-        return Some(exact);
-    }
-
-    let mut parts = normalized.split('-');
-    let base = parts.next().unwrap_or("");
-    if base == "zh" {
-        let subtags: Vec<&str> = parts.collect();
-        if subtags.contains(&"hans") {
-            return Some(6);
-        }
-        if subtags
-            .iter()
-            .any(|s| matches!(*s, "hant" | "tw" | "hk" | "mo"))
-        {
-            return Some(7);
-        }
-        return Some(6);
-    }
-
-    match base {
-        "en" => Some(0),
-        "de" => Some(1),
-        "fr" => Some(2),
-        "it" => Some(3),
-        "ko" => Some(4),
-        "es" => Some(5),
-        "ru" => Some(8),
-        "th" => Some(9),
-        "ja" => Some(10),
-        "pt" => Some(11),
-        "pl" => Some(12),
-        "da" => Some(13),
-        "nl" => Some(14),
-        "fi" => Some(15),
-        "no" | "nb" | "nn" => Some(16),
-        "sv" => Some(17),
-        "hu" => Some(18),
-        "cs" => Some(19),
-        "ro" => Some(20),
-        "tr" => Some(21),
-        "bg" => Some(23),
-        "el" => Some(24),
-        "uk" => Some(26),
-        "vi" => Some(28),
-        "id" => Some(30),
         _ => None,
     }
 }

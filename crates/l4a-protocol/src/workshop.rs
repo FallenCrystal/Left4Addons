@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkshopItemStatus {
     Active,
@@ -13,6 +14,7 @@ pub enum WorkshopItemStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum WorkshopFileType {
     #[default]
@@ -21,6 +23,7 @@ pub enum WorkshopFileType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum MetadataSource {
     #[serde(alias = "user_contribution", alias = "web_scraper")]
@@ -33,6 +36,7 @@ pub enum MetadataSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopDependency {
     pub workshop_id: WorkshopId,
@@ -43,6 +47,7 @@ pub struct WorkshopDependency {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopPreview {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -56,6 +61,7 @@ pub struct WorkshopPreview {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct WorkshopItemRecord {
     pub workshop_id: WorkshopId,
@@ -73,6 +79,7 @@ pub struct WorkshopItemRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview_url: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[cfg_attr(test, ts(as = "Option<Vec<WorkshopPreview>>", optional))]
     pub previews: Vec<WorkshopPreview>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_url: Option<String>,
@@ -152,6 +159,7 @@ impl WorkshopFetchOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SearchSource {
     #[default]
@@ -187,27 +195,25 @@ impl std::str::FromStr for SearchSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
+#[serde(rename_all = "camelCase", default)]
 pub struct SearchQuery {
-    #[serde(default)]
     pub query: Option<String>,
-    #[serde(default)]
     pub tag: Option<String>,
-    #[serde(default)]
     pub status: Option<WorkshopItemStatus>,
-    #[serde(default)]
     pub sort: Option<String>,
-    #[serde(default = "default_page")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
     pub page: u32,
-    #[serde(default = "default_page_size")]
+    #[cfg_attr(test, ts(as = "Option<u32>", optional))]
     pub page_size: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub language: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "'all' | 'title' | 'description'", optional))]
     pub search_target: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub file_type: Option<WorkshopFileType>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub search_source: Option<SearchSource>,
 }
 
@@ -218,8 +224,8 @@ impl Default for SearchQuery {
             tag: None,
             status: None,
             sort: None,
-            page: default_page(),
-            page_size: default_page_size(),
+            page: 1,
+            page_size: 30,
             language: None,
             search_target: None,
             file_type: None,
@@ -228,15 +234,8 @@ impl Default for SearchQuery {
     }
 }
 
-fn default_page() -> u32 {
-    1
-}
-
-fn default_page_size() -> u32 {
-    30
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SearchResponse {
     pub items: Vec<WorkshopItemRecord>,

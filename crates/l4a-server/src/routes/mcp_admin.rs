@@ -1,4 +1,7 @@
-use super::{err_resp, internal_err, spawn_detached, AdminActor, ApiError, ApiResult, RouteState};
+use super::{
+    bad_request, err_resp, internal_err, spawn_detached, AdminActor, ApiError, ApiResult,
+    RouteState,
+};
 use crate::config::ConfigUpdateError;
 use crate::mcp;
 use axum::{
@@ -10,7 +13,7 @@ use l4a_protocol::{CatalogMcpConfigDto, CatalogMcpStatus};
 
 fn config_update_err(err: ConfigUpdateError) -> ApiError {
     match err {
-        ConfigUpdateError::Invalid(e) => err_resp(StatusCode::BAD_REQUEST, e.to_string()),
+        ConfigUpdateError::Invalid(e) => bad_request(e),
         ConfigUpdateError::Persist(e) => internal_err(e),
     }
 }

@@ -9,6 +9,7 @@ import type {
 } from '../../../api/ipc';
 import type { ContentFilterContextValue } from '../../../state/ContentFilterContext';
 import type { resolveLibraryAddonDetailFilter } from '../../../utils/contentFilter';
+import { FlaggedVerdictCallout } from '../../m3/ContentFilterIndicators';
 import { Button, Select, Switch } from '../../m3/primitives';
 
 const EXCLUSION_LEVELS: ExclusionDisplayLevel[] = [
@@ -92,40 +93,7 @@ export function AddonDetailFilterSection({
       </div>
 
       {detailFilter.flagged && verdict && (
-        <div className="l4a-callout">
-          <ShieldAlert
-            size={15}
-            style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-          />
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-            <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              <span className="md-label-medium">{t('filter.flaggedBannerTitle')}</span>
-              <span className="md-pill" data-tone="tertiary">
-                {t(`filter.decisionSource.${verdict.decisionSource}`)}
-              </span>
-              {detailFilter.imageSensitive && (
-                <span className="md-pill" data-tone="secondary">
-                  [{t('filter.modImageShort')}]
-                </span>
-              )}
-              {detailFilter.textSensitive && (
-                <span className="md-pill" data-tone="secondary">
-                  [{t('filter.modTextShort')}]
-                </span>
-              )}
-            </div>
-            <span
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
-              {t('filter.scoreSummary', {
-                score: verdict.evaluatedScore.toFixed(2),
-                nsfw: verdict.probabilities.nsfwProb.toFixed(2),
-                gore: verdict.probabilities.goreProb.toFixed(2),
-              })}
-            </span>
-          </div>
-        </div>
+        <FlaggedVerdictCallout verdict={verdict} state={detailFilter} compact />
       )}
 
       {exclusion && !exclusion.fingerprintValid && (

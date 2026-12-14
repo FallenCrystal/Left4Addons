@@ -18,15 +18,7 @@ enum SuccessLevel {
     Debug,
 }
 
-/// Sends the request and logs the outcome at `INFO` (failures and HTTP errors at `WARN`).
-///
-/// `purpose` is a short, stable label such as `"workshop.details"`.
-pub async fn send(builder: RequestBuilder, purpose: &str) -> reqwest::Result<Response> {
-    send_inner(builder, purpose, SuccessLevel::Info, false).await
-}
-
-/// Like [`send`], but successful responses are logged at `DEBUG` to keep logs readable for
-/// frequent requests (cover images, polling). Failures are still logged at `WARN`.
+/// Like [`send_redirect_hop`], for single-hop high-volume requests logged at `DEBUG`.
 pub async fn send_quiet(builder: RequestBuilder, purpose: &str) -> reqwest::Result<Response> {
     send_inner(builder, purpose, SuccessLevel::Debug, false).await
 }
@@ -49,15 +41,9 @@ pub async fn send_redirect_hop_quiet(
     send_inner(builder, purpose, SuccessLevel::Debug, hop > 0).await
 }
 
-/// Method-style access to [`send`] / [`send_quiet`]: replace `.send()` with
-/// `.send_audited("purpose")` in a request builder chain.
+/// Method-style access to [`send_quiet`]: replace `.send()` with
+/// `.send_audited_quiet("purpose")` in a request builder chain.
 pub trait AuditedSend {
-    /// See [`send`].
-    fn send_audited(
-        self,
-        purpose: &'static str,
-    ) -> impl std::future::Future<Output = reqwest::Result<Response>> + Send;
-
     /// See [`send_quiet`].
     fn send_audited_quiet(
         self,
@@ -66,13 +52,6 @@ pub trait AuditedSend {
 }
 
 impl AuditedSend for RequestBuilder {
-    fn send_audited(
-        self,
-        purpose: &'static str,
-    ) -> impl std::future::Future<Output = reqwest::Result<Response>> + Send {
-        send(self, purpose)
-    }
-
     fn send_audited_quiet(
         self,
         purpose: &'static str,
@@ -112,39 +91,26 @@ async fn send_inner(
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let status = response.status();
             let bytes = response.content_length();
+            macro_rules! log_response {
+                ($lvl:ident, $msg:literal) => {
+                    tracing::$lvl!(
+                        target: NET_TARGET,
+                        purpose,
+                        %method,
+                        url = %url,
+                        status = status.as_u16(),
+                        elapsed_ms,
+                        bytes,
+                        $msg
+                    )
+                };
+            }
             if status.is_client_error() || status.is_server_error() {
-                tracing::warn!(
-                    target: NET_TARGET,
-                    purpose,
-                    %method,
-                    url = %url,
-                    status = status.as_u16(),
-                    elapsed_ms,
-                    bytes,
-                    "HTTP request returned error status"
-                );
+                log_response!(warn, "HTTP request returned error status");
             } else if level == SuccessLevel::Info {
-                tracing::info!(
-                    target: NET_TARGET,
-                    purpose,
-                    %method,
-                    url = %url,
-                    status = status.as_u16(),
-                    elapsed_ms,
-                    bytes,
-                    "HTTP request completed"
-                );
+                log_response!(info, "HTTP request completed");
             } else {
-                tracing::debug!(
-                    target: NET_TARGET,
-                    purpose,
-                    %method,
-                    url = %url,
-                    status = status.as_u16(),
-                    elapsed_ms,
-                    bytes,
-                    "HTTP request completed"
-                );
+                log_response!(debug, "HTTP request completed");
             }
             Ok(response)
         }

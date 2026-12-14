@@ -1,7 +1,7 @@
 mod common;
 
 use axum::http::{header, StatusCode};
-use common::{json_request, raw_request, sample_item};
+use common::{get_json, json_request, raw_request, request_json, sample_item};
 use l4a_protocol::{
     AdminLoginResponse, AdminSessionInfo, CatalogOverviewResponse, CatalogSyncStatus,
     SearchResponse, SteamAuthFlowState, SteamAuthFlowStatus, SteamAuthMode, WorkshopFetchOutcome,
@@ -121,7 +121,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     assert!(set_cookie.contains("; Secure"));
     let cookie_pair = set_cookie.split(';').next().unwrap();
 
-    let (status, me_bytes) = json_request(
+    let me: AdminSessionInfo = request_json(
         &app,
         "GET",
         "/api/v1/admin/auth/me",
@@ -129,8 +129,6 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let me: AdminSessionInfo = serde_json::from_slice(&me_bytes).unwrap();
     assert!(me.authenticated);
     assert_eq!(me.username.as_deref(), Some("admin"));
 
@@ -158,7 +156,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         "backfillIntervalSecs": 10,
         "backfillBatchSize": 25
     });
-    let (status, bytes) = json_request(
+    let updated: CatalogSyncStatus = request_json(
         &app,
         "PATCH",
         "/api/v1/admin/config/sync",
@@ -166,8 +164,6 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         Some(sync_patch.clone()),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let updated: CatalogSyncStatus = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(updated.config.listing_recheck_ttl_secs, 3_600);
 
     sync_patch
@@ -175,7 +171,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         .unwrap()
         .remove("listingRecheckTtlSecs");
     sync_patch["incrementalIntervalSecs"] = json!(150);
-    let (status, bytes) = json_request(
+    let updated: CatalogSyncStatus = request_json(
         &app,
         "PATCH",
         "/api/v1/admin/config/sync",
@@ -183,12 +179,10 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         Some(sync_patch),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let updated: CatalogSyncStatus = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(updated.config.incremental_interval_secs, 150);
     assert_eq!(updated.config.listing_recheck_ttl_secs, 3_600);
 
-    let (status, sync_bytes) = json_request(
+    let sync_status: CatalogSyncStatus = request_json(
         &app,
         "POST",
         "/api/v1/admin/sync/trigger",
@@ -196,15 +190,13 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let sync_status: CatalogSyncStatus = serde_json::from_slice(&sync_bytes).unwrap();
     assert_eq!(sync_status.last_incremental_upserted, 2);
     assert_eq!(sync_status.high_water_time_updated, Some(5500));
 
     let bf_count = state.sync.run_backfill_step_once().await.unwrap();
     assert_eq!(bf_count, 1);
 
-    let (status, ov_bytes) = json_request(
+    let overview: CatalogOverviewResponse = request_json(
         &app,
         "GET",
         "/api/v1/admin/overview",
@@ -212,8 +204,6 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let overview: CatalogOverviewResponse = serde_json::from_slice(&ov_bytes).unwrap();
     assert_eq!(overview.stats.total_items, 3);
     assert_eq!(
         overview.sync.backfill_cursor.as_deref(),
@@ -222,7 +212,7 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
     assert_eq!(overview.sync.backfill_synced_total, 1);
 
     // 5. SteamKit CM QR & Credentials + Guard auth flows
-    let (status, qr_bytes) = json_request(
+    let qr_flow: SteamAuthFlowStatus = request_json(
         &app,
         "POST",
         "/api/v1/admin/steam/auth/qr/start",
@@ -230,12 +220,10 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let qr_flow: SteamAuthFlowStatus = serde_json::from_slice(&qr_bytes).unwrap();
     assert_eq!(qr_flow.state, SteamAuthFlowState::WaitingForScan);
     assert!(qr_flow.qr_svg.as_deref().unwrap().contains("<svg"));
 
-    let (status, cred_bytes) = json_request(
+    let cred_flow: SteamAuthFlowStatus = request_json(
         &app,
         "POST",
         "/api/v1/admin/steam/auth/credentials",
@@ -243,11 +231,9 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         Some(json!({ "accountName": "valve_bot", "password": "secret" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let cred_flow: SteamAuthFlowStatus = serde_json::from_slice(&cred_bytes).unwrap();
     assert_eq!(cred_flow.state, SteamAuthFlowState::WaitingForCode);
 
-    let (status, guard_bytes) = json_request(
+    let guard_done: SteamAuthFlowStatus = request_json(
         &app,
         "POST",
         "/api/v1/admin/steam/auth/guard",
@@ -255,8 +241,6 @@ async fn admin_session_toml_config_incremental_backfill_and_steam_auth_flows_wor
         Some(json!({ "flowId": cred_flow.flow_id, "code": "A1B2C" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let guard_done: SteamAuthFlowStatus = serde_json::from_slice(&guard_bytes).unwrap();
     assert_eq!(guard_done.state, SteamAuthFlowState::Succeeded);
     assert_eq!(state.upstream.status().await.mode, SteamAuthMode::Account);
 
@@ -394,7 +378,7 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
         .unwrap()
         .to_string();
 
-    let (status, me_bytes) = json_request(
+    let me: AdminSessionInfo = request_json(
         &app,
         "GET",
         "/api/v1/admin/auth/me",
@@ -402,8 +386,6 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let me: AdminSessionInfo = serde_json::from_slice(&me_bytes).unwrap();
     assert!(me.authenticated);
 
     handle.progress().set("正在预热目录统计缓存…");
@@ -447,7 +429,7 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
     let (status, _, _) = raw_request(&app, "GET", "/admin/assets/missing.js", vec![], None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    let (status, overview_ready_bytes) = json_request(
+    let overview: CatalogOverviewResponse = request_json(
         &app,
         "GET",
         "/api/v1/admin/overview",
@@ -455,14 +437,9 @@ async fn bootstrap_router_serves_admin_console_and_preserves_session_across_db_r
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let overview: CatalogOverviewResponse = serde_json::from_slice(&overview_ready_bytes).unwrap();
     assert_eq!(overview.stats.total_items, 1);
 
-    let (status, health_ready_bytes) =
-        json_request(&app, "GET", "/api/v1/health", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let health_ready: serde_json::Value = serde_json::from_slice(&health_ready_bytes).unwrap();
+    let health_ready: serde_json::Value = get_json(&app, "/api/v1/health").await;
     assert_eq!(health_ready["items"], 1);
 }
 
@@ -508,9 +485,9 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool() {
 
     // Even with the public reader pool 100% saturated,
     // `/api/v1/admin/overview` and `/api/v1/admin/items/search` must respond promptly.
-    let (overview_status, overview_bytes) = tokio::time::timeout(
+    let overview: CatalogOverviewResponse = tokio::time::timeout(
         std::time::Duration::from_millis(2500),
-        json_request(
+        request_json(
             &app,
             "GET",
             "/api/v1/admin/overview",
@@ -520,13 +497,11 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool() {
     )
     .await
     .expect("admin_overview must not block on public reader pool");
-    assert_eq!(overview_status, StatusCode::OK);
-    let overview: CatalogOverviewResponse = serde_json::from_slice(&overview_bytes).unwrap();
     assert_eq!(overview.stats.total_items, 1);
 
-    let (search_status, search_bytes) = tokio::time::timeout(
+    let search_resp: SearchResponse = tokio::time::timeout(
         std::time::Duration::from_millis(2500),
-        json_request(
+        request_json(
             &app,
             "GET",
             "/api/v1/admin/items/search?q=Isolated",
@@ -536,8 +511,6 @@ async fn admin_overview_and_search_bypass_saturated_public_reader_pool() {
     )
     .await
     .expect("admin_search_items must not starve behind public reader pool");
-    assert_eq!(search_status, StatusCode::OK);
-    let search_resp: SearchResponse = serde_json::from_slice(&search_bytes).unwrap();
     assert_eq!(search_resp.total, 1);
 
     let _ = release_tx.send(());

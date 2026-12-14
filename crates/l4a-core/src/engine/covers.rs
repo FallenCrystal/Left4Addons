@@ -21,35 +21,43 @@ const CACHED_COVER_FORMATS: &[(&str, &str)] = &[
     ("gif", "image/gif"),
 ];
 
-fn write_cached_cover(
+pub(crate) fn write_cached_cover(
     cache_dir: &Path,
     cache_stem: &str,
     detected: Option<image::ImageFormat>,
     bytes: &[u8],
-) {
+    allow_gif: bool,
+) -> Option<String> {
     // 仅当字节头通过真实图片格式探测时才落盘缓存，避免网关 HTML 错误页伪造 Content-Type 污染磁盘缓存。
-    let Some(ext) = (match detected {
-        Some(image::ImageFormat::Jpeg) => Some("jpg"),
-        Some(image::ImageFormat::Png) => Some("png"),
-        Some(image::ImageFormat::WebP) => Some("webp"),
-        Some(image::ImageFormat::Gif) => Some("gif"),
-        _ => None,
-    }) else {
-        return;
+    let ext = match detected {
+        Some(image::ImageFormat::Jpeg) => "jpg",
+        Some(image::ImageFormat::Png) => "png",
+        Some(image::ImageFormat::WebP) => "webp",
+        Some(image::ImageFormat::Gif) if allow_gif => "gif",
+        _ => return None,
     };
-    let dest = cache_dir.join(format!("{cache_stem}.{ext}"));
+    let file_name = format!("{cache_stem}.{ext}");
+    let dest = cache_dir.join(&file_name);
+    if !allow_gif && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Some(file_name);
+    }
     if let Ok(mut tmp) = tempfile::Builder::new()
         .prefix(".ws_cover_")
         .tempfile_in(cache_dir)
     {
         if tmp.write_all(bytes).is_ok() && tmp.persist(&dest).is_ok() {
-            for &(other_ext, _) in CACHED_COVER_FORMATS {
-                if other_ext != ext {
-                    let _ = fs::remove_file(cache_dir.join(format!("{cache_stem}.{other_ext}")));
+            if allow_gif {
+                for &(other_ext, _) in CACHED_COVER_FORMATS {
+                    if other_ext != ext {
+                        let _ =
+                            fs::remove_file(cache_dir.join(format!("{cache_stem}.{other_ext}")));
+                    }
                 }
             }
+            return Some(file_name);
         }
     }
+    None
 }
 
 impl L4aEngine {
@@ -255,7 +263,13 @@ impl L4aEngine {
             .or(header_mime)
             .ok_or_else(|| CoreError::InvalidInput("无法识别封面图片格式".into()))?;
 
-        write_cached_cover(&self.paths.image_cache_dir, &cache_stem, detected, &bytes);
+        write_cached_cover(
+            &self.paths.image_cache_dir,
+            &cache_stem,
+            detected,
+            &bytes,
+            true,
+        );
 
         Ok((mime, bytes))
     }

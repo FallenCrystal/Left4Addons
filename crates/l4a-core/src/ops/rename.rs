@@ -2,7 +2,8 @@ use super::mutations::publish_addon_path_with_chunks;
 use super::naming::{build_target_vpk_name_in_dir, sanitize_vpk_filename_with_options};
 use super::{
     addon_path, addons_by_id, append_os_suffix, companion_dir_chunks, dir_vpk_chunk_stem,
-    find_addon, refresh_batch, require_free, run_batch, target_conflict,
+    find_addon, refresh_batch, require_free, run_batch, strip_leading_bracket_prefixes,
+    target_conflict,
 };
 use crate::db::LocalDb;
 use crate::error::CoreError;
@@ -84,21 +85,6 @@ pub fn preview_batch_rename(
     Ok(items)
 }
 
-fn strip_leading_bracket_prefixes(raw: &str) -> &str {
-    let mut rest = raw.trim();
-    while let Some(after_open) = rest.strip_prefix('[') {
-        if let Some((_, tail)) = after_open.split_once(']') {
-            let trimmed_tail = tail.trim();
-            if !trimmed_tail.is_empty() {
-                rest = trimmed_tail;
-                continue;
-            }
-        }
-        break;
-    }
-    rest
-}
-
 struct RenamePlan<'a> {
     addon: &'a AddonSummary,
     source: &'a Path,
@@ -153,15 +139,6 @@ fn plan_rename<'a>(
         sibling,
         vpk_name: vpk_name.to_string(),
     }))
-}
-
-pub fn apply_renames(
-    db: &LocalDb,
-    config: &AppConfig,
-    image_cache_dir: &Path,
-    renames: &[(AddonId, String)],
-) -> Result<AddonBatchReport, CoreError> {
-    apply_renames_checked(db, config, image_cache_dir, renames, |_| Ok(()))
 }
 
 pub(crate) fn apply_renames_checked(

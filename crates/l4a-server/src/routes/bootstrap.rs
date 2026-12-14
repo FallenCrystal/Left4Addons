@@ -1,11 +1,10 @@
 use super::{
-    auth, check_admin_csrf, guard_admin_api, router, trace_layer, AdminActor, ApiError,
-    AuthRouteState,
+    admin_ui_and_auth_routes, check_admin_csrf, guard_admin_api, router, trace_layer, AdminActor,
+    ApiError, AuthRouteState,
 };
 use crate::auth::AdminAuthManager;
 use crate::config::CatalogConfigStore;
 use crate::db::MigrationProgress;
-use crate::web_assets;
 use crate::ServerState;
 use axum::{
     extract::{FromRef, Request, State},
@@ -15,7 +14,7 @@ use axum::{
     },
     middleware,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::get,
     Json, Router,
 };
 use serde_json::json;
@@ -74,14 +73,7 @@ pub fn build_bootstrap_router(
         .route("/api/v1/health", get(bootstrap_health))
         .layer(CorsLayer::permissive());
 
-    let admin_bootstrap = Router::new()
-        .route("/", get(web_assets::redirect_root_to_admin))
-        .route("/admin", get(web_assets::serve_admin_index))
-        .route("/admin/", get(web_assets::serve_admin_index))
-        .route("/admin/{*path}", get(web_assets::serve_admin_asset))
-        .route("/api/v1/admin/auth/login", post(auth::admin_login))
-        .route("/api/v1/admin/auth/logout", post(auth::admin_logout))
-        .route("/api/v1/admin/auth/me", get(auth::admin_session_me))
+    let admin_bootstrap = admin_ui_and_auth_routes()
         .route("/api/v1/admin/overview", get(bootstrap_admin_overview))
         .layer(middleware::from_fn_with_state(
             bstate.clone(),

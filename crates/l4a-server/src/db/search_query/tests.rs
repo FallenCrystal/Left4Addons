@@ -1,10 +1,10 @@
 use super::plan::{SearchFilters, SEARCH_ORDER_COLUMNS};
 use crate::db::{CatalogIndexPolicy, ServerRepo};
 use crate::upstream::WorkshopObservation;
-use chrono::{TimeDelta, Utc};
+use chrono::TimeDelta;
 use l4a_protocol::{
-    AdminItemOverrideRequest, MetadataSource, SearchQuery, WorkshopFetchOutcome, WorkshopFileType,
-    WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
+    AdminItemOverrideRequest, SearchQuery, WorkshopFetchOutcome, WorkshopFileType, WorkshopId,
+    WorkshopItemRecord, WorkshopItemStatus,
 };
 use rusqlite::{params_from_iter, types::Value};
 
@@ -51,26 +51,8 @@ fn public_text_search_uses_an_index_suited_to_the_file_type() {
 fn fast_browse_totals_stay_consistent_across_counts_deltas() {
     let make_record =
         |id: u64, file_type: WorkshopFileType, status: WorkshopItemStatus| WorkshopItemRecord {
-            workshop_id: WorkshopId(id),
             file_type,
-            status,
-            title: format!("Item {id}"),
-            description: None,
-            creator_steam_id: None,
-            creator_name: None,
-            preview_url: None,
-            previews: Vec::new(),
-            file_url: None,
-            file_size: None,
-            time_created: Some(100),
-            time_updated: Some(200),
-            tags: Vec::new(),
-            dependencies: Vec::new(),
-            collection_children: Vec::new(),
-            subscriptions: Some(10),
-            favorites: None,
-            source: MetadataSource::SteamKit,
-            fetched_at: Utc::now(),
+            ..crate::test_sample_item(id, status, format!("Item {id}"))
         };
 
     let dir = tempfile::tempdir().unwrap();

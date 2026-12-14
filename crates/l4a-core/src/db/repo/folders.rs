@@ -1,7 +1,8 @@
 use super::bundles::expand_bundle_siblings;
+use super::group_rows_by_parent;
 use super::metadata::serialize_enum;
-use super::row_ext::RowExt;
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
 use l4a_protocol::{
     AddonDirType, AddonFolder, AddonId, BundleRecord, FolderDeletePolicy, FolderId, FolderMode,
@@ -59,22 +60,18 @@ impl LocalDb {
                  ORDER BY COALESCE(parent_id, '') ASC, sort_order ASC, name COLLATE NOCASE ASC, id ASC",
             )?
             .query_map(params![filter_id], map_folder_row)?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         if folders.is_empty() {
             return Ok(folders);
         }
-        let mut by_folder: HashMap<String, Vec<AddonId>> = HashMap::new();
-        let mut stmt = conn.prepare(
+        let mut by_folder = group_rows_by_parent(
+            conn,
             "SELECT folder_id, addon_id FROM org_folder_addons
              WHERE (?1 IS NULL OR folder_id = ?1)
              ORDER BY sort_order ASC, addon_id ASC",
+            params![filter_id],
+            |r| Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?))),
         )?;
-        for row in stmt.query_map(params![filter_id], |r| {
-            Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?)))
-        })? {
-            let (fid, aid) = row?;
-            by_folder.entry(fid).or_default().push(aid);
-        }
         for (f, _) in &mut folders {
             if let Some(list) = by_folder.remove(f.id.as_str()) {
                 f.addon_ids = list;

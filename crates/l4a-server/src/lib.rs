@@ -6,6 +6,7 @@ mod mcp;
 pub mod routes;
 pub mod search;
 pub mod search_service;
+mod singleflight;
 pub mod sync;
 pub mod upstream;
 pub mod web_assets;
@@ -25,19 +26,18 @@ pub static malloc_conf: Option<&'static libc::c_char> = Some(unsafe {
 });
 
 #[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn mallctl(
+        name: *const std::ffi::c_char,
+        oldp: *mut std::ffi::c_void,
+        oldlenp: *mut usize,
+        newp: *mut std::ffi::c_void,
+        newlen: usize,
+    ) -> std::ffi::c_int;
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn purge_allocator_pages() {
-    use std::ffi::{c_char, c_int, c_void};
-
-    unsafe extern "C" {
-        fn mallctl(
-            name: *const c_char,
-            oldp: *mut c_void,
-            oldlenp: *mut usize,
-            newp: *mut c_void,
-            newlen: usize,
-        ) -> c_int;
-    }
-
     // Flush the current thread's tcache and purge unused pages across all arenas
     // (`MALLCTL_ARENAS_ALL == 4096`) after heavy one-off operations like SQLite migration.
     unsafe {
@@ -60,6 +60,57 @@ pub(crate) fn purge_allocator_pages() {
 
 #[cfg(not(target_os = "linux"))]
 pub(crate) fn purge_allocator_pages() {}
+
+pub(crate) fn empty_item_record(
+    workshop_id: l4a_protocol::WorkshopId,
+    status: l4a_protocol::WorkshopItemStatus,
+    title: impl Into<String>,
+    source: l4a_protocol::MetadataSource,
+    fetched_at: chrono::DateTime<chrono::Utc>,
+) -> l4a_protocol::WorkshopItemRecord {
+    l4a_protocol::WorkshopItemRecord {
+        workshop_id,
+        file_type: l4a_protocol::WorkshopFileType::Item,
+        status,
+        title: title.into(),
+        description: None,
+        creator_steam_id: None,
+        creator_name: None,
+        preview_url: None,
+        previews: Vec::new(),
+        file_url: None,
+        file_size: None,
+        time_created: None,
+        time_updated: None,
+        tags: Vec::new(),
+        dependencies: Vec::new(),
+        collection_children: Vec::new(),
+        subscriptions: None,
+        favorites: None,
+        source,
+        fetched_at,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn test_sample_item(
+    id: u64,
+    status: l4a_protocol::WorkshopItemStatus,
+    title: impl Into<String>,
+) -> l4a_protocol::WorkshopItemRecord {
+    l4a_protocol::WorkshopItemRecord {
+        time_created: Some(1_700_000_000),
+        time_updated: Some(1_700_000_100),
+        subscriptions: Some(100),
+        ..empty_item_record(
+            l4a_protocol::WorkshopId(id),
+            status,
+            title,
+            l4a_protocol::MetadataSource::SteamKit,
+            chrono::Utc::now(),
+        )
+    }
+}
 
 use auth::AdminAuthManager;
 use config::{CatalogConfig, CatalogConfigStore};
@@ -145,18 +196,8 @@ pub fn build_router(state: ServerState) -> axum::Router {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::malloc_conf;
-    use std::ffi::{c_char, c_int, c_void, CStr};
-
-    unsafe extern "C" {
-        fn mallctl(
-            name: *const c_char,
-            oldp: *mut c_void,
-            oldlenp: *mut usize,
-            newp: *mut c_void,
-            newlen: usize,
-        ) -> c_int;
-    }
+    use super::{mallctl, malloc_conf};
+    use std::ffi::{c_void, CStr};
 
     unsafe fn read_mallctl<T: Copy + Default>(name: &CStr) -> T {
         let mut val = T::default();

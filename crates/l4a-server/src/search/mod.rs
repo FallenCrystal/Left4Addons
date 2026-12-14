@@ -13,6 +13,7 @@ pub use scoring::{
     score_desc_candidate, score_primary_candidate, score_symbol_only_desc, score_symbol_only_title,
     score_title_only_candidate,
 };
+pub(crate) use text::parse_steam_bbcode_tag;
 pub use text::{fold_text, strip_bbcode_and_urls, tokenize_text};
 
 use pinyin::build_pinyin_tokens;

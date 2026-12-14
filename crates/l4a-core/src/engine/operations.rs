@@ -36,6 +36,16 @@ fn is_non_mutating_reconcile_action(action: ReconcileAction) -> bool {
     )
 }
 
+macro_rules! workspace_op {
+    ($(pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ret:ty, CoreError> => |$e:ident| $body:expr;)*) => {
+        $(
+            pub fn $name(&self $(, $arg : $ty)*) -> Result<$ret, CoreError> {
+                self.mutate_workspace(|$e| $body)
+            }
+        )*
+    };
+}
+
 impl L4aEngine {
     fn mutate_workspace<T>(
         &self,
@@ -332,24 +342,33 @@ impl L4aEngine {
         })
     }
 
-    pub fn rebuild_bundles(&self) -> Result<Vec<BundleRecord>, CoreError> {
-        self.mutate_workspace(|e| rebuild_auto_bundles(&e.db))
-    }
-
-    pub fn create_manual_bundle(
-        &self,
-        name: String,
-        member_addon_ids: Vec<AddonId>,
-    ) -> Result<BundleRecord, CoreError> {
-        self.mutate_workspace(|e| create_manual_bundle(&e.db, name, member_addon_ids))
-    }
-
-    pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.set_bundle_locked(id, locked))
-    }
-
-    pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_bundle(id))
+    workspace_op! {
+        pub fn rebuild_bundles(&self) -> Result<Vec<BundleRecord>, CoreError>
+            => |e| rebuild_auto_bundles(&e.db);
+        pub fn create_manual_bundle(&self, name: String, member_addon_ids: Vec<AddonId>) -> Result<BundleRecord, CoreError>
+            => |e| create_manual_bundle(&e.db, name, member_addon_ids);
+        pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError>
+            => |e| e.db.set_bundle_locked(id, locked);
+        pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError>
+            => |e| e.db.delete_bundle(id);
+        pub fn untrack_collection(&self, collection_id: WorkshopId) -> Result<(), CoreError>
+            => |e| e.db.delete_tracked_collection(collection_id);
+        pub fn save_folder(&self, req: SaveFolderRequest) -> Result<AddonFolder, CoreError>
+            => |e| e.db.save_folder(&req);
+        pub fn move_folder(&self, folder_id: &FolderId, parent_id: Option<&FolderId>, sort_order: Option<i32>) -> Result<AddonFolder, CoreError>
+            => |e| e.db.move_folder(folder_id, parent_id, sort_order);
+        pub fn delete_folder(&self, folder_id: &FolderId, policy: FolderDeletePolicy) -> Result<(), CoreError>
+            => |e| e.db.delete_folder(folder_id, policy);
+        pub fn move_addons_to_folder(&self, addon_ids: &[AddonId], folder_id: Option<&FolderId>) -> Result<(), CoreError>
+            => |e| e.db.move_addons_to_folder(addon_ids, folder_id);
+        pub fn set_folder_addons(&self, folder_id: &FolderId, addon_ids: &[AddonId]) -> Result<AddonFolder, CoreError>
+            => |e| e.db.set_folder_addons(folder_id, addon_ids);
+        pub fn import_collection_to_folder(&self, collection_id: WorkshopId, parent_id: Option<&FolderId>) -> Result<AddonFolder, CoreError>
+            => |e| e.db.import_collection_to_folder(collection_id, parent_id);
+        pub fn save_profile(&self, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError>
+            => |e| { e.db.save_profile(&profile)?; Ok(profile) };
+        pub fn delete_profile(&self, id: &ProfileId) -> Result<(), CoreError>
+            => |e| e.db.delete_profile(id);
     }
 
     pub async fn track_collection(
@@ -362,55 +381,6 @@ impl L4aEngine {
             track_workshop_collection(&self.db, &resolver, collection_id, auto_sync).await?;
         self.emit_workspace_update();
         Ok(record)
-    }
-
-    pub fn untrack_collection(&self, collection_id: WorkshopId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_tracked_collection(collection_id))
-    }
-
-    pub fn save_folder(&self, req: SaveFolderRequest) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.save_folder(&req))
-    }
-
-    pub fn move_folder(
-        &self,
-        folder_id: &FolderId,
-        parent_id: Option<&FolderId>,
-        sort_order: Option<i32>,
-    ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.move_folder(folder_id, parent_id, sort_order))
-    }
-
-    pub fn delete_folder(
-        &self,
-        folder_id: &FolderId,
-        policy: FolderDeletePolicy,
-    ) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_folder(folder_id, policy))
-    }
-
-    pub fn move_addons_to_folder(
-        &self,
-        addon_ids: &[AddonId],
-        folder_id: Option<&FolderId>,
-    ) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.move_addons_to_folder(addon_ids, folder_id))
-    }
-
-    pub fn set_folder_addons(
-        &self,
-        folder_id: &FolderId,
-        addon_ids: &[AddonId],
-    ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.set_folder_addons(folder_id, addon_ids))
-    }
-
-    pub fn import_collection_to_folder(
-        &self,
-        collection_id: WorkshopId,
-        parent_id: Option<&FolderId>,
-    ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.import_collection_to_folder(collection_id, parent_id))
     }
 
     fn run_folder_toggle(
@@ -454,17 +424,6 @@ impl L4aEngine {
         folder_id: &FolderId,
     ) -> Result<FolderToggleReport, CoreError> {
         self.run_folder_toggle(|db| plan_roll_random_folder(db, folder_id, None))
-    }
-
-    pub fn save_profile(&self, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError> {
-        self.mutate_workspace(|e| {
-            e.db.save_profile(&profile)?;
-            Ok(profile)
-        })
-    }
-
-    pub fn delete_profile(&self, id: &ProfileId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_profile(id))
     }
 
     pub fn apply_profile(&self, id: &ProfileId) -> Result<ProfileApplyReport, CoreError> {

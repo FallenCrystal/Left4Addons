@@ -6,34 +6,14 @@ pub(super) use write::dependency_requirements;
 #[cfg(test)]
 mod tests {
     use crate::db::ServerRepo;
-    use chrono::Utc;
     use l4a_protocol::{
-        MetadataSource, WorkshopDependency, WorkshopFileType, WorkshopId, WorkshopItemRecord,
-        WorkshopItemStatus,
+        WorkshopDependency, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
     };
 
     fn sample_item(id: u64, file_type: WorkshopFileType) -> WorkshopItemRecord {
         WorkshopItemRecord {
-            workshop_id: WorkshopId(id),
             file_type,
-            status: WorkshopItemStatus::Active,
-            title: format!("Item {id}"),
-            description: None,
-            creator_steam_id: None,
-            creator_name: None,
-            preview_url: None,
-            previews: Vec::new(),
-            file_url: None,
-            file_size: None,
-            time_created: Some(100),
-            time_updated: Some(200),
-            tags: Vec::new(),
-            dependencies: Vec::new(),
-            collection_children: Vec::new(),
-            subscriptions: Some(10),
-            favorites: None,
-            source: MetadataSource::SteamKit,
-            fetched_at: Utc::now(),
+            ..crate::test_sample_item(id, WorkshopItemStatus::Active, format!("Item {id}"))
         }
     }
 

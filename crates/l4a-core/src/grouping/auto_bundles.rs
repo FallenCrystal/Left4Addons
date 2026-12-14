@@ -60,6 +60,12 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
         .collect();
 
     let mut assigned: HashSet<AddonId> = locked_member_ids;
+    let mut committer = AutoBundleCommitCtx {
+        db,
+        addon_map: &addon_map,
+        reserved_ids: &mut reserved_bundle_ids,
+        assigned: &mut assigned,
+    };
 
     // 第一阶段：智能战役依赖图聚合（仅限同一战役分包：排除非战役模组、排除第三方缺失材质修复/补丁/汉化、校验作者与标题词根一致性）
     let edges = db.list_all_active_dependency_edges()?;
@@ -68,7 +74,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
         let (Some(u_id), Some(v_id)) = (wid_to_id.get(&parent_wid), wid_to_id.get(&dep_wid)) else {
             continue;
         };
-        if u_id == v_id || assigned.contains(u_id) || assigned.contains(v_id) {
+        if u_id == v_id || committer.assigned.contains(u_id) || committer.assigned.contains(v_id) {
             continue;
         }
         let (Some(u), Some(v)) = (candidates_by_id.get(u_id), candidates_by_id.get(v_id)) else {
@@ -82,7 +88,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
 
     let mut visited: HashSet<AddonId> = HashSet::new();
     for start_id in adj.keys() {
-        if visited.contains(start_id) || assigned.contains(start_id) {
+        if visited.contains(start_id) || committer.assigned.contains(start_id) {
             continue;
         }
         let mut comp_ids = Vec::new();
@@ -93,7 +99,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
             comp_ids.push(curr.clone());
             if let Some(neighbors) = adj.get(&curr) {
                 for next in neighbors {
-                    if !assigned.contains(next) && visited.insert(next.clone()) {
+                    if !committer.assigned.contains(next) && visited.insert(next.clone()) {
                         queue.push_back(next.clone());
                     }
                 }
@@ -103,9 +109,9 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
         if comp_ids.len() < 2 {
             continue;
         }
-        let mut members: Vec<&BundleCandidate> = comp_ids
+        let members: Vec<&BundleCandidate> = comp_ids
             .iter()
-            .filter(|id| !assigned.contains(*id))
+            .filter(|id| !committer.assigned.contains(*id))
             .filter_map(|id| candidates_by_id.get(id))
             .collect();
         if !is_valid_campaign_group(&members)
@@ -114,225 +120,68 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
         {
             continue;
         }
-        sort_bundle_candidates(&mut members);
-        let bundle_name = derive_bundle_name(&members);
-        let primary_wid = members
-            .iter()
-            .find_map(|c| c.addon.workshop_id)
-            .unwrap_or(WorkshopId(0));
-        let member_ids: Vec<AddonId> = members.iter().map(|c| c.addon.id.clone()).collect();
-        let bundle_id = allocate_auto_bundle_id(
-            format!("bundle_dep_{primary_wid}"),
-            &member_ids,
-            &mut reserved_bundle_ids,
-        );
-        let bundle = assemble_bundle(
-            bundle_id,
-            bundle_name,
-            BundleKind::DependencyGraph,
-            false,
-            member_ids.clone(),
-            &addon_map,
-        );
-        if db.save_auto_bundle(&bundle)? {
-            for aid in member_ids {
-                assigned.insert(aid);
-            }
-        }
+        committer.commit(members, BundleKind::DependencyGraph, |sorted| {
+            let primary_wid = sorted
+                .iter()
+                .find_map(|c| c.addon.workshop_id)
+                .unwrap_or(WorkshopId(0));
+            format!("bundle_dep_{primary_wid}")
+        })?;
     }
-
-    // 收集剩余未分配的潜在战役分包候选（排除纯人物模型/表情、UI 及无显式分包特征的非战役模组）
-    let remaining_candidates = |assigned_set: &HashSet<AddonId>| -> Vec<&BundleCandidate> {
-        let mut list: Vec<&BundleCandidate> = candidates_by_id
-            .values()
-            .filter(|c| !assigned_set.contains(&c.addon.id) && c.eligible_for_campaign_bundle())
-            .collect();
-        list.sort_by(|a, b| a.addon.id.cmp(&b.addon.id));
-        list
-    };
 
     // 第二阶段 A：基于元数据标题（AddonTitle / WorkshopTitle）分包后缀聚合 + 战役主包自动挂载（v1 port）
-    {
-        let pool = remaining_candidates(&assigned);
-        let mut by_root: BTreeMap<String, Vec<&BundleCandidate>> = BTreeMap::new();
-        for cand in &pool {
-            if let Some(part_info) = cand.metadata_part.as_ref() {
-                if !cand.has_standalone_fix_marker_outside(&part_info.root_key) {
-                    by_root
-                        .entry(part_info.root_key.clone())
-                        .or_default()
-                        .push(*cand);
-                }
-            }
-        }
-
-        for (root_key, seeded_members) in by_root {
-            let active_seeded: Vec<&BundleCandidate> = seeded_members
-                .into_iter()
-                .filter(|c| !assigned.contains(&c.addon.id))
-                .collect();
-            if active_seeded.is_empty() {
-                continue;
-            }
-            let seeded_ids: HashSet<&AddonId> = active_seeded.iter().map(|c| &c.addon.id).collect();
-            let mut combined_for_root = active_seeded;
-            // 同步纳入同名战役主包（例如 `City Escape` 或 `广西-南宁 V1.15.1`），由对称分簇器统一消解作者与发布版通配，杜绝跨簇先到先得抢占
-            for cand in &pool {
-                if assigned.contains(&cand.addon.id) || seeded_ids.contains(&cand.addon.id) {
-                    continue;
-                }
-                if cand.matches_metadata_root(&root_key)
-                    && !cand.has_standalone_fix_marker_outside(&root_key)
-                {
-                    combined_for_root.push(*cand);
-                }
-            }
-
-            for base_cluster in partition_by_author_and_release(combined_for_root, false) {
-                let prelim: Vec<&BundleCandidate> = base_cluster
-                    .into_iter()
-                    .filter(|c| !assigned.contains(&c.addon.id))
-                    .collect();
-                if prelim.is_empty() {
-                    continue;
-                }
-
-                for mut members in split_duplicate_parts_across_versions(prelim, false) {
-                    members.retain(|c| !assigned.contains(&c.addon.id));
-                    if members.len() < 2
-                        || !members.iter().any(|c| seeded_ids.contains(&c.addon.id))
-                        || !is_valid_campaign_group(&members)
-                        || has_conflicting_duplicate_parts(&members, false)
-                    {
-                        continue;
-                    }
-                    sort_bundle_candidates(&mut members);
-                    let display_name = derive_bundle_name(&members);
-                    let author_sig = group_author_signature(&members);
-                    let release_sig = group_release_signature(&members);
-                    let seed = if release_sig.is_empty() {
-                        format!("title|{root_key}|{author_sig}")
-                    } else {
-                        format!("title|{root_key}|{author_sig}|{release_sig}")
-                    };
-                    let member_ids: Vec<AddonId> =
-                        members.iter().map(|c| c.addon.id.clone()).collect();
-                    if save_campaign_parts_bundle(
-                        db,
-                        &seed,
-                        display_name,
-                        member_ids.clone(),
-                        &addon_map,
-                        &mut reserved_bundle_ids,
-                    )? {
-                        for aid in member_ids {
-                            assigned.insert(aid);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    run_seeded_part_phase(
+        &candidates_by_id,
+        &mut committer,
+        "title",
+        false,
+        |cand| {
+            cand.metadata_part
+                .as_ref()
+                .filter(|p| !cand.has_standalone_fix_marker_outside(&p.root_key))
+                .map(|p| p.root_key.as_str())
+        },
+        |cand, root_key| {
+            cand.matches_metadata_root(root_key)
+                && !cand.has_standalone_fix_marker_outside(root_key)
+        },
+        |_| true,
+    )?;
 
     // 第二阶段 B：基于本地文件名分包后缀聚合（处理本地附件战役包 Part 2/3 缺失 addoninfo.txt 或全部同名 addoninfo.txt 的场景）
-    {
-        let pool = remaining_candidates(&assigned);
-        let mut by_file_root: BTreeMap<String, Vec<&BundleCandidate>> = BTreeMap::new();
-        for cand in &pool {
-            if let Some(fpart) = cand.file_part.as_ref() {
-                if !is_generic_file_stem(&fpart.root_key)
-                    && !cand.has_file_fix_marker_outside(&fpart.root_key)
-                {
-                    by_file_root
-                        .entry(fpart.root_key.clone())
-                        .or_default()
-                        .push(*cand);
-                }
-            }
-        }
-
-        for (file_root_key, seeded_members) in by_file_root {
-            let active_seeded: Vec<&BundleCandidate> = seeded_members
-                .into_iter()
-                .filter(|c| !assigned.contains(&c.addon.id))
-                .collect();
-            if active_seeded.is_empty() {
-                continue;
-            }
-            let seeded_ids: HashSet<&AddonId> = active_seeded.iter().map(|c| &c.addon.id).collect();
-            let mut combined_for_root = active_seeded;
-            for cand in &pool {
-                if assigned.contains(&cand.addon.id) || seeded_ids.contains(&cand.addon.id) {
-                    continue;
-                }
-                if cand.file_clean_root_key.as_deref() == Some(file_root_key.as_str())
-                    && !cand.has_file_fix_marker_outside(&file_root_key)
-                {
-                    combined_for_root.push(*cand);
-                }
-            }
-
-            for base_cluster in partition_by_author_and_release(combined_for_root, true) {
-                let prelim: Vec<&BundleCandidate> = base_cluster
-                    .into_iter()
-                    .filter(|c| !assigned.contains(&c.addon.id))
-                    .collect();
-                if prelim.is_empty() {
-                    continue;
-                }
-
-                for mut members in split_duplicate_parts_across_versions(prelim, true) {
-                    members.retain(|c| !assigned.contains(&c.addon.id));
-                    if members.len() < 2
-                        || !members.iter().any(|c| seeded_ids.contains(&c.addon.id))
-                        || !is_valid_campaign_group(&members)
-                        || !metadata_titles_compatible(&members)
-                        || group_has_asymmetric_fix_marker(&members)
-                        || has_conflicting_duplicate_parts(&members, true)
-                    {
-                        continue;
-                    }
-                    // 若仅靠裸数字尾缀（如 `foo_1.vpk`、`foo_2.vpk`）匹配且并非地图+资源互补分包，要求不存在版本号冲突
-                    if members
-                        .iter()
-                        .all(|m| m.file_part.as_ref().is_some_and(|p| p.bare_numeric))
-                        && has_conflicting_versions(&members)
-                        && !has_complementary_map_split(&members)
-                    {
-                        continue;
-                    }
-
-                    sort_bundle_candidates(&mut members);
-                    let display_name = derive_bundle_name(&members);
-                    let author_sig = group_author_signature(&members);
-                    let release_sig = group_release_signature(&members);
-                    let seed = if release_sig.is_empty() {
-                        format!("file|{file_root_key}|{author_sig}")
-                    } else {
-                        format!("file|{file_root_key}|{author_sig}|{release_sig}")
-                    };
-                    let member_ids: Vec<AddonId> =
-                        members.iter().map(|c| c.addon.id.clone()).collect();
-                    if save_campaign_parts_bundle(
-                        db,
-                        &seed,
-                        display_name,
-                        member_ids.clone(),
-                        &addon_map,
-                        &mut reserved_bundle_ids,
-                    )? {
-                        for aid in member_ids {
-                            assigned.insert(aid);
-                        }
-                    }
-                }
-            }
-        }
-    }
+    run_seeded_part_phase(
+        &candidates_by_id,
+        &mut committer,
+        "file",
+        true,
+        |cand| {
+            cand.file_part
+                .as_ref()
+                .filter(|p| {
+                    !is_generic_file_stem(&p.root_key)
+                        && !cand.has_file_fix_marker_outside(&p.root_key)
+                })
+                .map(|p| p.root_key.as_str())
+        },
+        |cand, root_key| {
+            cand.file_clean_root_key.as_deref() == Some(root_key)
+                && !cand.has_file_fix_marker_outside(root_key)
+        },
+        |members| {
+            metadata_titles_compatible(members)
+                && !group_has_asymmetric_fix_marker(members)
+                // 若仅靠裸数字尾缀（如 `foo_1.vpk`、`foo_2.vpk`）匹配且并非地图+资源互补分包，要求不存在版本号冲突
+                && !(members
+                    .iter()
+                    .all(|m| m.file_part.as_ref().is_some_and(|p| p.bare_numeric))
+                    && has_conflicting_versions(members)
+                    && !has_complementary_map_split(members))
+        },
+    )?;
 
     // 第二阶段 C：本地附件/工坊同名战役元数据分包聚合（v1 port + 本地附件近似模板兼容 + SDK 样板排除）
     {
-        let pool = remaining_candidates(&assigned);
+        let pool = remaining_candidates(&candidates_by_id, committer.assigned);
         let mut by_meta_title: BTreeMap<String, Vec<&BundleCandidate>> = BTreeMap::new();
         for cand in &pool {
             let Some(ref title_key) = cand.identical_group_title_key else {
@@ -366,7 +215,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
             let tex_members: Vec<&BundleCandidate> = raw_tex_members
                 .iter()
                 .copied()
-                .filter(|c| !assigned.contains(&c.addon.id))
+                .filter(|c| !committer.assigned.contains(&c.addon.id))
                 .collect();
             if tex_members.len() < 2 {
                 continue;
@@ -374,7 +223,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
             let tex_ids: HashSet<&AddonId> = tex_members.iter().map(|c| &c.addon.id).collect();
             let mut combined_for_tex = tex_members;
             for cand in &pool {
-                if assigned.contains(&cand.addon.id) || tex_ids.contains(&cand.addon.id) {
+                if committer.assigned.contains(&cand.addon.id) || tex_ids.contains(&cand.addon.id) {
                     continue;
                 }
                 if cand.identical_group_title_key.as_deref() == Some(tex_root_key.as_str())
@@ -386,7 +235,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
             }
             let mut matched_any_tex_cluster = false;
             for mut combined in partition_by_author_and_release(combined_for_tex, false) {
-                combined.retain(|c| !assigned.contains(&c.addon.id));
+                combined.retain(|c| !committer.assigned.contains(&c.addon.id));
                 let tex_count = combined
                     .iter()
                     .filter(|c| tex_ids.contains(&c.addon.id))
@@ -396,31 +245,9 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
                     && group_authors_consistent(&combined)
                     && is_valid_campaign_group(&combined)
                     && identical_title_group_corroborated(&combined)
+                    && committer.commit_campaign_parts(combined, "ident_tex", &tex_root_key)?
                 {
-                    sort_bundle_candidates(&mut combined);
-                    let display_name = derive_bundle_name(&combined);
-                    let author_sig = group_author_signature(&combined);
-                    let release_sig = group_release_signature(&combined);
-                    let seed = if release_sig.is_empty() {
-                        format!("ident_tex|{tex_root_key}|{author_sig}")
-                    } else {
-                        format!("ident_tex|{tex_root_key}|{author_sig}|{release_sig}")
-                    };
-                    let member_ids: Vec<AddonId> =
-                        combined.iter().map(|c| c.addon.id.clone()).collect();
-                    if save_campaign_parts_bundle(
-                        db,
-                        &seed,
-                        display_name,
-                        member_ids.clone(),
-                        &addon_map,
-                        &mut reserved_bundle_ids,
-                    )? {
-                        matched_any_tex_cluster = true;
-                        for aid in member_ids {
-                            assigned.insert(aid);
-                        }
-                    }
+                    matched_any_tex_cluster = true;
                 }
             }
             if matched_any_tex_cluster {
@@ -434,7 +261,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
             }
             let active: Vec<&BundleCandidate> = candidates_with_title
                 .into_iter()
-                .filter(|c| !assigned.contains(&c.addon.id))
+                .filter(|c| !committer.assigned.contains(&c.addon.id))
                 .collect();
             if active.len() < 2 {
                 continue;
@@ -442,7 +269,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
 
             // 按兼容作者与显式发布版本切分子簇（防止不同作者或独立发布版混入同一包）
             for mut cluster in partition_by_author_and_release(active, false) {
-                cluster.retain(|c| !assigned.contains(&c.addon.id));
+                cluster.retain(|c| !committer.assigned.contains(&c.addon.id));
                 if cluster.len() < 2
                     || (has_conflicting_versions(&cluster)
                         && !has_complementary_map_split(&cluster))
@@ -451,28 +278,7 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
                 {
                     continue;
                 }
-                sort_bundle_candidates(&mut cluster);
-                let display_name = derive_bundle_name(&cluster);
-                let author_sig = group_author_signature(&cluster);
-                let release_sig = group_release_signature(&cluster);
-                let seed = if release_sig.is_empty() {
-                    format!("ident|{title_key}|{author_sig}")
-                } else {
-                    format!("ident|{title_key}|{author_sig}|{release_sig}")
-                };
-                let member_ids: Vec<AddonId> = cluster.iter().map(|c| c.addon.id.clone()).collect();
-                if save_campaign_parts_bundle(
-                    db,
-                    &seed,
-                    display_name,
-                    member_ids.clone(),
-                    &addon_map,
-                    &mut reserved_bundle_ids,
-                )? {
-                    for aid in member_ids {
-                        assigned.insert(aid);
-                    }
-                }
+                committer.commit_campaign_parts(cluster, "ident", &title_key)?;
             }
         }
     }
@@ -494,6 +300,135 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
 
     db.align_bundle_folders()?;
     db.list_bundles()
+}
+
+/// 收集剩余未分配的潜在战役分包候选（排除纯人物模型/表情、UI 及无显式分包特征的非战役模组）
+fn remaining_candidates<'a>(
+    candidates_by_id: &'a HashMap<AddonId, BundleCandidate>,
+    assigned: &HashSet<AddonId>,
+) -> Vec<&'a BundleCandidate> {
+    let mut list: Vec<&BundleCandidate> = candidates_by_id
+        .values()
+        .filter(|c| !assigned.contains(&c.addon.id) && c.eligible_for_campaign_bundle())
+        .collect();
+    list.sort_by(|a, b| a.addon.id.cmp(&b.addon.id));
+    list
+}
+
+fn run_seeded_part_phase<'a>(
+    candidates_by_id: &'a HashMap<AddonId, BundleCandidate>,
+    committer: &mut AutoBundleCommitCtx<'_>,
+    seed_prefix: &str,
+    use_file_part: bool,
+    seed_key_of: impl Fn(&'a BundleCandidate) -> Option<&'a str>,
+    matches_companion: impl Fn(&BundleCandidate, &str) -> bool,
+    extra_accept: impl Fn(&[&BundleCandidate]) -> bool,
+) -> Result<(), CoreError> {
+    let pool = remaining_candidates(candidates_by_id, committer.assigned);
+    let mut by_root: BTreeMap<String, Vec<&BundleCandidate>> = BTreeMap::new();
+    for cand in &pool {
+        if let Some(root_key) = seed_key_of(cand) {
+            by_root.entry(root_key.to_string()).or_default().push(*cand);
+        }
+    }
+
+    for (root_key, seeded_members) in by_root {
+        let active_seeded: Vec<&BundleCandidate> = seeded_members
+            .into_iter()
+            .filter(|c| !committer.assigned.contains(&c.addon.id))
+            .collect();
+        if active_seeded.is_empty() {
+            continue;
+        }
+        let seeded_ids: HashSet<&AddonId> = active_seeded.iter().map(|c| &c.addon.id).collect();
+        let mut combined_for_root = active_seeded;
+        // 同步纳入同名战役主包（例如 `City Escape` 或 `广西-南宁 V1.15.1`），由对称分簇器统一消解作者与发布版通配，杜绝跨簇先到先得抢占
+        for cand in &pool {
+            if committer.assigned.contains(&cand.addon.id) || seeded_ids.contains(&cand.addon.id) {
+                continue;
+            }
+            if matches_companion(cand, &root_key) {
+                combined_for_root.push(*cand);
+            }
+        }
+
+        for base_cluster in partition_by_author_and_release(combined_for_root, use_file_part) {
+            let prelim: Vec<&BundleCandidate> = base_cluster
+                .into_iter()
+                .filter(|c| !committer.assigned.contains(&c.addon.id))
+                .collect();
+            if prelim.is_empty() {
+                continue;
+            }
+
+            for mut members in split_duplicate_parts_across_versions(prelim, use_file_part) {
+                members.retain(|c| !committer.assigned.contains(&c.addon.id));
+                if members.len() < 2
+                    || !members.iter().any(|c| seeded_ids.contains(&c.addon.id))
+                    || !is_valid_campaign_group(&members)
+                    || has_conflicting_duplicate_parts(&members, use_file_part)
+                    || !extra_accept(&members)
+                {
+                    continue;
+                }
+                committer.commit_campaign_parts(members, seed_prefix, &root_key)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct AutoBundleCommitCtx<'a> {
+    db: &'a LocalDb,
+    addon_map: &'a HashMap<AddonId, AddonSummary>,
+    reserved_ids: &'a mut HashSet<BundleId>,
+    assigned: &'a mut HashSet<AddonId>,
+}
+
+impl AutoBundleCommitCtx<'_> {
+    fn commit(
+        &mut self,
+        mut members: Vec<&BundleCandidate>,
+        kind: BundleKind,
+        base_id: impl FnOnce(&[&BundleCandidate]) -> String,
+    ) -> Result<bool, CoreError> {
+        sort_bundle_candidates(&mut members);
+        let display_name = derive_bundle_name(&members);
+        let member_ids: Vec<AddonId> = members.iter().map(|c| c.addon.id.clone()).collect();
+        let bundle_id = allocate_auto_bundle_id(base_id(&members), &member_ids, self.reserved_ids);
+        let bundle = assemble_bundle(
+            bundle_id,
+            display_name,
+            kind,
+            false,
+            member_ids.clone(),
+            self.addon_map,
+        );
+        let saved = self.db.save_auto_bundle(&bundle)?;
+        if saved {
+            self.assigned.extend(member_ids);
+        }
+        Ok(saved)
+    }
+
+    fn commit_campaign_parts(
+        &mut self,
+        members: Vec<&BundleCandidate>,
+        prefix: &str,
+        root_key: &str,
+    ) -> Result<bool, CoreError> {
+        self.commit(members, BundleKind::CampaignParts, |sorted| {
+            let author_sig = group_author_signature(sorted);
+            let release_sig = group_release_signature(sorted);
+            let seed = if release_sig.is_empty() {
+                format!("{prefix}|{root_key}|{author_sig}")
+            } else {
+                format!("{prefix}|{root_key}|{author_sig}|{release_sig}")
+            };
+            let digest = hex::encode(Sha256::digest(seed.as_bytes()));
+            format!("bundle_camp_{}", &digest[..12])
+        })
+    }
 }
 
 fn allocate_auto_bundle_id(
@@ -525,31 +460,6 @@ fn allocate_auto_bundle_id(
         }
         counter += 1;
     }
-}
-
-fn save_campaign_parts_bundle(
-    db: &LocalDb,
-    seed: &str,
-    display_name: String,
-    member_ids: Vec<AddonId>,
-    addon_map: &HashMap<AddonId, AddonSummary>,
-    reserved_ids: &mut HashSet<BundleId>,
-) -> Result<bool, CoreError> {
-    let digest = hex::encode(Sha256::digest(seed.as_bytes()));
-    let bundle_id = allocate_auto_bundle_id(
-        format!("bundle_camp_{}", &digest[..12]),
-        &member_ids,
-        reserved_ids,
-    );
-    let bundle = assemble_bundle(
-        bundle_id,
-        display_name,
-        BundleKind::CampaignParts,
-        false,
-        member_ids,
-        addon_map,
-    );
-    db.save_auto_bundle(&bundle)
 }
 
 pub fn create_manual_bundle(

@@ -3,7 +3,7 @@ mod common;
 use axum::http::StatusCode;
 use chrono::Utc;
 use common::{
-    json_request, sample_item,
+    get_json, json_request, post_json, request_json, sample_item,
     search::{search_with_mode, steam_req},
 };
 use l4a_protocol::{
@@ -43,16 +43,8 @@ async fn read_through_ttl_force_refresh_and_stale_fallback_keep_file_url_fresh()
     let app = build_router(state.clone());
 
     // 1. First batch request triggers read-through fetch from SteamKit CM
-    let (status, bytes) = json_request(
-        &app,
-        "POST",
-        "/api/v1/items/batch",
-        vec![],
-        Some(json!({ "ids": ["1001"] })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let batch: BatchItemsResponse = serde_json::from_slice(&bytes).unwrap();
+    let batch: BatchItemsResponse =
+        post_json(&app, "/api/v1/items/batch", json!({ "ids": ["1001"] })).await;
     assert_eq!(batch.items.len(), 1);
     assert_eq!(
         batch.items[0].file_url.as_deref(),
@@ -73,9 +65,7 @@ async fn read_through_ttl_force_refresh_and_stale_fallback_keep_file_url_fresh()
     upstream.insert_item(v2);
 
     // Within TTL without forceRefresh, cached snapshot is served without hitting Steam CM
-    let (status, bytes) = json_request(&app, "GET", "/api/v1/items/1001", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let cached_item: WorkshopItemRecord = serde_json::from_slice(&bytes).unwrap();
+    let cached_item: WorkshopItemRecord = get_json(&app, "/api/v1/items/1001").await;
     assert_eq!(
         cached_item.file_url.as_deref(),
         Some("https://cdn.steamusercontent.com/ugc/1001_v1.vpk")
@@ -83,10 +73,8 @@ async fn read_through_ttl_force_refresh_and_stale_fallback_keep_file_url_fresh()
     assert_eq!(upstream.fetch_count(WorkshopId(1001)), 1);
 
     // 3. Explicit ?refresh=true refreshes from Steam CM and updates file_url + revision history
-    let (status, bytes) =
-        json_request(&app, "GET", "/api/v1/items/1001?refresh=true", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let refreshed_item: WorkshopItemRecord = serde_json::from_slice(&bytes).unwrap();
+    let refreshed_item: WorkshopItemRecord =
+        get_json(&app, "/api/v1/items/1001?refresh=true").await;
     assert_eq!(
         refreshed_item.file_url.as_deref(),
         Some("https://cdn.steamusercontent.com/ugc/1001_v2.vpk")
@@ -100,9 +88,7 @@ async fn read_through_ttl_force_refresh_and_stale_fallback_keep_file_url_fresh()
 
     // 4. If Steam CM becomes temporarily unreachable, non-forced reads gracefully serve cached data
     upstream.set_fail_fetches(true);
-    let (status, bytes) = json_request(&app, "GET", "/api/v1/items/1001", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let fallback_item: WorkshopItemRecord = serde_json::from_slice(&bytes).unwrap();
+    let fallback_item: WorkshopItemRecord = get_json(&app, "/api/v1/items/1001").await;
     assert_eq!(
         fallback_item.file_url.as_deref(),
         Some("https://cdn.steamusercontent.com/ugc/1001_v2.vpk")
@@ -146,7 +132,7 @@ async fn tombstone_preserves_history_without_polluting_db_and_respects_admin_ove
 
     // Admin refreshes #3001 -> turns into tombstone preserving title, previews, and dependencies!
     let admin_hdr = vec![("X-Admin-Token", "strong-admin-pass")];
-    let (status, bytes) = json_request(
+    let detail: AdminItemDetailResponse = request_json(
         &app,
         "POST",
         "/api/v1/admin/items/3001/refresh",
@@ -154,8 +140,6 @@ async fn tombstone_preserves_history_without_polluting_db_and_respects_admin_ove
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let detail: AdminItemDetailResponse = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(detail.item.status, WorkshopItemStatus::Removed);
     assert!(detail.item.file_url.is_none());
     assert!(detail.removed_at.is_some());
@@ -169,16 +153,8 @@ async fn tombstone_preserves_history_without_polluting_db_and_respects_admin_ove
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(state.repo.stats().unwrap().total_items, 1);
 
-    let (status, bytes) = json_request(
-        &app,
-        "POST",
-        "/api/v1/items/batch",
-        vec![],
-        Some(json!({ "ids": ["9999999"] })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let neg_batch: BatchItemsResponse = serde_json::from_slice(&bytes).unwrap();
+    let neg_batch: BatchItemsResponse =
+        post_json(&app, "/api/v1/items/batch", json!({ "ids": ["9999999"] })).await;
     assert_eq!(neg_batch.items.len(), 1);
     assert_eq!(neg_batch.items[0].status, WorkshopItemStatus::Removed);
     assert_eq!(upstream.fetch_count(WorkshopId(9999999)), 1);
@@ -211,7 +187,7 @@ async fn tombstone_preserves_history_without_polluting_db_and_respects_admin_ove
     assert_eq!(status, StatusCode::CONFLICT);
 
     // Clearing override unlocks item and re-syncs upstream status
-    let (status, bytes) = json_request(
+    let unlocked: AdminItemDetailResponse = request_json(
         &app,
         "DELETE",
         "/api/v1/admin/items/3001/override",
@@ -219,8 +195,6 @@ async fn tombstone_preserves_history_without_polluting_db_and_respects_admin_ove
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let unlocked: AdminItemDetailResponse = serde_json::from_slice(&bytes).unwrap();
     assert!(!unlocked.is_admin_override);
     assert_eq!(unlocked.item.status, WorkshopItemStatus::Removed);
 }
@@ -366,10 +340,7 @@ async fn private_dependency_titles_are_removed_from_public_parents() {
     assert!(title.is_none());
 
     upstream.insert_item(parent);
-    let (status, data) =
-        json_request(&app, "GET", "/api/v1/items/8602?refresh=true", vec![], None).await;
-    assert_eq!(status, StatusCode::OK);
-    let item: WorkshopItemRecord = serde_json::from_slice(&data).unwrap();
+    let item: WorkshopItemRecord = get_json(&app, "/api/v1/items/8602?refresh=true").await;
     assert_eq!(item.dependencies[0].workshop_id, WorkshopId(8601));
     assert!(item.dependencies[0].title.is_none());
 }
@@ -436,16 +407,12 @@ async fn batch_keeps_successful_chunks_and_falls_back_only_for_failed_ids() {
         .unwrap();
     upstream.fail_details_containing(WorkshopId(102));
     let ids: Vec<_> = (1..=102).map(|id| id.to_string()).collect();
-    let (status, data) = json_request(
+    let batch: BatchItemsResponse = post_json(
         &app,
-        "POST",
         "/api/v1/items/batch",
-        vec![],
-        Some(json!({ "ids": ids, "forceRefresh": true })),
+        json!({ "ids": ids, "forceRefresh": true }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let batch: BatchItemsResponse = serde_json::from_slice(&data).unwrap();
     assert_eq!(batch.items.len(), 101);
     assert_eq!(
         batch.items[100].file_url.as_deref(),
@@ -463,18 +430,12 @@ async fn batch_keeps_valid_matches_alongside_ids_outside_sqlite_range() {
     upstream.insert_item(sample_item(u64::MAX - 1, "Unstorable map", 100, None));
     let app = build_router(state);
 
-    let (status, data) = json_request(
+    let batch: BatchItemsResponse = post_json(
         &app,
-        "POST",
         "/api/v1/items/batch",
-        vec![],
-        Some(
-            json!({ "ids": [u64::MAX.to_string(), "42".to_string(), (u64::MAX - 1).to_string()] }),
-        ),
+        json!({ "ids": [u64::MAX.to_string(), "42".to_string(), (u64::MAX - 1).to_string()] }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    let batch: BatchItemsResponse = serde_json::from_slice(&data).unwrap();
     assert_eq!(batch.items.len(), 2);
     assert_eq!(batch.items[0].workshop_id, WorkshopId(42));
     assert_eq!(batch.items[0].title, "Valid uncached map");
@@ -566,10 +527,7 @@ async fn visibility_only_update_does_not_reset_detail_ttl_for_single_or_batch_lo
     }
 
     // Single by-ID lookup sees expired detail TTL and calls GetDetails immediately!
-    let (status_single, bytes_single) =
-        json_request(&app, "GET", "/api/v1/items/9921", vec![], None).await;
-    assert_eq!(status_single, StatusCode::OK);
-    let single_item: WorkshopItemRecord = serde_json::from_slice(&bytes_single).unwrap();
+    let single_item: WorkshopItemRecord = get_json(&app, "/api/v1/items/9921").await;
     assert_eq!(
         single_item.file_url.as_deref(),
         Some("https://cdn.example.test/9921_fresh_v2.vpk")
@@ -577,16 +535,12 @@ async fn visibility_only_update_does_not_reset_detail_ttl_for_single_or_batch_lo
     assert_eq!(upstream.fetch_count(WorkshopId(9921)), 1);
 
     // Batch lookup also sees expired detail TTL and calls GetDetails immediately!
-    let (status_batch, bytes_batch) = json_request(
+    let batch_resp: BatchItemsResponse = post_json(
         &app,
-        "POST",
         "/api/v1/items/batch",
-        vec![],
-        Some(json!({ "ids": ["9922"], "forceRefresh": false })),
+        json!({ "ids": ["9922"], "forceRefresh": false }),
     )
     .await;
-    assert_eq!(status_batch, StatusCode::OK);
-    let batch_resp: BatchItemsResponse = serde_json::from_slice(&bytes_batch).unwrap();
     assert_eq!(batch_resp.items.len(), 1);
     assert_eq!(
         batch_resp.items[0].file_url.as_deref(),

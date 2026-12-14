@@ -8,9 +8,9 @@ use crate::queries::{
     query_details, query_home, query_item, query_items, request_download,
 };
 use crate::types::{
-    BridgeRequest, BridgeRuntime, DetailsPayload, InitResponse, JsonResponse, QueryItemsPayload,
-    WorkshopIdPayload,
+    BridgeRequest, BridgeRuntime, DetailsPayload, InitResponse, JsonResponse, WorkshopIdPayload,
 };
+use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::ffi::{CStr, CString};
@@ -28,27 +28,20 @@ static RUNTIME: OnceLock<Mutex<Option<BridgeRuntime>>> = OnceLock::new();
 
 #[no_mangle]
 pub extern "C" fn l4a_steam_bridge_init() -> *mut c_char {
-    let response = match ensure_runtime() {
-        Ok(runtime) => {
-            let user = runtime.as_ref().map(|runtime| runtime.client.user());
-            let Some(user) = user else {
-                return into_c_string(&InitResponse {
-                    ok: false,
-                    version: BRIDGE_VERSION.to_string(),
-                    error: Some("Steam bridge runtime unavailable".to_string()),
-                    current_user_steam_id: None,
-                    current_user_account_id: None,
-                });
-            };
-            let steam_id = user.steam_id();
-            InitResponse {
-                ok: true,
-                version: BRIDGE_VERSION.to_string(),
-                error: None,
-                current_user_steam_id: Some(steam_id.raw().to_string()),
-                current_user_account_id: Some(steam_id.account_id().raw().to_string()),
-            }
-        }
+    let response = match with_runtime(|runtime| {
+        let steam_id = runtime.client.user().steam_id();
+        Ok((
+            steam_id.raw().to_string(),
+            steam_id.account_id().raw().to_string(),
+        ))
+    }) {
+        Ok((steam_id, account_id)) => InitResponse {
+            ok: true,
+            version: BRIDGE_VERSION.to_string(),
+            error: None,
+            current_user_steam_id: Some(steam_id),
+            current_user_account_id: Some(account_id),
+        },
         Err(err) => InitResponse {
             ok: false,
             version: BRIDGE_VERSION.to_string(),
@@ -103,6 +96,10 @@ pub extern "C" fn l4a_steam_bridge_shutdown() {
     std::env::remove_var("SteamGameId");
 }
 
+fn parse_payload<T: DeserializeOwned>(payload: Value) -> Result<T, String> {
+    serde_json::from_value(payload).map_err(|e| e.to_string())
+}
+
 fn handle_request(request: *const c_char) -> Result<Value, String> {
     if request.is_null() {
         return Err("Steam bridge request pointer was null".to_string());
@@ -114,34 +111,25 @@ fn handle_request(request: *const c_char) -> Result<Value, String> {
     let parsed: BridgeRequest = serde_json::from_str(&request).map_err(|e| e.to_string())?;
     with_runtime(|runtime| match parsed.method.as_str() {
         "get_details" => {
-            let payload: DetailsPayload =
-                serde_json::from_value(parsed.payload).map_err(|e| e.to_string())?;
+            let payload: DetailsPayload = parse_payload(parsed.payload)?;
             query_details(runtime, &payload.ids)
         }
         "query_home" => query_home(runtime),
-        "query_items" => {
-            let payload: QueryItemsPayload =
-                serde_json::from_value(parsed.payload).map_err(|e| e.to_string())?;
-            query_items(runtime, payload)
-        }
+        "query_items" => query_items(runtime, parse_payload(parsed.payload)?),
         "query_item" => {
-            let payload: WorkshopIdPayload =
-                serde_json::from_value(parsed.payload).map_err(|e| e.to_string())?;
+            let payload: WorkshopIdPayload = parse_payload(parsed.payload)?;
             query_item(runtime, &payload.workshop_id)
         }
         "query_collection" => {
-            let payload: WorkshopIdPayload =
-                serde_json::from_value(parsed.payload).map_err(|e| e.to_string())?;
+            let payload: WorkshopIdPayload = parse_payload(parsed.payload)?;
             query_collection(runtime, &payload.workshop_id)
         }
         "request_download" => {
-            let payload: WorkshopIdPayload =
-                serde_json::from_value(parsed.payload).map_err(|e| e.to_string())?;
+            let payload: WorkshopIdPayload = parse_payload(parsed.payload)?;
             request_download(runtime, &payload.workshop_id)
         }
         "get_download_status" => {
-            let payload: WorkshopIdPayload =
-                serde_json::from_value(parsed.payload).map_err(|e| e.to_string())?;
+            let payload: WorkshopIdPayload = parse_payload(parsed.payload)?;
             get_download_status(runtime, &payload.workshop_id)
         }
         "get_subscribed_items" => get_subscribed_items(runtime),

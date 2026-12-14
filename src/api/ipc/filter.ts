@@ -1,138 +1,36 @@
-import { cmd, cmd0, type AddonId, type DashboardSnapshot, type WorkshopId } from './core';
+import { cmd, cmd0 } from './core';
+import type {
+  AddonId,
+  DashboardSnapshot,
+  FilterCacheClearResult,
+  FilterEvaluationBatchResponse,
+  FilterEvaluationTarget,
+  LocalFilterStatus,
+  UpsertFilterExclusionRequest,
+} from '../../shared/protocol.generated';
+
+export type {
+  ClientFilterConfig,
+  ExclusionDisplayLevel,
+  FilterCacheClearResult,
+  FilterDecisionSource,
+  FilterEvaluationBatchResponse,
+  FilterEvaluationItemResult,
+  FilterEvaluationTarget,
+  FilterExclusionRecord,
+  FilterFailureDisplay,
+  FilterItemVerdict,
+  FilterProbabilities,
+  FilterScoreTarget,
+  FilterTargetOutcome,
+  FlaggedItemAction,
+  LocalFilterServiceState,
+  LocalFilterStatus,
+  UpsertFilterExclusionRequest,
+} from '../../shared/protocol.generated';
 
 export const LEFT4FILTERS_DOCS_URL =
   'https://github.com/FallenCrystal/Left4Filters/blob/main/deploy/README.md';
-
-export type FilterScoreTarget = 'overall' | 'gore' | 'nsfw' | 'max_category';
-export type FlaggedItemAction = 'mark_only' | 'hide_image' | 'blur_card' | 'hide_card';
-export type FilterFailureDisplay = 'notice' | 'as_flagged';
-
-export type ExclusionDisplayLevel =
-  | 'normal'
-  | 'lazy_load'
-  | 'blur_image'
-  | 'hide_image'
-  | 'hide_text';
-
-export type LocalFilterServiceState = 'stopped' | 'starting' | 'running' | 'error';
-export type FilterDecisionSource = 'model_safe' | 'model_direct_flag';
-
-export interface FilterProbabilities {
-  prob: number;
-  goreProb: number;
-  nsfwProb: number;
-  corpseProb?: number;
-  corpsePileProb?: number;
-  corpseReviewFloor?: number;
-  fusionProb?: number;
-  corpseImageIndices?: number[];
-  textProb?: number;
-  textGoreProb?: number;
-  textNsfwProb?: number;
-  titleProb?: number;
-  descriptionProb?: number;
-  imageProb?: number;
-  imageGoreProb?: number;
-  imageNsfwProb?: number;
-  perImageProbs?: number[];
-  scoringRevision?: string;
-}
-
-export interface ClientFilterConfig {
-  enabled: boolean;
-  applyToWorkshop: boolean;
-  applyToLibrary: boolean;
-  localCommand: string;
-  localWorkingDir?: string | null;
-  autoStartLocalService: boolean;
-  maxImages: number;
-  scoreTarget: FilterScoreTarget;
-  enableDirectFlag: boolean;
-  flagThreshold: number;
-  flaggedAction: FlaggedItemAction;
-  failureDisplay: FilterFailureDisplay;
-  subdivideModalities: boolean;
-  modalityThreshold: number;
-}
-
-export interface FilterCacheClearResult {
-  count: number;
-  cacheGeneration: number;
-}
-
-export interface LocalFilterStatus {
-  configured: boolean;
-  serviceState: LocalFilterServiceState;
-  runningPid?: number;
-  modelName?: string;
-  modelVersion?: string;
-  visionProvider?: string;
-  stageMessage?: string;
-  lastError?: string;
-  cacheGeneration?: number;
-}
-
-export interface FilterExclusionRecord {
-  addonId: AddonId;
-  displayLevel: ExclusionDisplayLevel;
-  bindFingerprint: boolean;
-  boundFingerprint?: string;
-  currentFingerprint?: string;
-  fingerprintValid: boolean;
-  note?: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface UpsertFilterExclusionRequest {
-  addonId: AddonId;
-  displayLevel: ExclusionDisplayLevel;
-  bindFingerprint?: boolean;
-  note?: string;
-}
-
-export interface FilterEvaluationTarget {
-  targetKey: string;
-  addonId?: AddonId;
-  workshopId?: WorkshopId;
-  title: string;
-  description?: string;
-  tags: string[];
-  imageSources: string[];
-  revisionHint?: string;
-  bypassCache?: boolean;
-}
-
-export interface FilterItemVerdict {
-  targetKey: string;
-  revisionHint?: string;
-  flagged: boolean;
-  decisionSource: FilterDecisionSource;
-  evaluatedScore: number;
-  probabilities: FilterProbabilities;
-  textSensitive: boolean;
-  titleSensitive: boolean;
-  descriptionSensitive: boolean;
-  imageSensitive: boolean;
-  evaluatedImageIndices: number[];
-  sensitiveImageIndices: number[];
-  complete: boolean;
-  evaluatedAt: string;
-}
-
-export type FilterTargetOutcome =
-  | { status: 'completed'; verdict: FilterItemVerdict; complete: boolean }
-  | { status: 'failed'; error: string };
-
-export type FilterEvaluationItemResult = {
-  targetKey: string;
-} & FilterTargetOutcome;
-
-export interface FilterEvaluationBatchResponse {
-  policySignature: string;
-  cacheGeneration?: number;
-  items: FilterEvaluationItemResult[];
-}
 
 export const getLocalFilterStatus = cmd0<LocalFilterStatus>('get_local_filter_status');
 

@@ -1,6 +1,7 @@
+use super::group_rows_by_parent;
 use super::metadata::{local_cover_for_db, normalize_valid_remote_cover_url, serialize_enum};
-use super::row_ext::RowExt;
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
 use chrono::Utc;
 use l4a_protocol::{
@@ -9,6 +10,26 @@ use l4a_protocol::{
 };
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::HashMap;
+
+const SNAPSHOT_SELECT_SQL: &str =
+    "SELECT workshop_id, file_type, status, title, description, creator_steam_id, creator_name,
+            preview_url, file_url, file_size, time_created, time_updated, tags_json,
+            collection_children_json, source, fetched_at
+     FROM workshop_snapshots";
+
+const ACTIVE_DEPS_RESOLVED_SQL: &str = r#"
+    SELECT wd.parent_workshop_id,
+           wd.dep_workshop_id,
+           wd.dep_title,
+           ds.status,
+           ds.title,
+           (SELECT a.title FROM addons a WHERE a.workshop_id = wd.dep_workshop_id ORDER BY a.title COLLATE NOCASE, a.id LIMIT 1),
+           wd.required
+    FROM workshop_dependencies wd
+    LEFT JOIN workshop_snapshots ds ON ds.workshop_id = wd.dep_workshop_id
+    WHERE (?1 IS NULL OR wd.parent_workshop_id = ?1) AND wd.status = 'active'
+    ORDER BY wd.parent_workshop_id ASC, wd.dep_workshop_id ASC
+"#;
 
 impl LocalDb {
     pub fn has_workshop_snapshot(&self, workshop_id: WorkshopId) -> Result<bool, CoreError> {
@@ -200,16 +221,13 @@ impl LocalDb {
         let conn = self.lock_conn()?;
         let mut item = conn
             .query_row(
-                "SELECT workshop_id, file_type, status, title, description, creator_steam_id, creator_name,
-                        preview_url, file_url, file_size, time_created, time_updated, tags_json,
-                        collection_children_json, source, fetched_at
-                 FROM workshop_snapshots WHERE workshop_id = ?1",
+                &format!("{SNAPSHOT_SELECT_SQL} WHERE workshop_id = ?1"),
                 params![wid.as_u64() as i64],
                 map_snapshot_row,
             )
             .optional()?;
         if let Some(record) = &mut item {
-            let mut dep_stmt = conn.prepare(
+            let mut dep_stmt = conn.prepare_cached(
                 "SELECT dep_workshop_id, dep_title, required
                  FROM workshop_dependencies
                  WHERE parent_workshop_id = ?1 AND status = 'active'
@@ -223,7 +241,7 @@ impl LocalDb {
                         required: r.get_bool(2)?,
                     })
                 })?
-                .collect::<Result<Vec<_>, _>>()?;
+                .collect::<rusqlite::Result<Vec<_>>>()?;
         }
         Ok(item)
     }
@@ -240,91 +258,25 @@ impl LocalDb {
         conn: &Connection,
         parent: WorkshopId,
     ) -> Result<Vec<WorkshopDependency>, CoreError> {
-        let mut stmt = conn.prepare_cached(
-            r#"
-            SELECT wd.dep_workshop_id,
-                   wd.dep_title,
-                   ds.status,
-                   ds.title,
-                   (SELECT a.title FROM addons a WHERE a.workshop_id = wd.dep_workshop_id ORDER BY a.title COLLATE NOCASE, a.id LIMIT 1),
-                   wd.required
-            FROM workshop_dependencies wd
-            LEFT JOIN workshop_snapshots ds ON ds.workshop_id = wd.dep_workshop_id
-            WHERE wd.parent_workshop_id = ?1 AND wd.status = 'active'
-            ORDER BY wd.dep_workshop_id ASC
-            "#,
-        )?;
-        let rows = stmt.query_map(params![parent.as_u64() as i64], |r| {
-            let dep_wid = r.get_wid(0)?;
-            let dep_title: Option<String> = r.get(1)?;
-            let snap_status: Option<String> = r.get(2)?;
-            let snap_title: Option<String> = r.get(3)?;
-            let addon_title: Option<String> = r.get(4)?;
-            Ok(WorkshopDependency {
-                workshop_id: dep_wid,
-                title: resolve_stored_dep_title(
-                    dep_wid,
-                    dep_title,
-                    snap_status.as_deref(),
-                    snap_title,
-                    addon_title,
-                ),
-                required: r.get_bool(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
-        Ok(out)
+        Ok(group_rows_by_parent(
+            conn,
+            ACTIVE_DEPS_RESOLVED_SQL,
+            params![Some(parent.as_u64() as i64)],
+            map_resolved_dep_row,
+        )?
+        .remove(&parent)
+        .unwrap_or_default())
     }
 
     pub(crate) fn load_all_active_dependencies_resolved(
         conn: &Connection,
     ) -> Result<HashMap<WorkshopId, Vec<WorkshopDependency>>, CoreError> {
-        let mut stmt = conn.prepare_cached(
-            r#"
-            SELECT wd.parent_workshop_id,
-                   wd.dep_workshop_id,
-                   wd.dep_title,
-                   ds.status,
-                   ds.title,
-                   (SELECT a.title FROM addons a WHERE a.workshop_id = wd.dep_workshop_id ORDER BY a.title COLLATE NOCASE, a.id LIMIT 1),
-                   wd.required
-            FROM workshop_dependencies wd
-            LEFT JOIN workshop_snapshots ds ON ds.workshop_id = wd.dep_workshop_id
-            WHERE wd.status = 'active'
-            ORDER BY wd.parent_workshop_id ASC, wd.dep_workshop_id ASC
-            "#,
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let parent_wid = r.get_wid(0)?;
-            let dep_wid = r.get_wid(1)?;
-            let dep_title: Option<String> = r.get(2)?;
-            let snap_status: Option<String> = r.get(3)?;
-            let snap_title: Option<String> = r.get(4)?;
-            let addon_title: Option<String> = r.get(5)?;
-            Ok((
-                parent_wid,
-                WorkshopDependency {
-                    workshop_id: dep_wid,
-                    title: resolve_stored_dep_title(
-                        dep_wid,
-                        dep_title,
-                        snap_status.as_deref(),
-                        snap_title,
-                        addon_title,
-                    ),
-                    required: r.get_bool(6)?,
-                },
-            ))
-        })?;
-        let mut map: HashMap<WorkshopId, Vec<WorkshopDependency>> = HashMap::new();
-        for row in rows {
-            let (parent, dep) = row?;
-            map.entry(parent).or_default().push(dep);
-        }
-        Ok(map)
+        group_rows_by_parent(
+            conn,
+            ACTIVE_DEPS_RESOLVED_SQL,
+            params![Option::<i64>::None],
+            map_resolved_dep_row,
+        )
     }
 
     pub fn list_all_active_dependency_edges(
@@ -334,51 +286,68 @@ impl LocalDb {
         let mut stmt = conn.prepare(
             "SELECT parent_workshop_id, dep_workshop_id FROM workshop_dependencies WHERE status = 'active'",
         )?;
-        let rows = stmt.query_map([], |r| Ok((r.get_wid(0)?, r.get_wid(1)?)))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
-        }
+        let out = stmt
+            .query_map([], |r| Ok((r.get_wid(0)?, r.get_wid(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(out)
     }
 
     pub(super) fn load_snapshots_map(
         conn: &Connection,
     ) -> Result<HashMap<WorkshopId, WorkshopItemRecord>, CoreError> {
-        let mut stmt = conn.prepare(
-            "SELECT workshop_id, file_type, status, title, description, creator_steam_id, creator_name,
-                    preview_url, file_url, file_size, time_created, time_updated, tags_json,
-                    collection_children_json, source, fetched_at
-             FROM workshop_snapshots",
-        )?;
-        let mut map = HashMap::new();
-        let rows = stmt.query_map([], map_snapshot_row)?;
-        for row in rows {
-            let item = row?;
-            map.insert(item.workshop_id, item);
-        }
+        let mut map: HashMap<WorkshopId, WorkshopItemRecord> = conn
+            .prepare(SNAPSHOT_SELECT_SQL)?
+            .query_map([], |r| {
+                let item = map_snapshot_row(r)?;
+                Ok((item.workshop_id, item))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
 
-        let mut dep_stmt = conn.prepare(
+        let deps_by_parent = group_rows_by_parent(
+            conn,
             "SELECT parent_workshop_id, dep_workshop_id, dep_title, required FROM workshop_dependencies WHERE status = 'active'",
+            [],
+            |r| {
+                Ok((
+                    r.get_wid(0)?,
+                    WorkshopDependency {
+                        workshop_id: r.get_wid(1)?,
+                        title: r.get(2)?,
+                        required: r.get_bool(3)?,
+                    },
+                ))
+            },
         )?;
-        let dep_rows = dep_stmt.query_map([], |r| {
-            Ok((
-                r.get_wid(0)?,
-                WorkshopDependency {
-                    workshop_id: r.get_wid(1)?,
-                    title: r.get(2)?,
-                    required: r.get_bool(3)?,
-                },
-            ))
-        })?;
-        for row in dep_rows {
-            let (parent, dep) = row?;
+        for (parent, deps) in deps_by_parent {
             if let Some(item) = map.get_mut(&parent) {
-                item.dependencies.push(dep);
+                item.dependencies = deps;
             }
         }
         Ok(map)
     }
+}
+
+fn map_resolved_dep_row(r: &Row<'_>) -> rusqlite::Result<(WorkshopId, WorkshopDependency)> {
+    let parent_wid = r.get_wid(0)?;
+    let dep_wid = r.get_wid(1)?;
+    let dep_title: Option<String> = r.get(2)?;
+    let snap_status: Option<String> = r.get(3)?;
+    let snap_title: Option<String> = r.get(4)?;
+    let addon_title: Option<String> = r.get(5)?;
+    Ok((
+        parent_wid,
+        WorkshopDependency {
+            workshop_id: dep_wid,
+            title: resolve_stored_dep_title(
+                dep_wid,
+                dep_title,
+                snap_status.as_deref(),
+                snap_title,
+                addon_title,
+            ),
+            required: r.get_bool(6)?,
+        },
+    ))
 }
 
 fn map_snapshot_row(r: &Row<'_>) -> rusqlite::Result<WorkshopItemRecord> {

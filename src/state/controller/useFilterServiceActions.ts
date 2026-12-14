@@ -8,6 +8,7 @@ import type {
   LocalFilterStatus,
   UpsertFilterExclusionRequest,
 } from '../../api/ipc';
+import { formatErrorMessage } from '../../shared/format';
 import type { FilterEvaluationIssue } from './contentFilterQueue';
 import type { DesktopClient, NotifyFn, TranslateFn } from './types';
 
@@ -38,102 +39,119 @@ export function useFilterServiceActions({
   const [filterStatusBusy, setFilterStatusBusy] = useState(false);
   const prevServiceStateRef = useRef<string | undefined>(undefined);
 
+  const commitStatus = useCallback((status: LocalFilterStatus) => {
+    prevServiceStateRef.current = status.serviceState;
+    setLocalFilterStatus(status);
+  }, []);
+
   const handleLocalFilterStatusChanged = useCallback(
     (status: LocalFilterStatus) => {
       const prev = prevServiceStateRef.current;
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
+      commitStatus(status);
       if (status.serviceState === 'running' && prev !== 'running') {
         retryFailedEvaluations();
       }
     },
-    [retryFailedEvaluations],
+    [commitStatus, retryFailedEvaluations],
   );
 
-  const refreshLocalFilterStatus = useCallback(async () => {
-    try {
-      const status = await client.getLocalFilterStatus();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    }
-  }, [client, notify]);
-
-  const testLocalFilterCommand = useCallback(
-    async (command: string, workingDir?: string | null) => {
-      setFilterStatusBusy(true);
+  const runBusy = useCallback(
+    async <T, F>(
+      setFlag: Dispatch<SetStateAction<boolean>> | null,
+      action: () => Promise<T>,
+      fallback: F,
+    ): Promise<T | F> => {
+      setFlag?.(true);
       try {
-        const status = await client.testLocalFilterCommand(command, workingDir);
-        if (status.serviceState === 'running') {
-          prevServiceStateRef.current = status.serviceState;
-          setLocalFilterStatus(status);
-        }
-        const modelSummary =
-          [status.modelName, status.modelVersion, status.visionProvider]
-            .filter(Boolean)
-            .join(' · ') || 'OK';
-        notify(tRef.current('filter.toastPingSuccess', { model: modelSummary }));
-        return status;
+        return await action();
       } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return null;
+        notify(formatErrorMessage(err), { tone: 'error' });
+        return fallback;
       } finally {
-        setFilterStatusBusy(false);
+        setFlag?.(false);
       }
     },
-    [client, notify, tRef],
+    [notify],
   );
 
-  const startLocalFilterService = useCallback(async () => {
-    setFilterStatusBusy(true);
-    try {
-      const status = await client.startLocalFilterService();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      retryFailedEvaluations();
-      notify(tRef.current('filter.toastServiceStarted'));
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setFilterStatusBusy(false);
-    }
-  }, [client, notify, retryFailedEvaluations, tRef]);
+  const refreshLocalFilterStatus = useCallback(
+    () =>
+      runBusy(
+        null,
+        async () => {
+          const status = await client.getLocalFilterStatus();
+          commitStatus(status);
+          return status;
+        },
+        null,
+      ),
+    [client, commitStatus, runBusy],
+  );
 
-  const stopLocalFilterService = useCallback(async () => {
-    setFilterStatusBusy(true);
-    try {
-      const status = await client.stopLocalFilterService();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      notify(tRef.current('filter.toastServiceStopped'));
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setFilterStatusBusy(false);
-    }
-  }, [client, notify, tRef]);
+  const testLocalFilterCommand = useCallback(
+    (command: string, workingDir?: string | null) =>
+      runBusy(
+        setFilterStatusBusy,
+        async () => {
+          const status = await client.testLocalFilterCommand(command, workingDir);
+          if (status.serviceState === 'running') commitStatus(status);
+          const modelSummary =
+            [status.modelName, status.modelVersion, status.visionProvider]
+              .filter(Boolean)
+              .join(' · ') || 'OK';
+          notify(tRef.current('filter.toastPingSuccess', { model: modelSummary }));
+          return status;
+        },
+        null,
+      ),
+    [client, commitStatus, notify, runBusy, tRef],
+  );
 
-  const clearFilterCache = useCallback(async () => {
-    setBusy(true);
-    try {
-      const { count, cacheGeneration: generation } = await client.clearFilterCache();
-      resetLocalVerdicts(generation);
-      notify(tRef.current('filter.toastCacheCleared', { count }));
-      return count;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setBusy(false);
-    }
-  }, [client, notify, resetLocalVerdicts, setBusy, tRef]);
+  const startLocalFilterService = useCallback(
+    () =>
+      runBusy(
+        setFilterStatusBusy,
+        async () => {
+          const status = await client.startLocalFilterService();
+          commitStatus(status);
+          retryFailedEvaluations();
+          notify(tRef.current('filter.toastServiceStarted'));
+          return status;
+        },
+        null,
+      ),
+    [client, commitStatus, notify, retryFailedEvaluations, runBusy, tRef],
+  );
+
+  const stopLocalFilterService = useCallback(
+    () =>
+      runBusy(
+        setFilterStatusBusy,
+        async () => {
+          const status = await client.stopLocalFilterService();
+          commitStatus(status);
+          notify(tRef.current('filter.toastServiceStopped'));
+          return status;
+        },
+        null,
+      ),
+    [client, commitStatus, notify, runBusy, tRef],
+  );
+
+  const clearFilterCache = useCallback(
+    () =>
+      runBusy(
+        setBusy,
+        async () => {
+          const { count, cacheGeneration: generation } = await client.clearFilterCache();
+          resetLocalVerdicts(generation);
+          notify(tRef.current('filter.toastCacheCleared', { count }));
+          return count;
+        },
+        null,
+      ),
+    [client, notify, resetLocalVerdicts, runBusy, setBusy, tRef],
+  );
 
   const evaluateSandboxTarget = useCallback(
     async (target: FilterEvaluationTarget): Promise<FilterItemVerdict | null> => {
@@ -155,7 +173,7 @@ export function useFilterServiceActions({
         }
         return first.verdict;
       } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
+        const error = formatErrorMessage(err);
         appendEvaluationLog([{ targetKey: target.targetKey, status: 'failed', error }]);
         notify(error, { tone: 'error' });
         return null;
@@ -164,43 +182,44 @@ export function useFilterServiceActions({
     [appendEvaluationLog, client, notify, tRef],
   );
 
+  const runExclusionMutation = useCallback(
+    (
+      action: () => Promise<DashboardSnapshot>,
+      toastKey: string,
+      afterCommit?: () => void,
+    ): Promise<boolean> =>
+      runBusy(
+        setBusy,
+        async () => {
+          const seq = nextSnapshotSeq();
+          const next = await action();
+          commitSnapshot(seq, next);
+          afterCommit?.();
+          notify(tRef.current(toastKey));
+          return true;
+        },
+        false,
+      ),
+    [commitSnapshot, nextSnapshotSeq, notify, runBusy, setBusy, tRef],
+  );
+
   const upsertFilterExclusion = useCallback(
-    async (request: UpsertFilterExclusionRequest): Promise<boolean> => {
-      setBusy(true);
-      const seq = nextSnapshotSeq();
-      try {
-        const next = await client.upsertFilterExclusion(request);
-        commitSnapshot(seq, next);
-        notify(tRef.current('filter.toastExclusionSaved'));
-        return true;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, commitSnapshot, nextSnapshotSeq, notify, setBusy, tRef],
+    (request: UpsertFilterExclusionRequest) =>
+      runExclusionMutation(
+        () => client.upsertFilterExclusion(request),
+        'filter.toastExclusionSaved',
+      ),
+    [client, runExclusionMutation],
   );
 
   const deleteFilterExclusion = useCallback(
-    async (addonId: AddonId): Promise<boolean> => {
-      setBusy(true);
-      const seq = nextSnapshotSeq();
-      try {
-        const next = await client.deleteFilterExclusion(addonId);
-        commitSnapshot(seq, next);
-        retryFailedEvaluations();
-        notify(tRef.current('filter.toastExclusionRemoved'));
-        return true;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, commitSnapshot, nextSnapshotSeq, notify, retryFailedEvaluations, setBusy, tRef],
+    (addonId: AddonId) =>
+      runExclusionMutation(
+        () => client.deleteFilterExclusion(addonId),
+        'filter.toastExclusionRemoved',
+        retryFailedEvaluations,
+      ),
+    [client, retryFailedEvaluations, runExclusionMutation],
   );
 
   return {

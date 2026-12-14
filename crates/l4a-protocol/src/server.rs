@@ -27,6 +27,7 @@ pub struct AdminLoginRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AdminLoginResponse {
     pub token: String,
@@ -35,6 +36,7 @@ pub struct AdminLoginResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AdminSessionInfo {
     pub authenticated: bool,
@@ -54,6 +56,7 @@ pub struct AdminChangePasswordRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SteamAuthMode {
     #[default]
@@ -62,6 +65,7 @@ pub enum SteamAuthMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SteamConnectionState {
     #[default]
@@ -73,6 +77,7 @@ pub enum SteamConnectionState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SteamAuthFlowKind {
     Qr,
@@ -80,6 +85,7 @@ pub enum SteamAuthFlowKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum SteamAuthFlowState {
     WaitingForScan,
@@ -90,6 +96,7 @@ pub enum SteamAuthFlowState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct SteamAuthFlowStatus {
     pub flow_id: String,
@@ -109,6 +116,7 @@ pub struct SteamAuthFlowStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSteamStatus {
     pub provider_name: String,
@@ -156,6 +164,7 @@ pub struct SetRefreshTokenRequest {
 pub const DEFAULT_LISTING_RECHECK_TTL_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSyncConfigDto {
     pub enable_read_through: bool,
@@ -185,6 +194,7 @@ pub struct CatalogSyncConfigPatch {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogSyncStatus {
     pub config: CatalogSyncConfigDto,
@@ -211,6 +221,7 @@ pub struct AdminFetchUpstreamRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AdminFetchUpstreamResponse {
     pub items: Vec<WorkshopItemRecord>,
@@ -219,6 +230,7 @@ pub struct AdminFetchUpstreamResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AdminItemOverrideRequest {
     pub status: WorkshopItemStatus,
@@ -237,6 +249,7 @@ pub struct AdminItemOverrideRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct ItemRevisionEntry {
     pub id: i64,
@@ -251,6 +264,7 @@ pub struct ItemRevisionEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AdminItemDetailResponse {
     pub item: WorkshopItemRecord,
@@ -262,6 +276,7 @@ pub struct AdminItemDetailResponse {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AuditLogEntry {
     pub id: i64,
@@ -278,6 +293,7 @@ pub struct AuditLogEntry {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogStats {
     pub total_items: u64,
@@ -291,12 +307,14 @@ pub struct CatalogStats {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogOverviewResponse {
     pub stats: CatalogStats,
     pub steam: CatalogSteamStatus,
     pub sync: CatalogSyncStatus,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<CatalogMcpStatus>", optional))]
     pub mcp: CatalogMcpStatus,
     pub config_path: Option<String>,
     pub bind_addr: String,

@@ -11,7 +11,6 @@ import {
 } from '../ipc';
 import type { PreviewContext } from './context';
 import { PREVIEW_CATALOG } from './fixtures';
-import { alignBundleFolders } from './folderPlanner';
 
 export function rebuildBundles(ctx: PreviewContext): BundleRecord[] {
   return structuredClone(ctx.state.bundles);
@@ -31,7 +30,7 @@ export function createManualBundle(
     maps: [],
   };
   ctx.state.bundles.push(bundle);
-  alignBundleFolders(ctx);
+  ctx.alignBundleFolders();
   return ctx.commitValue(bundle);
 }
 

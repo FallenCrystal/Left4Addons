@@ -143,6 +143,76 @@ pub(super) fn tokens_to_fts_string(tokens: &[Token]) -> String {
     out
 }
 
+const STEAM_BBCODE_TAGS: &[&str] = &[
+    "b",
+    "i",
+    "u",
+    "s",
+    "strike",
+    "h1",
+    "h2",
+    "h3",
+    "url",
+    "img",
+    "list",
+    "olist",
+    "*",
+    "quote",
+    "code",
+    "spoiler",
+    "noparse",
+    "table",
+    "tr",
+    "th",
+    "td",
+    "hr",
+    "previewyoutube",
+    "dynamiclink",
+];
+
+pub(crate) struct SteamBbcodeTag<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) closing: bool,
+    pub(crate) has_arg: bool,
+    pub(crate) end: usize,
+}
+
+pub(crate) fn parse_steam_bbcode_tag(
+    raw: &str,
+    max_inner_bytes: Option<usize>,
+) -> Option<SteamBbcodeTag<'_>> {
+    let after_open = raw.strip_prefix('[')?;
+    let bytes = after_open.as_bytes();
+    let search = match max_inner_bytes {
+        Some(limit) => &bytes[..bytes.len().min(limit)],
+        None => bytes,
+    };
+    let close = search.iter().position(|&b| b == b']')?;
+    let trimmed = after_open[..close].trim();
+    let (closing, body) = match trimmed.strip_prefix('/') {
+        Some(rest) => (true, rest),
+        None => (false, trimmed),
+    };
+    let has_arg = body.contains('=');
+    let name = if has_arg {
+        body.split(['=', ' ']).next().unwrap_or(body)
+    } else {
+        body
+    };
+    if !STEAM_BBCODE_TAGS
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
+    {
+        return None;
+    }
+    Some(SteamBbcodeTag {
+        name,
+        closing,
+        has_arg,
+        end: close + 2,
+    })
+}
+
 pub fn strip_bbcode_and_urls(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let bytes = raw.as_bytes();
@@ -150,39 +220,28 @@ pub fn strip_bbcode_and_urls(raw: &str) -> String {
     let mut missing_closers = HashSet::new();
 
     while i < bytes.len() {
-        if bytes[i] == b'[' {
-            if let Some(close_rel) = raw[i..].find(']') {
-                let tag_inner = &raw[i + 1..i + close_rel];
-                let trimmed_tag = tag_inner.trim();
-                let lower_name = trimmed_tag
-                    .strip_prefix('/')
-                    .unwrap_or(trimmed_tag)
-                    .split(['=', ' '])
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-
-                if is_bbcode_tag(&lower_name) {
-                    i += close_rel + 1;
-                    if !trimmed_tag.starts_with('/') {
-                        let close_tag = match lower_name.as_str() {
-                            "img" => Some("[/img]"),
-                            "url" if !trimmed_tag.contains('=') => Some("[/url]"),
-                            "previewyoutube" => Some("[/previewyoutube]"),
-                            _ => None,
-                        };
-                        if let Some(tag) = close_tag.filter(|tag| !missing_closers.contains(tag)) {
-                            if let Some(pos) = find_ascii_case_insensitive(&raw[i..], tag) {
-                                i += pos + tag.len();
-                            } else {
-                                missing_closers.insert(tag);
-                            }
-                        }
+        if let Some(tag) = parse_steam_bbcode_tag(&raw[i..], None) {
+            i += tag.end;
+            if !tag.closing {
+                let close_tag = if tag.name.eq_ignore_ascii_case("img") {
+                    Some("[/img]")
+                } else if tag.name.eq_ignore_ascii_case("url") && !tag.has_arg {
+                    Some("[/url]")
+                } else if tag.name.eq_ignore_ascii_case("previewyoutube") {
+                    Some("[/previewyoutube]")
+                } else {
+                    None
+                };
+                if let Some(closer) = close_tag.filter(|closer| !missing_closers.contains(closer)) {
+                    if let Some(pos) = find_ascii_case_insensitive(&raw[i..], closer) {
+                        i += pos + closer.len();
+                    } else {
+                        missing_closers.insert(closer);
                     }
-                    out.push(' ');
-                    continue;
                 }
             }
+            out.push(' ');
+            continue;
         }
 
         if matches!(bytes[i], b'h' | b'H' | b's' | b'S')
@@ -225,35 +284,6 @@ fn find_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> Option<usi
         }
     }
     None
-}
-
-fn is_bbcode_tag(name: &str) -> bool {
-    matches!(
-        name,
-        "b" | "i"
-            | "u"
-            | "strike"
-            | "s"
-            | "h1"
-            | "h2"
-            | "h3"
-            | "list"
-            | "olist"
-            | "*"
-            | "url"
-            | "img"
-            | "quote"
-            | "code"
-            | "noparse"
-            | "spoiler"
-            | "table"
-            | "tr"
-            | "td"
-            | "th"
-            | "hr"
-            | "previewyoutube"
-            | "dynamiclink"
-    )
 }
 
 pub fn fold_text(raw: &str) -> String {

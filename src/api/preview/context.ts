@@ -10,6 +10,7 @@ import {
   type LocalFilterStatus,
 } from '../ipc';
 import { computeFilterPolicySignature } from '../../utils/contentFilter';
+import { resolveBundleFolderId } from '../../components/views/organize/treeHelpers';
 import { createInitialSnapshot } from './fixtures';
 
 export type EventHandler = (ev: CoreEvent) => void;
@@ -36,7 +37,6 @@ export class PreviewContext {
   filterStatus: LocalFilterStatus = createInitialFilterStatus();
   gameStatus: GameInstanceStatus = createDefaultGameInstanceStatus();
   cacheGeneration = 0;
-  folderLastEnabled = new Map<string, string[]>();
   customLoadOrder: string[] = [];
   listeners = new Set<EventHandler>();
 
@@ -45,7 +45,6 @@ export class PreviewContext {
     this.filterStatus = createInitialFilterStatus();
     this.gameStatus = createDefaultGameInstanceStatus();
     this.cacheGeneration = 0;
-    this.folderLastEnabled.clear();
     this.customLoadOrder = [];
     this.listeners.clear();
   }
@@ -108,6 +107,32 @@ export class PreviewContext {
 
   addonMap(): Map<string, AddonSummary> {
     return new Map(this.state.addons.map((a) => [a.id, a]));
+  }
+
+  alignBundleFolders(): void {
+    const addonsById = this.addonMap();
+    const addonToFolder = new Map<string, string>();
+    for (const f of this.state.folders) {
+      for (const id of f.addonIds) {
+        if (!addonToFolder.has(id)) addonToFolder.set(id, f.id);
+      }
+    }
+    for (const b of this.state.bundles) {
+      if (b.memberAddonIds.length < 2) continue;
+      const winningId = resolveBundleFolderId(b, addonsById, addonToFolder);
+      const winningFolder = winningId
+        ? this.state.folders.find((f) => f.id === winningId)
+        : undefined;
+      if (!winningId || !winningFolder) continue;
+      const memberSet = new Set(b.memberAddonIds);
+      for (const f of this.state.folders) {
+        if (f.id !== winningId) f.addonIds = f.addonIds.filter((id) => !memberSet.has(id));
+      }
+      for (const id of b.memberAddonIds) {
+        if (!winningFolder.addonIds.includes(id)) winningFolder.addonIds.push(id);
+        addonToFolder.set(id, winningId);
+      }
+    }
   }
 
   notFoundItem(addonId: string): AddonOperationResult {

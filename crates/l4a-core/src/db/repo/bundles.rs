@@ -1,6 +1,7 @@
+use super::group_rows_by_parent;
 use super::metadata::{is_valid_local_cover_key, normalize_valid_remote_cover_url, serialize_enum};
-use super::row_ext::RowExt;
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
 use l4a_protocol::{AddonId, BundleId, BundleKind, BundleRecord};
 use rusqlite::{params, Connection, OptionalExtension};
@@ -71,19 +72,17 @@ impl LocalDb {
                     }),
                 })
             })?
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         if bundles.is_empty() {
             return Ok(bundles);
         }
 
-        let mut by_bundle: HashMap<String, Vec<AddonId>> = HashMap::new();
-        let mut mem_stmt = conn.prepare(
+        let mut by_bundle = group_rows_by_parent(
+            conn,
             "SELECT bundle_id, addon_id FROM bundle_members ORDER BY bundle_id ASC, position ASC, addon_id ASC",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?))),
         )?;
-        for row in mem_stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, AddonId(r.get(1)?))))? {
-            let (bid, aid) = row?;
-            by_bundle.entry(bid).or_default().push(aid);
-        }
         for b in &mut bundles {
             if let Some(members) = by_bundle.remove(b.id.as_str()) {
                 b.member_addon_ids = members;

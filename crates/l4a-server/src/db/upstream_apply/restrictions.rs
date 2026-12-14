@@ -4,10 +4,64 @@ use crate::db::{
     is_stale_steam_version, RestrictionKind, RestrictionMarker, ServerRepo, StoredItemMeta,
 };
 use crate::upstream::WorkshopObservation;
-use chrono::{DateTime, Utc};
-use l4a_protocol::{MetadataSource, WorkshopFetchOutcome, WorkshopId, WorkshopItemStatus};
+use l4a_protocol::{WorkshopFetchOutcome, WorkshopId, WorkshopItemStatus};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::HashMap;
+
+pub(super) struct ObservationFreshness {
+    pub(super) latest_negative: Option<RestrictionMarker>,
+    pub(super) stale_version: bool,
+    pub(super) visibility_stale_on_existing: bool,
+    pub(super) metadata_stale_on_existing: bool,
+    pub(super) stale_negative: bool,
+    pub(super) stale_hard_negative: bool,
+    pub(super) stale_unlisted_marker: bool,
+}
+
+pub(super) fn check_observation_freshness(
+    observation: &WorkshopObservation,
+    existing: Option<&StoredItemMeta>,
+    negatives: &HashMap<WorkshopId, RestrictionMarker>,
+    pending_negatives: &HashMap<WorkshopId, Option<RestrictionMarker>>,
+) -> ObservationFreshness {
+    let wid = observation.outcome.workshop_id();
+    let observed_at = observation.observed_at();
+    let incoming_version = match &observation.outcome {
+        WorkshopFetchOutcome::Found { item }
+            if item.status != WorkshopItemStatus::PrivateOrUnavailable =>
+        {
+            item.time_updated
+        }
+        _ => None,
+    };
+    let latest_negative = pending_negatives
+        .get(&wid)
+        .copied()
+        .unwrap_or_else(|| negatives.get(&wid).copied());
+    let stale_version = existing
+        .is_some_and(|prev| is_stale_steam_version(prev.steam_version, incoming_version))
+        || latest_negative
+            .is_some_and(|prev| is_stale_steam_version(prev.steam_version, incoming_version));
+    let stale_negative = latest_negative.is_some_and(|prev| observed_at <= prev.observed_at);
+    let stale_hard_negative = latest_negative.is_some_and(|prev| {
+        prev.kind != RestrictionKind::UnlistedSearchOnly && observed_at <= prev.observed_at
+    });
+    let stale_unlisted_marker = existing.is_none()
+        && latest_negative.is_some_and(|prev| {
+            prev.kind == RestrictionKind::UnlistedSearchOnly && observed_at <= prev.observed_at
+        });
+    ObservationFreshness {
+        latest_negative,
+        stale_version,
+        visibility_stale_on_existing: existing
+            .is_some_and(|prev| observed_at <= prev.visibility_verified_at),
+        metadata_stale_on_existing: existing
+            .is_some_and(|prev| observed_at <= prev.last_verified_at),
+        stale_negative,
+        stale_hard_negative,
+        stale_unlisted_marker,
+    }
+}
 
 impl ServerRepo {
     /// Persist restrictions observed during Steam search without overwriting canonical metadata or inserting unknown unlisted items.
@@ -28,37 +82,21 @@ impl ServerRepo {
                 if existing.as_ref().is_some_and(|prev| prev.is_admin_override) {
                     continue;
                 }
-                let incoming_version = match &observation.outcome {
-                    WorkshopFetchOutcome::Found { item }
-                        if item.status != WorkshopItemStatus::PrivateOrUnavailable =>
-                    {
-                        item.time_updated
-                    }
-                    _ => None,
-                };
-                let latest_negative = pending_negatives
-                    .get(&wid)
-                    .copied()
-                    .unwrap_or_else(|| negatives.get(&wid).copied());
-                let stale_version = existing
-                    .as_ref()
-                    .is_some_and(|prev| is_stale_steam_version(prev.steam_version, incoming_version))
-                    || latest_negative.is_some_and(|prev| {
-                        is_stale_steam_version(prev.steam_version, incoming_version)
-                    });
-                if existing
-                    .as_ref()
-                    .is_some_and(|prev| observed_at <= prev.visibility_verified_at)
-                    || latest_negative.is_some_and(|prev| observed_at <= prev.observed_at)
-                    || stale_version
+                let freshness = check_observation_freshness(
+                    observation,
+                    existing.as_ref(),
+                    &negatives,
+                    pending_negatives,
+                );
+                if freshness.visibility_stale_on_existing
+                    || freshness.stale_negative
+                    || freshness.stale_version
                 {
                     continue;
                 }
 
-                match &observation.outcome {
-                    WorkshopFetchOutcome::Found { item }
-                        if item.status == WorkshopItemStatus::Active && !observation.listed =>
-                    {
+                if let WorkshopFetchOutcome::Found { item } = &observation.outcome {
+                    if item.status == WorkshopItemStatus::Active && !observation.listed {
                         if let Some(prev) = existing.as_ref() {
                             let wid_i64 = workshop_id_to_i64(wid)?;
                             let before = prev.count_bucket();
@@ -88,80 +126,60 @@ impl ServerRepo {
                                     kind: RestrictionKind::UnlistedSearchOnly,
                                     observed_at,
                                     steam_version: item.time_updated.or_else(|| {
-                                        latest_negative.and_then(|prev| prev.steam_version)
+                                        freshness.latest_negative.and_then(|prev| prev.steam_version)
                                     }),
                                 }),
                             );
                         }
+                        continue;
                     }
-                    WorkshopFetchOutcome::Found { item }
-                        if item.status == WorkshopItemStatus::PrivateOrUnavailable =>
-                    {
-                        Self::apply_restricted_observation_tx(
-                            tx,
-                            wid,
-                            existing.as_ref(),
-                            latest_negative,
-                            observed_at,
-                            item.status,
-                            item.source,
-                            "Steam CM 上游标记私密或不可用",
-                            pending_negatives,
-                            delta,
-                        )?;
-                    }
-                    WorkshopFetchOutcome::Removed { source, reason, .. } => {
-                        Self::apply_restricted_observation_tx(
-                            tx,
-                            wid,
-                            existing.as_ref(),
-                            latest_negative,
-                            observed_at,
-                            WorkshopItemStatus::Removed,
-                            *source,
-                            reason.as_deref().unwrap_or("Steam CM 上游标记已下架"),
-                            pending_negatives,
-                            delta,
-                        )?;
-                    }
-                    WorkshopFetchOutcome::PrivateOrUnavailable { source, reason, .. } => {
-                        Self::apply_restricted_observation_tx(
-                            tx,
-                            wid,
-                            existing.as_ref(),
-                            latest_negative,
-                            observed_at,
-                            WorkshopItemStatus::PrivateOrUnavailable,
-                            *source,
-                            reason.as_deref().unwrap_or("Steam CM 上游标记私密或不可用"),
-                            pending_negatives,
-                            delta,
-                        )?;
-                    }
-                    WorkshopFetchOutcome::Found { .. } => {}
                 }
+
+                Self::apply_non_active_observation_tx(
+                    tx,
+                    observation,
+                    existing.as_ref(),
+                    freshness.latest_negative,
+                    pending_negatives,
+                    delta,
+                )?;
             }
             Ok(())
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn apply_restricted_observation_tx(
+    pub(super) fn apply_non_active_observation_tx(
         tx: &Transaction<'_>,
-        wid: WorkshopId,
+        observation: &WorkshopObservation,
         existing: Option<&StoredItemMeta>,
         latest_negative: Option<RestrictionMarker>,
-        observed_at: DateTime<Utc>,
-        status: WorkshopItemStatus,
-        source: MetadataSource,
-        reason: &str,
         pending_negatives: &mut HashMap<WorkshopId, Option<RestrictionMarker>>,
         delta: &mut CountsDelta,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<bool>> {
+        let (status, source, reason) = match &observation.outcome {
+            WorkshopFetchOutcome::Found { item }
+                if item.status == WorkshopItemStatus::PrivateOrUnavailable =>
+            {
+                (item.status, item.source, "Steam CM 上游标记私密或不可用")
+            }
+            WorkshopFetchOutcome::Removed { source, reason, .. } => (
+                WorkshopItemStatus::Removed,
+                *source,
+                reason.as_deref().unwrap_or("Steam CM 上游标记已下架"),
+            ),
+            WorkshopFetchOutcome::PrivateOrUnavailable { source, reason, .. } => (
+                WorkshopItemStatus::PrivateOrUnavailable,
+                *source,
+                reason.as_deref().unwrap_or("Steam CM 上游标记私密或不可用"),
+            ),
+            WorkshopFetchOutcome::Found { .. } => return Ok(None),
+        };
+        let wid = observation.outcome.workshop_id();
+        let observed_at = observation.observed_at();
         if let Some(prev) = existing {
             Self::apply_tombstone_tx(tx, prev, observed_at, status, source, reason, delta)?;
             pending_negatives.insert(wid, None);
-            Ok(true)
+            Ok(Some(true))
         } else {
             if let (WorkshopItemStatus::PrivateOrUnavailable, Ok(wid_i64)) =
                 (status, i64::try_from(wid.as_u64()))
@@ -184,7 +202,7 @@ impl ServerRepo {
                     steam_version: latest_negative.and_then(|prev| prev.steam_version),
                 }),
             );
-            Ok(false)
+            Ok(Some(false))
         }
     }
 }

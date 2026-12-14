@@ -3,9 +3,9 @@ use super::addonlist::{
     AddonlistRanks, AddonlistRelMapper,
 };
 use super::hotplug_tx::DeferredLiveHotplug;
-use super::paths_and_locks::{expand_engine_path_aliases, EnginePathAliasResolver};
+use super::paths_and_locks::EnginePathAliasResolver;
 use super::{
-    append_in_game_policy_warnings, hotplug_apply_options, policy_from_snapshot,
+    apply_hotplug_and_update, collect_reload_hints, plan_hotplug_mounts, HotplugApplySpec,
     ADDONLIST_SYNC_FAILED, HOTPLUG_SYNC_QUEUED,
 };
 use crate::engine::L4aEngine;
@@ -15,10 +15,9 @@ use l4a_protocol::{
     CoreEvent, FileRole, HotplugReloadHints, InstallState, LoadPriorityApplyReport,
     LoadPriorityState,
 };
-use l4a_vpk::{inspect_vpk_reload_hints, plan_in_game_vpk_mounts_with_policy};
+use l4a_vpk::InGameVpkMountPlan;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::Path;
 
 pub(super) struct OrderedVpkInventory {
     pub(super) saved_load_order: Vec<AddonId>,
@@ -35,38 +34,31 @@ pub(super) fn collect_ordered_vpk_inventory_from_db(
     let rows = db.list_physical_files()?;
     let saved_load_order = db.list_load_order()?;
 
-    let mut enabled_real: Vec<String> = rows
-        .iter()
-        .filter(|r| r.record.enabled && r.record.role == FileRole::RealAddon)
-        .map(|r| r.record.path.clone())
-        .collect();
-    let mut enabled_disk: Vec<String> = rows
+    let mut enabled_entries: Vec<(String, FileRole)> = rows
         .iter()
         .filter(|r| r.record.enabled && r.record.role != FileRole::Corrupted)
-        .map(|r| r.record.path.clone())
-        .collect();
-    let enabled_dummies: Vec<String> = rows
-        .iter()
-        .filter(|r| {
-            r.record.enabled && matches!(r.record.role, FileRole::DummyV1 | FileRole::DummyV2)
-        })
-        .map(|r| r.record.path.clone())
+        .map(|r| (r.record.path.clone(), r.record.role))
         .collect();
 
     order_vpks_by_priority_and_addonlist(
         cfg,
         &rows,
         &saved_load_order,
-        &mut enabled_real,
+        &mut enabled_entries,
         fallback_head_order,
     );
-    order_vpks_by_priority_and_addonlist(
-        cfg,
-        &rows,
-        &saved_load_order,
-        &mut enabled_disk,
-        fallback_head_order,
-    );
+
+    let enabled_real: Vec<String> = enabled_entries
+        .iter()
+        .filter(|(_, role)| *role == FileRole::RealAddon)
+        .map(|(path, _)| path.clone())
+        .collect();
+    let enabled_dummies: Vec<String> = enabled_entries
+        .iter()
+        .filter(|(_, role)| matches!(role, FileRole::DummyV1 | FileRole::DummyV2))
+        .map(|(path, _)| path.clone())
+        .collect();
+    let enabled_disk: Vec<String> = enabled_entries.into_iter().map(|(path, _)| path).collect();
 
     Ok(OrderedVpkInventory {
         saved_load_order,
@@ -170,21 +162,24 @@ fn sort_installed_addons_by_priority<'a>(
     installed
 }
 
-pub(super) fn order_vpks_by_priority_and_addonlist(
+fn order_vpks_by_priority_and_addonlist(
     cfg: &AppConfig,
     rows: &[crate::db::repo::PhysicalFileRow],
     saved_load_order: &[AddonId],
-    paths: &mut [String],
+    entries: &mut [(String, FileRole)],
     fallback_head_order: &[String],
 ) {
-    if paths.len() <= 1 {
+    if entries.len() <= 1 {
         return;
     }
 
     let addonlist_ctx = resolve_addonlist_context(cfg, true);
     let mapper = AddonlistRelMapper::new(cfg, addonlist_ctx.as_ref().map(|(_, d)| d.as_path()));
     let addonlist_rank = if let Some((ref addonlist_path, ref addons_dir)) = addonlist_ctx {
-        let indexed: HashSet<String> = paths.iter().map(|full| mapper.rel_lower(full)).collect();
+        let indexed: HashSet<String> = entries
+            .iter()
+            .map(|(full, _)| mapper.rel_lower(full))
+            .collect();
         read_addonlist_ranks(addonlist_path, addons_dir, cfg, &indexed)
             .map(|r| r.rank_by_key)
             .unwrap_or_default()
@@ -231,7 +226,7 @@ pub(super) fn order_vpks_by_priority_and_addonlist(
         }
     }
 
-    paths.sort_by_cached_key(|full| {
+    entries.sort_by_cached_key(|(full, _)| {
         let rel_lower = mapper.rel_lower(full);
         let full_lower = win_vpk_match_key(full);
         let r_addonlist = addonlist_rank
@@ -512,24 +507,18 @@ impl L4aEngine {
             let reordered_vpks =
                 compute_reordered_vpks(active_mounted, &desired_vpks, &cfg, &snap.mod_dir);
 
-            let mut effective_mounts = reordered_vpks.clone();
-            let mut deferred_selective = Vec::new();
-            let mut deferred_restricted = Vec::new();
-            if snap.is_connected && !reordered_vpks.is_empty() {
-                let scope_mounted =
-                    expand_engine_path_aliases(&snap.mounted_vpks, &cfg, &snap.mod_dir);
-                let plan = plan_in_game_vpk_mounts_with_policy(
+            let plan = if reordered_vpks.is_empty() {
+                InGameVpkMountPlan::default()
+            } else {
+                plan_hotplug_mounts(
+                    &cfg,
+                    &snap,
                     &reordered_vpks,
                     &inv.enabled_real,
-                    &scope_mounted,
-                    &snap.level_name_short,
+                    &snap.mounted_vpks,
                     false,
-                    policy_from_snapshot(&snap),
-                );
-                effective_mounts = plan.mount_vpks;
-                deferred_selective = plan.deferred_selective_vpks;
-                deferred_restricted = plan.deferred_server_restricted_vpks;
-            }
+                )
+            };
             let server_restricted_in_game = snap.is_connected
                 && snap.addons_restricted_by_server()
                 && !saved_order.is_empty()
@@ -539,44 +528,34 @@ impl L4aEngine {
                 || (snap.is_connected && !saved_order.is_empty() && !desired_vpks.is_empty());
 
             if should_update_hook {
-                let mut hints = HotplugReloadHints::default();
-                for path in &effective_mounts {
-                    if let Ok(file_hints) = inspect_vpk_reload_hints(Path::new(path)) {
-                        hints.merge(&file_hints);
-                    }
-                }
-                let options = hotplug_apply_options(
+                let hints = collect_reload_hints(&plan.mount_vpks);
+                match apply_hotplug_and_update(
+                    &self.game_manager,
                     &cfg,
                     &snap,
-                    &[],
-                    &reordered_vpks,
-                    &desired_vpks,
-                    &inv.enabled_real,
-                );
-                let _mutation_guard = self.game_manager.enter_mutation_rpc();
-                match self.game_manager.bridge().apply_hotplug(
-                    pid,
-                    &[],
-                    &effective_mounts,
-                    &desired_vpks,
-                    &hints,
-                    &options,
+                    &HotplugApplySpec {
+                        pid,
+                        unmounts: &[],
+                        mounts: &plan.mount_vpks,
+                        scope_candidates: &reordered_vpks,
+                        desired: &desired_vpks,
+                        on_disk: &inv.enabled_real,
+                        hints: &hints,
+                        pre_unmount_applied: false,
+                        temporary_restore: false,
+                        restricted_warning: !plan.deferred_server_restricted_vpks.is_empty()
+                            || server_restricted_in_game,
+                        selective_warning: !plan.deferred_selective_vpks.is_empty(),
+                    },
                 ) {
-                    Ok((mut hotplug_report, updated_snap)) => {
-                        append_in_game_policy_warnings(
-                            &mut hotplug_report.warnings,
-                            &snap,
-                            !deferred_restricted.is_empty() || server_restricted_in_game,
-                            !deferred_selective.is_empty(),
-                        );
+                    Ok(hotplug_report) => {
                         for w in &hotplug_report.warnings {
                             if !report.warnings.iter().any(|existing| existing == w) {
                                 report.warnings.push(w.clone());
                             }
                         }
                         report.applied_live =
-                            !effective_mounts.is_empty() && !hotplug_report.mounted_vpks.is_empty();
-                        self.game_manager.update_from_snapshot(&cfg, &updated_snap);
+                            !plan.mount_vpks.is_empty() && !hotplug_report.mounted_vpks.is_empty();
                         if report.applied_live || !hotplug_report.warnings.is_empty() {
                             self.events.emit(CoreEvent::AddonHotplugApplied {
                                 report: hotplug_report,

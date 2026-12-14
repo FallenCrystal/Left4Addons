@@ -1,6 +1,7 @@
 import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { BASE_MCP_SNAPSHOT, mockAdminFetch } from './testHelpers';
 
 vi.mock('./components/OverviewPanel', () => ({
   OverviewPanel: ({ onInspectItem }: { onInspectItem: (id: string) => void }) => (
@@ -27,19 +28,9 @@ it('keeps the override draft and audit reason when the overview polls', async ()
     },
     revisions: [],
   };
-  const fetchMock = vi.fn(async (path: string) => {
-    if (path.endsWith('/auth/me')) {
-      return Response.json({ authenticated: true, username: 'admin' });
-    }
-    if (path.endsWith('/overview')) {
-      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
-    }
-    if (path.endsWith('/items/4201')) {
-      return Response.json(detail);
-    }
-    throw new Error(`Unexpected request ${path}`);
+  const fetchMock = mockAdminFetch({
+    extra: (path) => (path.endsWith('/items/4201') ? Response.json(detail) : undefined),
   });
-  vi.stubGlobal('fetch', fetchMock);
 
   await act(async () => {
     render(<App />);
@@ -65,21 +56,15 @@ it('keeps the override draft and audit reason when the overview polls', async ()
 
 it('keeps the console open on a failed logout and lets the admin retry', async () => {
   let logoutAttempts = 0;
-  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path.endsWith('/auth/me')) {
-      return Response.json({ authenticated: true, username: 'admin', csrfToken: 'fixture-csrf' });
-    }
-    if (path.endsWith('/overview')) {
-      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
-    }
-    if (path.endsWith('/auth/logout')) {
+  mockAdminFetch({
+    csrfToken: 'fixture-csrf',
+    extra: (path, init) => {
+      if (!path.endsWith('/auth/logout')) return undefined;
       expect(new Headers(init?.headers).get('X-L4A-CSRF')).toBe('fixture-csrf');
       if (++logoutAttempts === 1) throw new Error('Offline');
       return Response.json({ ok: true });
-    }
-    throw new Error(`Unexpected request ${path}`);
+    },
   });
-  vi.stubGlobal('fetch', fetchMock);
 
   await act(async () => {
     render(<App />);
@@ -121,22 +106,19 @@ it('reloads overrides on unlock and can explicitly clear a cached download URL',
     },
   };
   let overridePayload: unknown;
-  const fetchMock = vi.fn(async (path: string, init?: RequestInit) => {
-    if (path.endsWith('/auth/me')) return Response.json({ authenticated: true, username: 'admin' });
-    if (path.endsWith('/overview')) {
-      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
-    }
-    if (path.endsWith('/items/4201/override')) {
-      if (init?.method === 'DELETE') return Response.json(unlocked);
-      if (typeof init?.body === 'string') {
-        overridePayload = JSON.parse(init.body);
-        return Response.json(unlocked.item);
+  mockAdminFetch({
+    extra: (path, init) => {
+      if (path.endsWith('/items/4201/override')) {
+        if (init?.method === 'DELETE') return Response.json(unlocked);
+        if (typeof init?.body === 'string') {
+          overridePayload = JSON.parse(init.body);
+          return Response.json(unlocked.item);
+        }
       }
-    }
-    if (path.endsWith('/items/4201')) return Response.json(locked);
-    throw new Error(`Unexpected request ${path}`);
+      if (path.endsWith('/items/4201')) return Response.json(locked);
+      return undefined;
+    },
   });
-  vi.stubGlobal('fetch', fetchMock);
 
   await act(async () => {
     render(<App />);
@@ -164,24 +146,17 @@ it('pauses overview polling while hidden, refreshes on visibility restore, and s
 
   let overviewCalls = 0;
   let resolveSlowOverview: ((res: Response) => void) | null = null;
-  const fetchMock = vi.fn((path: string) => {
-    if (path.endsWith('/auth/me')) {
-      return Promise.resolve(Response.json({ authenticated: true, username: 'admin' }));
-    }
-    if (path.endsWith('/overview')) {
+  mockAdminFetch({
+    overview: () => {
       overviewCalls += 1;
       if (overviewCalls === 2) {
         return new Promise<Response>((resolve) => {
           resolveSlowOverview = resolve;
         });
       }
-      return Promise.resolve(
-        Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
-      );
-    }
-    throw new Error(`Unexpected request ${path}`);
+      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
+    },
   });
-  vi.stubGlobal('fetch', fetchMock);
 
   try {
     await act(async () => {
@@ -233,21 +208,19 @@ it('resumes overview polling after a stalled request reaches its deadline', asyn
   vi.useFakeTimers();
   let overviewCalls = 0;
   let stalledSignal: AbortSignal | null | undefined;
-  vi.stubGlobal('fetch', vi.fn(async (path: string, init?: RequestInit) => {
-    if (path.endsWith('/auth/me')) {
-      return Response.json({ authenticated: true, username: 'admin' });
-    }
-    if (path.endsWith('/overview')) {
+  mockAdminFetch({
+    overview: (_path, init) => {
       if (++overviewCalls === 2) {
         stalledSignal = init?.signal;
         return new Promise<Response>((_, reject) => {
-          stalledSignal?.addEventListener('abort', () => reject(stalledSignal?.reason), { once: true });
+          stalledSignal?.addEventListener('abort', () => reject(stalledSignal?.reason), {
+            once: true,
+          });
         });
       }
       return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
-    }
-    throw new Error(`Unexpected request ${path}`);
-  }));
+    },
+  });
 
   await act(async () => {
     render(<App />);
@@ -269,49 +242,29 @@ it('starts a fresh overview poll when an in-flight poll is superseded by a confi
   vi.useFakeTimers();
   let overviewCalls = 0;
   let resolveStaleOverview: ((res: Response) => void) | null = null;
-  const baseMcp = {
-    configRevision: 'rev-1',
-    config: {
-      enabled: false,
-      origin: 'https://catalog.example.com',
-      toolDescriptions: {},
-      allowImages: false,
-      maxResults: 20,
-      maxPage: 20,
-      imageMaxBytes: 2097152,
-    },
-    active: false,
-  };
 
-  vi.stubGlobal(
-    'fetch',
-    vi.fn((path: string, init?: RequestInit) => {
-      if (path.endsWith('/auth/me')) {
-        return Promise.resolve(
-          Response.json({ authenticated: true, username: 'admin', csrfToken: 'csrf-tok' }),
-        );
+  mockAdminFetch({
+    csrfToken: 'csrf-tok',
+    overview: () => {
+      overviewCalls += 1;
+      if (overviewCalls === 2) {
+        return new Promise<Response>((resolve) => {
+          resolveStaleOverview = resolve;
+        });
       }
-      if (path.endsWith('/overview')) {
-        overviewCalls += 1;
-        if (overviewCalls === 2) {
-          return new Promise<Response>((resolve) => {
-            resolveStaleOverview = resolve;
-          });
-        }
-        return Promise.resolve(
-          Response.json({
-            steam: { connectionState: 'connected', mode: 'anonymous' },
-            mcp: baseMcp,
-          }),
-        );
-      }
+      return Response.json({
+        steam: { connectionState: 'connected', mode: 'anonymous' },
+        mcp: BASE_MCP_SNAPSHOT,
+      });
+    },
+    extra: (path, init) => {
       if (path.endsWith('/admin/config/mcp') && init?.method === 'PATCH') {
         const body = JSON.parse(String(init.body));
-        return Promise.resolve(Response.json({ ...baseMcp, config: body }));
+        return Response.json({ ...BASE_MCP_SNAPSHOT, config: body });
       }
-      throw new Error(`Unexpected request ${path}`);
-    }),
-  );
+      return undefined;
+    },
+  });
 
   await act(async () => {
     render(<App />);
@@ -346,7 +299,7 @@ it('starts a fresh overview poll when an in-flight poll is superseded by a confi
     resolveStaleOverview?.(
       Response.json({
         steam: { connectionState: 'disconnected', mode: 'anonymous' },
-        mcp: baseMcp,
+        mcp: BASE_MCP_SNAPSHOT,
       }),
     );
   });
@@ -356,43 +309,30 @@ it('opens the console shell immediately during startup migration and recovers au
   vi.useFakeTimers();
   let overviewCalls = 0;
 
-  vi.stubGlobal(
-    'fetch',
-    vi.fn((path: string) => {
-      if (path.endsWith('/auth/me')) {
-        return Promise.resolve(Response.json({ authenticated: true, username: 'admin' }));
-      }
-      if (path.endsWith('/overview')) {
-        overviewCalls += 1;
-        if (overviewCalls === 1) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                starting: true,
-                error: '数据库正在执行启动迁移：正在校验全文检索索引…',
-              }),
-              { status: 503, headers: { 'Content-Type': 'application/json' } },
-            ),
-          );
-        }
-        if (overviewCalls === 2) {
-          return Promise.resolve(
-            new Response(
-              JSON.stringify({
-                starting: true,
-                error: '数据库正在执行启动迁移：正在预热目录统计缓存…',
-              }),
-              { status: 503, headers: { 'Content-Type': 'application/json' } },
-            ),
-          );
-        }
-        return Promise.resolve(
-          Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } }),
+  mockAdminFetch({
+    overview: () => {
+      overviewCalls += 1;
+      if (overviewCalls === 1) {
+        return new Response(
+          JSON.stringify({
+            starting: true,
+            error: '数据库正在执行启动迁移：正在校验全文检索索引…',
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
         );
       }
-      throw new Error(`Unexpected request ${path}`);
-    }),
-  );
+      if (overviewCalls === 2) {
+        return new Response(
+          JSON.stringify({
+            starting: true,
+            error: '数据库正在执行启动迁移：正在预热目录统计缓存…',
+          }),
+          { status: 503, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return Response.json({ steam: { connectionState: 'connected', mode: 'anonymous' } });
+    },
+  });
 
   await act(async () => {
     render(<App />);
@@ -422,30 +362,12 @@ it('opens the console shell immediately during startup migration and recovers au
 
 it('switches to MCP tab and preserves unsaved MCP draft across overview polls', async () => {
   vi.useFakeTimers();
-  const fetchMock = vi.fn(async (path: string) => {
-    if (path.endsWith('/auth/me')) {
-      return Response.json({ authenticated: true, username: 'admin' });
-    }
-    if (path.endsWith('/overview')) {
-      return Response.json({
-        steam: { connectionState: 'connected', mode: 'anonymous' },
-        mcp: {
-          config: {
-            enabled: false,
-            origin: 'https://catalog.example.com',
-            toolDescriptions: {},
-            allowImages: false,
-            maxResults: 20,
-            maxPage: 20,
-            imageMaxBytes: 2097152,
-          },
-          active: false,
-        },
-      });
-    }
-    throw new Error(`Unexpected request ${path}`);
+  mockAdminFetch({
+    overview: {
+      steam: { connectionState: 'connected', mode: 'anonymous' },
+      mcp: BASE_MCP_SNAPSHOT,
+    },
   });
-  vi.stubGlobal('fetch', fetchMock);
 
   await act(async () => {
     render(<App />);
@@ -464,4 +386,3 @@ it('switches to MCP tab and preserves unsaved MCP draft across overview polls', 
   expect(nameInput.value).toBe('自定义工坊 MCP');
   expect(screen.getByText('有未保存修改')).toBeTruthy();
 });
-

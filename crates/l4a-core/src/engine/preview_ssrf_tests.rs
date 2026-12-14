@@ -1,78 +1,88 @@
 use super::*;
 use crate::steam::MockSteamBridge;
 use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
+use axum::http::{header, StatusCode};
+use axum::response::IntoResponse;
+use axum::routing::get;
+use axum::Router;
 use std::sync::atomic::AtomicUsize;
 use tempfile::tempdir;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+
+async fn start_test_router(app: Router) -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    addr
+}
 
 #[tokio::test]
 async fn filter_preview_image_blocks_cross_origin_ssrf_redirects_and_path_escapes() {
     // Private internal service that must NEVER be contacted via redirect.
-    let private_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let private_addr = private_listener.local_addr().unwrap();
     let private_hits = Arc::new(AtomicUsize::new(0));
-    let private_hits_bg = Arc::clone(&private_hits);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = private_listener.accept().await else {
-                break;
-            };
-            private_hits_bg.fetch_add(1, Ordering::SeqCst);
-            let _ = socket
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecret")
-                .await;
+    let private_addr = start_test_router(Router::new().fallback({
+        let hits = Arc::clone(&private_hits);
+        move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                "secret"
+            }
         }
-    });
+    }))
+    .await;
 
     // Mirrored Steam CDN fixture: `/ugc/ssrf` redirects to private_addr; `/ugc/same` redirects same-origin.
-    let mirror_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mirror_addr = mirror_listener.local_addr().unwrap();
     let mut jpeg_bytes = Vec::new();
     image::codecs::jpeg::JpegEncoder::new(&mut jpeg_bytes)
         .encode(&[255, 0, 0], 1, 1, image::ExtendedColorType::Rgb8)
         .unwrap();
     let jpeg_bytes = Arc::new(jpeg_bytes);
     let images_served = Arc::new(AtomicUsize::new(0));
-    let images_served_bg = Arc::clone(&images_served);
-    tokio::spawn(async move {
-        loop {
-            let Ok((mut socket, _)) = mirror_listener.accept().await else {
-                break;
-            };
-            let jpeg_bytes = Arc::clone(&jpeg_bytes);
-            let images_served = Arc::clone(&images_served_bg);
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
-                let Ok(n) = socket.read(&mut buf).await else {
-                    return;
-                };
-                let text = String::from_utf8_lossy(&buf[..n]);
-                let path = text
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                if path == "/ugc/ssrf/cover.jpg" {
-                    let resp = format!(
-                        "HTTP/1.1 302 Found\r\nLocation: http://{private_addr}/internal.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                } else if path == "/ugc/same/cover.jpg" {
-                    let resp = "HTTP/1.1 302 Found\r\nLocation: /ugc/same-final/cover.jpg\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                    let _ = socket.write_all(resp.as_bytes()).await;
-                } else {
-                    images_served.fetch_add(1, Ordering::SeqCst);
-                    let head = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        jpeg_bytes.len()
-                    );
-                    let _ = socket.write_all(head.as_bytes()).await;
-                    let _ = socket.write_all(&jpeg_bytes).await;
+    let mirror_addr = start_test_router(
+        Router::new()
+            .route(
+                "/ugc/ssrf/cover.jpg",
+                get(move || async move {
+                    (
+                        StatusCode::FOUND,
+                        [(
+                            header::LOCATION,
+                            format!("http://{private_addr}/internal.jpg"),
+                        )],
+                    )
+                }),
+            )
+            .route(
+                "/ugc/same/cover.jpg",
+                get(|| async {
+                    (
+                        StatusCode::FOUND,
+                        [(header::LOCATION, "/ugc/same-final/cover.jpg")],
+                    )
+                }),
+            )
+            .fallback({
+                let jpeg_bytes = Arc::clone(&jpeg_bytes);
+                let images_served = Arc::clone(&images_served);
+                move || {
+                    let jpeg_bytes = Arc::clone(&jpeg_bytes);
+                    let images_served = Arc::clone(&images_served);
+                    async move {
+                        images_served.fetch_add(1, Ordering::SeqCst);
+                        (
+                            StatusCode::OK,
+                            [(header::CONTENT_TYPE, "image/jpeg")],
+                            (*jpeg_bytes).clone(),
+                        )
+                            .into_response()
+                    }
                 }
-            });
-        }
-    });
+            }),
+    )
+    .await;
 
     let dir = tempdir().unwrap();
     let loading = dir.path().join("addons");

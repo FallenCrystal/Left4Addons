@@ -5,10 +5,12 @@ import { setAppLanguage } from '../i18n';
 import type {
   CoreEvent,
   DashboardSnapshot,
+  FilterEvaluationBatchResponse,
   FilterEvaluationTarget,
   FilterItemVerdict,
   GameInstanceStatus,
 } from '../api/ipc';
+import { createDefaultGameInstanceStatus } from '../api/ipc/gameDefaults';
 
 export const invokeMock = vi.fn();
 let eventHandler: ((ev: { payload: CoreEvent }) => void) | null = null;
@@ -81,36 +83,22 @@ export function createGameStatus(
   overrides: Partial<GameInstanceStatus> = {},
 ): GameInstanceStatus {
   return {
-    state: 'stopped',
-    phase: 'unknown',
-    pid: null,
-    exePath: null,
-    resolvedExePath: null,
-    hookDllStaged: false,
-    insecureMode: false,
-    canAttachHook: false,
-    hookAttached: false,
-    hookProtocolVersion: null,
-    currentMap: null,
-    currentGameMode: null,
-    svPureLevel: 0,
-    serverVanillaMode: false,
-    addonsRestrictedByServer: false,
-    mountedVpkCount: 0,
-    mountedAddonVpks: [],
-    pendingMainMenuSync: false,
-    lastError: null,
+    ...createDefaultGameInstanceStatus(),
     ...overrides,
   };
 }
 
+type VerdictTarget = string | Pick<FilterEvaluationTarget, 'targetKey' | 'revisionHint'>;
+
 export function createSafeVerdict(
-  target: Pick<FilterEvaluationTarget, 'targetKey' | 'revisionHint'>,
+  target: VerdictTarget,
   overrides: Partial<FilterItemVerdict> = {},
 ): FilterItemVerdict {
+  const targetKey = typeof target === 'string' ? target : target.targetKey;
+  const revisionHint = typeof target === 'string' ? undefined : target.revisionHint;
   return {
-    targetKey: target.targetKey,
-    revisionHint: target.revisionHint,
+    targetKey,
+    revisionHint,
     flagged: false,
     decisionSource: 'model_safe',
     evaluatedScore: 0.05,
@@ -124,5 +112,45 @@ export function createSafeVerdict(
     complete: true,
     evaluatedAt: '2026-11-26T00:00:00Z',
     ...overrides,
+  };
+}
+
+export function createFlaggedVerdict(
+  target: VerdictTarget,
+  overrides: Partial<FilterItemVerdict> = {},
+): FilterItemVerdict {
+  return createSafeVerdict(target, {
+    flagged: true,
+    decisionSource: 'model_direct_flag',
+    evaluatedScore: 0.88,
+    probabilities: { prob: 0.88, goreProb: 0.88, nsfwProb: 0.01 },
+    textSensitive: true,
+    titleSensitive: true,
+    descriptionSensitive: true,
+    imageSensitive: true,
+    evaluatedImageIndices: [0],
+    sensitiveImageIndices: [0],
+    ...overrides,
+  });
+}
+
+export function makeEvaluateBatchResponse(
+  policySignature: string,
+  targets: FilterEvaluationTarget[],
+  buildVerdict: (target: FilterEvaluationTarget) => FilterItemVerdict = (t) => createSafeVerdict(t),
+  cacheGeneration?: number,
+): FilterEvaluationBatchResponse {
+  return {
+    policySignature,
+    ...(cacheGeneration !== undefined ? { cacheGeneration } : {}),
+    items: targets.map((t) => {
+      const verdict = buildVerdict(t);
+      return {
+        targetKey: t.targetKey,
+        status: 'completed' as const,
+        complete: verdict.complete,
+        verdict,
+      };
+    }),
   };
 }

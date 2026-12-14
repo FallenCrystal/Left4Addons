@@ -123,17 +123,6 @@ impl L4aEngine {
         Ok(saved)
     }
 
-    pub async fn save_config_async(&self, next: AppConfig) -> Result<AppConfig, CoreError> {
-        let (saved, filter_worker_changed) = self.apply_saved_config(next)?;
-        if filter_worker_changed {
-            let keep_running = saved.filter.enabled;
-            self.local_filter
-                .stop_if_launch_mismatched(keep_running)
-                .await;
-        }
-        Ok(saved)
-    }
-
     pub async fn save_config_nonblocking(
         self: &Arc<Self>,
         next: AppConfig,

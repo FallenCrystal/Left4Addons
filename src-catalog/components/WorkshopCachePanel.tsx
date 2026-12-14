@@ -1,14 +1,14 @@
-import { useCallback, useEffect, useState, type FormEvent, type MouseEvent } from 'react';
+import { useEffect, useState, type FormEvent, type MouseEvent } from 'react';
 import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search } from 'lucide-react';
 import {
   formatBytes,
+  formatErrorMessage,
   formatUnixSeconds,
   refreshAdminItem,
   searchCatalogItems,
   type SearchResponse,
   type WorkshopItemStatus,
 } from '../api';
-import { formatErrorMessage } from './shared/errorMessage';
 import { itemStatusTone } from './shared/statusTone';
 
 export interface WorkshopCachePanelProps {
@@ -25,41 +25,18 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
   const [loading, setLoading] = useState(true);
   const [refreshingId, setRefreshingId] = useState<string | null>(null);
   const [data, setData] = useState<SearchResponse | null>(null);
+  const [reloadTick, setReloadTick] = useState(0);
 
   const pageSize = 25;
 
-  const loadPage = useCallback(
-    async (targetPage: number) => {
-      setLoading(true);
-      try {
-        const res = await searchCatalogItems({
-          q,
-          tag,
-          status,
-          sort,
-          page: targetPage,
-          pageSize,
-        });
-        setData(res);
-      } catch (err) {
-        onNotify(formatErrorMessage(err), 'error');
-      } finally {
-        setLoading(false);
-      }
-    },
-    [onNotify, q, sort, status, tag],
-  );
+  const reloadPage = () => {
+    setLoading(true);
+    setReloadTick((n) => n + 1);
+  };
 
   useEffect(() => {
     let cancelled = false;
-    void searchCatalogItems({
-      q,
-      tag,
-      status,
-      sort,
-      page,
-      pageSize,
-    })
+    void searchCatalogItems({ q, tag, status, sort, page, pageSize })
       .then((res) => {
         if (!cancelled) setData(res);
       })
@@ -72,12 +49,12 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
     return () => {
       cancelled = true;
     };
-  }, [onNotify, page, q, sort, status, tag]);
+  }, [onNotify, page, q, reloadTick, sort, status, tag]);
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (page === 1) {
-      void loadPage(1);
+      reloadPage();
     } else {
       setPage(1);
     }
@@ -88,7 +65,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
     setRefreshingId(workshopId);
     try {
       await refreshAdminItem(workshopId);
-      await loadPage(page);
+      reloadPage();
       onNotify(`已从 Steam CM 强制刷新 #${workshopId}`);
     } catch (err) {
       onNotify(formatErrorMessage(err), 'error');
@@ -108,7 +85,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
             浏览本地 SQLite 已归档的模组与合集、检查 <code className="cat-mono">file_url</code> 直链新鲜度、强制重刷或执行管理员覆写。
           </p>
         </div>
-        <button type="button" className="cat-btn" onClick={() => void loadPage(page)}>
+        <button type="button" className="cat-btn" onClick={reloadPage}>
           <RefreshCw size={14} className={loading ? 'cat-spin' : undefined} />
           <span>刷新列表</span>
         </button>

@@ -1,9 +1,5 @@
-#[path = "support/game.rs"]
-mod game_support;
+mod support;
 
-use game_support::{
-    make_engine_with_hook, setup_fake_game_layout, write_custom_vpk, RecordedEvents,
-};
 use l4a_core::game::mock::{MockGameHookBridge, MockHookCall};
 use l4a_core::game::DiscoveredGameProcess;
 use l4a_core::CoreError;
@@ -16,6 +12,9 @@ use std::fs;
 use std::io;
 use std::path::Path;
 use std::sync::Arc;
+use support::game::{
+    make_engine_with_hook, setup_fake_game_layout, write_custom_vpk, RecordedEvents,
+};
 use tempfile::tempdir;
 
 fn write_mode_pack(path: &Path) {

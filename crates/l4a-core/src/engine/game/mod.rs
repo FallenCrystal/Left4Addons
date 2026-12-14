@@ -26,7 +26,7 @@ use l4a_protocol::{
 };
 use l4a_vpk::{
     inspect_hotplug_vpk_scopes, inspect_vpk_reload_hints, plan_in_game_vpk_mounts_with_policy,
-    ServerAddonPolicy,
+    InGameVpkMountPlan, ServerAddonPolicy,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,6 +43,98 @@ pub(super) const ACTIVE_CUSTOM_MAP_UNLOAD: &str = "i18n:game.errors.activeMapUnl
 
 pub(super) fn has_active_map(snapshot: &HookRuntimeSnapshot) -> bool {
     snapshot.is_in_game && !snapshot.level_name_short.trim().is_empty()
+}
+
+pub(super) fn merge_reload_hints(hints: &mut HotplugReloadHints, paths: &[String]) {
+    for path in paths {
+        if let Ok(file_hints) = inspect_vpk_reload_hints(Path::new(path)) {
+            hints.merge(&file_hints);
+        }
+    }
+}
+
+pub(super) fn collect_reload_hints(paths: &[String]) -> HotplugReloadHints {
+    let mut hints = HotplugReloadHints::default();
+    merge_reload_hints(&mut hints, paths);
+    hints
+}
+
+pub(super) fn plan_hotplug_mounts(
+    cfg: &AppConfig,
+    snap: &HookRuntimeSnapshot,
+    candidates: &[String],
+    on_disk: &[String],
+    scope_mounted_base: &[String],
+    evict_stray_campaigns: bool,
+) -> InGameVpkMountPlan {
+    if !snap.is_connected {
+        return InGameVpkMountPlan {
+            mount_vpks: candidates.to_vec(),
+            ..Default::default()
+        };
+    }
+    let scope_mounted = expand_engine_path_aliases(scope_mounted_base, cfg, &snap.mod_dir);
+    plan_in_game_vpk_mounts_with_policy(
+        candidates,
+        on_disk,
+        &scope_mounted,
+        &snap.level_name_short,
+        evict_stray_campaigns,
+        policy_from_snapshot(snap),
+    )
+}
+
+pub(super) struct HotplugApplySpec<'a> {
+    pub(super) pid: u32,
+    pub(super) unmounts: &'a [String],
+    pub(super) mounts: &'a [String],
+    pub(super) scope_candidates: &'a [String],
+    pub(super) desired: &'a [String],
+    pub(super) on_disk: &'a [String],
+    pub(super) hints: &'a HotplugReloadHints,
+    pub(super) pre_unmount_applied: bool,
+    pub(super) temporary_restore: bool,
+    pub(super) restricted_warning: bool,
+    pub(super) selective_warning: bool,
+}
+
+pub(super) fn apply_hotplug_and_update(
+    game_manager: &crate::game::GameInstanceManager,
+    cfg: &AppConfig,
+    snap: &HookRuntimeSnapshot,
+    spec: &HotplugApplySpec<'_>,
+) -> Result<HotplugSyncReport, CoreError> {
+    let options = HotplugApplyOptions {
+        pre_unmount_applied: spec.pre_unmount_applied,
+        temporary_restore: spec.temporary_restore,
+        ..hotplug_apply_options(
+            cfg,
+            snap,
+            spec.unmounts,
+            spec.scope_candidates,
+            spec.desired,
+            spec.on_disk,
+        )
+    };
+    let (mut report, updated_snap) = {
+        let _mutation_guard = game_manager.enter_mutation_rpc();
+        game_manager.bridge().apply_hotplug(
+            spec.pid,
+            spec.unmounts,
+            spec.mounts,
+            spec.desired,
+            spec.hints,
+            &options,
+        )?
+    };
+    append_in_game_policy_warnings(
+        &mut report.warnings,
+        snap,
+        spec.restricted_warning,
+        spec.selective_warning,
+    );
+    game_manager.update_from_snapshot(cfg, &updated_snap);
+    Ok(report)
 }
 
 pub(super) fn hotplug_apply_options(
@@ -97,7 +189,7 @@ pub(super) fn hotplug_apply_options(
     }
 }
 
-pub(super) fn policy_from_snapshot(snap: &HookRuntimeSnapshot) -> ServerAddonPolicy {
+fn policy_from_snapshot(snap: &HookRuntimeSnapshot) -> ServerAddonPolicy {
     if !snap.is_connected {
         return ServerAddonPolicy::default();
     }
@@ -131,7 +223,7 @@ fn format_server_restriction_warning(snap: &HookRuntimeSnapshot) -> String {
     }
 }
 
-pub(super) fn append_in_game_policy_warnings(
+fn append_in_game_policy_warnings(
     warnings: &mut Vec<String>,
     snap: &HookRuntimeSnapshot,
     restricted: bool,
@@ -510,31 +602,21 @@ impl GameSyncCtx {
             missing_or_reordered
         };
 
-        let mut deferred_restricted_vpks = Vec::new();
-        let mut evicted_restricted_vpks = Vec::new();
-        let to_mount: Vec<String> = if snapshot.is_connected {
-            let scope_mounted =
-                expand_engine_path_aliases(&snapshot.mounted_vpks, &self.config, &snapshot.mod_dir);
-            let plan = plan_in_game_vpk_mounts_with_policy(
-                &raw_to_mount,
-                &post_enabled_vpks,
-                &scope_mounted,
-                &snapshot.level_name_short,
-                force_full_reload,
-                policy_from_snapshot(snapshot),
-            );
-            for stray in plan.stray_mounted_campaign_vpks {
-                push_unique_path(&mut to_unmount, stray);
-            }
-            for restricted in &plan.restricted_mounted_vpks {
-                push_unique_path(&mut to_unmount, restricted.clone());
-            }
-            deferred_restricted_vpks = plan.deferred_server_restricted_vpks;
-            evicted_restricted_vpks = plan.restricted_mounted_vpks;
-            plan.mount_vpks
-        } else {
-            raw_to_mount.clone()
-        };
+        let plan = plan_hotplug_mounts(
+            &self.config,
+            snapshot,
+            &raw_to_mount,
+            &post_enabled_vpks,
+            &snapshot.mounted_vpks,
+            force_full_reload,
+        );
+        for stray in plan.stray_mounted_campaign_vpks {
+            push_unique_path(&mut to_unmount, stray);
+        }
+        for restricted in &plan.restricted_mounted_vpks {
+            push_unique_path(&mut to_unmount, restricted.clone());
+        }
+        let to_mount = plan.mount_vpks;
 
         if snapshot.is_connected && !to_unmount.is_empty() {
             if !has_active_map(snapshot) {
@@ -548,27 +630,24 @@ impl GameSyncCtx {
                 .map(|a| (a.id.clone(), a))
                 .collect();
             let mut check_pool = post_enabled_vpks.clone();
+            let mut probes = Vec::with_capacity(to_unmount.len());
             for u in &to_unmount {
-                let candidate = Path::new(u);
                 let disabled_path = format!("{u}.disabled");
-                if candidate.is_file() {
+                let probe = if Path::new(u).is_file() {
                     push_unique_path(&mut check_pool, u.clone());
+                    u.clone()
                 } else if Path::new(&disabled_path).is_file() {
-                    push_unique_path(&mut check_pool, disabled_path);
-                }
-            }
-            for u in &to_unmount {
-                let disabled_path = format!("{u}.disabled");
-                let probe_str = if Path::new(u).is_file() {
-                    u.as_str()
-                } else if Path::new(&disabled_path).is_file() {
-                    disabled_path.as_str()
+                    push_unique_path(&mut check_pool, disabled_path.clone());
+                    disabled_path
                 } else {
-                    u.as_str()
+                    u.clone()
                 };
+                probes.push(probe);
+            }
+            for probe in probes {
                 check_active_custom_map_unload_conflict(
                     &snapshot.level_name_short,
-                    &[probe_str.to_string()],
+                    &[probe],
                     &check_pool,
                     &addons_by_id,
                     &[],
@@ -580,11 +659,7 @@ impl GameSyncCtx {
         if force_full_reload && !snapshot.addons_restricted_by_server() {
             hints.merge(&HotplugReloadHints::full());
         }
-        for p in &to_mount {
-            if let Ok(file_hints) = inspect_vpk_reload_hints(Path::new(p)) {
-                hints.merge(&file_hints);
-            }
-        }
+        merge_reload_hints(&mut hints, &to_mount);
         for p in &to_unmount {
             if snapshot.is_connected
                 && !path_in_list_with_junctions(active_mounted, p, &self.config, &snapshot.mod_dir)
@@ -603,43 +678,31 @@ impl GameSyncCtx {
             }
         }
 
-        let options = HotplugApplyOptions {
-            pre_unmount_applied: *pre_unmount_hints != HotplugReloadHints::default(),
-            ..hotplug_apply_options(
-                &self.config,
-                snapshot,
-                &to_unmount,
-                &raw_to_mount,
-                &desired_vpks,
-                &post_enabled_vpks,
-            )
-        };
         write_addonlist(addonlist).map_err(|err| {
             tracing::warn!(pid, error = %err, "Failed to write addonlist.txt for manual hotplug");
             CoreError::Conflict(ADDONLIST_SYNC_FAILED.into())
         })?;
-        let (mut report, updated_snapshot) = {
-            let _mutation_guard = self.game_manager.enter_mutation_rpc();
-            self.game_manager.bridge().apply_hotplug(
-                pid,
-                &to_unmount,
-                &to_mount,
-                &desired_vpks,
-                &hints,
-                &options,
-            )?
-        };
-        append_in_game_policy_warnings(
-            &mut report.warnings,
+        let report = apply_hotplug_and_update(
+            &self.game_manager,
+            &self.config,
             snapshot,
-            snapshot.addons_restricted_by_server()
-                && (!deferred_restricted_vpks.is_empty()
-                    || !evicted_restricted_vpks.is_empty()
-                    || force_full_reload),
-            false,
-        );
-        self.game_manager
-            .update_from_snapshot(&self.config, &updated_snapshot);
+            &HotplugApplySpec {
+                pid,
+                unmounts: &to_unmount,
+                mounts: &to_mount,
+                scope_candidates: &raw_to_mount,
+                desired: &desired_vpks,
+                on_disk: &post_enabled_vpks,
+                hints: &hints,
+                pre_unmount_applied: *pre_unmount_hints != HotplugReloadHints::default(),
+                temporary_restore: false,
+                restricted_warning: snapshot.addons_restricted_by_server()
+                    && (!plan.deferred_server_restricted_vpks.is_empty()
+                        || !plan.restricted_mounted_vpks.is_empty()
+                        || force_full_reload),
+                selective_warning: false,
+            },
+        )?;
         self.events.emit(CoreEvent::AddonHotplugApplied {
             report: report.clone(),
         });

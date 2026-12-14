@@ -1,21 +1,17 @@
-#[allow(dead_code)]
 mod support;
 
 use axum::{
     extract::State as AxumState,
     http::{header, StatusCode},
-    response::IntoResponse,
+    response::{IntoResponse, Response},
     routing::{get, post},
     Json, Router,
 };
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use image::{ImageBuffer, Rgb};
-use l4a_core::db::LocalDb;
-use l4a_core::mirror::MirrorRouter;
 use l4a_core::steam::MockSteamBridge;
-use l4a_core::workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
-use l4a_core::{AppPaths, EventSink, L4aEngine, NullEventSink};
+use l4a_core::{EventSink, L4aEngine, NullEventSink};
 use l4a_protocol::{
     AppConfig, ClientFilterConfig, CoreEvent, ExclusionDisplayLevel, FilterDecisionSource,
     FilterEvaluationBatchResponse, FilterEvaluationTarget, FilterItemVerdict, FilterProbabilities,
@@ -24,13 +20,15 @@ use l4a_protocol::{
 };
 use serde_json::{json, Value};
 use std::io::Cursor;
+use std::path::Path;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
-use tokio::net::TcpListener;
 
-use support::{create_test_vpk, make_engine, make_engine_with_events, RecordedEvents};
+use support::{
+    create_test_vpk, make_engine, make_engine_with_events, start_router, RecordedEvents,
+};
 
 fn python_executable() -> &'static str {
     for candidate in ["python3", "python"] {
@@ -50,7 +48,7 @@ fn python_executable() -> &'static str {
 /// Production only supports local stdio workers; these tests keep their axum mocks as the
 /// "model" and bridge them through a real JSONL subprocess. A base URL without a `/predict`
 /// path is probed at `/api/v1/filter/predict` first and then `/predict`.
-fn http_bridge_command(dir: &std::path::Path, url: &str) -> String {
+fn http_bridge_command(dir: &Path, url: &str) -> String {
     let script = dir.join("http_bridge_worker.py");
     std::fs::write(
         &script,
@@ -108,6 +106,103 @@ for raw in sys.stdin:
         python_executable(),
         script.display()
     )
+}
+
+fn write_stdio_worker(
+    dir: &Path,
+    file: &str,
+    model: &str,
+    version: &str,
+    provider: &str,
+    predict_py: &str,
+) -> String {
+    let py = python_executable();
+    let script = dir.join(file);
+    std::fs::write(
+        &script,
+        format!(
+            r#"import json, sys
+INFO = {{"model": {model:?}, "version": {version:?}, "vision_provider": {provider:?}}}
+print(json.dumps({{"event": "ready", **INFO}}), flush=True)
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    req_id = req.get("id")
+    op = req.get("op", "predict")
+    if op == "health":
+        print(json.dumps({{"id": req_id, "status": "ok", **INFO}}), flush=True)
+    elif op == "shutdown":
+        print(json.dumps({{"id": req_id, "status": "shutting_down"}}), flush=True)
+        break
+    elif op == "predict":
+{predict_py}
+    else:
+        print(json.dumps({{"id": req_id, "error": f"unknown op: {{op}}"}}), flush=True)
+"#
+        ),
+    )
+    .unwrap();
+    format!("\"{py}\" \"{}\"", script.display())
+}
+
+struct ChannelEventSink {
+    tx: tokio::sync::mpsc::UnboundedSender<CoreEvent>,
+}
+
+impl EventSink for ChannelEventSink {
+    fn emit(&self, event: CoreEvent) {
+        let _ = self.tx.send(event);
+    }
+}
+
+fn jpeg_response(bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "image/jpeg")],
+        bytes,
+    )
+        .into_response()
+}
+
+fn eval_target(key: &str, title: &str) -> FilterEvaluationTarget {
+    FilterEvaluationTarget {
+        target_key: key.into(),
+        addon_id: None,
+        workshop_id: None,
+        title: title.into(),
+        description: None,
+        tags: Vec::new(),
+        image_sources: Vec::new(),
+        revision_hint: None,
+        bypass_cache: false,
+    }
+}
+
+fn make_filter_engine_with_events(
+    root: &Path,
+    https_only: bool,
+    filter: ClientFilterConfig,
+    events: Arc<dyn EventSink>,
+) -> Arc<L4aEngine> {
+    let loading_dir = root.join("addons");
+    std::fs::create_dir_all(&loading_dir).unwrap();
+    Arc::new(make_engine_with_events(
+        root,
+        AppConfig {
+            loading_dir: loading_dir.to_string_lossy().into_owned(),
+            https_only,
+            filter,
+            ..Default::default()
+        },
+        Arc::new(MockSteamBridge::new(false)),
+        events,
+    ))
+}
+
+fn make_filter_engine(root: &Path, https_only: bool, filter: ClientFilterConfig) -> Arc<L4aEngine> {
+    make_filter_engine_with_events(root, https_only, filter, Arc::new(NullEventSink))
 }
 
 /// Request body accepted by the mocked prediction handlers (snake_case or camelCase keys).
@@ -251,70 +346,39 @@ async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
 
     let img1_route_state = mock_state.clone();
     let img2_route_state = mock_state.clone();
-
     let app = Router::new()
         .route("/api/v1/filter/predict", post(predict_handler))
         .route(
             "/img/safe.jpg",
             get(move || {
                 let bytes = img1_route_state.img1_bytes.clone();
-                async move {
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response()
-                }
+                async move { jpeg_response(bytes) }
             }),
         )
         .route(
             "/img/nsfw.jpg",
             get(move || {
                 let bytes = img2_route_state.img2_bytes.clone();
-                async move {
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response()
-                }
+                async move { jpeg_response(bytes) }
             }),
         )
         .with_state(state_for_predict);
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let base_url = start_router(app).await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
-    let cfg = AppConfig {
-        loading_dir: loading_dir.to_str().unwrap().into(),
-        https_only: false,
-        filter: ClientFilterConfig {
+    let events = Arc::new(RecordedEvents::default());
+    let engine = make_filter_engine_with_events(
+        dir.path(),
+        false,
+        ClientFilterConfig {
             enabled: true,
-            local_command: http_bridge_command(dir.path(), &base_url.clone()),
+            local_command: http_bridge_command(dir.path(), &base_url),
             enable_direct_flag: true,
             flag_threshold: 0.72,
             subdivide_modalities: true,
             modality_threshold: 0.30,
             ..Default::default()
         },
-        ..Default::default()
-    };
-
-    let events = Arc::new(RecordedEvents::default());
-    let engine = make_engine_with_events(
-        dir.path(),
-        cfg,
-        Arc::new(MockSteamBridge::new(false)),
         events.clone(),
     );
     engine.set_allow_loopback_image_urls_for_testing(true);
@@ -326,15 +390,10 @@ async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
     let low_verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:1001".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[LOW] Normal Campaign Map".into(),
                 description: Some("A regular 4-chapter co-op campaign".into()),
                 tags: vec!["Campaign".into()],
                 image_sources: vec![safe_img_url.clone()],
-                revision_hint: None,
-                bypass_cache: false,
+                ..eval_target("ws:1001", "[LOW] Normal Campaign Map")
             }])
             .await
             .unwrap(),
@@ -350,15 +409,10 @@ async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
     let high_img_verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:1002".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[HIGH_IMG_ONLY] innocuous skin name".into(),
                 description: Some("clean text description".into()),
                 tags: vec!["Survivors".into()],
                 image_sources: vec![nsfw_img_url.clone()],
-                revision_hint: None,
-                bypass_cache: false,
+                ..eval_target("ws:1002", "[HIGH_IMG_ONLY] innocuous skin name")
             }])
             .await
             .unwrap(),
@@ -378,26 +432,16 @@ async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
         engine
             .evaluate_filter_items(vec![
                 FilterEvaluationTarget {
-                    target_key: "ws:1005".into(),
-                    addon_id: None,
-                    workshop_id: None,
-                    title: "[HIGH_TXT_ONLY] Explicit R18 Title".into(),
                     description: Some("Innocent body text".into()),
                     tags: vec!["Skin".into()],
                     image_sources: vec![safe_img_url.clone()],
-                    revision_hint: None,
-                    bypass_cache: false,
+                    ..eval_target("ws:1005", "[HIGH_TXT_ONLY] Explicit R18 Title")
                 },
                 FilterEvaluationTarget {
-                    target_key: "ws:1006".into(),
-                    addon_id: None,
-                    workshop_id: None,
-                    title: "[MULTI_IMG] Pack With Mixed Screenshots".into(),
                     description: Some("Pack of textures".into()),
                     tags: vec!["Skin".into()],
                     image_sources: vec![safe_img_url.clone(), nsfw_img_url.clone()],
-                    revision_hint: None,
-                    bypass_cache: false,
+                    ..eval_target("ws:1006", "[MULTI_IMG] Pack With Mixed Screenshots")
                 },
             ])
             .await
@@ -424,15 +468,10 @@ async fn evaluator_direct_flag_modality_subdivision_and_cache_end_to_end() {
     let cached_again = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:1006".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[MULTI_IMG] Pack With Mixed Screenshots".into(),
                 description: Some("Pack of textures".into()),
                 tags: vec!["Skin".into()],
                 image_sources: vec![safe_img_url, nsfw_img_url],
-                revision_hint: None,
-                bypass_cache: false,
+                ..eval_target("ws:1006", "[MULTI_IMG] Pack With Mixed Screenshots")
             }])
             .await
             .unwrap(),
@@ -550,7 +589,7 @@ async fn large_preview_images_are_passed_through_unchanged_to_the_filter() {
 
     let seen_payloads = Arc::new(Mutex::new(Vec::<String>::new()));
     let seen_ref = seen_payloads.clone();
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/predict",
         post(move |Json(req): Json<RawFilterPredictRequest>| {
             let seen_ref = seen_ref.clone();
@@ -559,42 +598,25 @@ async fn large_preview_images_are_passed_through_unchanged_to_the_filter() {
                 Json(json!({ "prob": 0.02, "gore_prob": 0.01, "nsfw_prob": 0.02 }))
             }
         }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("http://{addr}")),
-                ..Default::default()
-            },
+        true,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &base_url),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
 
     let verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:9002".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Huge Screenshot Map".into(),
-                description: None,
-                tags: Vec::new(),
                 image_sources: vec![big_data_url],
-                revision_hint: None,
-                bypass_cache: false,
+                ..eval_target("ws:9002", "Huge Screenshot Map")
             }])
             .await
             .unwrap(),
@@ -613,7 +635,7 @@ async fn large_preview_images_are_passed_through_unchanged_to_the_filter() {
 
 #[tokio::test]
 async fn direct_flag_disabled_returns_model_safe() {
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/api/v1/filter/predict",
         post(|Json(_req): Json<FilterPredictRequest>| async move {
             Json(FilterProbabilities {
@@ -625,50 +647,26 @@ async fn direct_flag_disabled_returns_model_safe() {
                 ..Default::default()
             })
         }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
     // enable_direct_flag = false -> must return ModelSafe even at prob=0.96
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &base_url),
-                enable_direct_flag: false,
-                flag_threshold: 0.72,
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &base_url),
+            enable_direct_flag: false,
+            flag_threshold: 0.72,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
 
     let direct_off = unwrap_verdicts(
         engine
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:2001".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[DIRECT_OFF] High Score Mod".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
+            .evaluate_filter_items(vec![eval_target("ws:2001", "[DIRECT_OFF] High Score Mod")])
             .await
             .unwrap(),
     );
@@ -690,140 +688,90 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     let predict_calls_route = predict_calls.clone();
     let nsfw_b64_route = nsfw_b64.clone();
 
-    let app = Router::new()
-        .route(
-            "/predict",
-            post(move |Json(req): Json<FilterPredictRequest>| {
-                let predict_calls_route = predict_calls_route.clone();
-                let nsfw_b64_route = nsfw_b64_route.clone();
-                async move {
-                    predict_calls_route.fetch_add(1, Ordering::SeqCst);
-                    let title = req.title.unwrap_or_default();
-                    if title.contains("[SERVER_BOOM]") {
-                        return (
-                            StatusCode::INTERNAL_SERVER_ERROR,
-                            Json(json!({"error": "simulated backend failure"})),
-                        )
-                            .into_response();
-                    }
-                    let has_nsfw_img = req.images_base64.iter().any(|b| b == &nsfw_b64_route);
-                    let p = if has_nsfw_img || title.contains("[FLAG_ME]") {
-                        0.91
-                    } else {
-                        0.04
-                    };
-                    (
-                        StatusCode::OK,
-                        Json(FilterProbabilities {
-                            prob: p,
-                            gore_prob: 0.01,
-                            nsfw_prob: p,
-                            text_prob: Some(if title.contains("[FLAG_ME]") {
-                                0.91
-                            } else {
-                                0.04
-                            }),
-                            title_prob: Some(if title.contains("[FLAG_ME]") {
-                                0.91
-                            } else {
-                                0.04
-                            }),
-                            image_prob: has_nsfw_img.then_some(0.91),
-                            per_image_probs: if has_nsfw_img { vec![0.91] } else { vec![] },
-                            ..Default::default()
-                        }),
-                    )
-                        .into_response()
-                }
-            }),
-        )
-        .route(
-            "/flaky-nsfw.jpg",
-            get(move || {
-                let ready = img_flag_route.load(Ordering::SeqCst);
-                let bytes = nsfw_jpeg.clone();
-                async move {
-                    if !ready {
-                        (StatusCode::SERVICE_UNAVAILABLE, Vec::<u8>::new()).into_response()
-                    } else {
+    let base_url = start_router(
+        Router::new()
+            .route(
+                "/predict",
+                post(move |Json(req): Json<FilterPredictRequest>| {
+                    let predict_calls_route = predict_calls_route.clone();
+                    let nsfw_b64_route = nsfw_b64_route.clone();
+                    async move {
+                        predict_calls_route.fetch_add(1, Ordering::SeqCst);
+                        let title = req.title.unwrap_or_default();
+                        if title.contains("[SERVER_BOOM]") {
+                            return (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                Json(json!({"error": "simulated backend failure"})),
+                            )
+                                .into_response();
+                        }
+                        let has_nsfw_img = req.images_base64.iter().any(|b| b == &nsfw_b64_route);
+                        let p = if has_nsfw_img || title.contains("[FLAG_ME]") {
+                            0.91
+                        } else {
+                            0.04
+                        };
+                        let text_p = if title.contains("[FLAG_ME]") {
+                            0.91
+                        } else {
+                            0.04
+                        };
                         (
                             StatusCode::OK,
-                            [(header::CONTENT_TYPE, "image/jpeg")],
-                            bytes,
+                            Json(FilterProbabilities {
+                                prob: p,
+                                gore_prob: 0.01,
+                                nsfw_prob: p,
+                                text_prob: Some(text_p),
+                                title_prob: Some(text_p),
+                                image_prob: has_nsfw_img.then_some(0.91),
+                                per_image_probs: if has_nsfw_img { vec![0.91] } else { vec![] },
+                                ..Default::default()
+                            }),
                         )
                             .into_response()
                     }
-                }
-            }),
-        );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+                }),
+            )
+            .route(
+                "/flaky-nsfw.jpg",
+                get(move || {
+                    let ready = img_flag_route.load(Ordering::SeqCst);
+                    let bytes = nsfw_jpeg.clone();
+                    async move {
+                        if !ready {
+                            (StatusCode::SERVICE_UNAVAILABLE, Vec::<u8>::new()).into_response()
+                        } else {
+                            jpeg_response(bytes)
+                        }
+                    }
+                }),
+            ),
+    )
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
     let events = Arc::new(RecordedEvents::default());
-    let engine = make_engine_with_events(
+    let engine = make_filter_engine_with_events(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: true,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-                ..Default::default()
-            },
+        true,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
         events.clone(),
     );
     engine.set_allow_loopback_image_urls_for_testing(true);
 
     // 1. Batch with duplicate (target_key, content_sig) + 1 failing item + 1 valid flagged item
-    let dup_target = FilterEvaluationTarget {
-        target_key: "addon:workshop:3001".into(),
-        addon_id: None,
-        workshop_id: None,
-        title: "Clean Map".into(),
-        description: None,
-        tags: vec![],
-        image_sources: vec![],
-        revision_hint: None,
-        bypass_cache: false,
-    };
+    let dup_target = eval_target("addon:workshop:3001", "Clean Map");
     let batch_res = engine
         .evaluate_filter_items(vec![
             dup_target.clone(),
             dup_target.clone(),
-            FilterEvaluationTarget {
-                target_key: "addon:workshop:3002".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[SERVER_BOOM] Broken Item".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            },
-            FilterEvaluationTarget {
-                target_key: "addon:workshop:3003".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[FLAG_ME] Adult Mod".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            },
+            eval_target("addon:workshop:3002", "[SERVER_BOOM] Broken Item"),
+            eval_target("addon:workshop:3003", "[FLAG_ME] Adult Mod"),
         ])
         .await
         .unwrap();
@@ -892,15 +840,8 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     let flaky_url = format!("{base_url}/flaky-nsfw.jpg");
     let first_try = engine
         .evaluate_filter_items(vec![FilterEvaluationTarget {
-            target_key: "ws:3099".into(),
-            addon_id: None,
-            workshop_id: None,
-            title: "Innocent Title With NSFW Preview".into(),
-            description: None,
-            tags: vec![],
             image_sources: vec![flaky_url.clone()],
-            revision_hint: None,
-            bypass_cache: false,
+            ..eval_target("ws:3099", "Innocent Title With NSFW Preview")
         }])
         .await
         .unwrap();
@@ -932,15 +873,8 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     let second_try = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:3099".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Innocent Title With NSFW Preview".into(),
-                description: None,
-                tags: vec![],
                 image_sources: vec![flaky_url],
-                revision_hint: None,
-                bypass_cache: false,
+                ..eval_target("ws:3099", "Innocent Title With NSFW Preview")
             }])
             .await
             .unwrap(),
@@ -953,7 +887,7 @@ async fn batch_partial_failure_dedup_fail_open_cache_guard_and_snapshot_verdicts
     // 3. Stale policy_sig pruning: changing threshold via save_config prunes old policy rows immediately
     let mut updated_cfg = engine.config();
     updated_cfg.filter.flag_threshold = 0.65;
-    engine.save_config_async(updated_cfg).await.unwrap();
+    engine.save_config_nonblocking(updated_cfg).await.unwrap();
     let _ = engine
         .evaluate_filter_items(vec![dup_target])
         .await
@@ -1132,78 +1066,56 @@ preset = "strict"
     let hits_ref = loopback_img_hits.clone();
     let jpeg = make_tiny_jpeg(250, 10, 10);
 
-    let app = Router::new()
-        .route(
-            "/secret-internal.jpg",
-            get(move || {
-                let hits_ref = hits_ref.clone();
-                let bytes = jpeg.clone();
-                async move {
-                    hits_ref.fetch_add(1, Ordering::SeqCst);
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response()
-                }
-            }),
-        )
-        .route(
-            "/predict",
-            post(|Json(req): Json<RawFilterPredictRequest>| async move {
-                assert!(
-                    req.images_base64.is_empty() && req.image_base64.is_none(),
-                    "blocked SSRF URL must never be forwarded or uploaded"
-                );
-                Json(FilterProbabilities {
-                    prob: 0.05,
-                    gore_prob: 0.01,
-                    nsfw_prob: 0.04,
-                    ..Default::default()
-                })
-            }),
-        );
+    let base_url = start_router(
+        Router::new()
+            .route(
+                "/secret-internal.jpg",
+                get(move || {
+                    let hits_ref = hits_ref.clone();
+                    let bytes = jpeg.clone();
+                    async move {
+                        hits_ref.fetch_add(1, Ordering::SeqCst);
+                        jpeg_response(bytes)
+                    }
+                }),
+            )
+            .route(
+                "/predict",
+                post(|Json(req): Json<RawFilterPredictRequest>| async move {
+                    assert!(
+                        req.images_base64.is_empty() && req.image_base64.is_none(),
+                        "blocked SSRF URL must never be forwarded or uploaded"
+                    );
+                    Json(FilterProbabilities {
+                        prob: 0.05,
+                        gore_prob: 0.01,
+                        nsfw_prob: 0.04,
+                        ..Default::default()
+                    })
+                }),
+            ),
+    )
+    .await;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: true,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-                ..Default::default()
-            },
+        true,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
     // Intentionally do NOT call set_allow_loopback_image_urls_for_testing(true)!
     let _ = engine
         .evaluate_filter_items(vec![FilterEvaluationTarget {
-            target_key: "ws:8888".into(),
-            addon_id: None,
-            workshop_id: None,
-            title: "SSRF Probe Addon".into(),
-            description: None,
-            tags: vec![],
             image_sources: vec![
                 format!("{base_url}/secret-internal.jpg"),
                 "http://169.254.169.254/latest/meta-data/".into(),
                 "https://evil.example.com/track.jpg".into(),
             ],
-            revision_hint: None,
             bypass_cache: true,
+            ..eval_target("ws:8888", "SSRF Probe Addon")
         }])
         .await
         .unwrap();
@@ -1228,7 +1140,7 @@ async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
     let strict_nsfw_b64 = nsfw_b64.clone();
     let saw_snake_images = Arc::new(AtomicUsize::new(0));
     let saw_ref = saw_snake_images.clone();
-    let strict_app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/predict",
         post(move |Json(raw): Json<Value>| {
             let strict_nsfw_b64 = strict_nsfw_b64.clone();
@@ -1268,47 +1180,30 @@ async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
                     .into_response()
             }
         }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, strict_app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("http://{addr}")),
-                subdivide_modalities: true,
-                modality_threshold: 0.30,
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &base_url),
+            subdivide_modalities: true,
+            modality_threshold: 0.30,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
 
     let custom_verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:9100".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Clean Title".into(),
                 description: Some("Clean desc".into()),
                 tags: vec!["Skin".into()],
                 image_sources: vec![safe_data_url.clone(), nsfw_data_url.clone()],
                 revision_hint: Some("rev-custom".into()),
-                bypass_cache: false,
+                ..eval_target("ws:9100", "Clean Title")
             }])
             .await
             .unwrap(),
@@ -1321,53 +1216,36 @@ async fn raw_predict_snake_case_wire_format_through_stdio_workers() {
 
     // 2. Local mode: spawn a strict Python JSONL stdio worker that errors if `imagesBase64` /
     //    `imageBase64` is sent, requires `images_base64`, and verifies slot 1 identification.
-    let py = python_executable();
-    let worker_py = dir.path().join("strict_snake_stdio.py");
-    let py_script = format!(
-        r#"import json, sys
-NSFW_B64 = "{nsfw_b64}"
-print(json.dumps({{"event": "ready", "model": "MockSnakeModel", "version": "1.0.0", "vision_provider": "CPUExecutionProvider"}}), flush=True)
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    req_id = req.get("id")
-    op = req.get("op", "predict")
-    if op == "health":
-        print(json.dumps({{"id": req_id, "status": "ok"}}), flush=True)
-        continue
-    if op == "shutdown":
-        print(json.dumps({{"id": req_id, "status": "shutting_down"}}), flush=True)
-        break
-    if "imagesBase64" in req or "imageBase64" in req:
-        print(json.dumps({{"id": req_id, "error": "camelCase image field rejected"}}), flush=True)
-        continue
-    imgs = req.get("images_base64") or []
-    p = 0.93 if NSFW_B64 in imgs else 0.02
-    print(json.dumps({{"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}}), flush=True)
-"#
+    let worker_cmd = write_stdio_worker(
+        dir.path(),
+        "strict_snake_stdio.py",
+        "MockSnakeModel",
+        "1.0.0",
+        "CPUExecutionProvider",
+        &format!(
+            r#"        if "imagesBase64" in req or "imageBase64" in req:
+            print(json.dumps({{"id": req_id, "error": "camelCase image field rejected"}}), flush=True)
+            continue
+        imgs = req.get("images_base64") or []
+        p = 0.93 if "{nsfw_b64}" in imgs else 0.02
+        print(json.dumps({{"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}}), flush=True)"#
+        ),
     );
-    std::fs::write(&worker_py, py_script).unwrap();
 
     let mut local_cfg = engine.config();
-    local_cfg.filter.local_command = format!("\"{py}\" \"{}\"", worker_py.display());
+    local_cfg.filter.local_command = worker_cmd;
     local_cfg.filter.max_images = 4;
-    engine.save_config_async(local_cfg).await.unwrap();
+    engine.save_config_nonblocking(local_cfg).await.unwrap();
 
     engine.start_local_filter_service().await.unwrap();
     let local_verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:9101".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Clean Local Addon".into(),
                 description: Some("Clean local desc".into()),
                 tags: vec!["Skin".into()],
                 image_sources: vec![safe_data_url, nsfw_data_url],
                 revision_hint: Some("rev-local".into()),
-                bypass_cache: false,
+                ..eval_target("ws:9101", "Clean Local Addon")
             }])
             .await
             .unwrap(),
@@ -1381,7 +1259,7 @@ for raw in sys.stdin:
 
 #[tokio::test]
 async fn in_place_addon_vpk_rescan_invalidates_snapshot_cached_filter_verdict() {
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/predict",
         post(|Json(req): Json<RawFilterPredictRequest>| async move {
             let title = req.title.unwrap_or_default();
@@ -1399,12 +1277,8 @@ async fn in_place_addon_vpk_rescan_invalidates_snapshot_cached_filter_verdict() 
                 ..Default::default()
             })
         }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
     let loading_dir = dir.path().join("addons");
@@ -1419,19 +1293,14 @@ async fn in_place_addon_vpk_rescan_invalidates_snapshot_cached_filter_verdict() 
         b"v1-safe-bytes",
     );
 
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
 
     let snap1 = engine.scan().unwrap();
@@ -1483,100 +1352,75 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
     let nsfw_b64 = STANDARD.encode(&nsfw_jpeg);
     let nsfw_b64_pred = nsfw_b64.clone();
 
-    let app = Router::new()
-        .route(
-            "/predict",
-            post(move |Json(req): Json<RawFilterPredictRequest>| {
-                let nsfw_b64_pred = nsfw_b64_pred.clone();
-                async move {
-                    if req.title.as_deref().unwrap_or("").contains("[HARD_FAIL]") {
-                        return (
-                            StatusCode::BAD_GATEWAY,
-                            Json(json!({"error": "upstream down"})),
+    let base_url = start_router(
+        Router::new()
+            .route(
+                "/predict",
+                post(move |Json(req): Json<RawFilterPredictRequest>| {
+                    let nsfw_b64_pred = nsfw_b64_pred.clone();
+                    async move {
+                        if req.title.as_deref().unwrap_or("").contains("[HARD_FAIL]") {
+                            return (
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({"error": "upstream down"})),
+                            )
+                                .into_response();
+                        }
+                        let per_img: Vec<f32> = req
+                            .images_base64
+                            .iter()
+                            .map(|b| if b == &nsfw_b64_pred { 0.94 } else { 0.02 })
+                            .collect();
+                        let max_img = per_img.iter().copied().fold(0.0_f32, f32::max);
+                        (
+                            StatusCode::OK,
+                            Json(FilterProbabilities {
+                                prob: max_img.max(0.02),
+                                gore_prob: 0.01,
+                                nsfw_prob: max_img.max(0.02),
+                                text_prob: Some(0.02),
+                                title_prob: Some(0.02),
+                                image_prob: (!per_img.is_empty()).then_some(max_img),
+                                per_image_probs: per_img,
+                                ..Default::default()
+                            }),
                         )
-                            .into_response();
+                            .into_response()
                     }
-                    let per_img: Vec<f32> = req
-                        .images_base64
-                        .iter()
-                        .map(|b| if b == &nsfw_b64_pred { 0.94 } else { 0.02 })
-                        .collect();
-                    let max_img = per_img.iter().copied().fold(0.0_f32, f32::max);
-                    (
-                        StatusCode::OK,
-                        Json(FilterProbabilities {
-                            prob: max_img.max(0.02),
-                            gore_prob: 0.01,
-                            nsfw_prob: max_img.max(0.02),
-                            text_prob: Some(0.02),
-                            title_prob: Some(0.02),
-                            image_prob: (!per_img.is_empty()).then_some(max_img),
-                            per_image_probs: per_img,
-                            ..Default::default()
-                        }),
-                    )
-                        .into_response()
-                }
-            }),
-        )
-        .route(
-            "/img/missing_0.jpg",
-            get(|| async { (StatusCode::NOT_FOUND, Vec::<u8>::new()).into_response() }),
-        )
-        .route(
-            "/img/safe_1.jpg",
-            get(move || {
-                let bytes = safe_jpeg.clone();
-                async move {
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response()
-                }
-            }),
-        )
-        .route(
-            "/img/nsfw_2.jpg",
-            get(move || {
-                let bytes = nsfw_jpeg.clone();
-                async move {
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response()
-                }
-            }),
-        );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+                }),
+            )
+            .route(
+                "/img/missing_0.jpg",
+                get(|| async { (StatusCode::NOT_FOUND, Vec::<u8>::new()).into_response() }),
+            )
+            .route(
+                "/img/safe_1.jpg",
+                get(move || {
+                    let bytes = safe_jpeg.clone();
+                    async move { jpeg_response(bytes) }
+                }),
+            )
+            .route(
+                "/img/nsfw_2.jpg",
+                get(move || {
+                    let bytes = nsfw_jpeg.clone();
+                    async move { jpeg_response(bytes) }
+                }),
+            ),
+    )
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
-                subdivide_modalities: true,
-                modality_threshold: 0.30,
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
+            subdivide_modalities: true,
+            modality_threshold: 0.30,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
     engine.set_allow_loopback_image_urls_for_testing(true);
 
@@ -1588,39 +1432,23 @@ async fn gallery_slot_mapping_with_404_gap_incomplete_safe_and_failed_outcomes()
         .evaluate_filter_items(vec![
             // Item A: slot 0 404s, slot 1 safe, slot 2 NSFW -> evaluated=[1, 2], sensitive=[2], complete=true
             FilterEvaluationTarget {
-                target_key: "ws:slot-flagged".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Gallery With Missing Cover".into(),
-                description: None,
-                tags: vec![],
                 image_sources: vec![url_0_404.clone(), url_1_safe.clone(), url_2_nsfw],
                 revision_hint: Some("r1".into()),
-                bypass_cache: false,
+                ..eval_target("ws:slot-flagged", "Gallery With Missing Cover")
             },
             // Item B: slot 0 404s, slot 1 safe -> unflagged with load error -> complete=false!
             FilterEvaluationTarget {
-                target_key: "ws:slot-incomplete-safe".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Safe Item With Missing Gallery Slot".into(),
-                description: None,
-                tags: vec![],
                 image_sources: vec![url_0_404, url_1_safe],
                 revision_hint: Some("r1".into()),
-                bypass_cache: false,
+                ..eval_target(
+                    "ws:slot-incomplete-safe",
+                    "Safe Item With Missing Gallery Slot",
+                )
             },
             // Item C: backend 502 -> FilterTargetOutcome::Failed
             FilterEvaluationTarget {
-                target_key: "ws:slot-failed".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[HARD_FAIL] Broken Upstream".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
                 revision_hint: Some("r1".into()),
-                bypass_cache: false,
+                ..eval_target("ws:slot-failed", "[HARD_FAIL] Broken Upstream")
             },
         ])
         .await
@@ -1664,74 +1492,56 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
     let nsfw_data_url = format!("data:image/jpeg;base64,{nsfw_b64}");
 
     let nsfw_b64_pred = nsfw_b64.clone();
-    let app = Router::new()
-        .route(
-            "/api/v1/filter/predict",
-            post(move |Json(req): Json<FilterPredictRequest>| {
-                let nsfw_b64_pred = nsfw_b64_pred.clone();
-                async move {
-                    assert!(
-                        req.image_urls.is_empty(),
-                        "mixed remote + inline sources must send all images in slot order via images_base64"
-                    );
-                    let per_img: Vec<f32> = req
-                        .images_base64
-                        .iter()
-                        .map(|b| if b == &nsfw_b64_pred { 0.93 } else { 0.02 })
-                        .collect();
-                    Json(FilterProbabilities {
-                        prob: 0.93,
-                        gore_prob: 0.01,
-                        nsfw_prob: 0.93,
-                        text_prob: Some(0.02),
-                        title_prob: Some(0.02),
-                        image_prob: Some(0.93),
-                        per_image_probs: per_img,
-                        ..Default::default()
-                    })
-                }
-            }),
-        )
-        .route(
-            "/remote-safe-slot0.jpg",
-            get(move || {
-                let bytes = safe_jpeg.clone();
-                async move {
-                    (
-                        StatusCode::OK,
-                        [(header::CONTENT_TYPE, "image/jpeg")],
-                        bytes,
-                    )
-                        .into_response()
-                }
-            }),
-        );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let base_url = format!("http://{addr}");
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    let base_url = start_router(
+        Router::new()
+            .route(
+                "/api/v1/filter/predict",
+                post(move |Json(req): Json<FilterPredictRequest>| {
+                    let nsfw_b64_pred = nsfw_b64_pred.clone();
+                    async move {
+                        assert!(
+                            req.image_urls.is_empty(),
+                            "mixed remote + inline sources must send all images in slot order via images_base64"
+                        );
+                        let per_img: Vec<f32> = req
+                            .images_base64
+                            .iter()
+                            .map(|b| if b == &nsfw_b64_pred { 0.93 } else { 0.02 })
+                            .collect();
+                        Json(FilterProbabilities {
+                            prob: 0.93,
+                            gore_prob: 0.01,
+                            nsfw_prob: 0.93,
+                            text_prob: Some(0.02),
+                            title_prob: Some(0.02),
+                            image_prob: Some(0.93),
+                            per_image_probs: per_img,
+                            ..Default::default()
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/remote-safe-slot0.jpg",
+                get(move || {
+                    let bytes = safe_jpeg.clone();
+                    async move { jpeg_response(bytes) }
+                }),
+            ),
+    )
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &base_url.clone()),
-                subdivide_modalities: true,
-                modality_threshold: 0.30,
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &base_url),
+            subdivide_modalities: true,
+            modality_threshold: 0.30,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
     engine.set_allow_loopback_image_urls_for_testing(true);
 
@@ -1739,15 +1549,8 @@ async fn mixed_local_and_remote_images_preserve_exact_gallery_slot_order() {
     let verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:mixed-gallery-slots".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Mixed Gallery Item".into(),
-                description: None,
-                tags: vec![],
                 image_sources: vec![format!("{base_url}/remote-safe-slot0.jpg"), nsfw_data_url],
-                revision_hint: None,
-                bypass_cache: false,
+                ..eval_target("ws:mixed-gallery-slots", "Mixed Gallery Item")
             }])
             .await
             .unwrap(),
@@ -1768,7 +1571,7 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
     let entered_route = slow_entered.clone();
     let release_route = slow_release.clone();
 
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/predict",
         post(move |Json(req): Json<RawFilterPredictRequest>| {
             let entered_route = entered_route.clone();
@@ -1789,47 +1592,28 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
                 })
             }
         }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = Arc::new(make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
-                flag_threshold: 0.72,
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
+            flag_threshold: 0.72,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
-    ));
+    );
 
     let engine_slow = engine.clone();
     let slow_task = tokio::spawn(async move {
         engine_slow
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:slow-old".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[SLOW_OLD_POLICY] In-Flight Item".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
+            .evaluate_filter_items(vec![eval_target(
+                "ws:slow-old",
+                "[SLOW_OLD_POLICY] In-Flight Item",
+            )])
             .await
             .unwrap()
     });
@@ -1839,24 +1623,14 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
     // Switch active policy while `ws:slow-old` is in flight, and populate active policy's cache!
     let mut next_cfg = engine.config();
     next_cfg.filter.flag_threshold = 0.55;
-    engine.save_config_async(next_cfg).await.unwrap();
+    engine.save_config_nonblocking(next_cfg).await.unwrap();
 
     // The single stdio worker is busy with the old-policy item, so the active-policy item queues
     // behind it and completes right after the old evaluation finishes late.
     let engine_fast = engine.clone();
     let fast_task = tokio::spawn(async move {
         engine_fast
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:fast-new".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Active Policy Item".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
+            .evaluate_filter_items(vec![eval_target("ws:fast-new", "Active Policy Item")])
             .await
             .unwrap()
     });
@@ -1877,17 +1651,10 @@ async fn late_finishing_old_policy_evaluation_never_prunes_active_policy_cache()
     let engine_slow = engine.clone();
     let slow_task = tokio::spawn(async move {
         engine_slow
-            .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:before-clear".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[SLOW_OLD_POLICY] Waiting during cache clear".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
-                revision_hint: None,
-                bypass_cache: false,
-            }])
+            .evaluate_filter_items(vec![eval_target(
+                "ws:before-clear",
+                "[SLOW_OLD_POLICY] Waiting during cache clear",
+            )])
             .await
             .unwrap()
     });
@@ -1913,7 +1680,7 @@ async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are
     let in_flight_ref = in_flight.clone();
     let peak_ref = peak_in_flight.clone();
 
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/predict",
         post(move |Json(_req): Json<RawFilterPredictRequest>| {
             let in_flight_ref = in_flight_ref.clone();
@@ -1933,48 +1700,30 @@ async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are
                 })
             }
         }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = Arc::new(make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
-    ));
+    );
 
     // 1. Malformed multibyte UTF-8 `data:` image inputs must never panic
     let unicode_batch = engine
         .evaluate_filter_items(vec![FilterEvaluationTarget {
-            target_key: "ws:unicode-malformed".into(),
-            addon_id: None,
-            workshop_id: None,
-            title: "Unicode Malformed Data URL Test".into(),
-            description: None,
-            tags: vec![],
             image_sources: vec![
                 "data:中文;base64,AAA".into(),
                 "data:image/中文;base64,AAA".into(),
                 "中文".into(),
             ],
-            revision_hint: None,
             bypass_cache: true,
+            ..eval_target("ws:unicode-malformed", "Unicode Malformed Data URL Test")
         }])
         .await
         .unwrap();
@@ -1994,16 +1743,11 @@ async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are
         let eng = engine.clone();
         handles.push(tokio::spawn(async move {
             let targets: Vec<FilterEvaluationTarget> = (0..4)
-                .map(|i| FilterEvaluationTarget {
-                    target_key: format!("ws:conc-{batch_idx}-{i}"),
-                    addon_id: None,
-                    workshop_id: None,
-                    title: format!("Concurrent Item {batch_idx}-{i}"),
-                    description: None,
-                    tags: vec![],
-                    image_sources: vec![],
-                    revision_hint: None,
-                    bypass_cache: false,
+                .map(|i| {
+                    eval_target(
+                        &format!("ws:conc-{batch_idx}-{i}"),
+                        &format!("Concurrent Item {batch_idx}-{i}"),
+                    )
                 })
                 .collect();
             eng.evaluate_filter_items(targets).await.unwrap()
@@ -2023,7 +1767,7 @@ async fn malformed_unicode_data_urls_do_not_panic_and_concurrent_ipc_batches_are
 #[tokio::test]
 async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error_cooldown() {
     let dir = tempdir().unwrap();
-    let loading = dir.path().join("loading");
+    let loading = dir.path().join("addons");
     std::fs::create_dir_all(&loading).unwrap();
 
     let vpk_path = loading.join("safe_campaign.vpk");
@@ -2038,39 +1782,30 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
 
     let predict_calls = Arc::new(AtomicUsize::new(0));
     let predict_calls_srv = predict_calls.clone();
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/predict",
         post(move || {
             let calls = predict_calls_srv.clone();
             async move {
                 calls.fetch_add(1, Ordering::SeqCst);
-                axum::Json(serde_json::json!({
+                Json(json!({
                     "prob": 0.12,
                     "gore_prob": 0.05,
                     "nsfw_prob": 0.10
                 }))
             }
         }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(dir.path(), &format!("http://{addr}/predict")),
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(dir.path(), &format!("{base_url}/predict")),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
     let snap = engine.scan().unwrap();
     let addon = snap.addons.first().expect("scanned addon").clone();
@@ -2078,18 +1813,15 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
     // 1. A `ws:` target carrying both `addon_id` and a `https://` URL in `revision_hint` (4+ colons)
     //    must NOT be misclassified as a stale local addon and must hit cache on repeat evaluation.
     let ws_target = FilterEvaluationTarget {
-        target_key: "ws:123456".into(),
         addon_id: Some(addon.id.clone()),
         workshop_id: Some(l4a_protocol::WorkshopId(123456)),
-        title: "Workshop Mirror Item".into(),
         description: Some("Clean description".into()),
         tags: vec!["Campaign".into()],
-        image_sources: vec![],
         revision_hint: Some(
             "1763900000:Workshop Mirror Item:imgs=1:https://images.steamusercontent.com/ugc/1/a.jpg"
                 .into(),
         ),
-        bypass_cache: false,
+        ..eval_target("ws:123456", "Workshop Mirror Item")
     };
     let first = engine
         .evaluate_filter_items(vec![ws_target.clone()])
@@ -2118,18 +1850,11 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
         let mut local_cfg = engine.config();
         local_cfg.filter.local_command = format!("\"{}\"", failing_cmd.display());
         local_cfg.filter.auto_start_local_service = true;
-        engine.save_config_async(local_cfg).await.unwrap();
+        engine.save_config_nonblocking(local_cfg).await.unwrap();
 
         let local_target = FilterEvaluationTarget {
-            target_key: "ws:auto-start-fail".into(),
-            addon_id: None,
-            workshop_id: None,
-            title: "Auto Start Failure Probe".into(),
-            description: None,
-            tags: vec![],
-            image_sources: vec![],
-            revision_hint: None,
             bypass_cache: true,
+            ..eval_target("ws:auto-start-fail", "Auto Start Failure Probe")
         };
         let batch1 = engine
             .evaluate_filter_items(vec![local_target.clone()])
@@ -2169,19 +1894,12 @@ async fn ws_target_with_addon_id_caches_cleanly_and_startup_failure_enters_error
 
 #[tokio::test]
 async fn image_disabled_does_not_fabricate_zero_image_scores() {
-    use axum::{routing::post, Json, Router};
-    use serde_json::json;
-    use std::sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    };
-
     let image_only_probes = Arc::new(AtomicUsize::new(0));
     let image_only_probes_srv = image_only_probes.clone();
 
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/api/v1/filter/predict",
-        post(move |Json(body): Json<serde_json::Value>| {
+        post(move |Json(body): Json<Value>| {
             let image_only_probes_srv = image_only_probes_srv.clone();
             async move {
                 let has_title = body
@@ -2207,52 +1925,34 @@ async fn image_disabled_does_not_fabricate_zero_image_scores() {
                 }))
             }
         }),
-    );
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading_dir = dir.path().join("addons");
-    std::fs::create_dir_all(&loading_dir).unwrap();
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: loading_dir.to_str().unwrap().into(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(
-                    dir.path(),
-                    &format!("http://{addr}/api/v1/filter/predict"),
-                ),
-                enable_direct_flag: true,
-                flag_threshold: 0.72,
-                subdivide_modalities: true,
-                modality_threshold: 0.30,
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(
+                dir.path(),
+                &format!("{base_url}/api/v1/filter/predict"),
+            ),
+            enable_direct_flag: true,
+            flag_threshold: 0.72,
+            subdivide_modalities: true,
+            modality_threshold: 0.30,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
     );
 
     let png_data_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2dIAAAAASUVORK5CYII=";
     let verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:custom-img-disabled".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Sensitive Custom Endpoint Title".into(),
-                description: None,
-                tags: vec![],
                 image_sources: vec![png_data_url.into()],
-                revision_hint: None,
                 bypass_cache: true,
+                ..eval_target("ws:custom-img-disabled", "Sensitive Custom Endpoint Title")
             }])
             .await
             .unwrap(),
@@ -2277,8 +1977,6 @@ async fn image_disabled_does_not_fabricate_zero_image_scores() {
     assert!(verdict.text_sensitive);
     assert!(!verdict.image_sensitive);
     assert!(verdict.evaluated_image_indices.is_empty());
-
-    server_handle.abort();
 }
 
 #[tokio::test]
@@ -2288,7 +1986,7 @@ async fn streaming_evaluation_emits_cached_cards_without_waiting_for_slow_cards(
     let slow_started_srv = slow_started.clone();
     let slow_release_srv = slow_release.clone();
 
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/api/v1/filter/predict",
         post(move |Json(req): Json<FilterPredictRequest>| {
             let started = slow_started_srv.clone();
@@ -2299,70 +1997,39 @@ async fn streaming_evaluation_emits_cached_cards_without_waiting_for_slow_cards(
                     started.notify_one();
                     release.notified().await;
                 }
-                let is_flagged = title.contains("[FLAG]");
+                let p = if title.contains("[FLAG]") { 0.91 } else { 0.04 };
                 Json(FilterProbabilities {
-                    prob: if is_flagged { 0.91 } else { 0.04 },
+                    prob: p,
                     gore_prob: 0.01,
-                    nsfw_prob: if is_flagged { 0.91 } else { 0.04 },
-                    text_prob: Some(if is_flagged { 0.91 } else { 0.04 }),
-                    title_prob: Some(if is_flagged { 0.91 } else { 0.04 }),
+                    nsfw_prob: p,
+                    text_prob: Some(p),
+                    title_prob: Some(p),
                     ..Default::default()
                 })
             }
         }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
-    let loading = dir.path().join("loading");
-    std::fs::create_dir_all(&loading).unwrap();
-
-    struct ChannelEventSink {
-        tx: tokio::sync::mpsc::UnboundedSender<CoreEvent>,
-    }
-
-    impl EventSink for ChannelEventSink {
-        fn emit(&self, event: CoreEvent) {
-            let _ = self.tx.send(event);
-        }
-    }
-
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let sink = Arc::new(ChannelEventSink { tx });
-    let engine = Arc::new(make_engine_with_events(
+    let engine = make_filter_engine_with_events(
         dir.path(),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: http_bridge_command(
-                    dir.path(),
-                    &format!("http://{addr}/api/v1/filter/predict"),
-                ),
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: http_bridge_command(
+                dir.path(),
+                &format!("{base_url}/api/v1/filter/predict"),
+            ),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
-        sink,
-    ));
+        Arc::new(ChannelEventSink { tx }),
+    );
 
     let make_target = |key: &str, title: &str| FilterEvaluationTarget {
-        target_key: key.into(),
-        addon_id: None,
-        workshop_id: None,
-        title: title.into(),
-        description: None,
-        tags: vec![],
-        image_sources: vec![],
         revision_hint: Some("rev-1".into()),
-        bypass_cache: false,
+        ..eval_target(key, title)
     };
 
     // Prime one cached verdict so the mixed batch contains both a cache hit and uncached items.
@@ -2446,8 +2113,6 @@ async fn streaming_evaluation_emits_cached_cards_without_waiting_for_slow_cards(
     .await
     .expect("slow card should emit once released");
     assert!(slow_event);
-
-    server_handle.abort();
 }
 
 #[tokio::test]
@@ -2459,7 +2124,7 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
     let started_for_route = gate_started.clone();
     let release_for_route = gate_release.clone();
 
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/api/v1/filter/predict",
         post(move |Json(req): Json<RawFilterPredictRequest>| {
             let started = started_for_route.clone();
@@ -2480,13 +2145,8 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
                 })
             }
         }),
-    );
-
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server_handle = tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let dir = tempdir().unwrap();
     let loading = dir.path().join("addons");
@@ -2501,37 +2161,22 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
         b"v1-bytes",
     );
 
-    struct ChannelEventSink {
-        tx: tokio::sync::mpsc::UnboundedSender<CoreEvent>,
-    }
-    impl EventSink for ChannelEventSink {
-        fn emit(&self, event: CoreEvent) {
-            let _ = self.tx.send(event);
-        }
-    }
-
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let sink = Arc::new(ChannelEventSink { tx });
-    let engine = Arc::new(make_engine_with_events(
+    let engine = make_filter_engine_with_events(
         dir.path(),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: false,
-            filter: ClientFilterConfig {
-                enabled: true,
-                apply_to_library: true,
-                apply_to_workshop: true,
-                local_command: http_bridge_command(
-                    dir.path(),
-                    &format!("http://{addr}/api/v1/filter/predict"),
-                ),
-                ..Default::default()
-            },
+        false,
+        ClientFilterConfig {
+            enabled: true,
+            apply_to_library: true,
+            apply_to_workshop: true,
+            local_command: http_bridge_command(
+                dir.path(),
+                &format!("{base_url}/api/v1/filter/predict"),
+            ),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::new(false)),
-        sink,
-    ));
+        Arc::new(ChannelEventSink { tx }),
+    );
 
     let drain_verdict_keys = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>| {
         let mut keys = Vec::new();
@@ -2548,15 +2193,8 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
     let clear_handle = tokio::spawn(async move {
         engine_clear
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:clear-victim".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "[HOLD] Clear Victim".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
                 revision_hint: Some("rev-clear".into()),
-                bypass_cache: false,
+                ..eval_target("ws:clear-victim", "[HOLD] Clear Victim")
             }])
             .await
             .unwrap()
@@ -2598,7 +2236,7 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
         .expect("case 2 request should reach server");
     let mut disabled_cfg = engine.config();
     disabled_cfg.filter.apply_to_library = false;
-    engine.save_config_async(disabled_cfg).await.unwrap();
+    engine.save_config_nonblocking(disabled_cfg).await.unwrap();
     let _ = drain_verdict_keys(&mut rx);
     gate_release.notify_one();
     let _ = disable_handle.await.unwrap();
@@ -2615,7 +2253,7 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
     // Re-enable apply_to_library for Case 3.
     let mut reenabled_cfg = engine.config();
     reenabled_cfg.filter.apply_to_library = true;
-    engine.save_config_async(reenabled_cfg).await.unwrap();
+    engine.save_config_nonblocking(reenabled_cfg).await.unwrap();
     let _ = drain_verdict_keys(&mut rx);
 
     // Case 3: Mid-batch local addon disk modification + scan() suppresses stale verdict write & event.
@@ -2651,86 +2289,40 @@ async fn streaming_evaluation_suppresses_writes_and_events_after_mid_batch_inval
         engine.snapshot().unwrap().cached_filter_verdicts.is_empty(),
         "mid-batch local addon disk modification must suppress stale SQLite verdict persistence"
     );
-
-    server_handle.abort();
 }
 
 #[tokio::test]
 async fn local_stdio_worker_ping_lifecycle_and_config_switch() {
-    let py = python_executable();
     let dir = tempdir().unwrap();
 
-    let worker_a = dir.path().join("mock_l4f_a.py");
-    std::fs::write(
-        &worker_a,
-        r#"import json, sys
-print(json.dumps({"event": "ready", "model": "MockL4F-A", "version": "1.1.0", "vision_provider": "CPUExecutionProvider"}), flush=True)
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    req_id = req.get("id")
-    op = req.get("op", "predict")
-    if op == "health":
-        print(json.dumps({"id": req_id, "status": "ok", "model": "MockL4F-A", "version": "1.1.0", "vision_provider": "CPUExecutionProvider"}), flush=True)
-    elif op == "shutdown":
-        print(json.dumps({"id": req_id, "status": "shutting_down"}), flush=True)
-        break
-    elif op == "predict":
-        title = (req.get("title") or "").lower()
-        p = 0.91 if "nsfw" in title else 0.04
-        print(json.dumps({"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}), flush=True)
-    else:
-        print(json.dumps({"id": req_id, "error": f"unknown op: {op}"}), flush=True)
-"#,
-    )
-    .unwrap();
-
-    let worker_b = dir.path().join("mock_l4f_b.py");
-    std::fs::write(
-        &worker_b,
-        r#"import json, sys
-print(json.dumps({"event": "ready", "model": "MockL4F-B", "version": "2.0.0", "vision_provider": "CUDAExecutionProvider"}), flush=True)
-for raw in sys.stdin:
-    line = raw.strip()
-    if not line:
-        continue
-    req = json.loads(line)
-    req_id = req.get("id")
-    op = req.get("op", "predict")
-    if op == "health":
-        print(json.dumps({"id": req_id, "status": "ok", "model": "MockL4F-B", "version": "2.0.0", "vision_provider": "CUDAExecutionProvider"}), flush=True)
-    elif op == "shutdown":
-        print(json.dumps({"id": req_id, "status": "shutting_down"}), flush=True)
-        break
-    elif op == "predict":
-        print(json.dumps({"id": req_id, "prob": 0.03, "gore_prob": 0.01, "nsfw_prob": 0.02}), flush=True)
-"#,
-    )
-    .unwrap();
-
-    let cmd_a = format!("\"{py}\" \"{}\"", worker_a.display());
-    let cmd_b = format!("\"{py}\" \"{}\"", worker_b.display());
-
-    let engine = make_engine(
+    let cmd_a = write_stdio_worker(
         dir.path(),
-        AppConfig {
-            loading_dir: dir.path().join("loading").to_string_lossy().into_owned(),
-            workshop_dir: dir
-                .path()
-                .join("loading/workshop")
-                .to_string_lossy()
-                .into_owned(),
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: cmd_a.clone(),
-                local_working_dir: Some(dir.path().to_string_lossy().into_owned()),
-                ..Default::default()
-            },
+        "mock_l4f_a.py",
+        "MockL4F-A",
+        "1.1.0",
+        "CPUExecutionProvider",
+        r#"        title = (req.get("title") or "").lower()
+        p = 0.91 if "nsfw" in title else 0.04
+        print(json.dumps({"id": req_id, "prob": p, "gore_prob": 0.01, "nsfw_prob": p}), flush=True)"#,
+    );
+    let cmd_b = write_stdio_worker(
+        dir.path(),
+        "mock_l4f_b.py",
+        "MockL4F-B",
+        "2.0.0",
+        "CUDAExecutionProvider",
+        r#"        print(json.dumps({"id": req_id, "prob": 0.03, "gore_prob": 0.01, "nsfw_prob": 0.02}), flush=True)"#,
+    );
+
+    let engine = make_filter_engine(
+        dir.path(),
+        true,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: cmd_a.clone(),
+            local_working_dir: Some(dir.path().to_string_lossy().into_owned()),
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::default()),
     );
 
     // 1. Ephemeral Ping on unsaved draft command B succeeds without starting the saved worker.
@@ -2763,15 +2355,9 @@ for raw in sys.stdin:
     let pid_a = started.running_pid.expect("pid for worker A");
 
     let target = FilterEvaluationTarget {
-        target_key: "ws:stdio-1".into(),
-        addon_id: None,
-        workshop_id: None,
-        title: "NSFW Skin Pack".into(),
         description: Some("Clean description".into()),
-        tags: vec![],
-        image_sources: vec![],
         revision_hint: Some("r1".into()),
-        bypass_cache: false,
+        ..eval_target("ws:stdio-1", "NSFW Skin Pack")
     };
     let v1 = unwrap_verdicts(
         engine
@@ -2786,7 +2372,7 @@ for raw in sys.stdin:
     // 3. Updating local_command stops worker A automatically; next eval spawns worker B.
     let mut updated = engine.config();
     updated.filter.local_command = cmd_b;
-    engine.save_config_async(updated).await.unwrap();
+    engine.save_config_nonblocking(updated).await.unwrap();
     assert_eq!(
         engine
             .get_local_filter_status()
@@ -2848,25 +2434,16 @@ for raw in sys.stdin:
     )
     .unwrap();
 
-    let engine = make_engine(
+    let engine = make_filter_engine(
         dir.path(),
-        AppConfig {
-            loading_dir: dir.path().join("loading").to_string_lossy().into_owned(),
-            workshop_dir: dir
-                .path()
-                .join("loading/workshop")
-                .to_string_lossy()
-                .into_owned(),
-            filter: ClientFilterConfig {
-                enabled: true,
-                local_command: format!("\"{py}\" \"{}\"", worker_py.display()),
-                auto_start_local_service: true,
-                subdivide_modalities: false,
-                ..Default::default()
-            },
+        true,
+        ClientFilterConfig {
+            enabled: true,
+            local_command: format!("\"{py}\" \"{}\"", worker_py.display()),
+            auto_start_local_service: true,
+            subdivide_modalities: false,
             ..Default::default()
         },
-        Arc::new(MockSteamBridge::default()),
     );
 
     let first_status = engine.start_local_filter_service().await.unwrap();
@@ -2876,15 +2453,9 @@ for raw in sys.stdin:
     let verdicts = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:crash-recover".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Crash Recovery Target".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
                 revision_hint: Some("r1".into()),
                 bypass_cache: true,
+                ..eval_target("ws:crash-recover", "Crash Recovery Target")
             }])
             .await
             .unwrap(),
@@ -2900,18 +2471,12 @@ for raw in sys.stdin:
     // and bypass the 3s crash cooldown so evaluation succeeds right away.
     let mut broken_cfg = engine.snapshot().unwrap().config;
     broken_cfg.filter.local_command = format!("\"{py}\" -c \"import sys; sys.exit(1)\"");
-    engine.save_config_async(broken_cfg).await.unwrap();
+    engine.save_config_nonblocking(broken_cfg).await.unwrap();
     let failed_batch = engine
         .evaluate_filter_items(vec![FilterEvaluationTarget {
-            target_key: "ws:broken-cmd".into(),
-            addon_id: None,
-            workshop_id: None,
-            title: "Broken Command Target".into(),
-            description: None,
-            tags: vec![],
-            image_sources: vec![],
             revision_hint: Some("r1".into()),
             bypass_cache: true,
+            ..eval_target("ws:broken-cmd", "Broken Command Target")
         }])
         .await
         .unwrap();
@@ -2930,7 +2495,7 @@ for raw in sys.stdin:
 
     let mut fixed_cfg = engine.snapshot().unwrap().config;
     fixed_cfg.filter.local_command = format!("\"{py}\" \"{}\"", worker_py.display());
-    engine.save_config_async(fixed_cfg).await.unwrap();
+    engine.save_config_nonblocking(fixed_cfg).await.unwrap();
     let cleared_status = engine.get_local_filter_status().await.unwrap();
     assert_eq!(
         cleared_status.service_state,
@@ -2941,15 +2506,9 @@ for raw in sys.stdin:
     let immediate = unwrap_verdicts(
         engine
             .evaluate_filter_items(vec![FilterEvaluationTarget {
-                target_key: "ws:fixed-cmd-immediate".into(),
-                addon_id: None,
-                workshop_id: None,
-                title: "Immediate After Fix".into(),
-                description: None,
-                tags: vec![],
-                image_sources: vec![],
                 revision_hint: Some("r2".into()),
                 bypass_cache: true,
+                ..eval_target("ws:fixed-cmd-immediate", "Immediate After Fix")
             }])
             .await
             .unwrap(),

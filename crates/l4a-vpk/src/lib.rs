@@ -17,8 +17,8 @@ pub use metadata::{
 };
 pub use mount_plan::{
     inspect_hotplug_vpk_scopes, inspect_vpk_mount_scope, is_official_valve_map,
-    plan_in_game_vpk_mounts, plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map,
-    InGameVpkMountPlan, ServerAddonPolicy, VpkMountScope,
+    plan_in_game_vpk_mounts_with_policy, vpk_backs_active_custom_map, InGameVpkMountPlan,
+    ServerAddonPolicy, VpkMountScope,
 };
 pub use reader::{
     parse_vpk, read_vpk_entry, read_vpk_entry_from_path, VpkArchive, VpkEntry, VpkReadError,

@@ -3,13 +3,14 @@ mod plan;
 mod tests;
 
 use self::plan::{
-    numeric_prefix_ranges, LocalSearchTarget, MatchedIdPage, SearchFilters, SearchPage, SearchSort,
+    browse_order, numeric_prefix_ranges, MatchedIdPage, SearchFilters, SearchPage,
     SEARCH_ORDER_COLUMNS,
 };
 use super::codec::RowExt;
 use super::counts::CachedCounts;
 use super::{QueryAbortedError, QueryCancelToken, ServerRepo};
 use crate::search::{self, ParsedQuery};
+use crate::search_service::{is_direct_exact_query, SearchSort, SearchTarget};
 use l4a_protocol::{MetadataSource, SearchQuery, SearchResponse, WorkshopFileType, WorkshopId};
 use rusqlite::{params_from_iter, types::Value, Connection};
 
@@ -83,19 +84,17 @@ impl ServerRepo {
             return Err(QueryAbortedError::Cancelled.into());
         }
         let filters = SearchFilters::new(query, public_only, exact_untyped_id);
-        let sort = SearchSort::from_name(query.sort.as_deref());
-        let target = LocalSearchTarget::from_name(query.search_target.as_deref());
+        let sort = SearchSort::parse_lenient(query.sort.as_deref());
+        let target = SearchTarget::parse_lenient(query.search_target.as_deref());
         let parsed = query.query.as_deref().and_then(search::parse_query);
 
         let Some(parsed) = parsed else {
             return self.browse_items(conn, &filters, sort, limit, offset, cancel);
         };
-        let is_hash_exact = target == LocalSearchTarget::All && parsed.raw_trimmed.starts_with('#');
-        if let Some(id) = parsed
-            .exact_workshop_id
-            .filter(|_| parsed.numeric_prefix.is_none() || is_hash_exact)
-        {
-            return Self::search_exact_id(conn, &filters, id, offset);
+        if is_direct_exact_query(Some(&parsed), target) {
+            if let Some(id) = parsed.exact_workshop_id {
+                return Self::search_exact_id(conn, &filters, id, offset);
+            }
         }
 
         let mut selection = SearchPage::new(sort, limit, offset);
@@ -154,7 +153,7 @@ impl ServerRepo {
     ) -> anyhow::Result<MatchedIdPage> {
         let mut filter_params = Vec::new();
         let where_clause = filters.build_where(&mut filter_params);
-        let order_by = sort.browse_order();
+        let order_by = browse_order(sort);
 
         let mut list_params = filter_params.clone();
         list_params.push(Value::Integer(i64::from(page_size)));
@@ -186,13 +185,13 @@ impl ServerRepo {
             .map(|(total, _)| total);
         if let Some(row) = first {
             let mut scanned: u32 = 1;
-            ids.push(row.workshop_id(0)?);
+            ids.push(row.get_wid(0)?);
             while let Some(row) = rows.next()? {
                 scanned = scanned.wrapping_add(1);
                 if scanned & 0xFF == 0 && cancel.is_cancelled() {
                     return Err(QueryAbortedError::Cancelled.into());
                 }
-                ids.push(row.workshop_id(0)?);
+                ids.push(row.get_wid(0)?);
             }
         }
         drop(rows);
@@ -240,16 +239,16 @@ impl ServerRepo {
         conn: &Connection,
         parsed: &ParsedQuery,
         filters: &SearchFilters,
-        target: LocalSearchTarget,
+        target: SearchTarget,
         page: &mut SearchPage,
         cancel: &QueryCancelToken,
     ) -> anyhow::Result<()> {
         let fts_source = filters.fts_source();
-        if target != LocalSearchTarget::DescriptionOnly {
+        if target != SearchTarget::Description {
             let fts_query = match target {
-                LocalSearchTarget::TitleOnly => search::build_title_only_fts_query(parsed),
-                LocalSearchTarget::All => search::build_primary_fts_query(parsed),
-                LocalSearchTarget::DescriptionOnly => unreachable!(),
+                SearchTarget::Title => search::build_title_only_fts_query(parsed),
+                SearchTarget::All => search::build_primary_fts_query(parsed),
+                SearchTarget::Description => unreachable!(),
             };
             if let Some(fts_query) = fts_query {
                 let mut params = Vec::new();
@@ -257,7 +256,7 @@ impl ServerRepo {
                 params.push(Value::Text(fts_query));
                 let fts_idx = params.len();
 
-                let mut numeric_ranges = if target == LocalSearchTarget::All {
+                let mut numeric_ranges = if target == SearchTarget::All {
                     parsed
                         .numeric_prefix
                         .as_deref()
@@ -266,7 +265,7 @@ impl ServerRepo {
                 } else {
                     Vec::new()
                 };
-                if target == LocalSearchTarget::All && numeric_ranges.is_empty() {
+                if target == SearchTarget::All && numeric_ranges.is_empty() {
                     if let Some(exact) = parsed
                         .exact_workshop_id
                         .and_then(|id| i64::try_from(id).ok())
@@ -309,13 +308,11 @@ impl ServerRepo {
                     let title = row.get_ref(1)?.as_str()?;
                     let creator = row.get_ref(5)?.as_str_or_null()?;
                     Ok(match target {
-                        LocalSearchTarget::TitleOnly => {
-                            search::score_title_only_candidate(parsed, title)
-                        }
-                        LocalSearchTarget::All => {
+                        SearchTarget::Title => search::score_title_only_candidate(parsed, title),
+                        SearchTarget::All => {
                             search::score_primary_candidate(parsed, id.as_u64(), title, creator)
                         }
-                        LocalSearchTarget::DescriptionOnly => unreachable!(),
+                        SearchTarget::Description => unreachable!(),
                     })
                 })?;
             }
@@ -325,9 +322,7 @@ impl ServerRepo {
             return Err(QueryAbortedError::Cancelled.into());
         }
 
-        if target == LocalSearchTarget::DescriptionOnly
-            || (target == LocalSearchTarget::All && page.total == 0)
-        {
+        if target == SearchTarget::Description || (target == SearchTarget::All && page.total == 0) {
             if let Some(desc_query) = search::build_desc_fts_query(parsed) {
                 let mut params = Vec::new();
                 let where_clause = filters.build_where(&mut params);
@@ -352,11 +347,11 @@ impl ServerRepo {
         conn: &Connection,
         parsed: &ParsedQuery,
         filters: &SearchFilters,
-        target: LocalSearchTarget,
+        target: SearchTarget,
         page: &mut SearchPage,
         cancel: &QueryCancelToken,
     ) -> anyhow::Result<()> {
-        if target != LocalSearchTarget::DescriptionOnly {
+        if target != SearchTarget::Description {
             let mut params = Vec::new();
             let where_clause = filters.build_where(&mut params);
             let mut stmt = conn.prepare_cached(&format!(
@@ -373,9 +368,7 @@ impl ServerRepo {
             return Err(QueryAbortedError::Cancelled.into());
         }
 
-        if target == LocalSearchTarget::DescriptionOnly
-            || (target == LocalSearchTarget::All && page.total == 0)
-        {
+        if target == SearchTarget::Description || (target == SearchTarget::All && page.total == 0) {
             let mut params = Vec::new();
             let where_clause = filters.build_where(&mut params);
             let mut stmt = conn.prepare_cached(&format!(

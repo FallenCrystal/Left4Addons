@@ -1,4 +1,4 @@
-use super::{json_request, raw_request};
+use super::{get_json, raw_request};
 use axum::http::StatusCode;
 use l4a_protocol::SearchResponse;
 use l4a_server::upstream::{
@@ -7,16 +7,12 @@ use l4a_server::upstream::{
 };
 
 pub async fn search_result_ids(app: &axum::Router, params: &str) -> (u64, Vec<u64>) {
-    let (status, bytes) = json_request(
-        app,
-        "GET",
-        &format!("/api/v1/items/search?{params}"),
-        vec![],
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{params}");
-    let response: SearchResponse = serde_json::from_slice(&bytes).unwrap();
+    let uri = if params.is_empty() {
+        "/api/v1/items/search".to_string()
+    } else {
+        format!("/api/v1/items/search?{params}")
+    };
+    let response: SearchResponse = get_json(app, &uri).await;
     let ids = response
         .items
         .iter()

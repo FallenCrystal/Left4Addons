@@ -1,73 +1,32 @@
-use super::run_engine_blocking;
-use crate::audit::{audited, game_status_summary, hotplug_summary};
-use crate::TauriState;
-use l4a_protocol::{DesktopError, GameInstanceStatus, HotplugSyncReport, LaunchGameRequest};
-use tauri::State;
+use crate::audit::{game_status_summary, hotplug_summary};
+use l4a_protocol::{GameInstanceStatus, HotplugSyncReport, LaunchGameRequest};
 
-#[tauri::command]
-pub async fn get_game_instance_status(
-    state: State<'_, TauriState>,
-) -> Result<GameInstanceStatus, DesktopError> {
-    run_engine_blocking(&state, |engine| Ok(engine.get_game_instance_status()))
-        .await
-        .map_err(Into::into)
-}
+tauri_cmds! {
+    plain blocking get_game_instance_status() -> GameInstanceStatus
+        => |engine| Ok(engine.get_game_instance_status());
 
-#[tauri::command]
-pub async fn launch_game(
-    request: LaunchGameRequest,
-    state: State<'_, TauriState>,
-) -> Result<GameInstanceStatus, DesktopError> {
-    let redacted_args = request
-        .extra_args
-        .as_deref()
-        .map(l4a_logging::redact::redact_command_line_str);
-    audited(
-        "launch_game",
-        format!("map={:?} extra_args={:?}", request.map, redacted_args),
-        game_status_summary,
-        state.engine.launch_game(request),
-    )
-    .await
-}
+    async launch_game(request: LaunchGameRequest) -> GameInstanceStatus,
+        detail: format!(
+            "map={:?} extra_args={:?}",
+            request.map,
+            request
+                .extra_args
+                .as_deref()
+                .map(l4a_logging::redact::redact_command_line_str)
+        ),
+        summary: game_status_summary
+        => |engine| engine.launch_game(request);
 
-#[tauri::command]
-pub async fn attach_game_hook(
-    state: State<'_, TauriState>,
-) -> Result<GameInstanceStatus, DesktopError> {
-    audited(
-        "attach_game_hook",
-        String::new(),
-        game_status_summary,
-        state.engine.attach_game_hook(),
-    )
-    .await
-}
+    async attach_game_hook() -> GameInstanceStatus,
+        summary: game_status_summary
+        => |engine| engine.attach_game_hook();
 
-#[tauri::command]
-pub async fn detach_game_hook(
-    state: State<'_, TauriState>,
-) -> Result<GameInstanceStatus, DesktopError> {
-    audited(
-        "detach_game_hook",
-        String::new(),
-        game_status_summary,
-        state.engine.detach_game_hook(),
-    )
-    .await
-}
+    async detach_game_hook() -> GameInstanceStatus,
+        summary: game_status_summary
+        => |engine| engine.detach_game_hook();
 
-#[tauri::command]
-pub async fn sync_game_hotplug(
-    force_full_reload: Option<bool>,
-    state: State<'_, TauriState>,
-) -> Result<HotplugSyncReport, DesktopError> {
-    let force_full = force_full_reload.unwrap_or(false);
-    audited(
-        "sync_game_hotplug",
-        format!("force_full_reload={force_full}"),
-        hotplug_summary,
-        state.engine.sync_game_hotplug(force_full),
-    )
-    .await
+    async sync_game_hotplug(force_full_reload: Option<bool>) -> HotplugSyncReport,
+        detail: format!("force_full_reload={}", force_full_reload.unwrap_or(false)),
+        summary: hotplug_summary
+        => |engine| engine.sync_game_hotplug(force_full_reload.unwrap_or(false));
 }

@@ -11,6 +11,14 @@ use axum::{
 use l4a_protocol::{AdminChangePasswordRequest, AdminLoginRequest, AdminSessionInfo};
 use serde_json::{json, Value};
 
+fn cookie_headers(cookie: &str) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    if let Ok(val) = HeaderValue::from_str(cookie) {
+        headers.insert(SET_COOKIE, val);
+    }
+    headers
+}
+
 pub(super) async fn admin_login(
     State(state): State<AuthRouteState>,
     Json(req): Json<AdminLoginRequest>,
@@ -18,11 +26,7 @@ pub(super) async fn admin_login(
     let session = state.auth.login(&req.username, &req.password)?;
     let secure = !state.config_store.get().admin.allow_insecure_http;
     let cookie = build_session_cookie(&session.token, state.auth.session_ttl_secs(), secure);
-    let mut headers = HeaderMap::new();
-    if let Ok(val) = HeaderValue::from_str(&cookie) {
-        headers.insert(SET_COOKIE, val);
-    }
-    Ok((headers, Json(session)))
+    Ok((cookie_headers(&cookie), Json(session)))
 }
 
 pub(super) async fn admin_logout(
@@ -30,12 +34,11 @@ pub(super) async fn admin_logout(
     headers: HeaderMap,
 ) -> impl IntoResponse {
     state.auth.logout(&headers);
-    let mut resp_headers = HeaderMap::new();
     let secure = !state.config_store.get().admin.allow_insecure_http;
-    if let Ok(val) = HeaderValue::from_str(&build_clear_session_cookie(secure)) {
-        resp_headers.insert(SET_COOKIE, val);
-    }
-    (resp_headers, Json(json!({ "ok": true })))
+    (
+        cookie_headers(&build_clear_session_cookie(secure)),
+        Json(json!({ "ok": true })),
+    )
 }
 
 pub(super) async fn admin_session_me(

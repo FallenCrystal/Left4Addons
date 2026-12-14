@@ -103,7 +103,7 @@ impl ServerRepo {
         };
 
         let row_updated = tx
-            .prepare_cached(
+            .prepare_cached(concat!(
                 "UPDATE workshop_items
                  SET title = 'Workshop #' || workshop_id, description = NULL,
                      creator_steam_id = NULL, creator_name = NULL, preview_url = NULL,
@@ -114,16 +114,10 @@ impl ServerRepo {
                  WHERE workshop_id = ?1
                    AND status = 'private_or_unavailable'
                    AND is_admin_override = 0
-                   AND (title IS NOT 'Workshop #' || workshop_id
-                        OR description IS NOT NULL
-                        OR creator_steam_id IS NOT NULL OR creator_name IS NOT NULL
-                        OR preview_url IS NOT NULL OR previews_json IS NOT '[]'
-                        OR file_url IS NOT NULL OR file_size IS NOT NULL
-                        OR time_created IS NOT NULL OR time_updated IS NOT NULL
-                        OR tags_json IS NOT '[]' OR collection_children_json IS NOT '[]'
-                        OR subscriptions IS NOT NULL OR favorites IS NOT NULL
-                        OR visibility_verified_epoch IS NOT NULL)",
-            )?
+                   AND (",
+                private_metadata_dirty_sql!(),
+                ")"
+            ))?
             .execute(params![wid_i64])?;
 
         if needs_fts_scrub {

@@ -3,29 +3,18 @@ use l4a_protocol::{
     HotplugVpkScopeEntry,
 };
 
-use super::{global_vpk_scopes, MockEngineBackend};
+use super::{addon_path, global_vpk_scopes, pak01_path, MockEngineBackend};
 use crate::engine_ops::{vpk_paths_equivalent, HookStateMachine, IN_GAME_SOUNDSCRIPT_RELOAD_CMD};
 
 #[test]
 fn in_game_unmount_plus_desired_reorder_reapplies_on_transition() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
     backend.server_vanilla_mode = true;
-    backend.level_name = "maps/c1m1_hotel.bsp".to_string();
-    backend.level_name_short = "c1m1_hotel".to_string();
 
-    let first_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\first_skin.vpk"
-            .to_string();
-    let second_vpk =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\second_skin.vpk"
-            .to_string();
-    let stale_override =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\stale_override.vpk"
-            .to_string();
-    let pak01 =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+    let first_vpk = addon_path("first_skin.vpk");
+    let second_vpk = addon_path("second_skin.vpk");
+    let stale_override = addon_path("stale_override.vpk");
+    let pak01 = pak01_path();
 
     backend.add_disk_file(&first_vpk);
     backend.add_disk_file(&second_vpk);
@@ -53,8 +42,7 @@ fn in_game_unmount_plus_desired_reorder_reapplies_on_transition() {
     {
         let b = machine.backend_mut();
         b.server_vanilla_mode = false;
-        b.level_name = "maps/c1m2_streets.bsp".to_string();
-        b.level_name_short = "c1m2_streets".to_string();
+        b.set_map("c1m2_streets");
         b.mounted_vpks = vec![first_vpk.clone(), second_vpk.clone(), pak01.clone()];
     }
 
@@ -77,12 +65,8 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
     let backend = MockEngineBackend::new_main_menu();
     let mut machine = HookStateMachine::new(backend, true);
 
-    let wave_pack =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\hometown_sound_part2.vpk"
-            .to_string();
-    let script_pack =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\custom_weapon_soundscripts.vpk"
-            .to_string();
+    let wave_pack = addon_path("hometown_sound_part2.vpk");
+    let script_pack = addon_path("custom_weapon_soundscripts.vpk");
     machine.backend_mut().add_disk_file(&wave_pack);
     machine.backend_mut().add_disk_file(&script_pack);
 
@@ -103,8 +87,7 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
         b.executed_cmds.clear();
         b.is_connected = true;
         b.is_in_game = true;
-        b.level_name = "maps/ch01_jupiter.bsp".to_string();
-        b.level_name_short = "ch01_jupiter".to_string();
+        b.set_map("ch01_jupiter");
     }
     machine.tick_reconcile();
     assert!(
@@ -115,14 +98,7 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
     // 2. Return to Main Menu and hotplug a real `scripts/game_sounds_*.txt` pack (`has_soundscripts = true`):
     //    Main Menu still must NOT run `cl_soundemitter_reload` (where dormant campaigns like Vienna Calling 2
     //    are mounted), deferring `IN_GAME_SOUNDSCRIPT_RELOAD_CMD` until the player enters `ch01_jupiter`!
-    {
-        let b = machine.backend_mut();
-        b.is_connected = false;
-        b.is_in_game = false;
-        b.level_name.clear();
-        b.level_name_short.clear();
-        b.executed_cmds.clear();
-    }
+    machine.backend_mut().disconnect_to_menu();
     machine.tick_reconcile();
     let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
         unmount_vpks: vec![],
@@ -140,8 +116,7 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
         b.executed_cmds.clear();
         b.is_connected = true;
         b.is_in_game = false; // Still loading (`m_nSignonState < 6`)
-        b.level_name = "maps/ch01_jupiter.bsp".to_string();
-        b.level_name_short = "ch01_jupiter".to_string();
+        b.set_map("ch01_jupiter");
     }
     machine.tick_reconcile();
     assert!(
@@ -171,14 +146,7 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
         .executed_cmds
         .contains(&IN_GAME_SOUNDSCRIPT_RELOAD_CMD.to_string()));
 
-    {
-        let b = machine.backend_mut();
-        b.is_connected = false;
-        b.is_in_game = false;
-        b.level_name.clear();
-        b.level_name_short.clear();
-        b.executed_cmds.clear();
-    }
+    machine.backend_mut().disconnect_to_menu();
     machine.tick_reconcile(); // Main Menu return: must NOT run cl_soundemitter_reload here!
 
     {
@@ -186,8 +154,7 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
         b.executed_cmds.clear();
         b.is_connected = true;
         b.is_in_game = true;
-        b.level_name = "maps/ch01_jupiter.bsp".to_string();
-        b.level_name_short = "ch01_jupiter".to_string();
+        b.set_map("ch01_jupiter");
     }
     machine.tick_reconcile();
     assert_eq!(
@@ -199,11 +166,8 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
 
 #[test]
 fn temporary_mode_restore_stays_behind_the_base_pak_after_a_map_change() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name_short = "c1m1_hotel".into();
-    let mode = format!(r"{}\addons\mode.vpk", backend.mod_dir);
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
+    let mode = addon_path("mode.vpk");
     backend.add_disk_file(&mode);
     let pak = backend.mounted_vpks.pop().unwrap();
     backend.mounted_vpks = vec![pak.clone()];
@@ -236,10 +200,7 @@ fn temporary_mode_restore_stays_behind_the_base_pak_after_a_map_change() {
 
 #[test]
 fn deferred_baseline_captures_restriction_state_on_first_main_thread_tick() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name_short = "c1m1_hotel".into();
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
     backend.server_vanilla_mode = true;
     let mut machine = HookStateMachine::new_deferred(backend, true);
     machine.tick_reconcile();
@@ -253,20 +214,12 @@ fn deferred_baseline_captures_restriction_state_on_first_main_thread_tick() {
 
 #[test]
 fn in_game_same_map_restart_and_disabled_unknown_or_selective_unmounts_converge() {
-    let mut backend = MockEngineBackend::new_main_menu();
-    let old_unknown =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\old_mod.vpk".to_string();
-    let campaign =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\camp_a.vpk".to_string();
-    let new_skin = r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\new_skin.vpk"
-        .to_string();
-    let pak01 =
-        r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+    let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
+    let old_unknown = addon_path("old_mod.vpk");
+    let campaign = addon_path("camp_a.vpk");
+    let new_skin = addon_path("new_skin.vpk");
+    let pak01 = pak01_path();
     backend.add_disk_file(&campaign);
-    backend.is_connected = true;
-    backend.is_in_game = true;
-    backend.level_name = "maps/c1m1_hotel.bsp".into();
-    backend.level_name_short = "c1m1_hotel".into();
     backend.mounted_vpks = vec![old_unknown.clone(), campaign.clone(), pak01.clone()];
     let mut machine = HookStateMachine::new(backend, true);
 

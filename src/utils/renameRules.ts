@@ -9,6 +9,26 @@ const WIN_INVALID_RE = /[\\/:*?"<>|]/g;
 const WIN_RESERVED_RE = /^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i;
 const UTF8_ENCODER = new TextEncoder();
 
+export type RenameBoolRuleKey =
+  | 'enableWorkshopIdPrefix'
+  | 'enableGroupPrefix'
+  | 'convertFullwidthToHalfwidth'
+  | 'replaceDots'
+  | 'cleanNonAscii'
+  | 'enableRemoveDoubleSpaces';
+
+export const RENAME_BOOL_RULE_OPTIONS: ReadonlyArray<{
+  key: RenameBoolRuleKey;
+  labelKey: string;
+}> = [
+  { key: 'enableWorkshopIdPrefix', labelKey: 'settings.workshopIdPrefix' },
+  { key: 'enableGroupPrefix', labelKey: 'settings.groupPrefix' },
+  { key: 'convertFullwidthToHalfwidth', labelKey: 'settings.convertFullwidthToHalfwidth' },
+  { key: 'replaceDots', labelKey: 'settings.replaceDots' },
+  { key: 'cleanNonAscii', labelKey: 'settings.cleanNonAscii' },
+  { key: 'enableRemoveDoubleSpaces', labelKey: 'settings.removeDoubleSpaces' },
+];
+
 export interface RenamePathLimitOptions {
   baseDir?: string;
 }

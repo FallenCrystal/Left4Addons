@@ -39,6 +39,64 @@ fn main() {
     }
 }
 
+fn build_and_stage_crate(
+    crate_name: &str,
+    target_subdir: &str,
+    build_target: &str,
+    source_artifact: &str,
+    staged_artifact: &str,
+    extra_stale_files: &[&str],
+) -> Result<(PathBuf, PathBuf), String> {
+    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?);
+    let workspace_dir = manifest_dir
+        .parent()
+        .ok_or_else(|| "failed to resolve workspace root".to_string())?;
+    let crate_manifest = workspace_dir
+        .join("crates")
+        .join(crate_name)
+        .join("Cargo.toml");
+    let crate_target_dir = manifest_dir.join("target").join(target_subdir);
+    let profile = env::var("PROFILE").map_err(|e| e.to_string())?;
+
+    let profile_args: Vec<&str> = match profile.as_str() {
+        "debug" => Vec::new(),
+        "release" => vec!["--release"],
+        other => vec!["--profile", other],
+    };
+
+    let hooks_dir = resolve_hooks_stage_dir(&profile)?;
+    let staged_path = hooks_dir.join(staged_artifact);
+    // Remove previously staged artifacts before building so incremental/cached failures never ship stale binaries.
+    let _ = fs::remove_file(&staged_path);
+    for extra in extra_stale_files {
+        let _ = fs::remove_file(hooks_dir.join(extra));
+    }
+
+    let status = Command::new(cargo)
+        .arg("build")
+        .arg("--manifest-path")
+        .arg(&crate_manifest)
+        .arg("--target")
+        .arg(build_target)
+        .args(profile_args)
+        .arg("--target-dir")
+        .arg(&crate_target_dir)
+        .status()
+        .map_err(|e| format!("failed to invoke cargo for {crate_name}: {e}"))?;
+
+    if !status.success() {
+        return Err(format!("{crate_name} build failed with status {status}"));
+    }
+
+    fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
+
+    let output_dir = crate_target_dir.join(build_target).join(&profile);
+    copy_if_newer(&output_dir.join(source_artifact), &staged_path)?;
+
+    Ok((hooks_dir, output_dir))
+}
+
 fn stage_game_hook() -> Result<(), String> {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
@@ -59,50 +117,14 @@ fn stage_game_hook() -> Result<(), String> {
     println!("cargo:rerun-if-changed=../crates/l4a-game-hook/src");
     println!("cargo:rerun-if-changed=../crates/l4a-protocol/src");
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?);
-    let workspace_dir = manifest_dir
-        .parent()
-        .ok_or_else(|| "failed to resolve workspace root".to_string())?;
-    let hook_manifest = workspace_dir
-        .join("crates")
-        .join("l4a-game-hook")
-        .join("Cargo.toml");
-    let hook_target_dir = manifest_dir.join("target").join("game-hook");
-    let profile = env::var("PROFILE").map_err(|e| e.to_string())?;
-
-    let profile_args: Vec<&str> = match profile.as_str() {
-        "debug" => Vec::new(),
-        "release" => vec!["--release"],
-        other => vec!["--profile", other],
-    };
-
-    let hooks_dir = resolve_hooks_stage_dir(&profile)?;
-    let staged_hook_dll = hooks_dir.join("l4a-game-hook.dll");
-    // Remove any previously staged DLL before building so incremental/cached failures never ship stale binaries.
-    let _ = fs::remove_file(&staged_hook_dll);
-
-    let status = Command::new(cargo)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&hook_manifest)
-        .arg("--target")
-        .arg(&hook_target)
-        .args(profile_args)
-        .arg("--target-dir")
-        .arg(&hook_target_dir)
-        .status()
-        .map_err(|e| format!("failed to invoke cargo for l4a-game-hook: {e}"))?;
-
-    if !status.success() {
-        return Err(format!("l4a-game-hook build failed with status {status}"));
-    }
-
-    fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
-
-    let hook_output_dir = hook_target_dir.join(hook_target).join(&profile);
-    copy_if_newer(&hook_output_dir.join("l4a_game_hook.dll"), &staged_hook_dll)?;
-
+    build_and_stage_crate(
+        "l4a-game-hook",
+        "game-hook",
+        &hook_target,
+        "l4a_game_hook.dll",
+        "l4a-game-hook.dll",
+        &[],
+    )?;
     Ok(())
 }
 
@@ -133,52 +155,16 @@ fn stage_steam_bridge() -> Result<(), String> {
     println!("cargo:rerun-if-env-changed=STEAM_SDK_LOCATION");
     println!("cargo:rerun-if-env-changed=L4A_STAGE_STEAM_BRIDGE");
     println!("cargo:rerun-if-changed=../crates/l4a-steam-bridge/Cargo.toml");
-    println!("cargo:rerun-if-changed=../crates/l4a-steam-bridge/src/lib.rs");
+    println!("cargo:rerun-if-changed=../crates/l4a-steam-bridge/src");
 
-    let cargo = env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").map_err(|e| e.to_string())?);
-    let workspace_dir = manifest_dir
-        .parent()
-        .ok_or_else(|| "failed to resolve workspace root".to_string())?;
-    let bridge_manifest = workspace_dir
-        .join("crates")
-        .join("l4a-steam-bridge")
-        .join("Cargo.toml");
-    let bridge_target_dir = manifest_dir.join("target").join("steam-bridge");
-    let profile = env::var("PROFILE").map_err(|e| e.to_string())?;
-
-    let profile_args: Vec<&str> = match profile.as_str() {
-        "debug" => Vec::new(),
-        "release" => vec!["--release"],
-        other => vec!["--profile", other],
-    };
-
-    let hooks_dir = resolve_hooks_stage_dir(&profile)?;
-    let staged_bridge = hooks_dir.join(bridge_staged_name);
-    let staged_steam_api = hooks_dir.join(steam_api_name);
-    let _ = fs::remove_file(&staged_bridge);
-    let _ = fs::remove_file(&staged_steam_api);
-
-    let status = Command::new(cargo)
-        .arg("build")
-        .arg("--manifest-path")
-        .arg(&bridge_manifest)
-        .arg("--target")
-        .arg(&target)
-        .args(profile_args)
-        .arg("--target-dir")
-        .arg(&bridge_target_dir)
-        .status()
-        .map_err(|e| format!("failed to invoke cargo for steam bridge: {e}"))?;
-
-    if !status.success() {
-        return Err(format!("steam bridge build failed with status {status}"));
-    }
-
-    fs::create_dir_all(&hooks_dir).map_err(|e| e.to_string())?;
-
-    let bridge_output_dir = bridge_target_dir.join(&target).join(&profile);
-    copy_if_newer(&bridge_output_dir.join(bridge_source_name), &staged_bridge)?;
+    let (hooks_dir, bridge_output_dir) = build_and_stage_crate(
+        "l4a-steam-bridge",
+        "steam-bridge",
+        &target,
+        bridge_source_name,
+        bridge_staged_name,
+        &[steam_api_name],
+    )?;
 
     let steam_api =
         find_file_named(&bridge_output_dir.join("build"), steam_api_name).ok_or_else(|| {
@@ -187,7 +173,7 @@ fn stage_steam_bridge() -> Result<(), String> {
                 bridge_output_dir.join("build").display()
             )
         })?;
-    copy_if_newer(&steam_api, &staged_steam_api)?;
+    copy_if_newer(&steam_api, &hooks_dir.join(steam_api_name))?;
 
     if target.contains("windows") && target.contains("gnu") {
         let gxx = format!("{target}-g++");

@@ -11,7 +11,7 @@ use l4a_core::steam::{MockSteamBridge, SubscribedItemInfo};
 use l4a_core::workshop::{
     SourceRoutingPolicy, SteamBridgeProvider, SteamWebApiProvider, WorkshopError, WorkshopResolver,
 };
-use l4a_core::{AppPaths, CoreError, EventSink, L4aEngine, NullEventSink};
+use l4a_core::{AppPaths, CoreError, L4aEngine, NullEventSink};
 use l4a_protocol::{
     AddonDirType, AddonId, AddonOperationOutcome, AppConfig, BatchItemsRequest, BatchItemsResponse,
     CoreEvent, DesktopError, DesktopErrorCode, FolderDeletePolicy, FolderId, FolderMode,
@@ -24,9 +24,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
-use tokio::{net::TcpListener, sync::Notify};
+use tokio::sync::Notify;
 
-use support::{create_test_vpk, item_record, make_engine, make_engine_with_events, RecordedEvents};
+use support::{
+    create_test_vpk, item_record, make_engine, make_engine_with_events, start_router,
+    RecordedEvents,
+};
 
 #[test]
 fn concurrent_opens_migrate_legacy_task_titles() {
@@ -749,37 +752,37 @@ async fn grouping_bundles_locked_collections_and_profiles_work_cleanly() {
 #[tokio::test]
 async fn existing_settings_default_to_https_for_catalog_and_covers_until_disabled() {
     let dir = tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AtomicUsize::new(0));
-    let app = Router::new()
-        .route(
-            "/api/v1/items/search",
-            get({
-                let requests = requests.clone();
-                move || async move {
-                    requests.fetch_add(1, Ordering::Relaxed);
-                    Json(SearchResponse {
-                        items: vec![],
-                        total: 0,
-                        page: 1,
-                        page_size: 30,
-                        source: MetadataSource::CatalogServer,
-                    })
-                }
-            }),
-        )
-        .route(
-            "/cover.jpg",
-            get({
-                let requests = requests.clone();
-                move || async move {
-                    requests.fetch_add(1, Ordering::Relaxed);
-                    ([("content-type", "image/jpeg")], vec![0xff, 0xd8, 0xff])
-                }
-            }),
-        );
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let base_url = start_router(
+        Router::new()
+            .route(
+                "/api/v1/items/search",
+                get({
+                    let requests = requests.clone();
+                    move || async move {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        Json(SearchResponse {
+                            items: vec![],
+                            total: 0,
+                            page: 1,
+                            page_size: 30,
+                            source: MetadataSource::CatalogServer,
+                        })
+                    }
+                }),
+            )
+            .route(
+                "/cover.jpg",
+                get({
+                    let requests = requests.clone();
+                    move || async move {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        ([("content-type", "image/jpeg")], vec![0xff, 0xd8, 0xff])
+                    }
+                }),
+            ),
+    )
+    .await;
 
     let paths = AppPaths::from_runtime_dir(dir.path());
     paths.ensure_dirs().unwrap();
@@ -787,13 +790,13 @@ async fn existing_settings_default_to_https_for_catalog_and_covers_until_disable
         &paths.settings_path,
         format!(
             "loadingDir = 'addons'\nworkshopDir = 'addons/workshop'\n\
-             catalogServerUrl = 'http://{addr}'\nsourceOrder = ['catalog-server']\n"
+             catalogServerUrl = '{base_url}'\nsourceOrder = ['catalog-server']\n"
         ),
     )
     .unwrap();
     let engine = L4aEngine::open_default(dir.path(), Arc::new(NullEventSink)).unwrap();
     let query = SearchQuery::default();
-    let cover_url = format!("http://{addr}/cover.jpg");
+    let cover_url = format!("{base_url}/cover.jpg");
     assert!(engine.config().https_only);
     assert!(engine
         .search_workshop(&query)
@@ -854,7 +857,7 @@ async fn download_workflow_fetches_vpk_and_registers_addon_with_dummy() {
     );
     let vpk_bytes = Arc::new(std::fs::read(&vpk_fixture).unwrap());
 
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/mod.vpk",
         get({
             let bytes = vpk_bytes.clone();
@@ -863,19 +866,15 @@ async fn download_workflow_fetches_vpk_and_registers_addon_with_dummy() {
                 async move { (*bytes).clone() }
             }
         }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
+    ))
+    .await;
 
     let loading_dir = dir.path().join("addons");
     let workshop_dir = loading_dir.join("workshop");
     let wid = WorkshopId::new(654321).unwrap();
     let bridge = Arc::new(MockSteamBridge::new(true));
     let mut rec = item_record(654321, "Remote Mod", 1_700_009_999, vec![]);
-    rec.file_url = Some(format!("http://{addr}/mod.vpk"));
+    rec.file_url = Some(format!("{base_url}/mod.vpk"));
     bridge.insert_item(rec);
 
     let cfg = AppConfig {
@@ -1166,7 +1165,7 @@ async fn downloads_can_retry_after_invalid_data_and_an_install_transaction_error
     let fixture = dir.path().join("fixture.vpk");
     create_test_vpk(&fixture, "Remote Mod", "Author", false, None, b"download");
     let body = Arc::new(std::sync::Mutex::new(b"invalid VPK".to_vec()));
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/mod.vpk",
         get({
             let body = body.clone();
@@ -1175,14 +1174,12 @@ async fn downloads_can_retry_after_invalid_data_and_an_install_transaction_error
                 async move { bytes }
             }
         }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    ))
+    .await;
     let wid = WorkshopId(654322);
     let bridge = Arc::new(MockSteamBridge::new(true));
     let mut item = item_record(wid.0, "Remote Mod", 1700000000, vec![]);
-    item.file_url = Some(format!("http://{addr}/mod.vpk"));
+    item.file_url = Some(format!("{base_url}/mod.vpk"));
     bridge.insert_item(item);
     let config = AppConfig {
         loading_dir: loading.to_str().unwrap().into(),
@@ -1281,7 +1278,7 @@ async fn downloads_respect_cancellation_and_files_created_during_transfer() {
     create_test_vpk(&fixture, "Remote Mod", "Author", false, None, b"download");
     let requested = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
-    let app = Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/mod.vpk",
         get({
             let requested = requested.clone();
@@ -1297,14 +1294,12 @@ async fn downloads_respect_cancellation_and_files_created_during_transfer() {
                 }
             }
         }),
-    );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    ))
+    .await;
     let wid = WorkshopId(654323);
     let bridge = Arc::new(MockSteamBridge::new(true));
     let mut item = item_record(wid.0, "Remote Mod", 1700000000, vec![]);
-    item.file_url = Some(format!("http://{addr}/mod.vpk"));
+    item.file_url = Some(format!("{base_url}/mod.vpk"));
     bridge.insert_item(item);
     let engine = Arc::new(make_engine(
         dir.path(),
@@ -2059,17 +2054,8 @@ fn deleting_part_clears_stale_auto_bundle_and_config_roundtrips_preferences() {
     assert!(!reopened.config().collapse_campaign_bundles);
 }
 
-async fn serve_workshop_fixture(app: Router) -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
-    });
-    format!("http://{addr}")
-}
-
 async fn serve_catalog_items(items: Arc<Mutex<Vec<WorkshopItemRecord>>>) -> String {
-    serve_workshop_fixture(Router::new().route(
+    start_router(Router::new().route(
         "/api/v1/items/batch",
         post(move |Json(batch): Json<BatchItemsRequest>| async move {
             Json(BatchItemsResponse {
@@ -2121,7 +2107,7 @@ async fn hydration_uses_web_api_without_sdk_and_legacy_urls_work_through_http_mi
             get(|| async { ([("content-type", "image/jpeg")], vec![0xff, 0xd8, 0xff]) }),
         )
         .route("/ugc/909902/mod.vpk", get(move || async move { body }));
-    let base_url = serve_workshop_fixture(app).await;
+    let base_url = start_router(app).await;
     let mirror = Arc::new(MirrorRouter::from_rules(vec![serde_json::from_value(
         serde_json::json!({
             "rules": "cloud-3.steamusercontent.com",
@@ -2200,7 +2186,7 @@ async fn hydration_retries_web_api_item_timeouts_after_backoff() {
     );
 
     let requests = Arc::new(AtomicUsize::new(0));
-    let base_url = serve_workshop_fixture(Router::new().route(
+    let base_url = start_router(Router::new().route(
         "/ISteamRemoteStorage/GetPublishedFileDetails/v1/",
         post({
             let requests = requests.clone();
@@ -2274,7 +2260,7 @@ async fn hydration_discards_stale_tombstones_and_backoff_after_catalog_change() 
 
     let old_request = Arc::new(Notify::new());
     let release_old = Arc::new(Notify::new());
-    let old_url = serve_workshop_fixture(Router::new().route(
+    let old_url = start_router(Router::new().route(
         "/api/v1/items/batch",
         post({
             let old_request = old_request.clone();
@@ -2493,7 +2479,7 @@ async fn hydrates_missing_workshop_metadata_prefers_workshop_cover_and_caches_re
                 }
             }),
         );
-    let cover_server_url = serve_workshop_fixture(app).await;
+    let cover_server_url = start_router(app).await;
     let cover_url = format!("{cover_server_url}/ws-cover.jpg");
     let first_fetch = engine.fetch_workshop_cover(&cover_url).await.unwrap();
     let second_fetch = engine.fetch_workshop_cover(&cover_url).await.unwrap();
@@ -2752,13 +2738,9 @@ async fn hydration_sidecar_cover_utf8_category_and_ttl_regressions() {
             }
         }),
     );
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
-    });
+    let base_url = start_router(app).await;
 
-    let rotating_url = format!("http://{addr}/rotating.img");
+    let rotating_url = format!("{base_url}/rotating.img");
     let (mime1, bytes1) = engine.fetch_workshop_cover(&rotating_url).await.unwrap();
     assert_eq!(mime1, "image/jpeg");
     assert_eq!(bytes1, minimal_jpeg);
