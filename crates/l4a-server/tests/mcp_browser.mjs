@@ -4,7 +4,7 @@ import assert from 'node:assert/strict'
 import { spawn, execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
-import { createServer } from 'node:http'
+import { createServer, request as httpRequest } from 'node:http'
 import { connect } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
@@ -78,7 +78,6 @@ try {
   })
   const origin = `https://127.0.0.1:${await listen(proxy)}`
   const resource = `${origin}/mcp`
-  const dedicated = 'browser-fixture-dedicated-token'
   const config = join(temp, 'catalog.toml')
   await writeFile(config, `
 [server]
@@ -91,12 +90,6 @@ enable_backfill = false
 [mcp]
 enabled = true
 origin = "${origin}"
-[mcp.public]
-enabled = true
-[mcp.clients.browser]
-redirect_uris = ["${redirect}"]
-[mcp.tokens.browser]
-token_sha256 = "${createHash('sha256').update(dedicated).digest('hex')}"
 `)
   const executable = resolve(process.env.L4A_SERVER_BIN ?? 'target/debug/l4a-server')
   const server = spawn(executable, ['--config', config, '--bind', new URL(backend).host],
@@ -135,45 +128,70 @@ token_sha256 = "${createHash('sha256').update(dedicated).digest('hex')}"
       socket.send(JSON.stringify({ id: requestId, method, params }))
     })
   }
-  async function evaluate(expression) {
-    const result = await command('Runtime.evaluate', { expression, returnByValue: true })
-    return result.result.value
-  }
 
   const verifier = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'
   const challenge = createHash('sha256').update(verifier).digest('base64url')
-  for (const action of ['public', 'token']) {
-    const state = `browser & <">${action}`
-    const authorize = new URL('/mcp/oauth/authorize', origin)
-    authorize.search = new URLSearchParams({
-      response_type: 'code', client_id: 'browser', redirect_uri: redirect, resource,
-      code_challenge: challenge, code_challenge_method: 'S256', state,
-    })
-    await command('Page.navigate', { url: authorize.href })
-    await until(() => evaluate(`Boolean(document.querySelector('button[value="${action}"]'))`))
-    assert.equal(await evaluate('getComputedStyle(document.querySelector(".card")).borderRadius'), '18px')
-    await evaluate(`(() => {
-      document.querySelector('input[name="token"]').value = ${JSON.stringify(action === 'token' ? dedicated : '')};
-      document.querySelector('button[value="${action}"]').click();
-    })()`)
-    assert.equal(await until(() => evaluate('document.querySelector("#callback") && location.origin')), origin)
-    assert.equal(await evaluate('getComputedStyle(document.querySelector(".card")).borderRadius'), '18px')
-    await evaluate('document.querySelector("#callback").click()')
-    const callback = new URL(await until(async () => callbacks.shift()), redirect)
-    assert.equal(callback.origin, new URL(redirect).origin)
-    assert.equal(callback.searchParams.get('state'), state)
-    assert.equal(callback.searchParams.get('iss'), origin)
-    const code = callback.searchParams.get('code')
-    assert.ok(code)
-    const response = await fetch(`${backend}/mcp/oauth/token`, {
+  const regResp = await fetch(`${backend}/mcp/oauth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ client_name: 'BrowserClient', redirect_uris: [redirect] }),
+  })
+  assert.equal(regResp.status, 201)
+  const { client_id: clientId } = await regResp.json()
+
+  const state = 'browser & <">shortcircuit'
+  const authorize = new URL('/mcp/oauth/authorize', origin)
+  authorize.search = new URLSearchParams({
+    response_type: 'code', client_id: clientId, redirect_uri: redirect, resource,
+    code_challenge: challenge, code_challenge_method: 'S256', state,
+  })
+  await command('Page.navigate', { url: authorize.href })
+  const callback = new URL(await until(async () => callbacks.shift()), redirect)
+  assert.equal(callback.origin, new URL(redirect).origin)
+  assert.equal(callback.searchParams.get('state'), state)
+  assert.equal(callback.searchParams.get('iss'), origin)
+  const code = callback.searchParams.get('code')
+  assert.ok(code)
+
+  const response = await fetch(`${backend}/mcp/oauth/token`, {
+    method: 'POST',
+    body: new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: clientId,
+      redirect_uri: redirect,
+      resource,
+      code,
+      code_verifier: verifier,
+    }),
+  })
+  assert.equal(response.status, 200)
+  const { access_token: accessToken } = await response.json()
+  assert.ok(accessToken)
+
+  const mcpResp = await new Promise((resolve, reject) => {
+    const req = httpRequest(`${backend}/mcp`, {
       method: 'POST',
-      body: new URLSearchParams({ grant_type: 'authorization_code', client_id: 'browser',
-        redirect_uri: redirect, resource, code, code_verifier: verifier }),
+      headers: {
+        Host: new URL(origin).host,
+        Accept: 'application/json, text/event-stream',
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${accessToken}`,
+      },
+    }, res => {
+      const chunks = []
+      res.on('data', chunk => chunks.push(chunk))
+      res.on('end', () => resolve({
+        status: res.statusCode,
+        body: Buffer.concat(chunks).toString('utf8'),
+      }))
     })
-    assert.equal(response.status, 200)
-    assert.ok((await response.json()).access_token)
-  }
-  console.log('Chrome completed Public and dedicated OAuth with a cross-origin loopback callback')
+    req.on('error', reject)
+    req.end(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }))
+  })
+  assert.equal(mcpResp.status, 200)
+  const mcpBody = JSON.parse(mcpResp.body)
+  assert.equal(mcpBody.result.tools.length, 2)
+  console.log('Chrome completed OAuth short-circuit redirect and token flow without a consent page')
 } finally {
   socket?.close()
   for (const child of children) {

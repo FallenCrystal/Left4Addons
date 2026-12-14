@@ -39,7 +39,7 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 <img src="preview/promo-organize.png" alt="多包自动聚合、启用预设实时 Diff 与树状目录组织模型" width="100%" />
 <img src="preview/promo-workshop-reconcile.png" alt="内置创意工坊免订阅下载、前置依赖补全与 Dummy Bypass 自愈对账" width="100%" />
 <img src="preview/promo-hotplug-filter.png" alt="-insecure 游戏内实时热插拔 Hotplug 与 Left4Filters 多模态内容安全过滤" width="100%" />
-<img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 OAuth 2.0 MCP AI 搜图" width="100%" />
+<img src="preview/promo-catalog-mcp.png" alt="自托管 Catalog Server 目录服务与 MCP AI 搜图" width="100%" />
 </details>
 
 ### 功能列表:
@@ -93,7 +93,7 @@ npm run lint && npm run typecheck && npm test
 npm run build && cargo check --target x86_64-pc-windows-gnu -p l4a-tauri
 ```
 
-完整部署与 MCP OAuth 接入步骤参见 [Catalog Server 部署指南](docs/guides/catalog-server-guide.md)。
+完整部署与 MCP 接入步骤参见 [Catalog Server 部署指南](docs/guides/catalog-server-guide.md)。
 
 </details>
 

@@ -191,15 +191,6 @@ impl CatalogConfig {
             {
                 parsed.sync.listing_recheck_ttl_secs = parsed.sync.item_ttl_secs;
             }
-            if let Some(mcp_table) = document.get("mcp").and_then(toml::Value::as_table) {
-                if !mcp_table.contains_key("allow_dynamic_client_registration")
-                    && !parsed.mcp.clients.is_empty()
-                {
-                    // Preserve strict static-client allowlist on upgrade when existing configs had
-                    // static [mcp.clients.*] entries without an explicit DCR flag.
-                    parsed.mcp.allow_dynamic_client_registration = false;
-                }
-            }
             parsed.normalize();
             parsed.mcp.validate()?;
             let admin = document
@@ -430,55 +421,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_mcp_config_with_static_clients_keeps_dcr_disabled_on_upgrade() {
+    fn legacy_mcp_config_sections_are_safely_ignored_on_upgrade() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_path = dir.path().join("legacy.toml");
-        fs::write(
-            &legacy_path,
-            r#"
-            [admin]
-            password = "fixture-password"
-            [mcp]
-            enabled = true
-            origin = "https://catalog.example.com"
-            [mcp.public]
-            enabled = true
-            [mcp.clients.desktop]
-            redirect_uris = ["http://127.0.0.1/callback"]
-            "#,
-        )
-        .unwrap();
-        let (legacy, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
-        assert!(!legacy.mcp.allow_dynamic_client_registration);
-
-        let explicit_path = dir.path().join("explicit.toml");
-        fs::write(
-            &explicit_path,
-            r#"
-            [admin]
-            password = "fixture-password"
-            [mcp]
-            enabled = true
-            origin = "https://catalog.example.com"
-            allow_dynamic_client_registration = true
-            [mcp.public]
-            enabled = true
-            [mcp.clients.desktop]
-            redirect_uris = ["http://127.0.0.1/callback"]
-            "#,
-        )
-        .unwrap();
-        let (explicit, _) = CatalogConfig::load_or_init(&explicit_path).unwrap();
-        assert!(explicit.mcp.allow_dynamic_client_registration);
-
-        let (fresh, _) = CatalogConfig::load_or_init(&dir.path().join("fresh.toml")).unwrap();
-        assert!(fresh.mcp.allow_dynamic_client_registration);
-    }
-
-    #[test]
-    fn legacy_mcp_config_with_quoted_token_ids_loads_and_saves_on_upgrade() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("legacy-token.toml");
         let sha = "a".repeat(64);
         fs::write(
             &legacy_path,
@@ -489,6 +434,16 @@ mod tests {
                 [mcp]
                 enabled = true
                 origin = "https://catalog.example.com"
+                server_name = "Legacy Catalog"
+                instructions = "Prefer newer mods."
+                allow_dynamic_client_registration = false
+                trusted_proxy_ips = ["127.0.0.1"]
+                [mcp.public]
+                enabled = true
+                allow_hybrid = false
+                max_results = 10
+                max_page = 20
+                quotas = [{{ window_secs = 60, limit = 10 }}]
                 [mcp.clients.desktop]
                 redirect_uris = ["http://127.0.0.1/callback"]
                 [mcp.tokens."team east"]
@@ -500,92 +455,27 @@ mod tests {
         .unwrap();
 
         let (loaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
-        assert!(loaded.mcp.tokens.contains_key("team east"));
+        assert!(loaded.mcp.enabled);
+        assert_eq!(
+            loaded.mcp.origin.as_deref(),
+            Some("https://catalog.example.com")
+        );
+        assert_eq!(loaded.mcp.server_name.as_deref(), Some("Legacy Catalog"));
+        assert_eq!(
+            loaded.mcp.instructions.as_deref(),
+            Some("Prefer newer mods.")
+        );
+        assert!(loaded.mcp.allow_hybrid);
+        assert!(!loaded.mcp.allow_images);
 
         let store = CatalogConfigStore::new(Some(legacy_path.clone()), loaded);
         let mut dto = store.get().mcp.to_admin_dto();
-        dto.server_name = Some("Upgraded Catalog".to_owned());
+        dto.allow_images = true;
         store
             .try_update(|cfg| cfg.mcp.apply_admin_dto(&dto))
             .unwrap();
 
         let (reloaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
-        assert!(reloaded.mcp.tokens.contains_key("team east"));
-        assert_eq!(
-            reloaded.mcp.server_name.as_deref(),
-            Some("Upgraded Catalog")
-        );
-    }
-
-    #[test]
-    fn legacy_mcp_config_with_long_and_many_static_callbacks_loads_and_enforces_limits_on_edits() {
-        let dir = tempfile::tempdir().unwrap();
-        let legacy_path = dir.path().join("legacy-clients.toml");
-        let long_uri = format!("https://client.example.com/cb/{}", "a".repeat(1400));
-        assert!(long_uri.len() > 1024);
-        let mut uris = vec![long_uri.clone()];
-        for idx in 0..34 {
-            uris.push(format!("https://client.example.com/cb-{idx}"));
-        }
-        assert_eq!(uris.len(), 35);
-        let uris_toml = uris
-            .iter()
-            .map(|u| format!("\"{u}\""))
-            .collect::<Vec<_>>()
-            .join(", ");
-
-        fs::write(
-            &legacy_path,
-            format!(
-                r#"
-                [admin]
-                password = "fixture-password"
-                [mcp]
-                enabled = true
-                origin = "https://catalog.example.com"
-                [mcp.public]
-                enabled = true
-                [mcp.clients.legacy_desktop]
-                redirect_uris = [{uris_toml}]
-                "#
-            ),
-        )
-        .unwrap();
-
-        // Startup succeeds without rejecting legacy >32 or >1,024-byte static callbacks.
-        let (loaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
-        assert_eq!(loaded.mcp.clients["legacy_desktop"].redirect_uris.len(), 35);
-
-        // Saving unrelated MCP edits (or adding a display name without changing callbacks) succeeds.
-        let store = CatalogConfigStore::new(Some(legacy_path.clone()), loaded);
-        let mut dto = store.get().mcp.to_admin_dto();
-        dto.instructions = Some("Keep legacy static client intact.".to_owned());
-        dto.clients[0].name = Some("Legacy Desktop".to_owned());
-        store
-            .try_update(|cfg| cfg.mcp.apply_admin_dto(&dto))
-            .unwrap();
-
-        let (reloaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
-        assert_eq!(
-            reloaded.mcp.clients["legacy_desktop"].redirect_uris.len(),
-            35
-        );
-        assert_eq!(
-            reloaded.mcp.clients["legacy_desktop"].name.as_deref(),
-            Some("Legacy Desktop")
-        );
-
-        // Editing the callbacks or adding a new client enforces the new 32-URI and 1,024-byte caps.
-        let mut edited_many = reloaded.mcp.to_admin_dto();
-        edited_many.clients[0].redirect_uris.remove(0); // 34 callbacks (modified, still > 32)
-        assert!(store
-            .try_update(|cfg| cfg.mcp.apply_admin_dto(&edited_many))
-            .is_err());
-
-        let mut edited_long = reloaded.mcp.to_admin_dto();
-        edited_long.clients[0].redirect_uris = vec![long_uri]; // 1 callback, modified, > 1,024 bytes
-        assert!(store
-            .try_update(|cfg| cfg.mcp.apply_admin_dto(&edited_long))
-            .is_err());
+        assert!(reloaded.mcp.allow_images);
     }
 }

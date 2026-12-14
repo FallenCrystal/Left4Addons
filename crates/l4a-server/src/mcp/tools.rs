@@ -1,14 +1,11 @@
 use super::{
     config::EffectiveToolSpec,
     image::{self, McpImageFetcher},
-    oauth::{ChargeError, Principal},
-    ActiveMcp, McpRequestAuth,
 };
 use crate::{
     config::CatalogConfigStore,
     hybrid_search::{HybridSearchService, SearchExecutionMode, SearchPolicy},
 };
-use axum::http::request::Parts;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use l4a_protocol::{
     SearchQuery, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
@@ -17,6 +14,7 @@ use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandl
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
 use std::{borrow::Cow, sync::Arc, time::Instant};
+use tokio::sync::Semaphore;
 
 const SEARCH: &str = "catalog_search";
 const DETAIL: &str = "catalog_get_item";
@@ -30,7 +28,11 @@ pub(super) struct CatalogTools {
     config_store: Arc<CatalogConfigStore>,
     search: Arc<HybridSearchService>,
     image_fetcher: Arc<McpImageFetcher>,
-    origin: String,
+    image_slots: Arc<Semaphore>,
+    allow_hybrid: bool,
+    allow_images: bool,
+    max_results: u32,
+    max_page: u32,
     image_max_bytes: usize,
     server_name: String,
     tool_spec: EffectiveToolSpec,
@@ -110,12 +112,6 @@ fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
         )
         .with_annotations(ToolAnnotations::new().read_only(true)),
     )
-}
-
-struct ToolAuthorization<'a> {
-    request_auth: &'a McpRequestAuth,
-    active: Arc<ActiveMcp>,
-    principal: Principal,
 }
 
 fn arguments<T: DeserializeOwned>(args: Option<JsonObject>) -> Result<T, CallToolResult> {
@@ -402,11 +398,16 @@ fn parse_image_target(
 }
 
 impl CatalogTools {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_store: Arc<CatalogConfigStore>,
         search: Arc<HybridSearchService>,
         image_fetcher: Arc<McpImageFetcher>,
-        origin: String,
+        image_slots: Arc<Semaphore>,
+        allow_hybrid: bool,
+        allow_images: bool,
+        max_results: u32,
+        max_page: u32,
         image_max_bytes: usize,
         server_name: String,
         tool_spec: EffectiveToolSpec,
@@ -415,79 +416,18 @@ impl CatalogTools {
             config_store,
             search,
             image_fetcher,
-            origin,
+            image_slots,
+            allow_hybrid,
+            allow_images,
+            max_results,
+            max_page,
             image_max_bytes,
             server_name,
             tool_spec,
         }
     }
 
-    async fn authorize<'a>(
-        &self,
-        context: &'a RequestContext<RoleServer>,
-    ) -> Result<ToolAuthorization<'a>, ErrorData> {
-        let request_auth = context
-            .extensions
-            .get::<Parts>()
-            .and_then(|parts| parts.extensions.get::<McpRequestAuth>())
-            .ok_or_else(|| ErrorData::internal_error("Missing OAuth request context", None))?;
-
-        // The transport may have waited for the request body while authorization changed.
-        let slot = request_auth.mcp.slot.read().await;
-        slot.active
-            .as_ref()
-            .filter(|active| active.oauth.origin == self.origin)
-            .and_then(|active| {
-                let principal = active.oauth.authenticate(&request_auth.credential)?;
-                Some(ToolAuthorization {
-                    request_auth,
-                    active: Arc::clone(active),
-                    principal,
-                })
-            })
-            .ok_or_else(|| {
-                ErrorData::new(
-                    ErrorCode(-32001),
-                    "MCP credential is no longer authorized",
-                    None,
-                )
-            })
-    }
-
-    async fn charge(auth: &ToolAuthorization<'_>, tool: &str) -> Result<(), CallToolResult> {
-        let slot = auth.request_auth.mcp.slot.read().await;
-        if !slot
-            .active
-            .as_ref()
-            .is_some_and(|active| Arc::ptr_eq(active, &auth.active))
-        {
-            return Err(tool_error(
-                "configuration_changed",
-                "MCP configuration changed. Retry the call.",
-            ));
-        }
-        match auth
-            .active
-            .oauth
-            .charge(&auth.request_auth.credential, &auth.principal)
-        {
-            Ok(()) => Ok(()),
-            Err(ChargeError::Unauthorized) => Err(tool_error(
-                "invalid_token",
-                "MCP credential is no longer authorized.",
-            )),
-            Err(ChargeError::QuotaExceeded(seconds)) => {
-                tracing::info!(tool, retry_after_seconds = seconds, "MCP quota exhausted");
-                Err(CallToolResult::structured_error(json!({
-                    "code":"rate_limit_exceeded","message":"Wait for the shared Catalog tool quota to reset.",
-                    "retryAfterSeconds":seconds
-                })))
-            }
-        }
-    }
-
-    async fn search(&self, args: SearchArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
-        let principal = &auth.principal;
+    async fn search(&self, args: SearchArgs) -> CallToolResult {
         let page = args.page.unwrap_or(1);
         let size = args.page_size.unwrap_or(10);
         let valid_sort = args.sort.as_deref().is_none_or(|sort| {
@@ -508,7 +448,7 @@ impl CatalogTools {
             .as_deref()
             .is_none_or(|target| matches!(target, "all" | "title" | "description"));
         if page == 0
-            || page > principal.policy.max_page
+            || page > self.max_page
             || size == 0
             || !valid_sort
             || !valid_search_target
@@ -540,13 +480,9 @@ impl CatalogTools {
         let requires_steam_ranking =
             !direct_exact && matches!(args.sort.as_deref(), Some("trend" | "toprated"));
         if requires_steam_ranking
-            && (!principal.policy.allow_hybrid
-                || !self.config_store.get().search.enable_hybrid_search)
+            && (!self.allow_hybrid || !self.config_store.get().search.enable_hybrid_search)
         {
             return steam_ranking_unavailable();
-        }
-        if let Err(error) = Self::charge(auth, SEARCH).await {
-            return error;
         }
         let query = SearchQuery {
             query: args.query,
@@ -556,12 +492,12 @@ impl CatalogTools {
             language: args.language,
             sort: args.sort,
             page,
-            page_size: size.min(principal.policy.max_results),
+            page_size: size.min(self.max_results),
             status: Some(WorkshopItemStatus::Active),
         };
         let policy = if requires_steam_ranking {
             SearchPolicy::SteamRanked
-        } else if principal.policy.allow_hybrid {
+        } else if self.allow_hybrid {
             SearchPolicy::Hybrid
         } else {
             SearchPolicy::LocalOnly
@@ -580,7 +516,7 @@ impl CatalogTools {
         let mode = result.mode.as_header_value();
         tracing::debug!(tool = SEARCH, mode, "MCP search completed");
         let response = result.response;
-        let has_more = page < principal.policy.max_page
+        let has_more = page < self.max_page
             && u64::from(page) * u64::from(response.page_size) < response.total;
         CallToolResult::structured(json!({
             "items":response.items.iter().map(|item| summary(item, true)).collect::<Vec<_>>(),
@@ -621,18 +557,14 @@ impl CatalogTools {
             .find(|item| item.workshop_id == id))
     }
 
-    async fn detail(&self, args: DetailArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
-        let principal = &auth.principal;
+    async fn detail(&self, args: DetailArgs) -> CallToolResult {
         let Some(id) = workshop_id(&args.workshop_id) else {
             return tool_error(
                 "invalid_arguments",
                 "Specify a positive Workshop ID as a decimal string.",
             );
         };
-        if let Err(error) = Self::charge(auth, DETAIL).await {
-            return error;
-        }
-        let item = match self.exact(id, principal.policy.allow_hybrid).await {
+        let item = match self.exact(id, self.allow_hybrid).await {
             Ok(Some(item)) => item,
             Ok(None) => {
                 return tool_error("not_found", "No public Workshop entry found for this ID.");
@@ -680,28 +612,25 @@ impl CatalogTools {
                 .copied()
                 .collect::<Vec<_>>());
         }
-        if principal.policy.allow_images {
+        if self.allow_images {
             result["previewCount"] = json!(preview_count);
         }
         CallToolResult::structured(result)
     }
 
-    async fn image(&self, args: ImageArgs, auth: &ToolAuthorization<'_>) -> CallToolResult {
+    async fn image(&self, args: ImageArgs) -> CallToolResult {
         let allow_loopback = self.image_fetcher.allow_loopback();
         let target = match parse_image_target(&args, allow_loopback) {
             Ok(target) => target,
             Err(error) => return error,
         };
-        let Ok(_slot) = auth.request_auth.mcp.image_slots.try_acquire() else {
+        let Ok(_slot) = self.image_slots.try_acquire() else {
             return tool_error("image_busy", "Image downloads are busy. Try again later.");
         };
-        if let Err(error) = Self::charge(auth, IMAGE).await {
-            return error;
-        }
         let url = match target {
             ImageTarget::DirectUrl(url) => url,
             ImageTarget::ByWorkshopId { id, index } => {
-                let item = match self.exact(id, auth.principal.policy.allow_hybrid).await {
+                let item = match self.exact(id, self.allow_hybrid).await {
                     Ok(Some(item)) => item,
                     Ok(None) => {
                         return tool_error(
@@ -767,19 +696,21 @@ impl ServerHandler for CatalogTools {
     }
 
     fn get_tool(&self, name: &str) -> Option<Tool> {
+        if name == IMAGE && !self.allow_images {
+            return None;
+        }
         definition(name, &self.tool_spec)
     }
 
     async fn list_tools(
         &self,
         _: Option<PaginatedRequestParams>,
-        context: RequestContext<RoleServer>,
+        _: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        let auth = self.authorize(&context).await?;
         let tools = [SEARCH, DETAIL, IMAGE]
             .into_iter()
-            .filter(|name| *name != IMAGE || auth.principal.policy.allow_images)
-            .filter_map(|name| definition(name, &auth.active.tools.tool_spec))
+            .filter(|name| *name != IMAGE || self.allow_images)
+            .filter_map(|name| definition(name, &self.tool_spec))
             .collect();
         Ok(ListToolsResult::with_all_items(tools))
     }
@@ -787,22 +718,21 @@ impl ServerHandler for CatalogTools {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        context: RequestContext<RoleServer>,
+        _: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
-        let auth = self.authorize(&context).await?;
         let tool = request.name.as_ref();
         let started = Instant::now();
         let result = match tool {
             SEARCH => match arguments(request.arguments) {
-                Ok(args) => auth.active.tools.search(args, &auth).await,
+                Ok(args) => self.search(args).await,
                 Err(error) => error,
             },
             DETAIL => match arguments(request.arguments) {
-                Ok(args) => auth.active.tools.detail(args, &auth).await,
+                Ok(args) => self.detail(args).await,
                 Err(error) => error,
             },
-            IMAGE if auth.principal.policy.allow_images => match arguments(request.arguments) {
-                Ok(args) => auth.active.tools.image(args, &auth).await,
+            IMAGE if self.allow_images => match arguments(request.arguments) {
+                Ok(args) => self.image(args).await,
                 Err(error) => error,
             },
             _ => return Err(ErrorData::invalid_params("Unknown Catalog tool", None)),

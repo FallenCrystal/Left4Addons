@@ -70,15 +70,9 @@
 - `POST /api/v1/admin/sync/reset-cursor` — 将全量创意工坊回填游标重置为 `*`
 - `POST /api/v1/admin/sync/fetch` — 手动按指定 Workshop ID 列表强制从 Steam CM 抓取预热（若含合集自动展开抓取子项）
 
-### MCP 接入与 OAuth 管理
-- `GET /api/v1/admin/mcp/status` — 获取 MCP 配置、运行状态、端点地址、专用 Token 列表（返回 SHA-256 前缀指纹、权限、配额和策略版本，不返回明文）、动态注册客户端总数与会话计数 (`CatalogMcpStatus`)
-- `GET /api/v1/admin/mcp/dynamic-clients?page=1&pageSize=25` — 按 Client ID 分页获取动态注册客户端的名称、回调地址与活跃会话数。每页最多 50 条。`overview` 与 `mcp/status` 仅返回动态客户端总数 `dynamicClientCount`
-- `PATCH /api/v1/admin/config/mcp` — 更新 `[mcp]` 开关、公开 `origin`、服务显示名称、AI 全局引导 (`instructions`) 与工具描述 (`toolDescriptions`)、动态客户端注册（DCR）开关、受信任反代 IP、Public 策略与静态预置客户端，持久化至 `catalog.toml` 并立即热生效（保留同源下仍有效的 OAuth 会话）。请求的 `If-Match` 需使用编辑所依据的 MCP 状态中的 `configRevision`（含引号）。缺失时返回 `428`，配置已变更时返回 `412`
-- `POST /api/v1/admin/mcp/tokens` — 生成高熵专用 Token（`l4amcp_...`），仅保存 SHA-256 摘要至 `catalog.toml` 并热生效，本次响应一次性返回明文 Token
-- `PATCH /api/v1/admin/mcp/token?id=<token_id>`（兼容路径形式 `PATCH /api/v1/admin/mcp/tokens/{token_id}`）— 更新指定专用 Token 的混合搜索、看图、静态 Bearer 直连与配额策略（不改变原密钥，查询参数形式兼容 `.`、`..` 等历史遗留标识）。请求的 `If-Match` 需使用该 Token 的 `policyRevision`（含引号）。缺失时返回 `428`，策略或密钥已变更时返回 `412`
-- `POST /api/v1/admin/mcp/token/rotate?id=<token_id>`（兼容路径形式 `POST /api/v1/admin/mcp/tokens/{token_id}/rotate`）— 轮换指定专用 Token 密钥、立即吊销旧会话，并一次性返回新明文 Token。请求须通过 `If-Match` 提交确认时的 `policyRevision`（含引号）
-- `DELETE /api/v1/admin/mcp/token?id=<token_id>`（兼容路径形式 `DELETE /api/v1/admin/mcp/tokens/{token_id}`）— 删除指定专用 Token 并立即吊销其所有活跃会话与直连权限。请求须通过 `If-Match` 提交确认时的 `policyRevision`（含引号）
-- `POST /api/v1/admin/mcp/revoke` — 立即吊销内存中的全部 MCP OAuth 会话（可选 `revokeDynamicClients: true` 同步清空 DCR 客户端）
+### MCP 接入管理
+- `GET /api/v1/admin/mcp/status` — 获取统一 `[mcp]` 配置、运行状态、MCP 端点地址以及内置默认全局指引和工具描述 (`CatalogMcpStatus`)
+- `PATCH /api/v1/admin/config/mcp` — 更新 `[mcp]` 开关、公开 `origin`、服务显示名称、AI 全局引导 (`instructions`) 与工具描述 (`toolDescriptions`)，以及 `allowHybrid`、`allowImages`、`maxResults`、`maxPage`、`imageMaxBytes`，持久化至 `catalog.toml` 并立即热生效。请求的 `If-Match` 需使用编辑所依据的 MCP 状态中的 `configRevision`（含引号）。缺失时返回 `428`，配置已变更时返回 `412`
 
 ### SteamKit CM 账号会话
 - `GET /api/v1/admin/steam/status` — 查看当前 CM 连接详情与进行中的认证流状态

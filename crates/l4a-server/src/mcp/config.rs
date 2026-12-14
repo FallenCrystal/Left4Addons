@@ -1,13 +1,6 @@
 use anyhow::{ensure, Result};
-use l4a_protocol::{
-    CatalogMcpClientDto, CatalogMcpConfigDto, CatalogMcpPublicConfigDto, CatalogMcpQuotaDto,
-    CatalogMcpTokenDto, CatalogMcpToolDescriptionsDto,
-};
+use l4a_protocol::{CatalogMcpConfigDto, CatalogMcpToolDescriptionsDto};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{BTreeMap, HashSet},
-    net::IpAddr,
-};
 use url::{Host, Url};
 
 pub const DEFAULT_MCP_SERVER_NAME: &str = "Left4Addons Catalog";
@@ -26,19 +19,18 @@ How to recommend add-ons well (avoid Workshop ranking traps):\n\
 - Steam Workshop tags are noisy and frequently spammed by authors (e.g. small skins or scripts tagged as Campaigns). Prefer specific query keywords (and searchTarget=\"title\" for exact titles) over tag filters, and cross-check descriptionSnippet and fileSize (full campaigns are typically tens to hundreds of MB, whereas scripts/sounds/skins are much smaller).";
 
 pub const DEFAULT_SEARCH_TOOL_DESCRIPTION: &str = "\
-Search or verify public Left 4 Dead 2 Steam Workshop add-ons and collections. Best used with specific English/Chinese keywords, exact #ID, or a Workshop link—avoid empty-query page-1 browsing for recommendations because all-time top subscriptions are dominated by old classics and multi-part campaign splits (Part 1..N). Workshop tags are noisy exact English strings; prefer query keywords (or searchTarget=\"title\" / fileType=\"collection\") and inspect descriptionSnippet and fileSize to filter mistagged items. Paginated; calls count toward a shared quota.";
+Search or verify public Left 4 Dead 2 Steam Workshop add-ons and collections. Best used with specific English/Chinese keywords, exact #ID, or a Workshop link—avoid empty-query page-1 browsing for recommendations because all-time top subscriptions are dominated by old classics and multi-part campaign splits (Part 1..N). Workshop tags are noisy exact English strings; prefer query keywords (or searchTarget=\"title\" / fileType=\"collection\") and inspect descriptionSnippet and fileSize to filter mistagged items. Paginated.";
 
 pub const DEFAULT_DETAIL_TOOL_DESCRIPTION: &str = "\
-Read full public details of one Workshop add-on or collection by workshopId, including description, creator, fileSize, favorites, previewUrl, galleryUrls, dependencies (useful for multi-part campaigns), and collectionChildren (for curated collections). Calls count toward a shared quota.";
+Read full public details of one Workshop add-on or collection by workshopId, including description, creator, fileSize, favorites, previewUrl, galleryUrls, dependencies (useful for multi-part campaigns), and collectionChildren (for curated collections).";
 
 pub const DEFAULT_IMAGE_TOOL_DESCRIPTION: &str = "\
-Fetch one Workshop preview or gallery image from Steam and return its image content via MCP (pass a trusted Steam CDN url from catalog_get_item's previewUrl/galleryUrls, or workshopId with 0-based imageIndex; check previewCount from catalog_get_item). Helpful for visually verifying skins, maps, or UI mods when titles/tags are unclear. Calls count toward a shared quota.";
+Fetch one Workshop preview or gallery image from Steam and return its image content via MCP (pass a trusted Steam CDN url from catalog_get_item's previewUrl/galleryUrls, or workshopId with 0-based imageIndex; check previewCount from catalog_get_item). Helpful for visually verifying skins, maps, or UI mods when titles/tags are unclear.";
 
 const MAX_DISPLAY_NAME_CHARS: usize = 80;
-const MAX_IDENTIFIER_CHARS: usize = 128;
-const MAX_REDIRECT_URIS_PER_CLIENT: usize = 32;
 const MAX_INSTRUCTIONS_CHARS: usize = 4000;
 const MAX_TOOL_DESCRIPTION_CHARS: usize = 2000;
+const MAX_REDIRECT_URI_BYTES: usize = 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -109,7 +101,7 @@ pub(super) struct EffectiveToolSpec {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct McpConfig {
     pub enabled: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,14 +110,13 @@ pub struct McpConfig {
     pub server_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    pub allow_dynamic_client_registration: bool,
-    pub trusted_proxy_ips: Vec<IpAddr>,
+    pub allow_hybrid: bool,
+    pub allow_images: bool,
+    pub max_results: u32,
+    pub max_page: u32,
     pub image_max_bytes: usize,
     #[serde(default, skip_serializing_if = "ToolDescriptionsConfig::is_empty")]
     pub tool_descriptions: ToolDescriptionsConfig,
-    pub public: PublicConfig,
-    pub clients: BTreeMap<String, ClientConfig>,
-    pub tokens: BTreeMap<String, TokenConfig>,
 }
 
 impl Default for McpConfig {
@@ -135,198 +126,14 @@ impl Default for McpConfig {
             origin: None,
             server_name: None,
             instructions: None,
-            allow_dynamic_client_registration: true,
-            trusted_proxy_ips: Vec::new(),
+            allow_hybrid: true,
+            allow_images: false,
+            max_results: 20,
+            max_page: 20,
             image_max_bytes: 2 * 1024 * 1024,
             tool_descriptions: ToolDescriptionsConfig::default(),
-            public: PublicConfig::default(),
-            clients: BTreeMap::new(),
-            tokens: BTreeMap::new(),
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct PublicConfig {
-    pub enabled: bool,
-    pub allow_hybrid: bool,
-    pub max_results: Option<u32>,
-    pub max_page: Option<u32>,
-    pub quotas: Option<Vec<Quota>>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ClientConfig {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub redirect_uris: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TokenConfig {
-    pub token_sha256: String,
-    #[serde(default)]
-    pub allow_hybrid: bool,
-    #[serde(default)]
-    pub allow_images: bool,
-    #[serde(default)]
-    pub allow_direct_bearer: bool,
-    pub max_results: Option<u32>,
-    pub max_page: Option<u32>,
-    pub quotas: Option<Vec<Quota>>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Quota {
-    pub window_secs: u32,
-    pub limit: u32,
-}
-
-impl From<Quota> for CatalogMcpQuotaDto {
-    fn from(value: Quota) -> Self {
-        Self {
-            window_secs: value.window_secs,
-            limit: value.limit,
-        }
-    }
-}
-
-impl From<CatalogMcpQuotaDto> for Quota {
-    fn from(value: CatalogMcpQuotaDto) -> Self {
-        Self {
-            window_secs: value.window_secs,
-            limit: value.limit,
-        }
-    }
-}
-
-#[derive(Clone)]
-pub(super) struct Policy {
-    pub allow_hybrid: bool,
-    pub allow_images: bool,
-    pub max_results: u32,
-    pub max_page: u32,
-    pub quotas: Vec<Quota>,
-}
-
-pub(super) fn default_quotas(public: bool) -> Vec<Quota> {
-    let (minute, five_minutes) = if public { (10, 30) } else { (30, 100) };
-    vec![
-        Quota {
-            window_secs: 60,
-            limit: minute,
-        },
-        Quota {
-            window_secs: 300,
-            limit: five_minutes,
-        },
-    ]
-}
-
-impl PublicConfig {
-    pub(super) fn policy(&self) -> Policy {
-        Policy {
-            allow_hybrid: self.allow_hybrid,
-            allow_images: false,
-            max_results: self.max_results.unwrap_or(10),
-            max_page: self.max_page.unwrap_or(20),
-            quotas: self.quotas.clone().unwrap_or_else(|| default_quotas(true)),
-        }
-    }
-
-    pub(crate) fn to_dto(&self) -> CatalogMcpPublicConfigDto {
-        let policy = self.policy();
-        CatalogMcpPublicConfigDto {
-            enabled: self.enabled,
-            allow_hybrid: policy.allow_hybrid,
-            max_results: policy.max_results,
-            max_page: policy.max_page,
-            quotas: policy.quotas.into_iter().map(Into::into).collect(),
-        }
-    }
-}
-
-impl TokenConfig {
-    pub(super) fn policy(&self) -> Policy {
-        Policy {
-            allow_hybrid: self.allow_hybrid,
-            allow_images: self.allow_images,
-            max_results: self.max_results.unwrap_or(20),
-            max_page: self.max_page.unwrap_or(20),
-            quotas: self.quotas.clone().unwrap_or_else(|| default_quotas(false)),
-        }
-    }
-
-    pub(crate) fn policy_revision(&self, id: &str) -> String {
-        super::config_revision(&(id, self))
-    }
-
-    pub(crate) fn to_dto(&self, id: &str, active_grants: usize) -> CatalogMcpTokenDto {
-        let policy = self.policy();
-        let prefix = self.token_sha256.chars().take(12).collect();
-        CatalogMcpTokenDto {
-            id: id.to_owned(),
-            token_sha256_prefix: prefix,
-            policy_revision: self.policy_revision(id),
-            allow_hybrid: policy.allow_hybrid,
-            allow_images: policy.allow_images,
-            allow_direct_bearer: self.allow_direct_bearer,
-            max_results: policy.max_results,
-            max_page: policy.max_page,
-            quotas: policy.quotas.into_iter().map(Into::into).collect(),
-            active_grants,
-        }
-    }
-}
-
-impl Policy {
-    pub(super) fn validate(&self) -> Result<()> {
-        ensure!(
-            (1..=100).contains(&self.max_results),
-            "MCP max_results must be in 1..=100"
-        );
-        ensure!(self.max_page > 0, "MCP max_page must be positive");
-        let mut windows = HashSet::new();
-        ensure!(
-            !self.quotas.is_empty()
-                && self
-                    .quotas
-                    .iter()
-                    .all(|q| { q.window_secs > 0 && q.limit > 0 && windows.insert(q.window_secs) }),
-            "MCP quotas require positive limits and distinct positive windows"
-        );
-        Ok(())
-    }
-}
-
-pub(super) fn validate_identifier(raw: &str, kind: &str) -> Result<()> {
-    let trimmed = raw.trim();
-    ensure!(
-        !trimmed.is_empty()
-            && trimmed == raw
-            && trimmed.chars().count() <= MAX_IDENTIFIER_CHARS
-            && !trimmed.chars().any(char::is_control),
-        "invalid MCP {kind} ID"
-    );
-    Ok(())
-}
-
-pub(super) fn validate_token_id(raw: &str) -> Result<()> {
-    ensure!(
-        !raw.is_empty()
-            && raw.len() <= MAX_IDENTIFIER_CHARS
-            && raw != "."
-            && raw != ".."
-            && raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')),
-        "专用 Token 标识仅允许字母、数字、点、下划线和连字符，且不能为 . 或 .."
-    );
-    Ok(())
 }
 
 pub(super) fn validate_display_name(raw: Option<&str>, kind: &str) -> Result<()> {
@@ -374,11 +181,10 @@ pub(super) fn sanitize_dynamic_client_name(raw: Option<&str>) -> Option<String> 
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
-const MAX_REDIRECT_URI_BYTES: usize = 1024;
-
-fn validate_stored_redirect_uri(raw: &str) -> Result<()> {
+pub(super) fn validate_redirect_uri(raw: &str) -> Result<()> {
     ensure!(
         !raw.is_empty()
+            && raw.len() <= MAX_REDIRECT_URI_BYTES
             && !raw.contains('\\')
             && !raw.chars().any(|c| c.is_whitespace() || c.is_control()),
         "invalid MCP client redirect URI"
@@ -399,14 +205,6 @@ fn validate_stored_redirect_uri(raw: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_redirect_uri(raw: &str) -> Result<()> {
-    ensure!(
-        raw.len() <= MAX_REDIRECT_URI_BYTES,
-        "invalid MCP client redirect URI"
-    );
-    validate_stored_redirect_uri(raw)
-}
-
 impl McpConfig {
     pub(crate) fn normalize(&mut self) {
         self.origin = self
@@ -423,20 +221,6 @@ impl McpConfig {
             .map(str::to_owned);
         self.instructions = normalize_multiline_opt(self.instructions.as_deref());
         self.tool_descriptions.normalize();
-        for client in self.clients.values_mut() {
-            client.name = client
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            client.redirect_uris = client
-                .redirect_uris
-                .iter()
-                .map(|uri| uri.trim().to_owned())
-                .filter(|uri| !uri.is_empty())
-                .collect();
-        }
     }
 
     pub(crate) fn effective_server_name(&self) -> String {
@@ -474,116 +258,26 @@ impl McpConfig {
             server_name: self.server_name.clone(),
             instructions: self.instructions.clone(),
             tool_descriptions: self.tool_descriptions.to_dto(),
-            allow_dynamic_client_registration: self.allow_dynamic_client_registration,
-            trusted_proxy_ips: self
-                .trusted_proxy_ips
-                .iter()
-                .map(ToString::to_string)
-                .collect(),
+            allow_hybrid: self.allow_hybrid,
+            allow_images: self.allow_images,
+            max_results: self.max_results,
+            max_page: self.max_page,
             image_max_bytes: self.image_max_bytes,
-            public: self.public.to_dto(),
-            clients: self
-                .clients
-                .iter()
-                .map(|(id, client)| CatalogMcpClientDto {
-                    id: id.clone(),
-                    name: client.name.clone(),
-                    redirect_uris: client.redirect_uris.clone(),
-                })
-                .collect(),
         }
     }
 
     pub(crate) fn apply_admin_dto(&mut self, dto: &CatalogMcpConfigDto) -> Result<()> {
-        let mut trusted_proxy_ips = Vec::with_capacity(dto.trusted_proxy_ips.len());
-        let mut seen_proxies = HashSet::new();
-        for raw in &dto.trusted_proxy_ips {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let ip: IpAddr = trimmed
-                .parse()
-                .map_err(|_| anyhow::anyhow!("受信任反代 IP 格式无效: {trimmed}"))?;
-            if seen_proxies.insert(ip) {
-                trusted_proxy_ips.push(ip);
-            }
-        }
-
-        let mut clients = BTreeMap::new();
-        for client in &dto.clients {
-            let trimmed_id = client.id.trim();
-            let (id, existing) = if self.clients.contains_key(&client.id) {
-                (client.id.clone(), self.clients.get(&client.id))
-            } else {
-                (trimmed_id.to_owned(), self.clients.get(trimmed_id))
-            };
-            if existing.is_none() {
-                validate_identifier(&id, "client")
-                    .map_err(|_| anyhow::anyhow!("静态客户端 ID 不能为空，且不能包含控制字符"))?;
-            } else {
-                ensure!(!id.is_empty(), "静态客户端 ID 不能为空");
-            }
-            ensure!(!clients.contains_key(&id), "存在重复的静态客户端 ID: {id}");
-            let name = client
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            validate_display_name(name.as_deref(), "client name")
-                .map_err(|_| anyhow::anyhow!("客户端显示名称无效（最多 80 字符且不含控制字符）"))?;
-            let raw_uris: Vec<&str> = client
-                .redirect_uris
-                .iter()
-                .map(|raw| raw.trim())
-                .filter(|s| !s.is_empty())
-                .collect();
-            let unchanged_legacy_uris = existing.is_some_and(|prev| {
-                prev.redirect_uris.len() == raw_uris.len()
-                    && prev
-                        .redirect_uris
-                        .iter()
-                        .zip(&raw_uris)
-                        .all(|(a, b)| a == b)
-            });
-            let mut uris = Vec::new();
-            let mut seen_uris = HashSet::new();
-            for trimmed in raw_uris {
-                if unchanged_legacy_uris {
-                    validate_stored_redirect_uri(trimmed)
-                        .map_err(|_| anyhow::anyhow!("客户端 {id} 的回调地址无效: {trimmed}"))?;
-                } else {
-                    validate_redirect_uri(trimmed)
-                        .map_err(|_| anyhow::anyhow!("客户端 {id} 的回调地址无效: {trimmed}"))?;
-                }
-                if seen_uris.insert(trimmed.to_owned()) {
-                    uris.push(trimmed.to_owned());
-                }
-            }
-            if unchanged_legacy_uris {
-                ensure!(!uris.is_empty(), "客户端 {id} 至少需要 1 个有效回调地址");
-            } else {
-                ensure!(
-                    !uris.is_empty() && uris.len() <= MAX_REDIRECT_URIS_PER_CLIENT,
-                    "客户端 {id} 需要 1..={MAX_REDIRECT_URIS_PER_CLIENT} 个有效回调地址"
-                );
-            }
-            clients.insert(
-                id,
-                ClientConfig {
-                    name,
-                    redirect_uris: uris,
-                },
-            );
-        }
-
         let origin = dto
             .origin
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        if dto.enabled && origin.is_none() {
+            anyhow::bail!(
+                "启用 MCP 前请填写有效的 HTTPS 源地址（例如 https://catalog.example.com）"
+            );
+        }
         if let Some(raw_origin) = origin.as_deref() {
             parse_origin(raw_origin).map_err(|_| {
                 anyhow::anyhow!(
@@ -627,21 +321,14 @@ impl McpConfig {
         })?;
 
         ensure!(
+            (1..=100).contains(&dto.max_results),
+            "单页最多条数必须在 1 至 100 之间"
+        );
+        ensure!(dto.max_page > 0, "最大翻页页码必须大于 0");
+        ensure!(
             (1..=16 * 1024 * 1024).contains(&dto.image_max_bytes),
             "单张预览图大小上限必须在 1 B 至 16 MiB 之间"
         );
-
-        let public = PublicConfig {
-            enabled: dto.public.enabled,
-            allow_hybrid: dto.public.allow_hybrid,
-            max_results: Some(dto.public.max_results),
-            max_page: Some(dto.public.max_page),
-            quotas: Some(dto.public.quotas.iter().copied().map(Into::into).collect()),
-        };
-        public
-            .policy()
-            .validate()
-            .map_err(|_| anyhow::anyhow!("Public 配额或分页限制无效（窗口时间需唯一且大于 0）"))?;
 
         let mut next = self.clone();
         next.enabled = dto.enabled;
@@ -649,11 +336,11 @@ impl McpConfig {
         next.server_name = server_name;
         next.instructions = instructions;
         next.tool_descriptions = tool_descriptions;
-        next.allow_dynamic_client_registration = dto.allow_dynamic_client_registration;
-        next.trusted_proxy_ips = trusted_proxy_ips;
+        next.allow_hybrid = dto.allow_hybrid;
+        next.allow_images = dto.allow_images;
+        next.max_results = dto.max_results;
+        next.max_page = dto.max_page;
         next.image_max_bytes = dto.image_max_bytes;
-        next.public = public;
-        next.clients = clients;
         next.normalize();
         next.validate()?;
         *self = next;
@@ -674,47 +361,14 @@ impl McpConfig {
         )?;
         self.tool_descriptions.validate()?;
         ensure!(
-            self.public.enabled || !self.tokens.is_empty(),
-            "MCP requires Public or a dedicated token"
+            (1..=100).contains(&self.max_results),
+            "MCP max_results must be in 1..=100"
         );
-        let has_oauth_clients = self.allow_dynamic_client_registration || !self.clients.is_empty();
-        let has_direct_bearer = self.tokens.values().any(|t| t.allow_direct_bearer);
-        ensure!(
-            has_oauth_clients || has_direct_bearer,
-            "MCP requires dynamic client registration, a configured client, or a direct Bearer token"
-        );
-        if self.public.enabled {
-            ensure!(
-                has_oauth_clients,
-                "Public MCP requires dynamic client registration or at least one configured client"
-            );
-        }
+        ensure!(self.max_page > 0, "MCP max_page must be positive");
         ensure!(
             (1..=16 * 1024 * 1024).contains(&self.image_max_bytes),
             "MCP image_max_bytes must be in 1..=16777216"
         );
-        self.public.policy().validate()?;
-        for (id, client) in &self.clients {
-            ensure!(
-                !id.is_empty() && !client.redirect_uris.is_empty(),
-                "MCP client requires an ID and redirect URIs"
-            );
-            validate_display_name(client.name.as_deref(), "client name")?;
-            for raw in &client.redirect_uris {
-                validate_stored_redirect_uri(raw)?;
-            }
-        }
-        let mut hashes = HashSet::new();
-        for (id, token) in &self.tokens {
-            ensure!(!id.is_empty(), "MCP token requires an ID");
-            let digest = hex::decode(&token.token_sha256)
-                .map_err(|_| anyhow::anyhow!("invalid MCP token_sha256"))?;
-            ensure!(
-                digest.len() == 32 && hashes.insert(digest),
-                "MCP token_sha256 must be a unique SHA-256 digest"
-            );
-            token.policy().validate()?;
-        }
         Ok(())
     }
 
@@ -753,95 +407,22 @@ fn loopback(url: &Url) -> bool {
         }
 }
 
-pub(super) fn matches_redirect(registered: &str, requested: &str) -> bool {
-    if registered == requested {
-        return true;
-    }
-    fn without_port(raw: &str) -> Option<(String, &str)> {
-        let authority_and_path = raw
-            .get(..7)
-            .filter(|prefix| prefix.eq_ignore_ascii_case("http://"))
-            .and_then(|_| raw.get(7..))?;
-        let end = authority_and_path
-            .find(['/', '?'])
-            .unwrap_or(authority_and_path.len());
-        let authority = &authority_and_path[..end];
-        let host_end = if authority.starts_with('[') {
-            authority.find(']')? + 1
-        } else {
-            authority.find(':').unwrap_or(authority.len())
-        };
-        let port = &authority[host_end..];
-        if raw.contains('\\')
-            || raw.chars().any(|c| c.is_whitespace() || c.is_control())
-            || (!port.is_empty()
-                && !port
-                    .strip_prefix(':')
-                    .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())))
-        {
-            return None;
-        }
-        let url = Url::parse(raw).ok()?;
-        (loopback(&url)
-            && url.username().is_empty()
-            && url.password().is_none()
-            && url.fragment().is_none())
-        .then(|| {
-            (
-                authority[..host_end].to_ascii_lowercase(),
-                &authority_and_path[end..],
-            )
-        })
-    }
-    matches!((without_port(registered), without_port(requested)), (Some(a), Some(b)) if a == b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn valid_config() -> McpConfig {
-        let mut clients = BTreeMap::new();
-        clients.insert(
-            "desktop".to_owned(),
-            ClientConfig {
-                name: Some("Desktop Client".to_owned()),
-                redirect_uris: vec![
-                    "http://127.0.0.1/callback".to_owned(),
-                    "http://[::1]/callback?mode=mcp".to_owned(),
-                    "http://localhost/callback".to_owned(),
-                    "https://client.example.com/oauth/cb".to_owned(),
-                ],
-            },
-        );
-        let mut tokens = BTreeMap::new();
-        tokens.insert(
-            "reader".to_owned(),
-            TokenConfig {
-                token_sha256: "a".repeat(64),
-                allow_hybrid: false,
-                allow_images: true,
-                allow_direct_bearer: false,
-                max_results: None,
-                max_page: None,
-                quotas: None,
-            },
-        );
         McpConfig {
             enabled: true,
             origin: Some("https://catalog.example.com:8443/".to_owned()),
             server_name: Some("My Catalog".to_owned()),
             instructions: None,
-            tool_descriptions: ToolDescriptionsConfig::default(),
-            allow_dynamic_client_registration: false,
-            trusted_proxy_ips: Vec::new(),
-            public: PublicConfig {
-                enabled: true,
-                ..Default::default()
-            },
-            clients,
-            tokens,
+            allow_hybrid: true,
+            allow_images: true,
+            max_results: 20,
+            max_page: 20,
             image_max_bytes: 2 * 1024 * 1024,
+            tool_descriptions: ToolDescriptionsConfig::default(),
         }
     }
 
@@ -858,26 +439,10 @@ mod tests {
             default_port.origin().unwrap(),
             "https://catalog.example.com"
         );
-
-        let mut dcr_only = valid_config();
-        dcr_only.allow_dynamic_client_registration = true;
-        dcr_only.clients.clear();
-        dcr_only.validate().unwrap();
-
-        let mut direct_bearer_only = valid_config();
-        direct_bearer_only.allow_dynamic_client_registration = false;
-        direct_bearer_only.public.enabled = false;
-        direct_bearer_only.clients.clear();
-        direct_bearer_only
-            .tokens
-            .get_mut("reader")
-            .unwrap()
-            .allow_direct_bearer = true;
-        direct_bearer_only.validate().unwrap();
     }
 
     #[test]
-    fn validate_rejects_invalid_origin_clients_tokens_and_quotas() {
+    fn validate_rejects_invalid_origin_limits_and_redirect_uris() {
         let mut bad_origin = valid_config();
         for origin in [
             None,
@@ -890,53 +455,6 @@ mod tests {
             bad_origin.origin = origin;
             assert!(bad_origin.validate().is_err());
         }
-
-        let mut no_auth = valid_config();
-        no_auth.public.enabled = false;
-        no_auth.tokens.clear();
-        assert!(no_auth.validate().is_err());
-
-        let mut no_clients = valid_config();
-        no_clients.allow_dynamic_client_registration = false;
-        no_clients.clients.clear();
-        assert!(no_clients.validate().is_err());
-
-        let mut public_without_oauth_clients = valid_config();
-        public_without_oauth_clients.allow_dynamic_client_registration = false;
-        public_without_oauth_clients.clients.clear();
-        public_without_oauth_clients
-            .tokens
-            .get_mut("reader")
-            .unwrap()
-            .allow_direct_bearer = true;
-        assert!(public_without_oauth_clients.validate().is_err());
-
-        let mut legacy_token_id = valid_config();
-        let tok = legacy_token_id.tokens.remove("reader").unwrap();
-        legacy_token_id.tokens.insert("team east".to_owned(), tok);
-        legacy_token_id.validate().unwrap();
-
-        let mut empty_token_id = valid_config();
-        let tok = empty_token_id.tokens.remove("reader").unwrap();
-        empty_token_id.tokens.insert(String::new(), tok);
-        assert!(empty_token_id.validate().is_err());
-
-        let mut dup_hash = valid_config();
-        let tok = dup_hash.tokens["reader"].clone();
-        dup_hash.tokens.insert("reader2".to_owned(), tok);
-        assert!(dup_hash.validate().is_err());
-
-        let mut short_hash = valid_config();
-        short_hash.tokens.get_mut("reader").unwrap().token_sha256 = "abcd".to_owned();
-        assert!(short_hash.validate().is_err());
-
-        for bad_id in [".", "..", "a/b", "a b", "a%2Fb", "a?x=1", "a#frag"] {
-            assert!(
-                validate_token_id(bad_id).is_err(),
-                "expected token id {bad_id:?} to fail validation"
-            );
-        }
-        assert!(validate_token_id("self-1.0_ok").is_ok());
 
         for bad_uri in [
             "http://example.com/callback",
@@ -953,14 +471,8 @@ mod tests {
             "https://client.example.com/cb\x00null",
             "https://client.example.com/cb\x1besc",
         ] {
-            let mut bad_redirect = valid_config();
-            bad_redirect
-                .clients
-                .get_mut("desktop")
-                .unwrap()
-                .redirect_uris = vec![bad_uri.to_owned()];
             assert!(
-                bad_redirect.validate().is_err(),
+                validate_redirect_uri(bad_uri).is_err(),
                 "expected {bad_uri} to fail validation"
             );
         }
@@ -968,97 +480,23 @@ mod tests {
             validate_redirect_uri(&format!("https://client.example.com/{}", "a".repeat(1024)))
                 .is_err()
         );
+        assert!(validate_redirect_uri("http://127.0.0.1:51687/callback").is_ok());
+        assert!(validate_redirect_uri("http://localhost:51687/callback").is_ok());
+        assert!(validate_redirect_uri("http://[::1]:51687/callback").is_ok());
+        assert!(validate_redirect_uri("https://client.example.com/callback").is_ok());
 
-        let mut dup_quota_window = valid_config();
-        dup_quota_window.public.quotas = Some(vec![
-            Quota {
-                window_secs: 60,
-                limit: 5,
-            },
-            Quota {
-                window_secs: 60,
-                limit: 10,
-            },
-        ]);
-        assert!(dup_quota_window.validate().is_err());
-
-        let mut bad_image_limit = valid_config();
-        bad_image_limit.image_max_bytes = 0;
-        assert!(bad_image_limit.validate().is_err());
-        bad_image_limit.image_max_bytes = 16 * 1024 * 1024 + 1;
-        assert!(bad_image_limit.validate().is_err());
-    }
-
-    #[test]
-    fn matches_redirect_handles_exact_https_and_dynamic_loopback_ports() {
-        assert!(matches_redirect(
-            "https://client.example.com/cb",
-            "https://client.example.com/cb"
-        ));
-        assert!(!matches_redirect(
-            "https://client.example.com/cb",
-            "https://client.example.com:8443/cb"
-        ));
-        assert!(matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://127.0.0.1:51687/callback"
-        ));
-        assert!(matches_redirect(
-            "http://localhost/callback",
-            "http://localhost:51687/callback"
-        ));
-        assert!(matches_redirect(
-            "HTTP://LOCALHOST/callback",
-            "http://localhost:51687/callback"
-        ));
-        assert!(matches_redirect(
-            "http://localhost:3000/callback",
-            "http://localhost:51687/callback"
-        ));
-        assert!(!matches_redirect(
-            "http://localhost/callback",
-            "http://127.0.0.1:51687/callback"
-        ));
-        assert!(!matches_redirect(
-            "http://localhost/callback",
-            "http://sub.localhost:51687/callback"
-        ));
-        assert!(matches_redirect(
-            "http://[::1]/callback?mode=mcp",
-            "http://[::1]:43210/callback?mode=mcp"
-        ));
-        assert!(!matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://127.0.0.1:51687/callback?extra=1"
-        ));
-        assert!(!matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://127.0.0.1:51687/callback#frag"
-        ));
-        assert!(!matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://127.0.0.1:abc/callback"
-        ));
-        assert!(!matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://127.0.0.1:51687/callback\\x"
-        ));
-        assert!(!matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://user@127.0.0.1:51687/callback"
-        ));
-        assert!(!matches_redirect(
-            "http://127.0.0.1/callback",
-            "http://127.0.0.2:51687/callback"
-        ));
-        for non_boundary in [
-            "http:中文",
-            "http:/中/callback",
-            "htt🦀://127.0.0.1/callback",
-            "http://中文:51687/callback",
-        ] {
-            assert!(!matches_redirect("http://127.0.0.1/callback", non_boundary));
-            assert!(!matches_redirect(non_boundary, "http://127.0.0.1/callback"));
-        }
+        let mut bad_limits = valid_config();
+        bad_limits.max_results = 0;
+        assert!(bad_limits.validate().is_err());
+        bad_limits.max_results = 101;
+        assert!(bad_limits.validate().is_err());
+        bad_limits.max_results = 20;
+        bad_limits.max_page = 0;
+        assert!(bad_limits.validate().is_err());
+        bad_limits.max_page = 20;
+        bad_limits.image_max_bytes = 0;
+        assert!(bad_limits.validate().is_err());
+        bad_limits.image_max_bytes = 16 * 1024 * 1024 + 1;
+        assert!(bad_limits.validate().is_err());
     }
 }
