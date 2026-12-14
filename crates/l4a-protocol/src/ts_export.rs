@@ -163,7 +163,7 @@ fn render_protocol_ts() -> String {
     }
     out.truncate(out.trim_end().len());
     out.push('\n');
-    out
+    out.replace("\r\n", "\n")
 }
 
 #[test]
@@ -178,7 +178,9 @@ fn ts_bindings_are_up_to_date() {
         std::fs::write(&target, &rendered).unwrap();
         return;
     }
-    let existing = std::fs::read_to_string(&target).unwrap_or_default();
+    let existing = std::fs::read_to_string(&target)
+        .unwrap_or_default()
+        .replace("\r\n", "\n");
     assert_eq!(
         existing, rendered,
         "src/shared/protocol.generated.ts is out of date; run `UPDATE_TS_BINDINGS=1 cargo test -p l4a-protocol ts_bindings_are_up_to_date`"
