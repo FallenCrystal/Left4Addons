@@ -1,7 +1,8 @@
-use super::{
-    parse_json_enum, parse_rfc3339_or_now, serialize_json_enum, CachedCounts, CountsCacheEntry,
-    CountsDelta, ItemCountBucket, ServerRepo,
+use super::codec::{
+    lock_unpoisoned, serialize_json_enum, workshop_id_to_i64, write_unpoisoned, RowExt,
 };
+use super::counts::{CachedCounts, CountsCacheEntry, CountsDelta, ItemCountBucket};
+use super::ServerRepo;
 use chrono::Utc;
 use l4a_protocol::{
     AdminItemOverrideRequest, AuditLogEntry, CatalogStats, MetadataSource, WorkshopFileType,
@@ -110,7 +111,7 @@ impl ServerRepo {
     }
 
     pub fn clear_admin_override(&self, wid: WorkshopId, actor: &str) -> anyhow::Result<bool> {
-        let wid_i64 = super::workshop_id_to_i64(wid)?;
+        let wid_i64 = workshop_id_to_i64(wid)?;
         self.with_write_tx(|tx, delta| {
             let before = Self::get_item_bucket_tx(tx, wid_i64)?;
             let after = tx
@@ -131,15 +132,7 @@ impl ServerRepo {
                      WHERE workshop_id = ?1
                      RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
                     params![wid_i64],
-                    |r| {
-                        Ok(ItemCountBucket::from_columns(
-                            &r.get::<_, String>(0)?,
-                            &r.get::<_, String>(1)?,
-                            r.get(2)?,
-                            r.get(3)?,
-                            r.get(4)?,
-                        ))
-                    },
+                    |r| ItemCountBucket::from_row(r, 0),
                 )
                 .optional()?;
             if let Some(after_bucket) = after {
@@ -198,7 +191,7 @@ impl ServerRepo {
         time_updated: Option<i64>,
         delta: &mut CountsDelta,
     ) -> anyhow::Result<()> {
-        let wid_i64 = workshop_id.map(super::workshop_id_to_i64).transpose()?;
+        let wid_i64 = workshop_id.map(workshop_id_to_i64).transpose()?;
         tx.execute(
             r#"
             INSERT INTO audit_log (
@@ -226,22 +219,15 @@ impl ServerRepo {
              FROM audit_log ORDER BY id DESC LIMIT ?1",
         )?;
         let rows = stmt.query_map(params![limit.clamp(1, 500) as i64], |r| {
-            let wid_raw: Option<i64> = r.get(1)?;
-            let status_str: Option<String> = r.get(5)?;
-            let created_str: String = r.get(7)?;
             Ok(AuditLogEntry {
                 id: r.get(0)?,
-                workshop_id: wid_raw
-                    .and_then(|v| u64::try_from(v).ok())
-                    .and_then(|v| WorkshopId::new(v).ok()),
+                workshop_id: r.opt_workshop_id(1)?,
                 actor: r.get(2)?,
                 action: r.get(3)?,
                 reason: r.get(4)?,
-                status: status_str
-                    .as_deref()
-                    .map(|s| parse_json_enum(s, WorkshopItemStatus::Unknown)),
+                status: r.opt_json_enum(5, WorkshopItemStatus::Unknown)?,
                 time_updated: r.get(6)?,
-                created_at: parse_rfc3339_or_now(&created_str),
+                created_at: r.rfc3339_or(7, Utc::now())?,
             })
         })?;
         let mut out = Vec::new();
@@ -332,15 +318,7 @@ impl ServerRepo {
                 "SELECT status, file_type, is_admin_override, catalog_indexed, is_listed
                  FROM workshop_items WHERE workshop_id = ?1",
             )?
-            .query_row(params![wid_i64], |r| {
-                Ok(ItemCountBucket::from_columns(
-                    &r.get::<_, String>(0)?,
-                    &r.get::<_, String>(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                ))
-            })
+            .query_row(params![wid_i64], |r| ItemCountBucket::from_row(r, 0))
             .optional()?)
     }
 
@@ -350,10 +328,7 @@ impl ServerRepo {
         }
         // Coalesce concurrent cold/invalidated count scans onto a single reader instead of
         // saturating the reader pool with duplicate scans under overlapping overview polls.
-        let _compute_guard = match self.counts_compute_lock.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let _compute_guard = lock_unpoisoned(&self.counts_compute_lock);
         if let Some(cached) = self.try_cached_counts() {
             return Ok(cached.counts);
         }
@@ -365,10 +340,7 @@ impl ServerRepo {
                 && seq_before == self.write_seq()
                 && self.external_data_version() == Some(version)
         }) {
-            let mut guard = match self.cached_counts.write() {
-                Ok(g) => g,
-                Err(poisoned) => poisoned.into_inner(),
-            };
+            let mut guard = write_unpoisoned(&self.cached_counts);
             // Re-verify under `cached_counts` write lock so we never clobber a concurrent writer delta.
             if self.write_seq() == seq_before {
                 *guard = Some(CountsCacheEntry {
@@ -394,17 +366,15 @@ impl ServerRepo {
             )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Option<i64>>(3)?,
+                    r.json_enum(0, WorkshopItemStatus::Unknown)?,
+                    r.json_enum(1, WorkshopFileType::Item)?,
+                    r.bool_col(2)?,
+                    r.opt_bool_col(3)?,
                     r.get::<_, i64>(4)?.max(0) as u64,
                 ))
             })?;
             for row in rows {
-                let (status_raw, ftype_raw, catalog_indexed, is_listed, n) = row?;
-                let status = parse_json_enum(&status_raw, WorkshopItemStatus::Unknown);
-                let file_type = parse_json_enum(&ftype_raw, WorkshopFileType::Item);
+                let (status, file_type, catalog_indexed, is_listed, n) = row?;
                 counts.stats.total_items += n;
                 match status {
                     WorkshopItemStatus::Active => counts.stats.active_items += n,
@@ -415,7 +385,7 @@ impl ServerRepo {
                 if file_type == WorkshopFileType::Collection {
                     counts.stats.collections_count += n;
                 }
-                if catalog_indexed != 0 && is_listed.is_some_and(|v| v != 0) {
+                if catalog_indexed && is_listed == Some(true) {
                     match file_type {
                         WorkshopFileType::Item => {
                             counts.public_items += n;

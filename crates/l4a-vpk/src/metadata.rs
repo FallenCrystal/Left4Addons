@@ -89,16 +89,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     result.files_count = archive.entries.len();
 
     let mut addoninfo_content = String::new();
-    let addoninfo_key = archive
-        .entries
-        .keys()
-        .find(|k| {
-            let lower = k.to_ascii_lowercase();
-            lower == "addoninfo.txt"
-                || lower.ends_with("/addoninfo.txt")
-                || lower.ends_with("\\addoninfo.txt")
-        })
-        .cloned();
+    let addoninfo_key = archive.find_entry_by_basename(&["addoninfo.txt"]);
 
     if let Some(key) = addoninfo_key {
         if let Some(entry) = archive.entries.get(&key) {
@@ -126,32 +117,9 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     ));
     let cover_filename = format!("{}_cover.jpg", &cover_hash[..16]);
 
-    let addonimage_raw_key = archive
-        .entries
-        .keys()
-        .find(|k| {
-            let lower = k.to_ascii_lowercase();
-            lower == "addonimage.jpg"
-                || lower.ends_with("/addonimage.jpg")
-                || lower.ends_with("\\addonimage.jpg")
-                || lower == "addonimage.jpeg"
-                || lower.ends_with("/addonimage.jpeg")
-                || lower.ends_with("\\addonimage.jpeg")
-                || lower == "addonimage.png"
-                || lower.ends_with("/addonimage.png")
-                || lower.ends_with("\\addonimage.png")
-        })
-        .cloned();
-    let addonimage_vtf_key = archive
-        .entries
-        .keys()
-        .find(|k| {
-            let lower = k.to_ascii_lowercase();
-            lower == "addonimage.vtf"
-                || lower.ends_with("/addonimage.vtf")
-                || lower.ends_with("\\addonimage.vtf")
-        })
-        .cloned();
+    let addonimage_raw_key =
+        archive.find_entry_by_basename(&["addonimage.jpg", "addonimage.jpeg", "addonimage.png"]);
+    let addonimage_vtf_key = archive.find_entry_by_basename(&["addonimage.vtf"]);
 
     let mut image_saved = false;
     if let Some(key) = addonimage_raw_key {
@@ -260,21 +228,15 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
         let image_key = find_vpk_image_key(search_term, &files_lower, &archive.entries)
             .or_else(|| find_vpk_image_key(&mm.code, &files_lower, &archive.entries));
 
-        let map_image_path = image_key.and_then(|key| {
-            let map_hash = hex::encode(Sha256::digest(
-                format!("{}:{}:{}", file_stem_key, result.content_hash, code_lower).as_bytes(),
-            ));
-            let cache_name = format!("{}_map.jpg", &map_hash[..16]);
-            save_archive_image(
-                vpk_path.as_ref(),
-                &mut archive.file,
-                &archive.entries,
-                &key,
-                cache_dir.as_ref(),
-                &cache_name,
-            )
-            .then_some(cache_name)
-        });
+        let map_image_path = cache_map_image(
+            vpk_path.as_ref(),
+            &mut archive,
+            cache_dir.as_ref(),
+            &file_stem_key,
+            &result.content_hash,
+            &code_lower,
+            image_key,
+        );
 
         maps.push(MapEntry {
             code: mm.code,
@@ -312,21 +274,15 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
                 .cloned()
                 .unwrap_or_else(|| stem.clone());
             let image_key = find_vpk_image_key(&stem_lower, &files_lower, &archive.entries);
-            let map_image_path = image_key.and_then(|img_key| {
-                let map_hash = hex::encode(Sha256::digest(
-                    format!("{}:{}:{}", file_stem_key, result.content_hash, stem_lower).as_bytes(),
-                ));
-                let cache_name = format!("{}_map.jpg", &map_hash[..16]);
-                save_archive_image(
-                    vpk_path.as_ref(),
-                    &mut archive.file,
-                    &archive.entries,
-                    &img_key,
-                    cache_dir.as_ref(),
-                    &cache_name,
-                )
-                .then_some(cache_name)
-            });
+            let map_image_path = cache_map_image(
+                vpk_path.as_ref(),
+                &mut archive,
+                cache_dir.as_ref(),
+                &file_stem_key,
+                &result.content_hash,
+                &stem_lower,
+                image_key,
+            );
 
             maps.push(MapEntry {
                 code: stem,
@@ -366,6 +322,31 @@ fn normalize_vpk_cache_stem(path: &Path) -> String {
         .trim_end_matches(".disabled")
         .trim_end_matches(".vpk")
         .to_string()
+}
+
+fn cache_map_image(
+    vpk_path: &Path,
+    archive: &mut crate::reader::VpkArchive,
+    cache_dir: &Path,
+    file_stem_key: &str,
+    content_hash: &str,
+    map_code_lower: &str,
+    image_key: Option<String>,
+) -> Option<String> {
+    let key = image_key?;
+    let map_hash = hex::encode(Sha256::digest(
+        format!("{file_stem_key}:{content_hash}:{map_code_lower}").as_bytes(),
+    ));
+    let cache_name = format!("{}_map.jpg", &map_hash[..16]);
+    save_archive_image(
+        vpk_path,
+        &mut archive.file,
+        &archive.entries,
+        &key,
+        cache_dir,
+        &cache_name,
+    )
+    .then_some(cache_name)
 }
 
 fn save_archive_image(
@@ -424,6 +405,42 @@ fn extract_map_names_from_kv(val: &Value, map_names: &mut HashMap<String, String
             extract_map_names_from_kv(sub_val, map_names);
         }
     }
+}
+
+fn try_push_mission_map(
+    obj: &serde_json::Map<String, Value>,
+    maps: &mut Vec<MissionMapInfo>,
+    seen_codes: &mut HashSet<String>,
+) {
+    let Some(map_code) = obj
+        .get("map")
+        .or_else(|| obj.get("mapname"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    let code = map_code.trim().to_string();
+    if code.is_empty() || !seen_codes.insert(code.to_ascii_lowercase()) {
+        return;
+    }
+    let name = obj
+        .get("displayname")
+        .or_else(|| obj.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or(&code)
+        .trim()
+        .to_string();
+    let image_hint = obj
+        .get("image")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    maps.push(MissionMapInfo {
+        code: code.clone(),
+        name: if name.is_empty() { code } else { name },
+        image_hint,
+    });
 }
 
 pub fn extract_mission_info_from_kv(kv: &Value) -> (Vec<MissionMapInfo>, Option<String>) {
@@ -486,34 +503,7 @@ pub fn extract_mission_info_from_kv(kv: &Value) -> (Vec<MissionMapInfo>, Option<
 
                     for step_key in step_keys {
                         if let Some(map_obj) = mode_obj.get(step_key).and_then(Value::as_object) {
-                            if let Some(map_code) = map_obj
-                                .get("map")
-                                .or_else(|| map_obj.get("mapname"))
-                                .and_then(Value::as_str)
-                            {
-                                let code = map_code.trim().to_string();
-                                if !code.is_empty() && seen_codes.insert(code.to_ascii_lowercase())
-                                {
-                                    let name = map_obj
-                                        .get("displayname")
-                                        .or_else(|| map_obj.get("name"))
-                                        .and_then(Value::as_str)
-                                        .unwrap_or(&code)
-                                        .trim()
-                                        .to_string();
-                                    let image_hint = map_obj
-                                        .get("image")
-                                        .and_then(Value::as_str)
-                                        .map(|s| s.trim().to_string())
-                                        .filter(|s| !s.is_empty());
-
-                                    maps.push(MissionMapInfo {
-                                        code: code.clone(),
-                                        name: if name.is_empty() { code } else { name },
-                                        image_hint,
-                                    });
-                                }
-                            }
+                            try_push_mission_map(map_obj, &mut maps, &mut seen_codes);
                         }
                     }
                 }
@@ -538,33 +528,7 @@ fn extract_maps_recursive(
     seen_codes: &mut HashSet<String>,
 ) {
     if let Some(obj) = val.as_object() {
-        if let Some(map_code) = obj
-            .get("map")
-            .or_else(|| obj.get("mapname"))
-            .and_then(Value::as_str)
-        {
-            let code = map_code.trim().to_string();
-            if !code.is_empty() && seen_codes.insert(code.to_ascii_lowercase()) {
-                let name = obj
-                    .get("displayname")
-                    .or_else(|| obj.get("name"))
-                    .and_then(Value::as_str)
-                    .unwrap_or(&code)
-                    .trim()
-                    .to_string();
-                let image_hint = obj
-                    .get("image")
-                    .and_then(Value::as_str)
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty());
-
-                maps.push(MissionMapInfo {
-                    code: code.clone(),
-                    name: if name.is_empty() { code } else { name },
-                    image_hint,
-                });
-            }
-        }
+        try_push_mission_map(obj, maps, seen_codes);
         for sub_val in obj.values() {
             extract_maps_recursive(sub_val, maps, seen_codes);
         }

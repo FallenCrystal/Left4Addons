@@ -1,12 +1,15 @@
 mod auth;
+mod auth_qr;
 mod cm_client;
+mod connection;
 mod mapping;
 mod mock;
+mod persona;
 #[cfg(test)]
 mod tests;
 mod wire;
 
-pub use auth::render_qr_svg;
+pub use auth_qr::render_qr_svg;
 pub use cm_client::SteamCmClient;
 pub use mapping::build_search_files_proto;
 pub use mock::MockWorkshopUpstream;

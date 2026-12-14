@@ -1,3 +1,4 @@
+use crate::default_true;
 use crate::ids::{AddonId, WorkshopId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -7,10 +8,6 @@ use serde::{Deserialize, Serialize};
 const STOCK_CORPSE_THRESHOLD: f32 = 0.3854;
 const STOCK_CORPSE_PILE_THRESHOLD: f32 = 0.1985;
 const STOCK_CORPSE_REVIEW_FLOOR: f32 = 0.20;
-
-fn default_true() -> bool {
-    true
-}
 
 fn default_max_images() -> u32 {
     2

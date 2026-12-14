@@ -37,6 +37,21 @@ pub struct VpkArchive {
     pub file: File,
 }
 
+impl VpkArchive {
+    /// Finds the first entry whose case-insensitive basename matches any name in `basenames`.
+    pub fn find_entry_by_basename(&self, basenames: &[&str]) -> Option<String> {
+        self.entries
+            .keys()
+            .find(|k| {
+                let basename = k.rsplit(['/', '\\']).next().unwrap_or(k.as_str());
+                basenames
+                    .iter()
+                    .any(|target| basename.eq_ignore_ascii_case(target))
+            })
+            .cloned()
+    }
+}
+
 pub(crate) fn read_c_string(buf: &[u8], offset: &mut usize) -> String {
     if *offset >= buf.len() {
         return String::new();

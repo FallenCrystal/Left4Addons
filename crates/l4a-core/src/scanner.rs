@@ -137,37 +137,27 @@ pub(crate) fn scan_and_commit<T>(
                     && p.record.dir_type == dir_type
             });
 
+        let cached_reusable = unchanged.then(|| prev.unwrap()).filter(|p| {
+            let cached_addon = p.addon_id.as_ref().and_then(|aid| existing_addons.get(aid));
+            let need_reparse = matches!(p.record.role, FileRole::RealAddon)
+                && (cached_addon.is_none()
+                    || cached_addon.is_some_and(|a| {
+                        a.local_cover_image
+                            .as_ref()
+                            .is_some_and(|c| !image_cache_dir.join(c).exists())
+                    }));
+            !need_reparse
+        });
         let (role, workshop_id, content_hash, dummy_original_hash, dummy_original_ts, meta_opt) =
-            if unchanged {
-                let p = prev.unwrap();
-                let cached_addon = p.addon_id.as_ref().and_then(|aid| existing_addons.get(aid));
-                let need_reparse = matches!(p.record.role, FileRole::RealAddon)
-                    && (cached_addon.is_none()
-                        || cached_addon.is_some_and(|a| {
-                            a.local_cover_image
-                                .as_ref()
-                                .is_some_and(|c| !image_cache_dir.join(c).exists())
-                        }));
-                if !need_reparse {
-                    (
-                        p.record.role,
-                        p.record.workshop_id,
-                        p.record.content_hash.clone(),
-                        p.record.dummy_original_hash.clone(),
-                        p.record.dummy_original_time_updated,
-                        None,
-                    )
-                } else {
-                    inspect_disk_vpk(
-                        &path,
-                        &vpk_name,
-                        image_cache_dir,
-                        db,
-                        &existing_addons,
-                        &existing_files,
-                        known_addon,
-                    )?
-                }
+            if let Some(p) = cached_reusable {
+                (
+                    p.record.role,
+                    p.record.workshop_id,
+                    p.record.content_hash.clone(),
+                    p.record.dummy_original_hash.clone(),
+                    p.record.dummy_original_time_updated,
+                    None,
+                )
             } else {
                 inspect_disk_vpk(
                     &path,
@@ -226,28 +216,18 @@ pub(crate) fn scan_and_commit<T>(
             continue;
         }
 
-        let resolved_addon = if let Some(meta) = meta_opt {
-            build_addon_summary(
-                workshop_id,
-                &vpk_name,
-                &path_str,
-                dir_type,
-                enabled,
-                file_size,
-                meta,
-                workshop_dir,
-                image_cache_dir,
-                known_addon,
-                &existing_addons,
-            )
-        } else if let Some(cached) = prev
-            .and_then(|p| p.addon_id.as_ref())
-            .and_then(|aid| existing_addons.get(aid))
-            .filter(|cached| {
-                cached.current_path.as_deref() == Some(path_str.as_str())
-                    && cached.content_hash == content_hash
+        let resolved_addon = if let Some(cached) = meta_opt
+            .is_none()
+            .then(|| {
+                prev.and_then(|p| p.addon_id.as_ref())
+                    .and_then(|aid| existing_addons.get(aid))
+                    .filter(|cached| {
+                        cached.current_path.as_deref() == Some(path_str.as_str())
+                            && cached.content_hash == content_hash
+                    })
+                    .cloned()
             })
-            .cloned()
+            .flatten()
         {
             let mut next = cached;
             next.install_state = InstallState::Installed;
@@ -293,7 +273,7 @@ pub(crate) fn scan_and_commit<T>(
             }
             next
         } else {
-            let meta = extract_addon_metadata(&path, image_cache_dir);
+            let meta = meta_opt.unwrap_or_else(|| extract_addon_metadata(&path, image_cache_dir));
             build_addon_summary(
                 workshop_id,
                 &vpk_name,
@@ -676,14 +656,8 @@ fn cache_sidecar_jpg(
         if fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
             return Some(cache_name);
         }
-        if let Ok(mut tmp) = tempfile::Builder::new()
-            .prefix(".sidecar_")
-            .tempfile_in(image_cache_dir)
-        {
-            use std::io::Write;
-            if tmp.write_all(&bytes).is_ok() && tmp.persist(&dest).is_ok() {
-                return Some(cache_name);
-            }
+        if crate::config::atomic_write_bytes(&dest, &bytes).is_ok() {
+            return Some(cache_name);
         }
     }
     None

@@ -418,13 +418,13 @@ pub const MIN_MAX_FILENAME_LENGTH: usize = 10;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RenameRuleConfig {
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub enable_workshop_id_prefix: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub enable_group_prefix: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub convert_fullwidth_to_halfwidth: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub replace_dots: bool,
     #[serde(default, alias = "cleanSpecialChars", alias = "clean_special_chars")]
     pub clean_non_ascii: bool,
@@ -432,14 +432,10 @@ pub struct RenameRuleConfig {
     pub invalid_char_replace: InvalidCharReplace,
     #[serde(default)]
     pub max_filename_length: usize,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub enable_remove_double_spaces: bool,
     #[serde(default = "default_measure_utf8_path_limit")]
     pub measure_utf8_path_limit: bool,
-}
-
-fn default_true_flag() -> bool {
-    true
 }
 
 fn default_measure_utf8_path_limit() -> bool {
@@ -557,7 +553,7 @@ pub struct AppConfig {
     pub disable_steamworks_sdk: bool,
     #[serde(default)]
     pub force_steamworks_sdk_download: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub https_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_server_url: Option<String>,
@@ -565,9 +561,9 @@ pub struct AppConfig {
     pub source_order: Vec<String>,
     #[serde(default)]
     pub addon_name_preference: AddonNamePreference,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub collapse_campaign_bundles: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub use_idiomatic_weapon_names: bool,
     #[serde(default)]
     pub rename_rules: RenameRuleConfig,
@@ -577,11 +573,11 @@ pub struct AppConfig {
     pub game_exe_path: Option<String>,
     #[serde(default = "default_game_launch_args")]
     pub game_launch_args: String,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub inherit_steam_launch_args: bool,
     #[serde(default)]
     pub enable_hotplug: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub enable_live_hotplug: bool,
 }
 

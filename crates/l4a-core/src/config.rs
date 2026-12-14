@@ -148,15 +148,27 @@ pub fn load_config(path: &Path) -> Result<AppConfig, CoreError> {
     Ok(load_config_with_migration(path)?.0)
 }
 
-pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), CoreError> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
+pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    use std::io::Write;
+
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => {
+            fs::create_dir_all(p)?;
+            p
         }
-    }
-    let encoded = toml::to_string_pretty(config).map_err(|e| CoreError::Config(e.to_string()))?;
-    fs::write(path, encoded)?;
+        _ => Path::new("."),
+    };
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".l4a-")
+        .tempfile_in(parent)?;
+    tmp.write_all(bytes)?;
+    tmp.persist(path).map_err(|e| e.error)?;
     Ok(())
+}
+
+pub fn save_config(path: &Path, config: &AppConfig) -> Result<(), CoreError> {
+    let encoded = toml::to_string_pretty(config).map_err(|e| CoreError::Config(e.to_string()))?;
+    atomic_write_bytes(path, encoded.as_bytes())
 }
 
 #[cfg(test)]
@@ -268,5 +280,29 @@ enableDirectFlag = true
         let (cfg, mig) = load_config_with_migration(&normal).unwrap();
         assert!(cfg.filter.enabled);
         assert!(!mig.any());
+    }
+
+    #[test]
+    fn save_config_writes_atomically_and_creates_parent_dirs() {
+        let dir = tempdir().unwrap();
+        let nested = dir.path().join("nested/config/settings.toml");
+
+        let mut cfg = AppConfig {
+            loading_dir: "/tmp/loading".into(),
+            ..Default::default()
+        };
+        save_config(&nested, &cfg).unwrap();
+        assert_eq!(load_config(&nested).unwrap().loading_dir, "/tmp/loading");
+
+        cfg.loading_dir = "/tmp/loading2".into();
+        save_config(&nested, &cfg).unwrap();
+        assert_eq!(load_config(&nested).unwrap().loading_dir, "/tmp/loading2");
+
+        let leftover_temps = fs::read_dir(nested.parent().unwrap())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(".l4a-"))
+            .count();
+        assert_eq!(leftover_temps, 0);
     }
 }

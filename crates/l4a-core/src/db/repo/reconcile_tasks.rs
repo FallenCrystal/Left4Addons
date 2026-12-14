@@ -1,10 +1,11 @@
-use super::metadata::{parse_enum, serialize_enum};
+use super::metadata::serialize_enum;
+use super::row_ext::RowExt;
 use super::LocalDb;
 use crate::error::CoreError;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use l4a_protocol::{
     AddonId, IssueId, ReconcileAction, ReconcileIssue, ReconcileIssueKind, TaskId, TaskKind,
-    TaskRecord, TaskStatus, WorkshopId,
+    TaskRecord, TaskStatus,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
@@ -87,30 +88,22 @@ impl LocalDb {
              FROM reconcile_issues WHERE resolved = 0 ORDER BY detected_at DESC, id ASC",
         )?;
         let rows = stmt.query_map([], |r| {
-            let kind_str: String = r.get(1)?;
-            let wid_raw: Option<i64> = r.get(2)?;
-            let addon_raw: Option<String> = r.get(3)?;
-            let rec_str: String = r.get(7)?;
-            let avail_json: String = r.get(8)?;
-            let det_str: String = r.get(10)?;
             Ok(ReconcileIssue {
                 id: IssueId(format!(
                     "{}@{}",
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(11)?
                 )),
-                kind: parse_enum(&kind_str, ReconcileIssueKind::OrphanDummy),
-                workshop_id: wid_raw.and_then(|v| WorkshopId::new(v as u64).ok()),
-                addon_id: addon_raw.map(AddonId),
+                kind: r.get_enum(1, ReconcileIssueKind::OrphanDummy)?,
+                workshop_id: r.get_opt_wid(2)?,
+                addon_id: r.get::<_, Option<String>>(3)?.map(AddonId),
                 loading_path: r.get(4)?,
                 workshop_path: r.get(5)?,
                 summary: r.get(6)?,
-                recommended_action: parse_enum(&rec_str, ReconcileAction::Ignore),
-                available_actions: serde_json::from_str(&avail_json).unwrap_or_default(),
-                resolved: r.get::<_, i64>(9)? != 0,
-                detected_at: DateTime::parse_from_rfc3339(&det_str)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                recommended_action: r.get_enum(7, ReconcileAction::Ignore)?,
+                available_actions: r.get_json(8, Vec::new)?,
+                resolved: r.get_bool(9)?,
+                detected_at: r.get_rfc3339(10)?,
             })
         })?;
         let mut out = Vec::new();
@@ -183,25 +176,17 @@ impl LocalDb {
              FROM tasks ORDER BY created_at DESC LIMIT 500",
         )?;
         let rows = stmt.query_map([], |r| {
-            let kind_s: String = r.get(1)?;
-            let status_s: String = r.get(2)?;
-            let c_s: String = r.get(8)?;
-            let u_s: String = r.get(9)?;
             Ok(TaskRecord {
                 id: TaskId(r.get(0)?),
-                kind: parse_enum(&kind_s, TaskKind::Scan),
-                status: parse_enum(&status_s, TaskStatus::Queued),
+                kind: r.get_enum(1, TaskKind::Scan)?,
+                status: r.get_enum(2, TaskStatus::Queued)?,
                 target_id: r.get(3)?,
                 target_title: r.get(4)?,
                 progress_percent: r.get::<_, i64>(5)?.clamp(0, 100) as u8,
                 message: r.get(6)?,
                 error: r.get(7)?,
-                created_at: DateTime::parse_from_rfc3339(&c_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-                updated_at: DateTime::parse_from_rfc3339(&u_s)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
+                created_at: r.get_rfc3339(8)?,
+                updated_at: r.get_rfc3339(9)?,
             })
         })?;
         let mut out = Vec::new();

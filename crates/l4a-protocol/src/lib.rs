@@ -13,3 +13,7 @@ pub use ids::*;
 pub use mcp::*;
 pub use server::*;
 pub use workshop::*;
+
+pub(crate) fn default_true() -> bool {
+    true
+}

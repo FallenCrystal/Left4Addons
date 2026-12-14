@@ -1,16 +1,21 @@
 mod addons;
+mod bundles;
+mod collections;
 mod filter;
-mod grouping;
+mod folders;
 mod metadata;
+mod profiles;
 mod reconcile_tasks;
+mod row_ext;
 mod workshop;
 
+pub(crate) use bundles::{expand_bundle_siblings, pick_majority_folder};
 pub use filter::CachedFilterVerdictRow;
-pub(crate) use grouping::{expand_bundle_siblings, pick_majority_folder, AddonToggleState};
+pub(crate) use folders::AddonToggleState;
 pub(crate) use metadata::strip_vpk_file_stem;
 pub use metadata::{
-    clean_addon_title, clean_author_name, clean_workshop_title, collect_installed_addon_maps,
-    derive_categories_from_info, is_remote_image_url, is_valid_local_cover_key, merge_categories,
+    clean_addon_title, clean_author_name, clean_workshop_title, derive_categories_from_info,
+    is_remote_image_url, is_valid_local_cover_key, merge_categories,
     normalize_valid_remote_cover_url, parse_enum, serialize_enum,
 };
 

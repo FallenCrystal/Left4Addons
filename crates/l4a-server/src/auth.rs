@@ -273,11 +273,5 @@ fn csrf_token(session_token: &str) -> String {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let digest_a = Sha256::digest(a);
-    let digest_b = Sha256::digest(b);
-    let mut diff = 0u8;
-    for (&x, &y) in digest_a.iter().zip(digest_b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    subtle::ConstantTimeEq::ct_eq(&Sha256::digest(a)[..], &Sha256::digest(b)[..]).into()
 }

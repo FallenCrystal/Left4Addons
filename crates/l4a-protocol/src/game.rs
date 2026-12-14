@@ -500,17 +500,13 @@ pub struct HotplugApplyOptions {
     pub vpk_scopes: Vec<HotplugVpkScopeEntry>,
 }
 
-fn default_true_bool() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", rename_all_fields = "camelCase")]
 pub enum HookRpcRequest {
     GetStatus,
     UnmountVpks {
         paths: Vec<String>,
-        #[serde(default = "default_true_bool")]
+        #[serde(default = "crate::default_true")]
         record_session_unmount: bool,
         #[serde(default)]
         expected_map: Option<HotplugMapState>,

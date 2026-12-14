@@ -77,8 +77,7 @@ fn get_steam_install_paths() -> Vec<PathBuf> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(home) = std::env::var("HOME") {
-            let home_path = PathBuf::from(home);
+        if let Some(home_path) = directories::UserDirs::new().map(|u| u.home_dir().to_path_buf()) {
             paths.push(home_path.join(".steam").join("steam"));
             paths.push(home_path.join(".steam").join("root"));
             paths.push(home_path.join(".local").join("share").join("Steam"));
@@ -104,96 +103,64 @@ fn get_steam_install_paths() -> Vec<PathBuf> {
 
 /// 解析 `libraryfolders.vdf`，优先返回包含 AppID `550` (L4D2) 的库目录。
 pub fn parse_library_folders_vdf(content: &str) -> Vec<PathBuf> {
-    let mut regular_paths = Vec::new();
+    let Some(vdf) = keyvalues_parser::parse(content).ok().or_else(|| {
+        keyvalues_parser::Parser::new()
+            .literal_special_chars(true)
+            .parse(content)
+            .ok()
+    }) else {
+        return Vec::new();
+    };
+    let Some(root) = vdf.value.get_obj() else {
+        return Vec::new();
+    };
+
+    let mut entries: Vec<(&str, &keyvalues_parser::Value<'_>)> = root
+        .iter()
+        .flat_map(|(k, vals)| vals.iter().map(move |v| (k.as_ref(), v)))
+        .collect();
+    entries.sort_by_key(|(k, _)| {
+        let num = k.parse::<u32>();
+        (num.is_err(), num.unwrap_or(u32::MAX), *k)
+    });
+
     let mut prioritized_paths = Vec::new();
-    let mut current_path: Option<String> = None;
-    let mut current_has_550 = false;
-
-    for line in content.lines() {
-        let line_str = line.trim();
-        if line_str.is_empty() || line_str.starts_with("//") {
-            continue;
-        }
-
-        let tokens = extract_vdf_tokens(line_str);
-        if tokens.as_slice() == ["550"]
-            || (tokens.len() >= 3 && tokens[0].eq_ignore_ascii_case("apps") && tokens[1] == "550")
-            || tokens.iter().any(|t| t == "550")
-                && tokens
-                    .first()
-                    .is_some_and(|t| t.eq_ignore_ascii_case("apps"))
-        {
-            current_has_550 = true;
-        }
-        let mut iter = tokens.iter();
-        while let Some(raw_key) = iter.next() {
-            if raw_key.eq_ignore_ascii_case("apps") {
-                continue;
-            }
-            let Some(val) = iter.next() else {
-                break;
-            };
-            let key = raw_key.to_ascii_lowercase();
-            if key == "path" {
-                if let Some(prev_path) = current_path.take() {
-                    if current_has_550 {
-                        prioritized_paths.push(PathBuf::from(prev_path));
-                    } else {
-                        regular_paths.push(PathBuf::from(prev_path));
-                    }
+    let mut regular_paths = Vec::new();
+    for (key, value) in entries {
+        match value {
+            keyvalues_parser::Value::Obj(entry) => {
+                let Some(path_str) = entry
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("path"))
+                    .and_then(|(_, vals)| vals.first())
+                    .and_then(|v| v.get_str())
+                else {
+                    continue;
+                };
+                let has_550 = entry
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("apps"))
+                    .into_iter()
+                    .flat_map(|(_, vals)| vals.iter())
+                    .filter_map(|v| v.get_obj())
+                    .any(|apps| apps.contains_key("550"));
+                let path = PathBuf::from(path_str);
+                if has_550 {
+                    prioritized_paths.push(path);
+                } else {
+                    regular_paths.push(path);
                 }
-                current_path = Some(val.clone());
-                current_has_550 = false;
-            } else if key == "550" {
-                current_has_550 = true;
-            } else if key.parse::<u32>().is_ok() && (val.contains('/') || val.contains('\\')) {
-                regular_paths.push(PathBuf::from(val));
             }
-        }
-    }
-
-    if let Some(last_path) = current_path {
-        if current_has_550 {
-            prioritized_paths.push(PathBuf::from(last_path));
-        } else {
-            regular_paths.push(PathBuf::from(last_path));
+            keyvalues_parser::Value::Str(val) => {
+                if key.parse::<u32>().is_ok() && (val.contains('/') || val.contains('\\')) {
+                    regular_paths.push(PathBuf::from(val.as_ref()));
+                }
+            }
         }
     }
 
     prioritized_paths.extend(regular_paths);
     prioritized_paths
-}
-
-fn extract_vdf_tokens(line: &str) -> Vec<String> {
-    let mut tokens = Vec::new();
-    let mut in_quotes = false;
-    let mut current = String::new();
-    let mut chars = line.chars().peekable();
-
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            if in_quotes {
-                tokens.push(current.clone());
-                current.clear();
-                in_quotes = false;
-            } else {
-                in_quotes = true;
-            }
-        } else if in_quotes {
-            if ch == '\\' {
-                if let Some(&next_ch) = chars.peek() {
-                    if next_ch == '\\' || next_ch == '"' {
-                        current.push(next_ch);
-                        chars.next();
-                        continue;
-                    }
-                }
-            }
-            current.push(ch);
-        }
-    }
-
-    tokens
 }
 
 pub fn find_l4d2_addons_in_library(lib_dir: &Path) -> Option<PathBuf> {

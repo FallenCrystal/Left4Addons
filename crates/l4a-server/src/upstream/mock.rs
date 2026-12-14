@@ -1,4 +1,4 @@
-use super::auth::render_qr_svg;
+use super::auth_qr::render_qr_svg;
 use super::{SteamSearchRequest, WorkshopObservation, WorkshopQueryPage, WorkshopUpstream};
 use async_trait::async_trait;
 use chrono::Utc;

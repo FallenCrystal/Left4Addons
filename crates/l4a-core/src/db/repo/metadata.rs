@@ -220,10 +220,6 @@ pub fn merge_categories(
     out
 }
 
-pub fn collect_installed_addon_maps(addon: &AddonSummary) -> Vec<MapEntry> {
-    addon.maps.clone()
-}
-
 pub fn is_remote_image_url(raw: &str) -> bool {
     let bytes = raw.trim().as_bytes();
     bytes

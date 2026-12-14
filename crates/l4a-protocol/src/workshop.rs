@@ -38,7 +38,7 @@ pub struct WorkshopDependency {
     pub workshop_id: WorkshopId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
-    #[serde(default = "default_true")]
+    #[serde(default = "crate::default_true")]
     pub required: bool,
 }
 
@@ -53,10 +53,6 @@ pub struct WorkshopPreview {
     pub youtube_video_id: Option<String>,
     #[serde(default)]
     pub preview_type: u32,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

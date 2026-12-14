@@ -66,10 +66,9 @@ use config::{CatalogConfig, CatalogConfigStore};
 use db::ServerRepo;
 use mcp::McpService;
 use search_service::CatalogSearchService;
-use std::path::Path;
 use std::sync::Arc;
 use sync::CatalogSyncCoordinator;
-use upstream::{MockWorkshopUpstream, SteamCmClient, WorkshopUpstream};
+use upstream::{MockWorkshopUpstream, WorkshopUpstream};
 
 #[derive(Clone)]
 pub struct ServerState {
@@ -83,32 +82,6 @@ pub struct ServerState {
 }
 
 impl ServerState {
-    pub fn from_config_store(config_store: Arc<CatalogConfigStore>) -> anyhow::Result<Self> {
-        let db_path = config_store.get().server.db_path;
-        Self::from_config_store_with_db_path(config_store, &db_path)
-    }
-
-    pub fn from_config_store_with_db_path(
-        config_store: Arc<CatalogConfigStore>,
-        db_path: &Path,
-    ) -> anyhow::Result<Self> {
-        let pool_size = config_store.get().server.db_read_pool_size;
-        let repo = Arc::new(ServerRepo::open_with_pool_size(db_path, pool_size)?);
-        let upstream: Arc<dyn WorkshopUpstream> =
-            Arc::new(SteamCmClient::new(config_store.clone()));
-        Ok(Self::with_components(config_store, repo, upstream))
-    }
-
-    pub fn open_config_file(config_path: &Path) -> anyhow::Result<(Self, bool)> {
-        let (cfg, created) = CatalogConfig::load_or_init(config_path)?;
-        let store = Arc::new(CatalogConfigStore::new(
-            Some(config_path.to_path_buf()),
-            cfg,
-        ));
-        let state = Self::from_config_store(store)?;
-        Ok((state, created))
-    }
-
     pub fn with_components(
         config_store: Arc<CatalogConfigStore>,
         repo: Arc<ServerRepo>,

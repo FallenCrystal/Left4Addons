@@ -1,14 +1,13 @@
-use super::metadata::{
-    local_cover_for_db, normalize_valid_remote_cover_url, parse_enum, serialize_enum,
-};
+use super::metadata::{local_cover_for_db, normalize_valid_remote_cover_url, serialize_enum};
+use super::row_ext::RowExt;
 use super::LocalDb;
 use crate::error::CoreError;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use l4a_protocol::{
     AddonSummary, MetadataSource, WorkshopDependency, WorkshopFileType, WorkshopId,
     WorkshopItemRecord, WorkshopItemStatus,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use std::collections::HashMap;
 
 impl LocalDb {
@@ -199,8 +198,34 @@ impl LocalDb {
         wid: WorkshopId,
     ) -> Result<Option<WorkshopItemRecord>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut map = Self::load_snapshots_map(&conn)?;
-        Ok(map.remove(&wid))
+        let mut item = conn
+            .query_row(
+                "SELECT workshop_id, file_type, status, title, description, creator_steam_id, creator_name,
+                        preview_url, file_url, file_size, time_created, time_updated, tags_json,
+                        collection_children_json, source, fetched_at
+                 FROM workshop_snapshots WHERE workshop_id = ?1",
+                params![wid.as_u64() as i64],
+                map_snapshot_row,
+            )
+            .optional()?;
+        if let Some(record) = &mut item {
+            let mut dep_stmt = conn.prepare(
+                "SELECT dep_workshop_id, dep_title, required
+                 FROM workshop_dependencies
+                 WHERE parent_workshop_id = ?1 AND status = 'active'
+                 ORDER BY dep_workshop_id ASC",
+            )?;
+            record.dependencies = dep_stmt
+                .query_map(params![wid.as_u64() as i64], |r| {
+                    Ok(WorkshopDependency {
+                        workshop_id: r.get_wid(0)?,
+                        title: r.get(1)?,
+                        required: r.get_bool(2)?,
+                    })
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+        }
+        Ok(item)
     }
 
     pub fn list_active_dependencies(
@@ -230,8 +255,7 @@ impl LocalDb {
             "#,
         )?;
         let rows = stmt.query_map(params![parent.as_u64() as i64], |r| {
-            let raw: i64 = r.get(0)?;
-            let dep_wid = WorkshopId::new(raw as u64).unwrap_or(WorkshopId(1));
+            let dep_wid = r.get_wid(0)?;
             let dep_title: Option<String> = r.get(1)?;
             let snap_status: Option<String> = r.get(2)?;
             let snap_title: Option<String> = r.get(3)?;
@@ -245,7 +269,7 @@ impl LocalDb {
                     snap_title,
                     addon_title,
                 ),
-                required: r.get::<_, i64>(5)? != 0,
+                required: r.get_bool(5)?,
             })
         })?;
         let mut out = Vec::new();
@@ -274,10 +298,8 @@ impl LocalDb {
             "#,
         )?;
         let rows = stmt.query_map([], |r| {
-            let p_raw: i64 = r.get(0)?;
-            let d_raw: i64 = r.get(1)?;
-            let parent_wid = WorkshopId::new(p_raw as u64).unwrap_or(WorkshopId(1));
-            let dep_wid = WorkshopId::new(d_raw as u64).unwrap_or(WorkshopId(1));
+            let parent_wid = r.get_wid(0)?;
+            let dep_wid = r.get_wid(1)?;
             let dep_title: Option<String> = r.get(2)?;
             let snap_status: Option<String> = r.get(3)?;
             let snap_title: Option<String> = r.get(4)?;
@@ -293,7 +315,7 @@ impl LocalDb {
                         snap_title,
                         addon_title,
                     ),
-                    required: r.get::<_, i64>(6)? != 0,
+                    required: r.get_bool(6)?,
                 },
             ))
         })?;
@@ -312,14 +334,7 @@ impl LocalDb {
         let mut stmt = conn.prepare(
             "SELECT parent_workshop_id, dep_workshop_id FROM workshop_dependencies WHERE status = 'active'",
         )?;
-        let rows = stmt.query_map([], |r| {
-            let p: i64 = r.get(0)?;
-            let d: i64 = r.get(1)?;
-            Ok((
-                WorkshopId::new(p as u64).unwrap_or(WorkshopId(1)),
-                WorkshopId::new(d as u64).unwrap_or(WorkshopId(1)),
-            ))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get_wid(0)?, r.get_wid(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -337,40 +352,7 @@ impl LocalDb {
              FROM workshop_snapshots",
         )?;
         let mut map = HashMap::new();
-        let rows = stmt.query_map([], |r| {
-            let wid_raw: i64 = r.get(0)?;
-            let wid = WorkshopId::new(wid_raw as u64).unwrap_or(WorkshopId(1));
-            let ft: String = r.get(1)?;
-            let st: String = r.get(2)?;
-            let tags_json: String = r.get(12)?;
-            let children_json: String = r.get(13)?;
-            let src: String = r.get(14)?;
-            let fetched: String = r.get(15)?;
-            Ok(WorkshopItemRecord {
-                workshop_id: wid,
-                file_type: parse_enum(&ft, WorkshopFileType::Item),
-                status: parse_enum(&st, WorkshopItemStatus::Unknown),
-                title: r.get(3)?,
-                description: r.get(4)?,
-                creator_steam_id: r.get(5)?,
-                creator_name: r.get(6)?,
-                preview_url: r.get(7)?,
-                previews: Vec::new(),
-                file_url: r.get(8)?,
-                file_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-                time_created: r.get(10)?,
-                time_updated: r.get(11)?,
-                tags: serde_json::from_str(&tags_json).unwrap_or_default(),
-                dependencies: Vec::new(),
-                collection_children: serde_json::from_str(&children_json).unwrap_or_default(),
-                subscriptions: None,
-                favorites: None,
-                source: parse_enum(&src, MetadataSource::SteamWebApi),
-                fetched_at: DateTime::parse_from_rfc3339(&fetched)
-                    .map(|d| d.with_timezone(&Utc))
-                    .unwrap_or_else(|_| Utc::now()),
-            })
-        })?;
+        let rows = stmt.query_map([], map_snapshot_row)?;
         for row in rows {
             let item = row?;
             map.insert(item.workshop_id, item);
@@ -380,14 +362,12 @@ impl LocalDb {
             "SELECT parent_workshop_id, dep_workshop_id, dep_title, required FROM workshop_dependencies WHERE status = 'active'",
         )?;
         let dep_rows = dep_stmt.query_map([], |r| {
-            let p: i64 = r.get(0)?;
-            let d: i64 = r.get(1)?;
             Ok((
-                WorkshopId::new(p as u64).unwrap_or(WorkshopId(1)),
+                r.get_wid(0)?,
                 WorkshopDependency {
-                    workshop_id: WorkshopId::new(d as u64).unwrap_or(WorkshopId(1)),
+                    workshop_id: r.get_wid(1)?,
                     title: r.get(2)?,
-                    required: r.get::<_, i64>(3)? != 0,
+                    required: r.get_bool(3)?,
                 },
             ))
         })?;
@@ -399,6 +379,31 @@ impl LocalDb {
         }
         Ok(map)
     }
+}
+
+fn map_snapshot_row(r: &Row<'_>) -> rusqlite::Result<WorkshopItemRecord> {
+    Ok(WorkshopItemRecord {
+        workshop_id: r.get_wid(0)?,
+        file_type: r.get_enum(1, WorkshopFileType::Item)?,
+        status: r.get_enum(2, WorkshopItemStatus::Unknown)?,
+        title: r.get(3)?,
+        description: r.get(4)?,
+        creator_steam_id: r.get(5)?,
+        creator_name: r.get(6)?,
+        preview_url: r.get(7)?,
+        previews: Vec::new(),
+        file_url: r.get(8)?,
+        file_size: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        time_created: r.get(10)?,
+        time_updated: r.get(11)?,
+        tags: r.get_json(12, Vec::new)?,
+        dependencies: Vec::new(),
+        collection_children: r.get_json(13, Vec::new)?,
+        subscriptions: None,
+        favorites: None,
+        source: r.get_enum(14, MetadataSource::SteamWebApi)?,
+        fetched_at: r.get_rfc3339(15)?,
+    })
 }
 
 fn resolve_stored_dep_title(

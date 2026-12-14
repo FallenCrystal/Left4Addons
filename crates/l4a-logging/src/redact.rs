@@ -100,6 +100,19 @@ pub fn redact_arg(arg: &str) -> String {
     truncate(arg, MAX_ARG_CHARS)
 }
 
+fn push_redacted_arg(out: &mut Vec<String>, arg: &str, mask_next: &mut bool) {
+    if *mask_next {
+        out.push("***".to_string());
+        *mask_next = false;
+        return;
+    }
+    if (arg.starts_with('-') || arg.starts_with('+')) && !arg.contains('=') {
+        let key = arg.trim_start_matches(['-', '+']).replace('-', "_");
+        *mask_next = !key.is_empty() && is_sensitive_key(&key);
+    }
+    out.push(quote(&redact_arg(arg)));
+}
+
 /// Formats a program and its arguments as a single shell-like line for logs.
 ///
 /// Values following sensitive flags such as `--token` or Source `+rcon_password` are masked,
@@ -109,23 +122,12 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
-    let mut out = quote(program);
+    let mut out = vec![quote(program)];
     let mut mask_next = false;
     for arg in args {
-        let arg = arg.as_ref();
-        out.push(' ');
-        if mask_next {
-            out.push_str("***");
-            mask_next = false;
-            continue;
-        }
-        if (arg.starts_with('-') || arg.starts_with('+')) && !arg.contains('=') {
-            let key = arg.trim_start_matches(['-', '+']).replace('-', "_");
-            mask_next = !key.is_empty() && is_sensitive_key(&key);
-        }
-        out.push_str(&quote(&redact_arg(arg)));
+        push_redacted_arg(&mut out, arg.as_ref(), &mut mask_next);
     }
-    out
+    out.join(" ")
 }
 
 /// Redacts a raw command-line argument string (such as game `+rcon_password` / `-token` options).
@@ -161,16 +163,7 @@ pub fn redact_command_line_str(raw: &str) -> String {
     let mut out = Vec::with_capacity(tokens.len());
     let mut mask_next = false;
     for tok in tokens {
-        if mask_next {
-            out.push("***".to_string());
-            mask_next = false;
-            continue;
-        }
-        if (tok.starts_with('-') || tok.starts_with('+')) && !tok.contains('=') {
-            let key = tok.trim_start_matches(['-', '+']).replace('-', "_");
-            mask_next = !key.is_empty() && is_sensitive_key(&key);
-        }
-        out.push(quote(&redact_arg(&tok)));
+        push_redacted_arg(&mut out, &tok, &mut mask_next);
     }
     out.join(" ")
 }

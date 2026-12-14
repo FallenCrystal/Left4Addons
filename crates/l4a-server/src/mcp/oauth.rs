@@ -1,4 +1,5 @@
-use super::config::{sanitize_dynamic_client_name, validate_redirect_uri};
+use super::config::{is_loopback_host, MAX_DISPLAY_NAME_CHARS};
+use anyhow::{ensure, Result};
 use axum::{
     extract::{
         rejection::{FormRejection, JsonRejection},
@@ -22,7 +23,43 @@ pub(super) const REGISTER: &str = "/mcp/oauth/register";
 const SCOPE: &str = "catalog:read";
 const MAX_AUTHORIZATION_QUERY_BYTES: usize = 8192;
 const MAX_DCR_REDIRECT_URIS: usize = 32;
+const MAX_REDIRECT_URI_BYTES: usize = 1024;
 const ACCESS_LIFETIME_SECS: u64 = 3600;
+
+fn sanitize_dynamic_client_name(raw: Option<&str>) -> Option<String> {
+    let cleaned: String = raw?
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DISPLAY_NAME_CHARS)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn validate_redirect_uri(raw: &str) -> Result<()> {
+    ensure!(
+        !raw.is_empty()
+            && raw.len() <= MAX_REDIRECT_URI_BYTES
+            && !raw.contains('\\')
+            && !raw.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "invalid MCP client redirect URI"
+    );
+    let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("invalid MCP client redirect URI"))?;
+    ensure!(
+        url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.fragment().is_none()
+            && (url.scheme() == "https" || is_loopback_host(&url))
+            && !url.query_pairs().any(|(key, _)| matches!(
+                key.as_ref(),
+                "code" | "state" | "iss" | "error" | "error_description"
+            )),
+        "invalid MCP client redirect URI"
+    );
+    Ok(())
+}
 
 fn secret() -> String {
     crate::auth::generate_token()
@@ -359,5 +396,37 @@ mod tests {
             grant_type: "password".into(),
         })));
         assert_eq!(bad_grant.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn validate_redirect_uri_allows_loopback_and_https_and_rejects_unsafe_uris() {
+        for bad_uri in [
+            "http://example.com/callback",
+            "http://sub.localhost/callback",
+            "http://localhost.evil.com/callback",
+            "https://client.example.com/cb?code=1",
+            "https://client.example.com/cb?state=1",
+            "https://client.example.com/cb?iss=1",
+            "https://client.example.com/cb?error=1",
+            "https://client.example.com/cb#frag",
+            "https://user:pass@client.example.com/cb",
+            "https://client.example.com/cb\\evil",
+            "https://client.example.com/cb with space",
+            "https://client.example.com/cb\x00null",
+            "https://client.example.com/cb\x1besc",
+        ] {
+            assert!(
+                validate_redirect_uri(bad_uri).is_err(),
+                "expected {bad_uri} to fail validation"
+            );
+        }
+        assert!(
+            validate_redirect_uri(&format!("https://client.example.com/{}", "a".repeat(1024)))
+                .is_err()
+        );
+        assert!(validate_redirect_uri("http://127.0.0.1:51687/callback").is_ok());
+        assert!(validate_redirect_uri("http://localhost:51687/callback").is_ok());
+        assert!(validate_redirect_uri("http://[::1]:51687/callback").is_ok());
+        assert!(validate_redirect_uri("https://client.example.com/callback").is_ok());
     }
 }

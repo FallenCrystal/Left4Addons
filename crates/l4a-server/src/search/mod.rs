@@ -1,3 +1,4 @@
+mod matcher;
 mod pinyin;
 mod query;
 mod scoring;
