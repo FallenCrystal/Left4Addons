@@ -9,27 +9,27 @@ import {
   computeFilterPolicySignature,
   resolveDetailFilterState,
 } from '../../utils/contentFilter';
+import {
+  createSafeVerdict,
+  makeEvaluateBatchResponse,
+} from '../../test/appHarness';
 import { getClient, type DesktopClient } from './types';
 import { useContentFilter } from './useContentFilter';
 
-function safeVerdict(target: FilterEvaluationTarget, evaluatedAt = Date.now()): FilterItemVerdict {
-  return {
-    targetKey: target.targetKey,
-    revisionHint: target.revisionHint,
-    flagged: false,
-    decisionSource: 'model_safe',
-    evaluatedScore: 0.1,
-    probabilities: { prob: 0.1, goreProb: 0.05, nsfwProb: 0.05 },
-    textSensitive: false,
-    titleSensitive: false,
-    descriptionSensitive: false,
-    imageSensitive: false,
-    evaluatedImageIndices: [],
-    sensitiveImageIndices: [],
-    complete: true,
-    evaluatedAt: new Date(evaluatedAt).toISOString(),
-  };
-}
+const safeVerdict = (target: FilterEvaluationTarget, evaluatedAt = Date.now()): FilterItemVerdict =>
+  createSafeVerdict(target, { evaluatedAt: new Date(evaluatedAt).toISOString() });
+
+const makeWorkshopStub = (workshopId: string, title: string) => ({
+  workshopId,
+  fileType: 'item' as const,
+  status: 'active' as const,
+  title,
+  tags: [] as string[],
+  dependencies: [],
+  collectionChildren: [] as string[],
+  source: 'catalog_server' as const,
+  fetchedAt: new Date().toISOString(),
+});
 
 function policy(snapshot: DashboardSnapshot): string {
   return computeFilterPolicySignature(snapshot.config.filter);
@@ -105,15 +105,9 @@ describe('automatic content filter lifecycle', () => {
     const saved = safeVerdict(target);
     snapshot.cachedFilterVerdicts = [saved];
     const sig = snapshot.filterPolicySignature;
-    const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) => ({
-      policySignature: sig,
-      items: targets.map((item) => ({
-        targetKey: item.targetKey,
-        status: 'completed' as const,
-        complete: true,
-        verdict: safeVerdict(item),
-      })),
-    }));
+    const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) =>
+      makeEvaluateBatchResponse(sig, targets, (item) => safeVerdict(item)),
+    );
     const { result } = setup(snapshot, {
       evaluateFilterItems: evaluate,
       clearFilterCache: async () => ({ count: 1, cacheGeneration: 1 }),
@@ -247,15 +241,7 @@ describe('automatic content filter lifecycle', () => {
           items: [{ targetKey: target.targetKey, status: 'failed' as const, error: 'boom' }],
         };
       }
-      return {
-        policySignature: sig,
-        items: [{
-          targetKey: target.targetKey,
-          status: 'completed' as const,
-          complete: true,
-          verdict: safeVerdict(target),
-        }],
-      };
+      return makeEvaluateBatchResponse(sig, [target], (t) => safeVerdict(t));
     });
 
     const { result } = setup(snapshot, { evaluateFilterItems: evaluate });
@@ -290,15 +276,7 @@ describe('automatic content filter lifecycle', () => {
       const target = targets[0];
       dispatchedKeys.push(target.targetKey);
       await new Promise<void>((resolve) => { resolvers.set(target.targetKey, resolve); });
-      return {
-        policySignature: sig,
-        items: [{
-          targetKey: target.targetKey,
-          status: 'completed' as const,
-          complete: true,
-          verdict: safeVerdict(target),
-        }],
-      };
+      return makeEvaluateBatchResponse(sig, [target], (t) => safeVerdict(t));
     });
 
     const { result } = setup(snapshot, { evaluateFilterItems: evaluate });
@@ -314,17 +292,7 @@ describe('automatic content filter lifecycle', () => {
     act(() => {
       result.current.prioritizeFilterTargets(['addon:addon-bg-7'], { urgent: true });
       result.current.registerWorkshopItems(
-        [{
-          workshopId: '9999001',
-          fileType: 'item',
-          status: 'active',
-          title: 'Active Workshop Page Item',
-          tags: [],
-          dependencies: [],
-          collectionChildren: [],
-          source: 'catalog_server',
-          fetchedAt: new Date().toISOString(),
-        }],
+        [makeWorkshopStub('9999001', 'Active Workshop Page Item')],
         { priority: 'front' },
       );
     });
@@ -394,16 +362,7 @@ describe('automatic content filter lifecycle', () => {
           items: [{ targetKey: target.targetKey, status: 'failed' as const, error: 'offline' }],
         };
       }
-      return {
-        policySignature: sig,
-        cacheGeneration: currentGen,
-        items: [{
-          targetKey: target.targetKey,
-          status: 'completed' as const,
-          complete: true,
-          verdict: safeVerdict(target),
-        }],
-      };
+      return makeEvaluateBatchResponse(sig, [target], (t) => safeVerdict(t), currentGen);
     });
 
     const { result } = setup(snapshot, {
@@ -417,28 +376,8 @@ describe('automatic content filter lifecycle', () => {
     // Register Workshop page + active detail item with persistent owners
     act(() => {
       result.current.registerWorkshopItems([
-        {
-          workshopId: '88001',
-          fileType: 'item',
-          status: 'active',
-          title: 'Workshop Page Item 1',
-          tags: [],
-          dependencies: [],
-          collectionChildren: [],
-          source: 'catalog_server',
-          fetchedAt: new Date().toISOString(),
-        },
-        {
-          workshopId: '88002',
-          fileType: 'item',
-          status: 'active',
-          title: 'Workshop Active Detail Item',
-          tags: [],
-          dependencies: [],
-          collectionChildren: [],
-          source: 'catalog_server',
-          fetchedAt: new Date().toISOString(),
-        },
+        makeWorkshopStub('88001', 'Workshop Page Item 1'),
+        makeWorkshopStub('88002', 'Workshop Active Detail Item'),
       ]);
       result.current.prioritizeFilterTargets(['ws:88001'], { owner: 'workshop-visible' });
       result.current.prioritizeFilterTargets(['ws:88002'], {
@@ -493,15 +432,7 @@ describe('automatic content filter lifecycle', () => {
       const target = targets[0];
       dispatchedKeys.push(target.targetKey);
       await new Promise<void>((resolve) => { resolvers.set(target.targetKey, resolve); });
-      return {
-        policySignature: sig,
-        items: [{
-          targetKey: target.targetKey,
-          status: 'completed' as const,
-          complete: true,
-          verdict: safeVerdict(target),
-        }],
-      };
+      return makeEvaluateBatchResponse(sig, [target], (t) => safeVerdict(t));
     });
 
     const { result, rerender, snapshotRef } = setup(snapshot, { evaluateFilterItems: evaluate });
@@ -545,15 +476,7 @@ describe('automatic content filter lifecycle', () => {
       const target = targets[0];
       dispatchedKeys.push(target.targetKey);
       await new Promise<void>((resolve) => { resolvers.set(target.targetKey, resolve); });
-      return {
-        policySignature: sig,
-        items: [{
-          targetKey: target.targetKey,
-          status: 'completed' as const,
-          complete: true,
-          verdict: safeVerdict(target),
-        }],
-      };
+      return makeEvaluateBatchResponse(sig, [target], (t) => safeVerdict(t));
     });
 
     const { result } = setup(snapshot, { evaluateFilterItems: evaluate });
@@ -592,15 +515,9 @@ describe('automatic content filter lifecycle', () => {
     const sig = policy(snapshot);
     snapshot.filterPolicySignature = sig;
 
-    const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) => ({
-      policySignature: sig,
-      items: targets.map((item) => ({
-        targetKey: item.targetKey,
-        status: 'completed' as const,
-        complete: true,
-        verdict: safeVerdict(item),
-      })),
-    }));
+    const evaluate = vi.fn(async (targets: FilterEvaluationTarget[]) =>
+      makeEvaluateBatchResponse(sig, targets, (item) => safeVerdict(item)),
+    );
 
     const snapshotRef = { current: snapshot };
     const { result } = renderHook(

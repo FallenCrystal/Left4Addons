@@ -2,9 +2,10 @@ use super::support::{
     base_rule, distinct_serving_conns, serve_http_stream, settle_keep_alive_pool,
     start_keep_alive_server, start_self_signed_tls_server, test_tls_config, RecordedRequest,
 };
-use crate::mirror::pool::MAX_CUSTOM_TIMEOUT_CLIENTS;
+use crate::mirror::pool::{RedirectMode, MAX_CUSTOM_TIMEOUT_CLIENTS};
+use crate::mirror::rules::apply_resolved_headers;
 use crate::mirror::MirrorRouter;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -64,23 +65,42 @@ async fn reuses_http2_connection_and_preserves_host_overrides_over_http1() {
     router.set_no_proxy_for_testing(true);
 
     for timeout in [Duration::from_secs(4), Duration::from_secs(5)] {
-        let (request, _) = router
-            .get("https://h2.mirror.test/item", Some(timeout))
+        let (client, resolved) = router
+            .resolve_and_client(
+                "https://h2.mirror.test/item",
+                false,
+                RedirectMode::None,
+                None,
+                None,
+                None,
+            )
             .unwrap();
-        let response = request.send().await.unwrap();
+        let response = apply_resolved_headers(client.get(&resolved.url), &resolved)
+            .timeout(timeout)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.version(), reqwest::Version::HTTP_2);
         assert_eq!(response.status(), StatusCode::OK);
         response.bytes().await.unwrap();
     }
     assert_eq!(*h2_connections.lock().unwrap(), [1, 1]);
 
-    let (request, _) = router
-        .get(
+    let (client, resolved) = router
+        .resolve_and_client(
             "https://keep-host.mirror.test/item",
-            Some(Duration::from_secs(5)),
+            false,
+            RedirectMode::None,
+            None,
+            None,
+            None,
         )
         .unwrap();
-    let response = request.send().await.unwrap();
+    let response = apply_resolved_headers(client.get(&resolved.url), &resolved)
+        .timeout(Duration::from_secs(5))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.version(), reqwest::Version::HTTP_11);
     let requests = h1_requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -94,17 +114,26 @@ async fn reuses_client_and_tcp_connection_across_different_request_timeouts() {
     let router = MirrorRouter::empty();
     router.set_no_proxy_for_testing(true);
 
-    for (method_is_post, timeout) in [
-        (false, Some(Duration::from_secs(5))),
-        (true, Some(Duration::from_secs(15))),
-        (false, Some(Duration::from_secs(30))),
-        (true, None),
+    for (method, path, timeout) in [
+        (Method::GET, "/get", Some(Duration::from_secs(5))),
+        (Method::POST, "/post", Some(Duration::from_secs(15))),
+        (Method::GET, "/get", Some(Duration::from_secs(30))),
+        (Method::POST, "/post", None),
     ] {
-        let (req, _) = if method_is_post {
-            router.post(&format!("{base_url}/post"), timeout).unwrap()
-        } else {
-            router.get(&format!("{base_url}/get"), timeout).unwrap()
-        };
+        let (client, resolved) = router
+            .resolve_and_client(
+                &format!("{base_url}{path}"),
+                false,
+                RedirectMode::None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let mut req = apply_resolved_headers(client.request(method, &resolved.url), &resolved);
+        if let Some(t) = timeout {
+            req = req.timeout(t);
+        }
         let resp = req.body("payload").send().await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         assert_eq!(resp.text().await.unwrap(), "ok");
@@ -128,16 +157,28 @@ async fn cloned_router_shares_cached_client_pool_and_tcp_connection() {
     router.set_no_proxy_for_testing(true);
     let cloned = router.clone();
 
-    let (req1, _) = router
-        .get(&format!("{base_url}/a"), Some(Duration::from_secs(10)))
-        .unwrap();
-    assert_eq!(req1.send().await.unwrap().text().await.unwrap(), "shared");
-    settle_keep_alive_pool().await;
-
-    let (req2, _) = cloned
-        .get(&format!("{base_url}/b"), Some(Duration::from_secs(20)))
-        .unwrap();
-    assert_eq!(req2.send().await.unwrap().text().await.unwrap(), "shared");
+    for (r, path, timeout) in [
+        (&router, "/a", Duration::from_secs(10)),
+        (&cloned, "/b", Duration::from_secs(20)),
+    ] {
+        let (client, resolved) = r
+            .resolve_and_client(
+                &format!("{base_url}{path}"),
+                false,
+                RedirectMode::None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        let resp = apply_resolved_headers(client.get(&resolved.url), &resolved)
+            .timeout(timeout)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.text().await.unwrap(), "shared");
+        settle_keep_alive_pool().await;
+    }
 
     assert_eq!(log.lock().unwrap().len(), 2);
     assert_eq!(router.cached_client_count(), 1);
@@ -154,14 +195,16 @@ async fn streaming_client_reuses_client_and_tcp_connection() {
 
     for path in ["/file1.vpk", "/file2.vpk"] {
         let (client, resolved) = router
-            .streaming_client_for(
+            .resolve_and_client(
                 &format!("{base_url}{path}"),
-                Duration::from_secs(15),
-                Duration::from_secs(60),
+                false,
+                RedirectMode::None,
+                None,
+                Some(Duration::from_secs(15)),
+                Some(Duration::from_secs(60)),
             )
             .unwrap();
-        let resp = router
-            .prepare_resolved_get(&client, &resolved)
+        let resp = apply_resolved_headers(client.get(&resolved.url), &resolved)
             .send()
             .await
             .unwrap();
@@ -193,10 +236,14 @@ async fn no_redirect_get_and_post_preserve_policy_and_reuse_connection_for_insec
     let router = MirrorRouter::from_rules(vec![rule]);
     router.set_no_proxy_for_testing(true);
 
-    let (get_req, resolved) = router
-        .get_no_redirect(
+    let (client, resolved) = router
+        .resolve_and_client(
             "https://filter.mirror.test/info",
-            Some(Duration::from_secs(10)),
+            false,
+            RedirectMode::None,
+            None,
+            None,
+            None,
         )
         .unwrap();
     assert_eq!(
@@ -204,18 +251,31 @@ async fn no_redirect_get_and_post_preserve_policy_and_reuse_connection_for_insec
         Some("filter.mirror.test")
     );
     assert!(resolved.insecure_tls);
-    let resp = get_req.send().await.unwrap();
+    let resp = apply_resolved_headers(client.get(&resolved.url), &resolved)
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::FOUND);
     let _ = resp.bytes().await.unwrap();
     settle_keep_alive_pool().await;
 
-    let (post_req, _) = router
-        .post_no_redirect(
+    let (client, resolved) = router
+        .resolve_and_client(
             "https://filter.mirror.test/predict",
-            Some(Duration::from_secs(10)),
+            false,
+            RedirectMode::None,
+            None,
+            None,
+            None,
         )
         .unwrap();
-    let resp = post_req.body("{}").send().await.unwrap();
+    let resp = apply_resolved_headers(client.post(&resolved.url), &resolved)
+        .timeout(Duration::from_secs(10))
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::FOUND);
     let _ = resp.bytes().await.unwrap();
 
@@ -241,39 +301,60 @@ fn custom_timeout_cache_is_bounded_and_cannot_crowd_out_streaming_or_core_pools(
     let router = MirrorRouter::empty();
     assert_eq!(router.cached_client_count(), 0);
 
-    // Fill legacy custom-timeout bucket past its limit.
+    // Fill custom-timeout bucket past its limit.
     for secs in 1..=(MAX_CUSTOM_TIMEOUT_CLIENTS as u64 + 10) {
         let _ = router
-            .build_client_for("https://example.com/d", Some(Duration::from_secs(secs)))
+            .resolve_and_client(
+                "https://example.com/d",
+                true,
+                RedirectMode::None,
+                Some(Duration::from_secs(secs)),
+                None,
+                None,
+            )
             .unwrap();
     }
     assert_eq!(router.cached_client_count(), MAX_CUSTOM_TIMEOUT_CLIENTS);
 
     // Streaming clients live in their own bucket and are never crowded out.
-    let _ = router
-        .streaming_client_for(
-            "https://example.com/file.vpk",
-            Duration::from_secs(15),
-            Duration::from_secs(60),
-        )
-        .unwrap();
-    assert_eq!(router.cached_streaming_client_count(), 1);
-    let _ = router
-        .streaming_client_for(
-            "https://example.com/file2.vpk",
-            Duration::from_secs(15),
-            Duration::from_secs(60),
-        )
-        .unwrap();
-    assert_eq!(router.cached_streaming_client_count(), 1);
+    for url in [
+        "https://example.com/file.vpk",
+        "https://example.com/file2.vpk",
+    ] {
+        let _ = router
+            .resolve_and_client(
+                url,
+                true,
+                RedirectMode::None,
+                None,
+                Some(Duration::from_secs(15)),
+                Some(Duration::from_secs(60)),
+            )
+            .unwrap();
+        assert_eq!(router.cached_streaming_client_count(), 1);
+    }
 
     // Core clients live in their own bucket and remain cached.
     let _ = router
-        .get("https://example.com/core", Some(Duration::from_secs(5)))
+        .resolve_and_client(
+            "https://example.com/core",
+            true,
+            RedirectMode::None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     let count_after_core = router.cached_client_count();
     let _ = router
-        .post("https://example.com/core2", Some(Duration::from_secs(30)))
+        .resolve_and_client(
+            "https://example.com/core2",
+            true,
+            RedirectMode::None,
+            None,
+            None,
+            None,
+        )
         .unwrap();
     assert_eq!(router.cached_client_count(), count_after_core);
 }

@@ -1,9 +1,10 @@
-use crate::mirror::{MirrorRouter, RedirectRequestOptions};
+use super::send_json;
+use crate::db::repo::metadata::serialize_enum;
+use crate::mirror::MirrorRouter;
 use crate::workshop::error::WorkshopError;
 use crate::workshop::provider::{ProviderCapabilities, WorkshopProvider};
 use async_trait::async_trait;
 use chrono::Utc;
-use l4a_logging::http;
 use l4a_protocol::{
     BatchItemsRequest, BatchItemsResponse, MetadataSource, SearchQuery, SearchResponse,
     WorkshopCollectionRecord, WorkshopFetchOutcome, WorkshopId, WorkshopItemStatus,
@@ -72,42 +73,22 @@ impl WorkshopProvider for CatalogBackendProvider {
             ids: ids.to_vec(),
             force_refresh: false,
         };
-        let resp = self
-            .mirror
-            .send_with_redirects(
-                Method::POST,
-                &url,
-                RedirectRequestOptions {
-                    timeout: Some(self.timeout),
-                    ..Default::default()
-                },
-                |req, _, method| {
-                    if *method == Method::POST {
-                        req.json(&payload)
-                    } else {
-                        req
-                    }
-                },
-                |_| Ok::<(), WorkshopError>(()),
-                |req, hop| http::send_redirect_hop(req, "catalog.items.batch", hop),
-            )
-            .await
-            .map_err(|e| WorkshopError::Network(e.to_string()))?
-            .response;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(WorkshopError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        let batch: BatchItemsResponse = resp
-            .json()
-            .await
-            .map_err(|e| WorkshopError::Parse(e.to_string()))?;
+        let batch: BatchItemsResponse = send_json(
+            &self.mirror,
+            Method::POST,
+            &url,
+            self.timeout,
+            "catalog.items.batch",
+            false,
+            |req, _, method| {
+                if *method == Method::POST {
+                    req.json(&payload)
+                } else {
+                    req
+                }
+            },
+        )
+        .await?;
         let now = Utc::now();
 
         let outcomes = batch
@@ -145,35 +126,16 @@ impl WorkshopProvider for CatalogBackendProvider {
         collection_id: WorkshopId,
     ) -> Result<WorkshopCollectionRecord, WorkshopError> {
         let url = format!("{}/api/v1/collections/{collection_id}", self.base_url);
-        let resp = self
-            .mirror
-            .send_with_redirects(
-                Method::GET,
-                &url,
-                RedirectRequestOptions {
-                    timeout: Some(self.timeout),
-                    ..Default::default()
-                },
-                |req, _, _| req,
-                |_| Ok::<(), WorkshopError>(()),
-                |req, hop| http::send_redirect_hop(req, "catalog.collection", hop),
-            )
-            .await
-            .map_err(|e| WorkshopError::Network(e.to_string()))?
-            .response;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(WorkshopError::HttpStatus {
-                status: status.as_u16(),
-                body,
-            });
-        }
-
-        resp.json::<WorkshopCollectionRecord>()
-            .await
-            .map_err(|e| WorkshopError::Parse(e.to_string()))
+        send_json(
+            &self.mirror,
+            Method::GET,
+            &url,
+            self.timeout,
+            "catalog.collection",
+            false,
+            |req, _, _| req,
+        )
+        .await
     }
 
     async fn search(&self, query: &SearchQuery) -> Result<SearchResponse, WorkshopError> {
@@ -189,25 +151,27 @@ impl WorkshopProvider for CatalogBackendProvider {
             ("page", page.to_string()),
             ("pageSize", page_size.to_string()),
         ];
-        if let Some(ref q) = query.query {
-            let trimmed = q.trim();
-            if !trimmed.is_empty() {
-                let normalized = l4a_protocol::normalize_steam_workshop_url_query(trimmed)
-                    .unwrap_or_else(|| trimmed.to_string());
-                params.push(("q", normalized));
-            }
+        if let Some(trimmed) = query
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let normalized = l4a_protocol::normalize_steam_workshop_url_query(trimmed)
+                .unwrap_or_else(|| trimmed.to_string());
+            params.push(("q", normalized));
         }
-        if let Some(ref tag) = query.tag {
-            let trimmed = tag.trim();
-            if !trimmed.is_empty() {
-                params.push(("tag", trimmed.to_string()));
+        for (key, value) in [
+            ("tag", query.tag.as_deref()),
+            ("lang", query.language.as_deref()),
+            ("searchTarget", query.search_target.as_deref()),
+        ] {
+            if let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) {
+                params.push((key, trimmed.to_string()));
             }
         }
         if let Some(status) = query.status {
-            let status_str = serde_json::to_string(&status)
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string();
+            let status_str = serialize_enum(&status);
             if !status_str.is_empty() {
                 params.push(("status", status_str));
             }
@@ -217,23 +181,8 @@ impl WorkshopProvider for CatalogBackendProvider {
                 params.push(("sort", sort.clone()));
             }
         }
-        if let Some(ref lang) = query.language {
-            let trimmed = lang.trim();
-            if !trimmed.is_empty() {
-                params.push(("lang", trimmed.to_string()));
-            }
-        }
-        if let Some(ref target) = query.search_target {
-            let trimmed = target.trim();
-            if !trimmed.is_empty() {
-                params.push(("searchTarget", trimmed.to_string()));
-            }
-        }
         if let Some(file_type) = query.file_type {
-            let ft_str = serde_json::to_string(&file_type)
-                .unwrap_or_default()
-                .trim_matches('"')
-                .to_string();
+            let ft_str = serialize_enum(&file_type);
             if !ft_str.is_empty() {
                 params.push(("fileType", ft_str));
             }
@@ -242,44 +191,15 @@ impl WorkshopProvider for CatalogBackendProvider {
             params.push(("source", search_source.as_str().to_string()));
         }
 
-        let resp = self
-            .mirror
-            .send_with_redirects(
-                Method::GET,
-                &url,
-                RedirectRequestOptions {
-                    timeout: Some(self.search_timeout),
-                    ..Default::default()
-                },
-                |req, hop, _| if hop == 0 { req.query(&params) } else { req },
-                |_| Ok::<(), WorkshopError>(()),
-                |req, hop| http::send_redirect_hop(req, "catalog.search", hop),
-            )
-            .await
-            .map_err(|e| WorkshopError::Network(e.to_string()))?
-            .response;
-
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            let message = serde_json::from_str::<serde_json::Value>(&body)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
-                .unwrap_or(body);
-            return Err(WorkshopError::HttpStatus {
-                status: status.as_u16(),
-                body: message,
-            });
-        }
-
-        resp.json::<SearchResponse>()
-            .await
-            .map_err(|e| WorkshopError::Parse(e.to_string()))
+        send_json(
+            &self.mirror,
+            Method::GET,
+            &url,
+            self.search_timeout,
+            "catalog.search",
+            true,
+            |req, hop, _| if hop == 0 { req.query(&params) } else { req },
+        )
+        .await
     }
 }

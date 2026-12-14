@@ -88,3 +88,100 @@ export function useModalBehavior(
     };
   }, [open, containerRef]);
 }
+
+export type DismissReason = 'pointerdown' | 'escape' | 'tab' | 'scroll' | 'resize' | 'blur';
+
+export interface UseDismissableLayerOptions {
+  open: boolean;
+  label?: string;
+  insideRefs: ReadonlyArray<RefObject<HTMLElement | null>>;
+  scrollContainerRef?: RefObject<HTMLElement | null>;
+  onDismiss: (reason: DismissReason) => void;
+  onKeyDown?: (e: KeyboardEvent) => void;
+  dismissOnWindowBlur?: boolean;
+}
+
+export function useDismissableLayer({
+  open,
+  label = 'layer',
+  insideRefs,
+  scrollContainerRef,
+  onDismiss,
+  onKeyDown,
+  dismissOnWindowBlur = false,
+}: UseDismissableLayerOptions) {
+  const insideRefsRef = useRef(insideRefs);
+  const onDismissRef = useRef(onDismiss);
+  const onKeyDownRef = useRef(onKeyDown);
+
+  useEffect(() => {
+    insideRefsRef.current = insideRefs;
+    onDismissRef.current = onDismiss;
+    onKeyDownRef.current = onKeyDown;
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const token = Symbol(label);
+    overlayStack.push(token);
+
+    const handlePointerDown = (e: PointerEvent) => {
+      const target = e.target;
+      if (
+        target instanceof Node &&
+        insideRefsRef.current.some((ref) => ref.current?.contains(target))
+      ) {
+        return;
+      }
+      onDismissRef.current('pointerdown');
+    };
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (overlayStack[overlayStack.length - 1] !== token) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        onDismissRef.current('escape');
+        return;
+      }
+      if (e.key === 'Tab') {
+        onDismissRef.current('tab');
+        return;
+      }
+      onKeyDownRef.current?.(e);
+    };
+
+    const handleScroll = (e: Event) => {
+      const scrollEl = scrollContainerRef?.current;
+      if (scrollEl && e.target instanceof Node && scrollEl.contains(e.target)) {
+        return;
+      }
+      onDismissRef.current('scroll');
+    };
+
+    const handleResize = () => onDismissRef.current('resize');
+    const handleBlur = () => onDismissRef.current('blur');
+
+    window.addEventListener('pointerdown', handlePointerDown, true);
+    window.addEventListener('keydown', handleKeyDown, true);
+    window.addEventListener('scroll', handleScroll, true);
+    window.addEventListener('resize', handleResize);
+    if (dismissOnWindowBlur) {
+      window.addEventListener('blur', handleBlur);
+    }
+
+    return () => {
+      window.removeEventListener('pointerdown', handlePointerDown, true);
+      window.removeEventListener('keydown', handleKeyDown, true);
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', handleResize);
+      if (dismissOnWindowBlur) {
+        window.removeEventListener('blur', handleBlur);
+      }
+      const idx = overlayStack.lastIndexOf(token);
+      if (idx >= 0) overlayStack.splice(idx, 1);
+    };
+  }, [open, label, scrollContainerRef, dismissOnWindowBlur]);
+}
+

@@ -1,91 +1,84 @@
 use crate::convert::{item_state_strings, normalize_query_items, parse_published_file_id};
 use crate::types::{
-    BridgeRuntime, BrowseParams, HomeSection, HomeSectionDef, QueryItemsPayload,
+    BridgeRuntime, BrowseParams, HomeSection, HomeSectionDef, QueryExecution, QueryItemsPayload,
     SubscribedItemPayload,
 };
-use crate::ugc::{
-    build_query_handle, dedupe_warnings, run_query, run_query_with_children,
-    run_query_with_children_page,
-};
+use crate::ugc::{build_query_handle, dedupe_warnings, execute_query, poll_channel};
 use crate::{APP_ID, QUERY_TIMEOUT};
 use serde_json::{json, Value};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
 use steamworks::{AppIDs, AppId, ItemState, UGCType, UserList, UserListOrder};
 
-pub(crate) fn query_home(runtime: &mut BridgeRuntime) -> Result<Value, String> {
-    let sections = vec![
-        HomeSectionDef {
-            id: "past-week",
-            title_key: "workshop.home.pastWeek",
-            subtitle_key: "workshop.home.pastWeekDesc",
-            icon: "Clock",
-            sort: "trend",
-            section: "readytouseitems",
-            days: Some(7),
-        },
-        HomeSectionDef {
-            id: "trending",
-            title_key: "workshop.home.trending",
-            subtitle_key: "workshop.home.trendingDesc",
-            icon: "Flame",
-            sort: "trend",
-            section: "readytouseitems",
-            days: Some(90),
-        },
-        HomeSectionDef {
-            id: "most-subscribed",
-            title_key: "workshop.home.mostSubscribed",
-            subtitle_key: "workshop.home.mostSubscribedDesc",
-            icon: "Users",
-            sort: "totalprofiles",
-            section: "readytouseitems",
-            days: None,
-        },
-        HomeSectionDef {
-            id: "recently-updated",
-            title_key: "workshop.home.recentlyUpdated",
-            subtitle_key: "workshop.home.recentlyUpdatedDesc",
-            icon: "RefreshCw",
-            sort: "lastupdated",
-            section: "readytouseitems",
-            days: None,
-        },
-        HomeSectionDef {
-            id: "newest",
-            title_key: "workshop.home.newest",
-            subtitle_key: "workshop.home.newestDesc",
-            icon: "Star",
-            sort: "mostrecent",
-            section: "readytouseitems",
-            days: None,
-        },
-    ];
+const HOME_SECTIONS: &[HomeSectionDef] = &[
+    HomeSectionDef {
+        id: "past-week",
+        title_key: "workshop.home.pastWeek",
+        subtitle_key: "workshop.home.pastWeekDesc",
+        icon: "Clock",
+        sort: "trend",
+        section: "readytouseitems",
+        days: Some(7),
+    },
+    HomeSectionDef {
+        id: "trending",
+        title_key: "workshop.home.trending",
+        subtitle_key: "workshop.home.trendingDesc",
+        icon: "Flame",
+        sort: "trend",
+        section: "readytouseitems",
+        days: Some(90),
+    },
+    HomeSectionDef {
+        id: "most-subscribed",
+        title_key: "workshop.home.mostSubscribed",
+        subtitle_key: "workshop.home.mostSubscribedDesc",
+        icon: "Users",
+        sort: "totalprofiles",
+        section: "readytouseitems",
+        days: None,
+    },
+    HomeSectionDef {
+        id: "recently-updated",
+        title_key: "workshop.home.recentlyUpdated",
+        subtitle_key: "workshop.home.recentlyUpdatedDesc",
+        icon: "RefreshCw",
+        sort: "lastupdated",
+        section: "readytouseitems",
+        days: None,
+    },
+    HomeSectionDef {
+        id: "newest",
+        title_key: "workshop.home.newest",
+        subtitle_key: "workshop.home.newestDesc",
+        icon: "Star",
+        sort: "mostrecent",
+        section: "readytouseitems",
+        days: None,
+    },
+];
 
-    let mut mapped_sections = Vec::new();
+pub(crate) fn query_home(runtime: &mut BridgeRuntime) -> Result<Value, String> {
+    let mut mapped_sections = Vec::with_capacity(HOME_SECTIONS.len());
     let mut warnings = Vec::new();
-    for section in sections {
+    for section in HOME_SECTIONS {
         let query = build_query_handle(
             runtime,
             &QueryItemsPayload {
-                query: None,
                 sort: Some(section.sort.to_string()),
                 section: Some(section.section.to_string()),
                 page: Some(1),
-                creator_id: None,
-                active_tag: None,
-                active_tag_name: None,
+                ..QueryItemsPayload::default()
             },
             section.days,
         )?;
-        let (items, section_warnings) = run_query(runtime, query)?;
-        warnings.extend(section_warnings);
+        let execution = execute_query(runtime, query)?;
+        warnings.extend(execution.warnings);
         mapped_sections.push(HomeSection {
             id: section.id.to_string(),
             title_key: section.title_key.to_string(),
             subtitle_key: section.subtitle_key.to_string(),
             icon: section.icon.to_string(),
-            items,
+            items: execution.items,
             browse_params: BrowseParams {
                 sort: section.sort.to_string(),
                 section: section.section.to_string(),
@@ -106,26 +99,27 @@ pub(crate) fn query_items(
     payload: QueryItemsPayload,
 ) -> Result<Value, String> {
     let query = build_query_handle(runtime, &payload, None)?;
-    let (mut items, warnings) = run_query(runtime, query)?;
-    normalize_query_items(&mut items, payload.sort.as_deref());
+    let mut execution = execute_query(runtime, query)?;
+    normalize_query_items(&mut execution.items, payload.sort.as_deref());
     Ok(json!({
         "source": "steam-sdk",
-        "items": items,
-        "warnings": dedupe_warnings(warnings),
+        "items": execution.items,
+        "warnings": dedupe_warnings(execution.warnings),
     }))
 }
 
 pub(crate) fn query_item(runtime: &mut BridgeRuntime, workshop_id: &str) -> Result<Value, String> {
-    let (items, warnings) = query_details_internal(runtime, &[workshop_id.to_string()])?;
-    let item = items
-        .first()
-        .cloned()
+    let execution = query_details_internal(runtime, &[workshop_id.to_string()])?;
+    let item = execution
+        .items
+        .into_iter()
+        .next()
         .ok_or_else(|| "Workshop item not found".to_string())?;
 
     Ok(json!({
         "source": "steam-sdk",
         "item": item,
-        "warnings": dedupe_warnings(warnings),
+        "warnings": dedupe_warnings(execution.warnings),
     }))
 }
 
@@ -134,28 +128,30 @@ pub(crate) fn query_collection(
     workshop_id: &str,
 ) -> Result<Value, String> {
     let ugc = runtime.client.ugc();
-    let mut query = ugc
+    let query = ugc
         .query_item(parse_published_file_id(workshop_id)?)
-        .map_err(|e| e.to_string())?;
-    query = query.include_children(true).include_long_desc(true);
-    let (collection, children, mut warnings) = run_query_with_children(runtime, query)?;
-    let collection = collection
+        .map_err(|e| e.to_string())?
+        .include_children(true)
+        .include_long_desc(true);
+    let mut execution = execute_query(runtime, query)?;
+    let collection = execution
+        .items
         .into_iter()
         .next()
         .ok_or_else(|| "Workshop collection not found".to_string())?;
-    let items = if children.is_empty() {
+    let items = if execution.child_ids.is_empty() {
         Vec::new()
     } else {
-        let (items, child_warnings) = query_details_internal(runtime, &children)?;
-        warnings.extend(child_warnings);
-        items
+        let child_exec = query_details_internal(runtime, &execution.child_ids)?;
+        execution.warnings.extend(child_exec.warnings);
+        child_exec.items
     };
 
     Ok(json!({
         "source": "steam-sdk",
         "collection": collection,
         "items": items,
-        "warnings": dedupe_warnings(warnings),
+        "warnings": dedupe_warnings(execution.warnings),
     }))
 }
 
@@ -164,26 +160,26 @@ pub(crate) fn query_details(
     workshop_ids: &[String],
 ) -> Result<Value, String> {
     Ok(Value::Array(
-        query_details_internal(runtime, workshop_ids)?.0,
+        query_details_internal(runtime, workshop_ids)?.items,
     ))
 }
 
 fn query_details_internal(
     runtime: &mut BridgeRuntime,
     workshop_ids: &[String],
-) -> Result<(Vec<Value>, Vec<String>), String> {
+) -> Result<QueryExecution, String> {
     let ids = workshop_ids
         .iter()
         .map(|id| parse_published_file_id(id))
         .collect::<Result<Vec<_>, _>>()?;
     let ugc = runtime.client.ugc();
-    let mut query = ugc.query_items(ids).map_err(|e| e.to_string())?;
-    query = query
+    let query = ugc
+        .query_items(ids)
+        .map_err(|e| e.to_string())?
         .include_children(true)
         .include_long_desc(true)
         .include_metadata(true);
-    let (items, _, warnings) = run_query_with_children(runtime, query)?;
-    Ok((items, warnings))
+    execute_query(runtime, query)
 }
 
 pub(crate) fn request_download(
@@ -198,23 +194,14 @@ pub(crate) fn request_download(
         ugc.subscribe_item(published_file_id, move |result| {
             let _ = tx.send(result.map(|_| ()));
         });
-        let started_at = Instant::now();
-        loop {
-            runtime.client.run_callbacks();
-            match rx.try_recv() {
-                Ok(Ok(())) => break,
-                Ok(Err(err)) => return Err(format!("SubscribeItem failed: {}", err)),
-                Err(mpsc::TryRecvError::Empty) => {
-                    if started_at.elapsed() > QUERY_TIMEOUT {
-                        return Err("SubscribeItem timed out".to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    return Err("SubscribeItem callback channel disconnected".to_string())
-                }
-            }
-        }
+        poll_channel(
+            runtime,
+            rx,
+            QUERY_TIMEOUT,
+            "SubscribeItem timed out",
+            "SubscribeItem callback channel disconnected",
+        )?
+        .map_err(|err| format!("SubscribeItem failed: {}", err))?;
     }
 
     let accepted = ugc.download_item(published_file_id, true);
@@ -246,18 +233,20 @@ pub(crate) fn get_download_status(
 
 pub(crate) fn get_subscribed_items(runtime: &mut BridgeRuntime) -> Result<Value, String> {
     let ugc = runtime.client.ugc();
-    let mut items = Vec::new();
-
-    for published_file_id in ugc.subscribed_items(true) {
-        let state = ugc.item_state(published_file_id);
-        let install_info = ugc.item_install_info(published_file_id);
-        items.push(SubscribedItemPayload {
-            workshop_id: published_file_id.0.to_string(),
-            item_state: item_state_strings(state),
-            install_folder: install_info.as_ref().map(|info| info.folder.clone()),
-            size_on_disk: install_info.as_ref().map(|info| info.size_on_disk),
-        });
-    }
+    let items = ugc
+        .subscribed_items(true)
+        .into_iter()
+        .map(|published_file_id| {
+            let state = ugc.item_state(published_file_id);
+            let install_info = ugc.item_install_info(published_file_id);
+            SubscribedItemPayload {
+                workshop_id: published_file_id.0.to_string(),
+                item_state: item_state_strings(state),
+                install_folder: install_info.as_ref().map(|info| info.folder.clone()),
+                size_on_disk: install_info.as_ref().map(|info| info.size_on_disk),
+            }
+        })
+        .collect::<Vec<_>>();
 
     Ok(json!({
         "source": "steam-sdk",
@@ -278,7 +267,7 @@ pub(crate) fn get_favorited_collections(runtime: &mut BridgeRuntime) -> Result<V
     let mut total_results = None;
 
     loop {
-        let mut query = ugc
+        let query = ugc
             .query_user(
                 current_user,
                 UserList::Favorited,
@@ -287,13 +276,12 @@ pub(crate) fn get_favorited_collections(runtime: &mut BridgeRuntime) -> Result<V
                 app_ids,
                 page,
             )
-            .map_err(|e| e.to_string())?;
-        query = query
+            .map_err(|e| e.to_string())?
             .include_long_desc(true)
             .include_children(true)
             .include_metadata(true);
 
-        let execution = run_query_with_children_page(runtime, query)?;
+        let execution = execute_query(runtime, query)?;
         if execution.items.is_empty() {
             break;
         }

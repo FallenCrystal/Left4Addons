@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum AddonDirType {
     Loading,
@@ -16,6 +17,7 @@ pub enum AddonDirType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum InstallState {
     Installed,
@@ -33,6 +35,7 @@ pub enum FileRole {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct MapEntry {
     pub code: String,
@@ -64,6 +67,7 @@ pub struct PhysicalFileRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AddonSummary {
     pub id: AddonId,
@@ -97,10 +101,12 @@ pub struct AddonSummary {
     #[serde(default)]
     pub categories: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<String>>", optional))]
     pub content_tags: Vec<String>,
     #[serde(default)]
     pub maps: Vec<MapEntry>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<WorkshopDependency>>", optional))]
     pub dependencies: Vec<WorkshopDependency>,
     #[serde(default)]
     pub has_dummy_bypass: bool,
@@ -117,6 +123,7 @@ pub struct AddonSummary {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ReconcileIssueKind {
     /// `loading/` 存在托管 VPK，且 `workshop/` 出现新的真实 VPK（原 Dummy 被游戏更新覆写）。
@@ -134,6 +141,7 @@ pub enum ReconcileIssueKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ReconcileAction {
     /// 采用 `workshop/` 更新覆盖 `loading/`（保留自定义文件名、启用状态和所有分组），并重建 v2 Dummy。
@@ -157,6 +165,7 @@ pub enum ReconcileAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileBatchItem {
     pub issue_id: IssueId,
@@ -164,6 +173,7 @@ pub struct ReconcileBatchItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileItemResult {
     pub issue_id: IssueId,
@@ -174,6 +184,7 @@ pub struct ReconcileItemResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileBatchReport {
     pub items: Vec<ReconcileItemResult>,
@@ -181,6 +192,7 @@ pub struct ReconcileBatchReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct ReconcileIssue {
     pub id: IssueId,
@@ -201,6 +213,7 @@ pub struct ReconcileIssue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateAvailableItem {
     pub addon_id: AddonId,
@@ -213,6 +226,7 @@ pub struct UpdateAvailableItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct RemovedUpstreamItem {
     pub addon_id: AddonId,
@@ -224,6 +238,7 @@ pub struct RemovedUpstreamItem {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct ObsoleteDependencyHint {
     pub dependency_workshop_id: WorkshopId,
@@ -237,6 +252,7 @@ pub struct ObsoleteDependencyHint {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct DependencyDiff {
     pub parent_workshop_id: WorkshopId,
@@ -246,6 +262,7 @@ pub struct DependencyDiff {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct CollectionSyncDiff {
     pub collection_id: WorkshopId,
@@ -255,6 +272,7 @@ pub struct CollectionSyncDiff {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct SyncReport {
     pub checked_items: usize,
@@ -267,6 +285,7 @@ pub struct SyncReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum BundleKind {
     DependencyGraph,
@@ -275,6 +294,7 @@ pub enum BundleKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct BundleRecord {
     pub id: BundleId,
@@ -289,6 +309,7 @@ pub struct BundleRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct TrackedCollectionRecord {
     pub collection_id: WorkshopId,
@@ -306,6 +327,7 @@ pub struct TrackedCollectionRecord {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FolderMode {
     /// 普通多选文件夹：子项自由启停，支持整组批量开关。
@@ -320,10 +342,12 @@ pub enum FolderMode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AddonFolder {
     pub id: FolderId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(optional = nullable))]
     pub parent_id: Option<FolderId>,
     pub name: String,
     #[serde(default)]
@@ -339,6 +363,7 @@ pub struct AddonFolder {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields = nullable))]
 #[serde(rename_all = "camelCase")]
 pub struct SaveFolderRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,6 +382,7 @@ pub struct SaveFolderRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FolderDeletePolicy {
     /// 删除文件夹，并将直接子文件夹与直接组件上移至父文件夹（或未整理）。
@@ -367,6 +393,7 @@ pub enum FolderDeletePolicy {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FolderToggleReport {
     pub folder_id: FolderId,
@@ -380,6 +407,7 @@ pub struct FolderToggleReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LoadoutProfile {
     pub id: ProfileId,
@@ -391,6 +419,7 @@ pub struct LoadoutProfile {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct ProfileApplyReport {
     pub profile_id: ProfileId,
@@ -402,6 +431,7 @@ pub struct ProfileApplyReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum InvalidCharReplace {
     Space,
@@ -416,34 +446,19 @@ pub const L4D2_MAX_ADDON_PATH_BYTES: usize = 127;
 pub const MIN_MAX_FILENAME_LENGTH: usize = 10;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[serde(rename_all = "camelCase", default)]
 pub struct RenameRuleConfig {
-    #[serde(default = "default_true_flag")]
     pub enable_workshop_id_prefix: bool,
-    #[serde(default = "default_true_flag")]
     pub enable_group_prefix: bool,
-    #[serde(default = "default_true_flag")]
     pub convert_fullwidth_to_halfwidth: bool,
-    #[serde(default = "default_true_flag")]
     pub replace_dots: bool,
-    #[serde(default, alias = "cleanSpecialChars", alias = "clean_special_chars")]
+    #[serde(alias = "cleanSpecialChars", alias = "clean_special_chars")]
     pub clean_non_ascii: bool,
-    #[serde(default)]
     pub invalid_char_replace: InvalidCharReplace,
-    #[serde(default)]
     pub max_filename_length: usize,
-    #[serde(default = "default_true_flag")]
     pub enable_remove_double_spaces: bool,
-    #[serde(default = "default_measure_utf8_path_limit")]
     pub measure_utf8_path_limit: bool,
-}
-
-fn default_true_flag() -> bool {
-    true
-}
-
-fn default_measure_utf8_path_limit() -> bool {
-    cfg!(not(target_os = "windows"))
 }
 
 impl Default for RenameRuleConfig {
@@ -457,12 +472,13 @@ impl Default for RenameRuleConfig {
             invalid_char_replace: InvalidCharReplace::Underscore,
             max_filename_length: 0,
             enable_remove_double_spaces: true,
-            measure_utf8_path_limit: default_measure_utf8_path_limit(),
+            measure_utf8_path_limit: cfg!(not(target_os = "windows")),
         }
     }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct RenamePreviewItem {
     pub addon_id: AddonId,
@@ -473,6 +489,7 @@ pub struct RenamePreviewItem {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum DesktopErrorCode {
     InvalidInput,
@@ -490,12 +507,14 @@ pub enum DesktopErrorCode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 pub struct DesktopError {
     pub code: DesktopErrorCode,
     pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum AddonOperationOutcome {
     Applied,
@@ -505,6 +524,7 @@ pub enum AddonOperationOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct AddonOperationResult {
     pub addon_id: AddonId,
@@ -513,6 +533,7 @@ pub struct AddonOperationResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct AddonBatchReport {
     pub items: Vec<AddonOperationResult>,
@@ -521,6 +542,7 @@ pub struct AddonBatchReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum GameUpdateDummyPolicy {
     #[default]
@@ -530,6 +552,7 @@ pub enum GameUpdateDummyPolicy {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum AddonNamePreference {
     #[default]
@@ -539,6 +562,7 @@ pub enum AddonNamePreference {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields = nullable))]
 #[serde(rename_all = "camelCase")]
 pub struct AppConfig {
     pub loading_dir: String,
@@ -557,17 +581,20 @@ pub struct AppConfig {
     pub disable_steamworks_sdk: bool,
     #[serde(default)]
     pub force_steamworks_sdk_download: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub https_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog_server_url: Option<String>,
     #[serde(default = "default_provider_order")]
     pub source_order: Vec<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<AddonNamePreference>", optional))]
     pub addon_name_preference: AddonNamePreference,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub collapse_campaign_bundles: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub use_idiomatic_weapon_names: bool,
     #[serde(default)]
     pub rename_rules: RenameRuleConfig,
@@ -575,18 +602,14 @@ pub struct AppConfig {
     pub filter: ClientFilterConfig,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_exe_path: Option<String>,
-    #[serde(default = "default_game_launch_args")]
+    #[serde(default)]
     pub game_launch_args: String,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub inherit_steam_launch_args: bool,
     #[serde(default)]
     pub enable_hotplug: bool,
-    #[serde(default = "default_true_flag")]
+    #[serde(default = "crate::default_true")]
     pub enable_live_hotplug: bool,
-}
-
-fn default_game_launch_args() -> String {
-    String::new()
 }
 
 fn default_concurrency() -> usize {
@@ -626,7 +649,7 @@ impl Default for AppConfig {
             rename_rules: RenameRuleConfig::default(),
             filter: ClientFilterConfig::default(),
             game_exe_path: None,
-            game_launch_args: default_game_launch_args(),
+            game_launch_args: String::new(),
             inherit_steam_launch_args: true,
             enable_hotplug: false,
             enable_live_hotplug: true,
@@ -635,6 +658,7 @@ impl Default for AppConfig {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum TaskKind {
     Download,
@@ -643,6 +667,7 @@ pub enum TaskKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
     Queued,
@@ -653,6 +678,7 @@ pub enum TaskStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRecord {
     pub id: TaskId,
@@ -671,6 +697,7 @@ pub struct TaskRecord {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LoadPriorityState {
     #[serde(default)]
@@ -686,6 +713,7 @@ pub struct LoadPriorityState {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct LoadPriorityApplyReport {
     pub ordered_count: usize,
@@ -697,9 +725,11 @@ pub struct LoadPriorityApplyReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct DashboardSnapshot {
     #[serde(default = "default_host_os")]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub host_os: String,
     pub config: AppConfig,
     pub addons: Vec<AddonSummary>,
@@ -712,12 +742,16 @@ pub struct DashboardSnapshot {
     #[serde(default)]
     pub filter_exclusions: Vec<FilterExclusionRecord>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<Vec<FilterItemVerdict>>", optional))]
     pub cached_filter_verdicts: Vec<FilterItemVerdict>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub filter_policy_signature: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<u64>", optional))]
     pub filter_cache_generation: u64,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<LoadPriorityState>", optional))]
     pub load_priority: LoadPriorityState,
 }
 
@@ -726,6 +760,7 @@ fn default_host_os() -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct DependencyCheckResult {
     pub workshop_id: WorkshopId,
@@ -736,6 +771,7 @@ pub struct DependencyCheckResult {
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(
     tag = "type",
     rename_all = "snake_case",
@@ -749,16 +785,20 @@ pub enum CoreEvent {
         task_id: TaskId,
         workshop_id: WorkshopId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         title: Option<String>,
         downloaded: u64,
+        #[cfg_attr(test, ts(optional = nullable))]
         total: Option<u64>,
         percent: u8,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         speed_bps: Option<u64>,
     },
     MissingDependenciesDetected {
         parent_workshop_id: WorkshopId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         parent_title: Option<String>,
         #[serde(default)]
         dependencies: Vec<WorkshopDependency>,
@@ -772,8 +812,10 @@ pub enum CoreEvent {
     FilterVerdictsUpdated {
         verdicts: Vec<FilterItemVerdict>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(test, ts(optional = nullable))]
         policy_signature: Option<String>,
         #[serde(default)]
+        #[cfg_attr(test, ts(as = "Option<u64>", optional))]
         cache_generation: u64,
     },
     LocalFilterStatusChanged {

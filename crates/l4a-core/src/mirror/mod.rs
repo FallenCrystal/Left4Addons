@@ -2,15 +2,16 @@ mod pool;
 mod redirect;
 mod rules;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use redirect::{RedirectHop, RedirectRequestOptions, RedirectSendError, RedirectedResponse};
+pub(crate) use rules::is_steam_cdn_image_host;
 pub use rules::{MirrorRule, ResolvedRequest};
 
 use pool::ClientPool;
 use rules::CompiledRule;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -39,7 +40,7 @@ pub struct MirrorRouter {
     rule_fingerprint: [u8; 32],
     https_only: Arc<AtomicBool>,
     no_proxy_for_testing: Arc<AtomicBool>,
-    clients: Arc<RwLock<ClientPool>>,
+    clients: ClientPool,
 }
 
 impl MirrorRouter {

@@ -1,25 +1,50 @@
 mod addons;
+mod bundles;
+mod collections;
 mod filter;
-mod grouping;
-mod metadata;
+mod folders;
+pub(crate) mod metadata;
+mod profiles;
 mod reconcile_tasks;
 mod workshop;
 
+pub(crate) use bundles::{expand_bundle_siblings, pick_majority_folder};
 pub use filter::CachedFilterVerdictRow;
-pub(crate) use grouping::{expand_bundle_siblings, pick_majority_folder, AddonToggleState};
-pub(crate) use metadata::strip_vpk_file_stem;
+pub(crate) use folders::AddonToggleState;
+pub(super) use l4a_protocol::sqlite::RowExt;
 pub use metadata::{
-    clean_addon_title, clean_author_name, clean_workshop_title, collect_installed_addon_maps,
-    derive_categories_from_info, is_remote_image_url, is_valid_local_cover_key, merge_categories,
+    clean_addon_title, clean_author_name, clean_workshop_title, derive_categories_from_info,
+    is_remote_image_url, is_valid_local_cover_key, merge_categories,
     normalize_valid_remote_cover_url, parse_enum, serialize_enum,
 };
 
 use crate::db::migrations::run_migrations;
 use crate::error::CoreError;
 use l4a_protocol::{AddonId, PhysicalFileRecord};
-use rusqlite::Connection;
+use rusqlite::{Connection, Params, Row};
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+
+pub(super) fn group_rows_by_parent<K, V, P>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<(K, V)>,
+) -> Result<HashMap<K, Vec<V>>, CoreError>
+where
+    K: Eq + Hash,
+    P: Params,
+{
+    let mut stmt = conn.prepare_cached(sql)?;
+    let mut map: HashMap<K, Vec<V>> = HashMap::new();
+    for row in stmt.query_map(params, map_row)? {
+        let (key, value) = row?;
+        map.entry(key).or_default().push(value);
+    }
+    Ok(map)
+}
 
 #[derive(Debug, Clone)]
 pub struct PhysicalFileRow {

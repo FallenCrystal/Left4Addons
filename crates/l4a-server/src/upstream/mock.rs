@@ -1,4 +1,4 @@
-use super::auth::render_qr_svg;
+use super::auth_qr::render_qr_svg;
 use super::{SteamSearchRequest, WorkshopObservation, WorkshopQueryPage, WorkshopUpstream};
 use async_trait::async_trait;
 use chrono::Utc;
@@ -19,9 +19,9 @@ struct MockUpstreamState {
     fetch_counts: HashMap<WorkshopId, u64>,
     fail_fetches: bool,
     fail_searches: bool,
-    failed_searches: HashSet<SteamSearchRequest>,
     search_delay: Option<Duration>,
     search_page_start_notifiers: HashMap<u32, Arc<tokio::sync::Notify>>,
+    search_keyword_gates: HashMap<String, (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     failed_details: HashSet<WorkshopId>,
     mode: SteamAuthMode,
     account_name: Option<String>,
@@ -84,10 +84,6 @@ impl MockWorkshopUpstream {
         self.inner.lock().unwrap().fail_searches = fail;
     }
 
-    pub fn fail_search_request(&self, req: SteamSearchRequest) {
-        self.inner.lock().unwrap().failed_searches.insert(req);
-    }
-
     pub fn set_search_delay(&self, delay: Option<Duration>) {
         self.inner.lock().unwrap().search_delay = delay;
     }
@@ -100,6 +96,20 @@ impl MockWorkshopUpstream {
             .search_page_start_notifiers
             .insert(page, Arc::clone(&notify));
         notify
+    }
+
+    pub fn gate_search_keyword(
+        &self,
+        keyword: impl Into<String>,
+    ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        self.inner
+            .lock()
+            .unwrap()
+            .search_keyword_gates
+            .insert(keyword.into(), (Arc::clone(&entered), Arc::clone(&release)));
+        (entered, release)
     }
 
     pub fn fail_details_containing(&self, wid: WorkshopId) {
@@ -178,12 +188,23 @@ impl WorkshopUpstream for MockWorkshopUpstream {
         &self,
         request: &SteamSearchRequest,
     ) -> anyhow::Result<WorkshopQueryPage> {
+        let gate = request.search_text.as_deref().and_then(|kw| {
+            self.inner
+                .lock()
+                .unwrap()
+                .search_keyword_gates
+                .get(kw)
+                .cloned()
+        });
+        if let Some((entered, release)) = gate {
+            entered.notify_one();
+            release.notified().await;
+        }
         let (delay, start_notify) = {
             let mut guard = self.inner.lock().unwrap();
             guard.total_requests += 1;
             guard.recorded_searches.push(request.clone());
-            if guard.fail_fetches || guard.fail_searches || guard.failed_searches.contains(request)
-            {
+            if guard.fail_fetches || guard.fail_searches {
                 anyhow::bail!("Simulated Steam CM search_files failure");
             }
             (

@@ -1,3 +1,4 @@
+use super::game::VpkMutationTarget;
 use super::L4aEngine;
 use crate::db::LocalDb;
 use crate::error::CoreError;
@@ -13,10 +14,11 @@ use crate::ops::{
 use crate::reconcile::resolve_reconcile_issue;
 use l4a_protocol::{
     AddonBatchReport, AddonDirType, AddonFolder, AddonId, AddonOperationOutcome, AddonSummary,
-    BundleId, BundleRecord, DashboardSnapshot, FolderDeletePolicy, FolderId, FolderToggleReport,
-    InstallState, IssueId, LoadoutProfile, ProfileApplyReport, ProfileId, ReconcileAction,
-    ReconcileBatchItem, ReconcileBatchReport, ReconcileItemResult, RenamePreviewItem,
-    RenameRuleConfig, SaveFolderRequest, TaskId, TrackedCollectionRecord, WorkshopId,
+    AppConfig, BundleId, BundleRecord, DashboardSnapshot, FolderDeletePolicy, FolderId,
+    FolderToggleReport, InstallState, IssueId, LoadoutProfile, ProfileApplyReport, ProfileId,
+    ReconcileAction, ReconcileBatchItem, ReconcileBatchReport, ReconcileItemResult,
+    RenamePreviewItem, RenameRuleConfig, SaveFolderRequest, TaskId, TrackedCollectionRecord,
+    WorkshopId,
 };
 use std::collections::{BTreeSet, HashSet};
 
@@ -27,7 +29,73 @@ fn batch_did_mutate(report: &AddonBatchReport) -> bool {
         .any(|item| item.outcome == AddonOperationOutcome::Applied)
 }
 
+fn is_non_mutating_reconcile_action(action: ReconcileAction) -> bool {
+    matches!(
+        action,
+        ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
+    )
+}
+
+macro_rules! workspace_op {
+    ($(pub fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> Result<$ret:ty, CoreError> => |$e:ident| $body:expr;)*) => {
+        $(
+            pub fn $name(&self $(, $arg : $ty)*) -> Result<$ret, CoreError> {
+                self.mutate_workspace(|$e| $body)
+            }
+        )*
+    };
+}
+
 impl L4aEngine {
+    fn mutate_workspace<T>(
+        &self,
+        op: impl FnOnce(&Self) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let workspace = self.lock_workspace()?;
+        let res = op(self)?;
+        drop(workspace);
+        self.emit_workspace_update();
+        Ok(res)
+    }
+
+    fn run_hotplug_batch_locked<T>(
+        &self,
+        target: VpkMutationTarget,
+        refresh_bundles: bool,
+        batch_ref: fn(&T) -> &AddonBatchReport,
+        batch_mut: fn(&mut T) -> &mut AddonBatchReport,
+        op: impl FnOnce(
+            &AppConfig,
+            &mut dyn FnMut(&AddonId) -> Result<(), CoreError>,
+        ) -> Result<T, CoreError>,
+    ) -> Result<T, CoreError> {
+        let cfg = self.config();
+        self.suppress_watcher();
+        let mut report = self.run_with_vpk_hotplug_if(
+            &cfg,
+            target,
+            |check| op(&cfg, check),
+            |r| batch_did_mutate(batch_ref(r)),
+        )?;
+        super::game::enrich_secured_batch_report(&self.game_manager, batch_mut(&mut report));
+        if refresh_bundles && batch_ref(&report).refresh_error.is_none() {
+            self.refresh_bundles_logged();
+        }
+        Ok(report)
+    }
+
+    fn run_addon_batch_locked(
+        &self,
+        target: VpkMutationTarget,
+        refresh_bundles: bool,
+        op: impl FnOnce(
+            &AppConfig,
+            &mut dyn FnMut(&AddonId) -> Result<(), CoreError>,
+        ) -> Result<AddonBatchReport, CoreError>,
+    ) -> Result<AddonBatchReport, CoreError> {
+        self.run_hotplug_batch_locked(target, refresh_bundles, |r| r, |r| r, op)
+    }
+
     pub fn resolve_issue(
         &self,
         issue_id: &IssueId,
@@ -36,11 +104,8 @@ impl L4aEngine {
         let workspace = self.lock_workspace()?;
         let cfg = self.config();
         self.suppress_watcher();
-        let target = if matches!(
-            action,
-            ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
-        ) {
-            super::game::VpkMutationTarget::default()
+        let target = if is_non_mutating_reconcile_action(action) {
+            VpkMutationTarget::default()
         } else {
             self.target_for_issues_with_actions(&[(issue_id.clone(), Some(action))])
         };
@@ -74,12 +139,7 @@ impl L4aEngine {
 
         let mutating_items: Vec<(IssueId, Option<ReconcileAction>)> = items
             .iter()
-            .filter(|i| {
-                !matches!(
-                    i.action,
-                    ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
-                )
-            })
+            .filter(|i| !is_non_mutating_reconcile_action(i.action))
             .map(|i| (i.issue_id.clone(), Some(i.action)))
             .collect();
         let target = self.target_for_issues_with_actions(&mutating_items);
@@ -90,10 +150,7 @@ impl L4aEngine {
                 let mut results = Vec::with_capacity(items.len());
                 let mut any_ok = false;
                 for item in items {
-                    let check_res = if matches!(
-                        item.action,
-                        ReconcileAction::Ignore | ReconcileAction::LeaveInWorkshop
-                    ) {
+                    let check_res = if is_non_mutating_reconcile_action(item.action) {
                         Ok(())
                     } else {
                         check(&item.issue_id)
@@ -145,32 +202,18 @@ impl L4aEngine {
         addon_ids: &[AddonId],
         target_dir_type: AddonDirType,
     ) -> Result<AddonBatchReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        self.suppress_watcher();
-        let target = self.target_for_addons(addon_ids);
-        let mut report = self.run_with_vpk_hotplug_if(
-            &cfg,
-            target,
-            |check| {
+        self.mutate_workspace(|e| {
+            e.run_addon_batch_locked(e.target_for_addons(addon_ids), true, |cfg, check| {
                 move_addons_checked(
-                    &self.db,
-                    &cfg,
-                    &self.paths.image_cache_dir,
+                    &e.db,
+                    cfg,
+                    &e.paths.image_cache_dir,
                     addon_ids,
                     target_dir_type,
                     check,
                 )
-            },
-            batch_did_mutate,
-        )?;
-        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
-        if report.refresh_error.is_none() {
-            self.refresh_bundles_logged();
-        }
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+            })
+        })
     }
 
     pub fn toggle_addons(
@@ -179,33 +222,23 @@ impl L4aEngine {
         enabled: bool,
         allow_workshop_dir: bool,
     ) -> Result<AddonBatchReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        self.suppress_watcher();
-        let target = if enabled {
-            super::game::VpkMutationTarget::default()
-        } else {
-            self.target_for_addons_primary_only(addon_ids)
-        };
-        let mut report = self.run_with_vpk_hotplug_if(
-            &cfg,
-            target,
-            |check| {
+        self.mutate_workspace(|e| {
+            let target = if enabled {
+                VpkMutationTarget::default()
+            } else {
+                e.target_for_addons_primary_only(addon_ids)
+            };
+            e.run_addon_batch_locked(target, false, |cfg, check| {
                 toggle_addons_checked(
-                    &self.db,
-                    &cfg,
-                    &self.paths.image_cache_dir,
+                    &e.db,
+                    cfg,
+                    &e.paths.image_cache_dir,
                     addon_ids.iter().map(|id| (id, enabled)),
                     allow_workshop_dir,
                     check,
                 )
-            },
-            batch_did_mutate,
-        )?;
-        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+            })
+        })
     }
 
     pub fn preview_rename(
@@ -223,26 +256,16 @@ impl L4aEngine {
         &self,
         renames: &[(AddonId, String)],
     ) -> Result<AddonBatchReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        self.suppress_watcher();
-        let rename_ids: Vec<AddonId> = renames.iter().map(|(id, _)| id.clone()).collect();
-        let target = self.target_for_addons_primary_only(&rename_ids);
-        let mut report = self.run_with_vpk_hotplug_if(
-            &cfg,
-            target,
-            |check| {
-                apply_renames_checked(&self.db, &cfg, &self.paths.image_cache_dir, renames, check)
-            },
-            batch_did_mutate,
-        )?;
-        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
-        if report.refresh_error.is_none() {
-            self.refresh_bundles_logged();
-        }
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.mutate_workspace(|e| {
+            let rename_ids: Vec<AddonId> = renames.iter().map(|(id, _)| id.clone()).collect();
+            e.run_addon_batch_locked(
+                e.target_for_addons_primary_only(&rename_ids),
+                true,
+                |cfg, check| {
+                    apply_renames_checked(&e.db, cfg, &e.paths.image_cache_dir, renames, check)
+                },
+            )
+        })
     }
 
     pub fn delete_addons(
@@ -251,11 +274,9 @@ impl L4aEngine {
         delete_disk_file: bool,
         purge_known_record: bool,
     ) -> Result<AddonBatchReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let report = self.delete_addons_locked(addon_ids, delete_disk_file, purge_known_record)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.mutate_workspace(|e| {
+            e.delete_addons_locked(addon_ids, delete_disk_file, purge_known_record)
+        })
     }
 
     pub fn safe_delete_obsolete_dependency(
@@ -264,40 +285,37 @@ impl L4aEngine {
         delete_disk_file: bool,
         purge_known_record: bool,
     ) -> Result<AddonBatchReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let addons = self.db.list_addons()?;
-        let installed: HashSet<_> = addons
-            .iter()
-            .filter(|addon| addon.install_state == InstallState::Installed)
-            .filter_map(|addon| addon.workshop_id)
-            .collect();
-        let parents: BTreeSet<_> = self
-            .db
-            .list_all_active_dependency_edges()?
-            .into_iter()
-            .filter_map(|(parent, dep)| {
-                (dep == workshop_id && installed.contains(&parent)).then_some(parent)
-            })
-            .collect();
-        if !parents.is_empty() {
-            let ids: Vec<_> = parents.into_iter().map(|id| id.to_string()).collect();
-            return Err(CoreError::Conflict(format!(
-                "已安装的工坊条目仍依赖 {workshop_id}: {}",
-                ids.join(", ")
-            )));
-        }
-        let addon = addons
-            .iter()
-            .find(|addon| addon.workshop_id == Some(workshop_id))
-            .ok_or_else(|| CoreError::NotFound(format!("未找到模组: {workshop_id}")))?;
-        let report = self.delete_addons_locked(
-            std::slice::from_ref(&addon.id),
-            delete_disk_file,
-            purge_known_record,
-        )?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.mutate_workspace(|e| {
+            let addons = e.db.list_addons()?;
+            let installed: HashSet<_> = addons
+                .iter()
+                .filter(|addon| addon.install_state == InstallState::Installed)
+                .filter_map(|addon| addon.workshop_id)
+                .collect();
+            let parents: BTreeSet<_> =
+                e.db.list_all_active_dependency_edges()?
+                    .into_iter()
+                    .filter_map(|(parent, dep)| {
+                        (dep == workshop_id && installed.contains(&parent)).then_some(parent)
+                    })
+                    .collect();
+            if !parents.is_empty() {
+                let ids: Vec<_> = parents.into_iter().map(|id| id.to_string()).collect();
+                return Err(CoreError::Conflict(format!(
+                    "已安装的工坊条目仍依赖 {workshop_id}: {}",
+                    ids.join(", ")
+                )));
+            }
+            let addon = addons
+                .iter()
+                .find(|addon| addon.workshop_id == Some(workshop_id))
+                .ok_or_else(|| CoreError::NotFound(format!("未找到模组: {workshop_id}")))?;
+            e.delete_addons_locked(
+                std::slice::from_ref(&addon.id),
+                delete_disk_file,
+                purge_known_record,
+            )
+        })
     }
 
     fn delete_addons_locked(
@@ -306,65 +324,51 @@ impl L4aEngine {
         delete_disk_file: bool,
         purge_known_record: bool,
     ) -> Result<AddonBatchReport, CoreError> {
-        let cfg = self.config();
-        self.suppress_watcher();
         let target = if delete_disk_file {
             self.target_for_addons(addon_ids)
         } else {
-            super::game::VpkMutationTarget::default()
+            VpkMutationTarget::default()
         };
-        let mut report = self.run_with_vpk_hotplug_if(
-            &cfg,
-            target,
-            |check| {
-                delete_addons_checked(
-                    &self.db,
-                    &cfg,
-                    &self.paths.image_cache_dir,
-                    addon_ids,
-                    delete_disk_file,
-                    purge_known_record,
-                    check,
-                )
-            },
-            batch_did_mutate,
-        )?;
-        super::game::enrich_secured_batch_report(&self.game_manager, &mut report);
-        if report.refresh_error.is_none() {
-            self.refresh_bundles_logged();
-        }
-        Ok(report)
+        self.run_addon_batch_locked(target, true, |cfg, check| {
+            delete_addons_checked(
+                &self.db,
+                cfg,
+                &self.paths.image_cache_dir,
+                addon_ids,
+                delete_disk_file,
+                purge_known_record,
+                check,
+            )
+        })
     }
 
-    fn mutate_workspace<T>(
-        &self,
-        op: impl FnOnce(&Self) -> Result<T, CoreError>,
-    ) -> Result<T, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let res = op(self)?;
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(res)
-    }
-
-    pub fn rebuild_bundles(&self) -> Result<Vec<BundleRecord>, CoreError> {
-        self.mutate_workspace(|e| rebuild_auto_bundles(&e.db))
-    }
-
-    pub fn create_manual_bundle(
-        &self,
-        name: String,
-        member_addon_ids: Vec<AddonId>,
-    ) -> Result<BundleRecord, CoreError> {
-        self.mutate_workspace(|e| create_manual_bundle(&e.db, name, member_addon_ids))
-    }
-
-    pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.set_bundle_locked(id, locked))
-    }
-
-    pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_bundle(id))
+    workspace_op! {
+        pub fn rebuild_bundles(&self) -> Result<Vec<BundleRecord>, CoreError>
+            => |e| rebuild_auto_bundles(&e.db);
+        pub fn create_manual_bundle(&self, name: String, member_addon_ids: Vec<AddonId>) -> Result<BundleRecord, CoreError>
+            => |e| create_manual_bundle(&e.db, name, member_addon_ids);
+        pub fn set_bundle_locked(&self, id: &BundleId, locked: bool) -> Result<(), CoreError>
+            => |e| e.db.set_bundle_locked(id, locked);
+        pub fn delete_bundle(&self, id: &BundleId) -> Result<(), CoreError>
+            => |e| e.db.delete_bundle(id);
+        pub fn untrack_collection(&self, collection_id: WorkshopId) -> Result<(), CoreError>
+            => |e| e.db.delete_tracked_collection(collection_id);
+        pub fn save_folder(&self, req: SaveFolderRequest) -> Result<AddonFolder, CoreError>
+            => |e| e.db.save_folder(&req);
+        pub fn move_folder(&self, folder_id: &FolderId, parent_id: Option<&FolderId>, sort_order: Option<i32>) -> Result<AddonFolder, CoreError>
+            => |e| e.db.move_folder(folder_id, parent_id, sort_order);
+        pub fn delete_folder(&self, folder_id: &FolderId, policy: FolderDeletePolicy) -> Result<(), CoreError>
+            => |e| e.db.delete_folder(folder_id, policy);
+        pub fn move_addons_to_folder(&self, addon_ids: &[AddonId], folder_id: Option<&FolderId>) -> Result<(), CoreError>
+            => |e| e.db.move_addons_to_folder(addon_ids, folder_id);
+        pub fn set_folder_addons(&self, folder_id: &FolderId, addon_ids: &[AddonId]) -> Result<AddonFolder, CoreError>
+            => |e| e.db.set_folder_addons(folder_id, addon_ids);
+        pub fn import_collection_to_folder(&self, collection_id: WorkshopId, parent_id: Option<&FolderId>) -> Result<AddonFolder, CoreError>
+            => |e| e.db.import_collection_to_folder(collection_id, parent_id);
+        pub fn save_profile(&self, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError>
+            => |e| { e.db.save_profile(&profile)?; Ok(profile) };
+        pub fn delete_profile(&self, id: &ProfileId) -> Result<(), CoreError>
+            => |e| e.db.delete_profile(id);
     }
 
     pub async fn track_collection(
@@ -379,74 +383,22 @@ impl L4aEngine {
         Ok(record)
     }
 
-    pub fn untrack_collection(&self, collection_id: WorkshopId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_tracked_collection(collection_id))
-    }
-
-    pub fn save_folder(&self, req: SaveFolderRequest) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.save_folder(&req))
-    }
-
-    pub fn move_folder(
-        &self,
-        folder_id: &FolderId,
-        parent_id: Option<&FolderId>,
-        sort_order: Option<i32>,
-    ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.move_folder(folder_id, parent_id, sort_order))
-    }
-
-    pub fn delete_folder(
-        &self,
-        folder_id: &FolderId,
-        policy: FolderDeletePolicy,
-    ) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_folder(folder_id, policy))
-    }
-
-    pub fn move_addons_to_folder(
-        &self,
-        addon_ids: &[AddonId],
-        folder_id: Option<&FolderId>,
-    ) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.move_addons_to_folder(addon_ids, folder_id))
-    }
-
-    pub fn set_folder_addons(
-        &self,
-        folder_id: &FolderId,
-        addon_ids: &[AddonId],
-    ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.set_folder_addons(folder_id, addon_ids))
-    }
-
-    pub fn import_collection_to_folder(
-        &self,
-        collection_id: WorkshopId,
-        parent_id: Option<&FolderId>,
-    ) -> Result<AddonFolder, CoreError> {
-        self.mutate_workspace(|e| e.db.import_collection_to_folder(collection_id, parent_id))
-    }
-
     fn run_folder_toggle(
         &self,
         build_plan: impl FnOnce(&LocalDb) -> Result<FolderTogglePlan, CoreError>,
     ) -> Result<FolderToggleReport, CoreError> {
         self.mutate_workspace(|e| {
             let plan = build_plan(&e.db)?;
-            let cfg = e.config();
-            e.suppress_watcher();
             let target = e.target_for_folder_plan(&plan);
-            let mut report = e.run_with_vpk_hotplug_if(
-                &cfg,
+            e.run_hotplug_batch_locked(
                 target,
-                |check| {
-                    execute_folder_toggle_plan(&e.db, &cfg, &e.paths.image_cache_dir, plan, check)
+                false,
+                |r: &FolderToggleReport| &r.batch,
+                |r| &mut r.batch,
+                |cfg, check| {
+                    execute_folder_toggle_plan(&e.db, cfg, &e.paths.image_cache_dir, plan, check)
                 },
-                |r| batch_did_mutate(&r.batch),
-            )?;
-            super::game::enrich_secured_batch_report(&e.game_manager, &mut report.batch);
-            Ok(report)
+            )
         })
     }
 
@@ -474,32 +426,16 @@ impl L4aEngine {
         self.run_folder_toggle(|db| plan_roll_random_folder(db, folder_id, None))
     }
 
-    pub fn save_profile(&self, profile: LoadoutProfile) -> Result<LoadoutProfile, CoreError> {
-        self.mutate_workspace(|e| {
-            e.db.save_profile(&profile)?;
-            Ok(profile)
-        })
-    }
-
-    pub fn delete_profile(&self, id: &ProfileId) -> Result<(), CoreError> {
-        self.mutate_workspace(|e| e.db.delete_profile(id))
-    }
-
     pub fn apply_profile(&self, id: &ProfileId) -> Result<ProfileApplyReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        self.suppress_watcher();
-        let target = self.target_for_profile(id);
-        let mut report = self.run_with_vpk_hotplug_if(
-            &cfg,
-            target,
-            |check| apply_profile_checked(&self.db, id, &self.paths.image_cache_dir, &cfg, check),
-            |r| batch_did_mutate(&r.batch),
-        )?;
-        super::game::enrich_secured_batch_report(&self.game_manager, &mut report.batch);
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(report)
+        self.mutate_workspace(|e| {
+            e.run_hotplug_batch_locked(
+                e.target_for_profile(id),
+                false,
+                |r: &ProfileApplyReport| &r.batch,
+                |r| &mut r.batch,
+                |cfg, check| apply_profile_checked(&e.db, id, &e.paths.image_cache_dir, cfg, check),
+            )
+        })
     }
 
     pub fn search_by_map_code(&self, query: &str) -> Result<Vec<AddonSummary>, CoreError> {

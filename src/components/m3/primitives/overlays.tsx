@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import { IconButton } from './actions';
+import { computeFloatingPosition, createRectVirtualElement } from './floatingPosition';
 import { useModalBehavior } from './modalBehavior';
 
 export function Dialog({
@@ -204,23 +205,27 @@ export function TooltipHost() {
 
   useLayoutEffect(() => {
     if (!active || !tooltipRef.current) return;
-    const tipRect = tooltipRef.current.getBoundingClientRect();
-    const margin = 8;
-    const gap = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    let cancelled = false;
 
-    let left = active.rect.left + active.rect.width / 2 - tipRect.width / 2;
-    left = Math.max(margin, Math.min(vw - tipRect.width - margin, left));
+    void computeFloatingPosition({
+      reference: createRectVirtualElement(active.rect),
+      floating: tooltipRef.current,
+      placement: 'bottom',
+      fallbackPlacements: ['top'],
+      offsetPx: 8,
+      padding: 8,
+    }).then((pos) => {
+      if (cancelled) return;
+      setCoords({
+        top: pos.y,
+        left: pos.x,
+        placement: pos.placement.startsWith('top') ? 'top' : 'bottom',
+      });
+    });
 
-    let placement: 'top' | 'bottom' = 'bottom';
-    let top = active.rect.bottom + gap;
-    if (top + tipRect.height + margin > vh && active.rect.top - gap - tipRect.height >= margin) {
-      placement = 'top';
-      top = active.rect.top - gap - tipRect.height;
-    }
-
-    setCoords({ top, left, placement });
+    return () => {
+      cancelled = true;
+    };
   }, [active]);
 
   if (!active) return null;

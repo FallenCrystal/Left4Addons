@@ -273,11 +273,49 @@ fn csrf_token(session_token: &str) -> String {
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let digest_a = Sha256::digest(a);
-    let digest_b = Sha256::digest(b);
-    let mut diff = 0u8;
-    for (&x, &y) in digest_a.iter().zip(digest_b.iter()) {
-        diff |= x ^ y;
+    use subtle::ConstantTimeEq;
+    let len_eq = (a.len() as u64).ct_eq(&(b.len() as u64));
+    let lhs = if bool::from(len_eq) { a } else { b };
+    (len_eq & lhs.ct_eq(b)).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_time_eq_handles_equal_differing_and_mismatched_lengths() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"alpha-123", b"alpha-123"));
+        assert!(!constant_time_eq(b"alpha-123", b"alpha-124"));
+        assert!(!constant_time_eq(b"alpha-123", b"alpha-12"));
+        assert!(!constant_time_eq(b"alpha-12", b"alpha-123"));
+        assert!(!constant_time_eq(b"", b"a"));
     }
-    diff == 0
+
+    #[test]
+    fn admin_auth_login_and_password_change_enforce_exact_credentials() {
+        let initial = generate_token();
+        let updated = generate_token();
+        let manager = AdminAuthManager::new("admin", &initial, 1);
+
+        assert!(manager.login("admin", &format!("{initial}x")).is_err());
+        assert!(manager
+            .login("admin", &initial[..initial.len() - 1])
+            .is_err());
+
+        let session = manager.login("admin", &initial).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            format!("Bearer {}", session.token).parse().unwrap(),
+        );
+        assert_eq!(manager.verify_admin(&headers).unwrap(), "admin");
+
+        manager
+            .change_password(&initial, &updated, &headers, |_| Ok(()))
+            .unwrap();
+        assert!(manager.login("admin", &initial).is_err());
+        assert!(manager.login("admin", &updated).is_ok());
+    }
 }

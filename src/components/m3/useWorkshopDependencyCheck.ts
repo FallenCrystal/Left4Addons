@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
-  AddonSummary,
   DependencyCheckResult,
   WorkshopDependency,
 } from '../../api/ipc';
@@ -116,5 +115,3 @@ export function useWorkshopDependencyCheck({
     triggerManualCheck,
   };
 }
-
-export type AddonByWorkshopIdMap = ReadonlyMap<string, AddonSummary>;

@@ -1,13 +1,46 @@
 use crate::convert::{
     map_item_type, map_query_type, map_user_list_order, parse_account_id, query_result_to_json,
 };
-use crate::types::{BridgeRuntime, QueryExecution, QueryItemsPayload, QueryItemsWithChildren};
+use crate::types::{BridgeRuntime, QueryExecution, QueryItemsPayload};
 use crate::{APP_ID, PERSONA_LOOKUP_TIMEOUT, QUERY_TIMEOUT};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use steamworks::{AppIDs, AppId, SteamId, UserList};
+
+pub(crate) fn poll_callbacks_until<T>(
+    runtime: &BridgeRuntime,
+    timeout: Duration,
+    mut step: impl FnMut() -> Option<T>,
+) -> Option<T> {
+    let started_at = Instant::now();
+    loop {
+        runtime.client.run_callbacks();
+        if let Some(value) = step() {
+            return Some(value);
+        }
+        if started_at.elapsed() > timeout {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+pub(crate) fn poll_channel<T>(
+    runtime: &BridgeRuntime,
+    rx: mpsc::Receiver<T>,
+    timeout: Duration,
+    timeout_err: &str,
+    disconnect_err: &str,
+) -> Result<T, String> {
+    poll_callbacks_until(runtime, timeout, || match rx.try_recv() {
+        Ok(value) => Some(Ok(value)),
+        Err(mpsc::TryRecvError::Empty) => None,
+        Err(mpsc::TryRecvError::Disconnected) => Some(Err(disconnect_err.to_string())),
+    })
+    .unwrap_or_else(|| Err(timeout_err.to_string()))
+}
 
 pub(crate) fn build_query_handle(
     runtime: &mut BridgeRuntime,
@@ -70,23 +103,7 @@ pub(crate) fn build_query_handle(
     Ok(query)
 }
 
-pub(crate) fn run_query(
-    runtime: &mut BridgeRuntime,
-    query: steamworks::QueryHandle,
-) -> Result<(Vec<Value>, Vec<String>), String> {
-    let execution = run_query_with_children_page(runtime, query)?;
-    Ok((execution.items, execution.warnings))
-}
-
-pub(crate) fn run_query_with_children(
-    runtime: &mut BridgeRuntime,
-    query: steamworks::QueryHandle,
-) -> Result<QueryItemsWithChildren, String> {
-    let execution = run_query_with_children_page(runtime, query)?;
-    Ok((execution.items, execution.child_ids, execution.warnings))
-}
-
-pub(crate) fn run_query_with_children_page(
+pub(crate) fn execute_query(
     runtime: &mut BridgeRuntime,
     query: steamworks::QueryHandle,
 ) -> Result<QueryExecution, String> {
@@ -118,31 +135,20 @@ pub(crate) fn run_query_with_children_page(
         let _ = tx.send(payload);
     });
 
-    let started_at = Instant::now();
-    loop {
-        runtime.client.run_callbacks();
-        match rx.try_recv() {
-            Ok(result) => {
-                let (mut items, child_ids, total_results) = result?;
-                let warnings = fill_creator_persona_names(runtime, &mut items);
-                return Ok(QueryExecution {
-                    items,
-                    child_ids,
-                    total_results,
-                    warnings,
-                });
-            }
-            Err(mpsc::TryRecvError::Empty) => {
-                if started_at.elapsed() > QUERY_TIMEOUT {
-                    return Err("Steam workshop query timed out".to_string());
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                return Err("Steam workshop query callback disconnected".to_string())
-            }
-        }
-    }
+    let (mut items, child_ids, total_results) = poll_channel(
+        runtime,
+        rx,
+        QUERY_TIMEOUT,
+        "Steam workshop query timed out",
+        "Steam workshop query callback disconnected",
+    )??;
+    let warnings = fill_creator_persona_names(runtime, &mut items);
+    Ok(QueryExecution {
+        items,
+        child_ids,
+        total_results,
+        warnings,
+    })
 }
 
 fn fill_creator_persona_names(runtime: &mut BridgeRuntime, items: &mut [Value]) -> Vec<String> {
@@ -169,12 +175,11 @@ fn fill_creator_persona_names(runtime: &mut BridgeRuntime, items: &mut [Value]) 
     let mut names = HashMap::new();
 
     for steam_id in &unique_ids {
-        let id = match steam_id.parse::<u64>() {
-            Ok(raw) => SteamId::from_raw(raw),
-            Err(_) => continue,
+        let Ok(raw) = steam_id.parse::<u64>() else {
+            continue;
         };
-        let friend = friends.get_friend(id);
-        let name = friend.name();
+        let id = SteamId::from_raw(raw);
+        let name = friends.get_friend(id).name();
         if is_usable_persona_name(&name) {
             names.insert(steam_id.clone(), name);
             continue;
@@ -185,28 +190,18 @@ fn fill_creator_persona_names(runtime: &mut BridgeRuntime, items: &mut [Value]) 
     }
 
     if !pending.is_empty() {
-        let started_at = Instant::now();
-        while started_at.elapsed() <= PERSONA_LOOKUP_TIMEOUT {
-            runtime.client.run_callbacks();
-            let mut unresolved = Vec::new();
-
-            for (steam_id, id) in pending.into_iter() {
-                let name = friends.get_friend(id).name();
+        poll_callbacks_until(runtime, PERSONA_LOOKUP_TIMEOUT, || {
+            pending.retain(|(steam_id, id)| {
+                let name = friends.get_friend(*id).name();
                 if is_usable_persona_name(&name) {
-                    names.insert(steam_id, name);
+                    names.insert(steam_id.clone(), name);
+                    false
                 } else {
-                    unresolved.push((steam_id, id));
+                    true
                 }
-            }
-
-            if unresolved.is_empty() {
-                pending = unresolved;
-                break;
-            }
-
-            pending = unresolved;
-            std::thread::sleep(Duration::from_millis(10));
-        }
+            });
+            pending.is_empty().then_some(())
+        });
     }
 
     for item in items.iter_mut() {

@@ -15,6 +15,16 @@ pub(super) fn collect_han_pinyin_spans(title: &str) -> Vec<HanPinyinSpan> {
     let mut seen_any_token = false;
     let mut run_start_is_title_start = false;
     let mut current_run: Vec<Vec<String>> = Vec::new();
+    let mut flush_run = |run: &mut Vec<Vec<String>>, starts_title: bool| {
+        if run.len() >= 2 {
+            spans.push(HanPinyinSpan {
+                starts_title,
+                readings: std::mem::take(run),
+            });
+        } else {
+            run.clear();
+        }
+    };
 
     for ch in title.chars() {
         let ch = fold_char(ch);
@@ -26,38 +36,17 @@ pub(super) fn collect_han_pinyin_spans(title: &str) -> Vec<HanPinyinSpan> {
             if !r.is_empty() {
                 current_run.push(r);
             } else {
-                if current_run.len() >= 2 {
-                    spans.push(HanPinyinSpan {
-                        starts_title: run_start_is_title_start,
-                        readings: std::mem::take(&mut current_run),
-                    });
-                } else {
-                    current_run.clear();
-                }
+                flush_run(&mut current_run, run_start_is_title_start);
             }
             seen_any_token = true;
         } else {
-            if current_run.len() >= 2 {
-                spans.push(HanPinyinSpan {
-                    starts_title: run_start_is_title_start,
-                    readings: std::mem::take(&mut current_run),
-                });
-            } else {
-                current_run.clear();
-            }
+            flush_run(&mut current_run, run_start_is_title_start);
             if ch.is_alphanumeric() {
                 seen_any_token = true;
             }
         }
     }
-
-    if current_run.len() >= 2 {
-        spans.push(HanPinyinSpan {
-            starts_title: run_start_is_title_start,
-            readings: current_run,
-        });
-    }
-
+    flush_run(&mut current_run, run_start_is_title_start);
     spans
 }
 
@@ -151,35 +140,13 @@ fn han_pinyin_readings(ch: char) -> Vec<String> {
     };
     let mut out = Vec::new();
     for py in multi {
-        let plain = py.plain().to_ascii_lowercase();
-        if !plain.is_empty()
-            && plain.bytes().all(|b| b.is_ascii_lowercase())
-            && !out.contains(&plain)
+        // `Pinyin::plain` strips tones while keeping `ü` (e.g. 女 -> "nü", 绿 -> "lü"); map it to `v` for IME matching.
+        let reading = py.plain().to_ascii_lowercase().replace('ü', "v");
+        if !reading.is_empty()
+            && reading.bytes().all(|b| b.is_ascii_lowercase())
+            && !out.contains(&reading)
         {
-            out.push(plain);
-        }
-        // Emit `v` variant for `ü` syllables (e.g. 女 -> nv, 绿 -> lv) so Chinese IME spelling matches.
-        let with_tone = py.with_tone();
-        if with_tone
-            .chars()
-            .any(|c| matches!(c, 'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ'))
-        {
-            let v_variant: String = with_tone
-                .chars()
-                .filter_map(|c| match c {
-                    'ü' | 'ǖ' | 'ǘ' | 'ǚ' | 'ǜ' => Some('v'),
-                    'ā' | 'á' | 'ǎ' | 'à' => Some('a'),
-                    'ē' | 'é' | 'ě' | 'è' => Some('e'),
-                    'ī' | 'í' | 'ǐ' | 'ì' => Some('i'),
-                    'ō' | 'ó' | 'ǒ' | 'ò' => Some('o'),
-                    'ū' | 'ú' | 'ǔ' | 'ù' => Some('u'),
-                    c if c.is_ascii_alphabetic() => Some(c.to_ascii_lowercase()),
-                    _ => None,
-                })
-                .collect();
-            if !v_variant.is_empty() && !out.contains(&v_variant) {
-                out.push(v_variant);
-            }
+            out.push(reading);
         }
     }
     out

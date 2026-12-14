@@ -68,10 +68,13 @@ pub(crate) fn sanitize_filter_config_for_startup(cfg: &mut ClientFilterConfig) {
 }
 
 impl L4aEngine {
-    pub async fn get_local_filter_status(&self) -> Result<LocalFilterStatus, CoreError> {
-        let mut status = self.local_filter.status().await;
+    fn attach_cache_generation(&self, mut status: LocalFilterStatus) -> LocalFilterStatus {
         status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
-        Ok(status)
+        status
+    }
+
+    pub async fn get_local_filter_status(&self) -> Result<LocalFilterStatus, CoreError> {
+        Ok(self.attach_cache_generation(self.local_filter.status().await))
     }
 
     pub async fn test_local_filter_command(
@@ -79,24 +82,19 @@ impl L4aEngine {
         command: String,
         working_dir: Option<String>,
     ) -> Result<LocalFilterStatus, CoreError> {
-        let mut status = self
+        let status = self
             .local_filter
             .test_command(&command, working_dir.as_deref())
             .await?;
-        status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
-        Ok(status)
+        Ok(self.attach_cache_generation(status))
     }
 
     pub async fn start_local_filter_service(&self) -> Result<LocalFilterStatus, CoreError> {
-        let mut status = self.local_filter.start_service().await?;
-        status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
-        Ok(status)
+        Ok(self.attach_cache_generation(self.local_filter.start_service().await?))
     }
 
     pub async fn stop_local_filter_service(&self) -> Result<LocalFilterStatus, CoreError> {
-        let mut status = self.local_filter.stop_service().await?;
-        status.cache_generation = Some(self.filter_cache.lock().unwrap().generation);
-        Ok(status)
+        Ok(self.attach_cache_generation(self.local_filter.stop_service().await?))
     }
 
     pub async fn evaluate_filter_items(

@@ -14,6 +14,7 @@ import {
 import {
   ApiError,
   DEFAULT_MCP_STATUS,
+  formatErrorMessage,
   getAdminSession,
   getOverview,
   logoutAdmin,
@@ -29,6 +30,7 @@ import { OverviewPanel } from './components/OverviewPanel';
 import { SettingsAuditPanel } from './components/SettingsAuditPanel';
 import { SteamAuthPanel } from './components/SteamAuthPanel';
 import { WorkshopCachePanel } from './components/WorkshopCachePanel';
+import { connectionTone } from './components/shared/statusTone';
 
 type NavTab = 'overview' | 'cache' | 'steam' | 'mcp' | 'settings';
 
@@ -89,7 +91,7 @@ export function App() {
         setSessionToken(null);
         return;
       }
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatErrorMessage(err);
       setOverviewError(message);
       if (hasOverviewRef.current) {
         notify(message, 'error');
@@ -154,7 +156,7 @@ export function App() {
       setOverviewError(null);
       closeInspector();
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = formatErrorMessage(err);
       notify(`退出未完成，请重试。 ${message}`, 'error');
     } finally {
       setLoggingOut(false);
@@ -260,9 +262,7 @@ export function App() {
                 <span style={{ fontWeight: 600 }}>Steam CM</span>
                 <span
                   className="cat-badge"
-                  data-tone={
-                    overview.steam.connectionState === 'connected' ? 'success' : 'warning'
-                  }
+                  data-tone={connectionTone(overview.steam.connectionState)}
                 >
                   {overview.steam.connectionState}
                 </span>

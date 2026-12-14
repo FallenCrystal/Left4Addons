@@ -115,5 +115,3 @@ pub(crate) struct QueryExecution {
     pub(crate) total_results: u32,
     pub(crate) warnings: Vec<String>,
 }
-
-pub(crate) type QueryItemsWithChildren = (Vec<Value>, Vec<String>, Vec<String>);

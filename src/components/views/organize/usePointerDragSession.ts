@@ -19,6 +19,16 @@ interface DragSession<TSource> {
 const DRAG_ACTIVATION_DISTANCE_PX = 6;
 const AUTO_SCROLL_EDGE_PX = 48;
 const AUTO_SCROLL_MAX_PX_PER_FRAME = 12;
+const DEFAULT_AUTO_EXPAND_DELAY_MS = 520;
+
+type ClickSwallowMode = 'none' | 'immediate' | 'on_next_release';
+
+export interface AutoExpandHook<TTarget> {
+  delayMs?: number;
+  getExpandId: (target: TTarget | null) => string | null;
+  canExpand?: (id: string) => boolean;
+  onExpand: (id: string) => void;
+}
 
 export interface UsePointerDragSessionOptions<TSource, TTarget> {
   noDragSelector: string;
@@ -31,6 +41,8 @@ export interface UsePointerDragSessionOptions<TSource, TTarget> {
   ) => TTarget | null;
   areTargetsEqual: (a: TTarget | null, b: TTarget | null) => boolean;
   onDrop: (source: TSource, target: TTarget | null) => void;
+  onEscape?: () => void;
+  autoExpand?: AutoExpandHook<TTarget>;
 }
 
 export function usePointerDragSession<TSource, TTarget>({
@@ -39,6 +51,8 @@ export function usePointerDragSession<TSource, TTarget>({
   resolveTarget,
   areTargetsEqual,
   onDrop,
+  onEscape,
+  autoExpand,
 }: UsePointerDragSessionOptions<TSource, TTarget>) {
   const [activeDrag, setActiveDrag] = useState<{
     source: TSource;
@@ -46,11 +60,14 @@ export function usePointerDragSession<TSource, TTarget>({
     initialY: number;
   } | null>(null);
   const [hoveredTarget, setHoveredTarget] = useState<TTarget | null>(null);
+  const [autoExpandId, setAutoExpandId] = useState<string | null>(null);
 
   const ghostRef = useRef<HTMLDivElement | null>(null);
   const sessionRef = useRef<DragSession<TSource> | null>(null);
   const hoveredTargetRef = useRef<TTarget | null>(null);
+  const autoExpandIdRef = useRef<string | null>(null);
   const swallowClickCleanupRef = useRef<(() => void) | null>(null);
+  const swallowNextReleaseRef = useRef(false);
   const autoScrollRafRef = useRef<number | null>(null);
   const wheelRafRef = useRef<number | null>(null);
 
@@ -60,6 +77,8 @@ export function usePointerDragSession<TSource, TTarget>({
     resolveTarget,
     areTargetsEqual,
     onDrop,
+    onEscape,
+    autoExpand,
   });
   useEffect(() => {
     callbacksRef.current = {
@@ -68,10 +87,31 @@ export function usePointerDragSession<TSource, TTarget>({
       resolveTarget,
       areTargetsEqual,
       onDrop,
+      onEscape,
+      autoExpand,
     };
   });
 
+  useEffect(() => {
+    const hook = callbacksRef.current.autoExpand;
+    if (!autoExpandId || !hook) return;
+    if (hook.canExpand && !hook.canExpand(autoExpandId)) return;
+    const timer = window.setTimeout(() => {
+      const latest = callbacksRef.current.autoExpand;
+      if (!latest) return;
+      if (!latest.canExpand || latest.canExpand(autoExpandId)) {
+        latest.onExpand(autoExpandId);
+      }
+    }, hook.delayMs ?? DEFAULT_AUTO_EXPAND_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [autoExpandId]);
+
   const updateHoveredTarget = useCallback((next: TTarget | null) => {
+    const nextExpandId = callbacksRef.current.autoExpand?.getExpandId(next) ?? null;
+    if (autoExpandIdRef.current !== nextExpandId) {
+      autoExpandIdRef.current = nextExpandId;
+      setAutoExpandId(nextExpandId);
+    }
     if (callbacksRef.current.areTargetsEqual(hoveredTargetRef.current, next)) {
       return;
     }
@@ -96,10 +136,34 @@ export function usePointerDragSession<TSource, TTarget>({
     swallowClickCleanupRef.current = null;
   }, []);
 
+  const armOneTickClickSwallow = useCallback(() => {
+    if (typeof window === 'undefined') return;
+    clearSwallowClick();
+    let timer = 0;
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('click', swallowClick, true);
+      window.removeEventListener('pointerdown', cleanup, true);
+      if (swallowClickCleanupRef.current === cleanup) {
+        swallowClickCleanupRef.current = null;
+      }
+    };
+    const swallowClick = (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      cleanup();
+    };
+    swallowClickCleanupRef.current = cleanup;
+    window.addEventListener('click', swallowClick, true);
+    window.addEventListener('pointerdown', cleanup, true);
+    timer = window.setTimeout(cleanup, 0);
+  }, [clearSwallowClick]);
+
   const clearDragSession = useCallback(
-    (suppressClick: boolean) => {
+    (clickMode: ClickSwallowMode) => {
       sessionRef.current = null;
       hoveredTargetRef.current = null;
+      autoExpandIdRef.current = null;
       stopRafs();
       clearSwallowClick();
       if (typeof document !== 'undefined') {
@@ -107,29 +171,18 @@ export function usePointerDragSession<TSource, TTarget>({
       }
       setActiveDrag(null);
       setHoveredTarget(null);
+      setAutoExpandId(null);
 
-      if (suppressClick && typeof window !== 'undefined') {
-        let timer = 0;
-        const cleanup = () => {
-          window.clearTimeout(timer);
-          window.removeEventListener('click', swallowClick, true);
-          window.removeEventListener('pointerdown', cleanup, true);
-          if (swallowClickCleanupRef.current === cleanup) {
-            swallowClickCleanupRef.current = null;
-          }
-        };
-        const swallowClick = (ev: MouseEvent) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          cleanup();
-        };
-        swallowClickCleanupRef.current = cleanup;
-        window.addEventListener('click', swallowClick, true);
-        window.addEventListener('pointerdown', cleanup, true);
-        timer = window.setTimeout(cleanup, 0);
+      if (clickMode === 'immediate') {
+        swallowNextReleaseRef.current = false;
+        armOneTickClickSwallow();
+      } else if (clickMode === 'on_next_release') {
+        swallowNextReleaseRef.current = true;
+      } else {
+        swallowNextReleaseRef.current = false;
       }
     },
-    [clearSwallowClick, stopRafs],
+    [armOneTickClickSwallow, clearSwallowClick, stopRafs],
   );
 
   useEffect(() => {
@@ -193,7 +246,7 @@ export function usePointerDragSession<TSource, TTarget>({
       const session = sessionRef.current;
       if (!session || e.pointerId !== session.pointerId) return;
       if (e.pointerType === 'mouse' && e.buttons === 0) {
-        clearDragSession(false);
+        clearDragSession('none');
         return;
       }
 
@@ -245,6 +298,10 @@ export function usePointerDragSession<TSource, TTarget>({
     };
 
     const handlePointerUp = (e: PointerEvent) => {
+      if (swallowNextReleaseRef.current) {
+        swallowNextReleaseRef.current = false;
+        armOneTickClickSwallow();
+      }
       const session = sessionRef.current;
       if (!session || e.pointerId !== session.pointerId) return;
       if (!session.active) {
@@ -256,26 +313,27 @@ export function usePointerDragSession<TSource, TTarget>({
       const target =
         callbacksRef.current.resolveTarget(e.clientX, e.clientY, e.target, source) ??
         hoveredTargetRef.current;
-      clearDragSession(true);
+      clearDragSession('immediate');
       callbacksRef.current.onDrop(source, target);
     };
 
     const handlePointerCancel = (e: PointerEvent) => {
       const session = sessionRef.current;
       if (session && e.pointerId === session.pointerId) {
-        clearDragSession(false);
+        clearDragSession('none');
       }
     };
 
     const handleAbort = () => {
-      if (sessionRef.current) clearDragSession(false);
+      if (sessionRef.current) clearDragSession('none');
     };
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && sessionRef.current?.active) {
         e.preventDefault();
         e.stopPropagation();
-        clearDragSession(false);
+        clearDragSession('on_next_release');
+        callbacksRef.current.onEscape?.();
       }
     };
 
@@ -289,6 +347,8 @@ export function usePointerDragSession<TSource, TTarget>({
     return () => {
       sessionRef.current = null;
       hoveredTargetRef.current = null;
+      autoExpandIdRef.current = null;
+      swallowNextReleaseRef.current = false;
       stopRafs();
       clearSwallowClick();
       if (typeof document !== 'undefined') {
@@ -302,12 +362,19 @@ export function usePointerDragSession<TSource, TTarget>({
       window.removeEventListener('blur', handleAbort);
       window.removeEventListener('keydown', handleKeyDown, true);
     };
-  }, [clearDragSession, clearSwallowClick, stopRafs, updateHoveredTarget]);
+  }, [armOneTickClickSwallow, clearDragSession, clearSwallowClick, stopRafs, updateHoveredTarget]);
 
   const startPointerDrag = useCallback(
     (e: ReactPointerEvent<HTMLElement>, source: TSource) => {
-      if (e.button !== 0) return;
+      if (
+        (e.pointerType === 'touch' && e.isPrimary === false) ||
+        e.button !== 0 ||
+        sessionRef.current !== null
+      ) {
+        return;
+      }
       if (callbacksRef.current.canStart && !callbacksRef.current.canStart()) return;
+      swallowNextReleaseRef.current = false;
       const targetEl = e.target instanceof Element ? e.target : null;
       if (targetEl?.closest(callbacksRef.current.noDragSelector)) return;
       sessionRef.current = {

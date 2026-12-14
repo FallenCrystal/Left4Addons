@@ -1,121 +1,49 @@
 import type { ReactNode } from 'react';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
+import { M3LoadingIndicator } from '@alerix/m3-loading-indicator/react';
 import { X } from 'lucide-react';
 import { IconButton } from './actions';
 
-const M3E_SAMPLES = 72;
-const M3E_CENTER = 24;
-const M3E_STEP_MS = 650;
+const LOADING_SIZE_PX = { sm: 18, md: 28, lg: 48 } as const;
+// Match the pre-refactor SVG viewBox ratio (~38/48 = 0.79) and contained 12.5% padding (0.75 * 0.79 ~= 0.60).
+const LOADING_SIZE_RATIO = { default: 0.79, contained: 0.6 } as const;
 
-function roundedNgonRadius(
-  theta: number,
-  sides: number,
-  vertexRadius: number,
-  cornerRadius: number,
-  rotation = -Math.PI / 2,
-): number {
-  const step = (2 * Math.PI) / sides;
-  const half = Math.PI / sides;
-  let rel = (theta - rotation) % step;
-  if (rel < 0) rel += step;
-  const delta = Math.abs(rel - half);
-  const phi = half - delta;
-  const faceDist = vertexRadius * Math.cos(half) + cornerRadius;
-  const maxTan = (vertexRadius * Math.sin(half)) / faceDist;
-  if (delta < half - 1e-6 && Math.tan(delta) <= maxTan) {
-    return faceDist / Math.cos(delta);
+const themeTokenListeners = new Set<() => void>();
+let themeTokenObserver: MutationObserver | null = null;
+
+function subscribeThemeTokens(listener: () => void): () => void {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+    return () => {};
   }
-  const perp = vertexRadius * Math.sin(phi);
-  return (
-    vertexRadius * Math.cos(phi) +
-    Math.sqrt(Math.max(0, cornerRadius * cornerRadius - perp * perp))
-  );
+  themeTokenListeners.add(listener);
+  if (!themeTokenObserver) {
+    themeTokenObserver = new MutationObserver(() => {
+      themeTokenListeners.forEach((fn) => fn());
+    });
+    themeTokenObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-seed', 'class', 'style'],
+    });
+  }
+  return () => {
+    themeTokenListeners.delete(listener);
+    if (themeTokenListeners.size === 0 && themeTokenObserver) {
+      themeTokenObserver.disconnect();
+      themeTokenObserver = null;
+    }
+  };
 }
 
-const M3E_RADIUS_FNS: ReadonlyArray<(theta: number) => number> = [
-  // 0: SoftBurst (10-pointed soft starburst)
-  (t) => 16.6 + 2.5 * (Math.cos(10 * t) + 0.16 * Math.cos(20 * t)),
-  // 1: Cookie9Sided (9-lobed scalloped cookie)
-  (t) => 17.2 + 2.1 * (Math.cos(9 * t) - 0.22 * Math.cos(18 * t)),
-  // 2: Pentagon (rounded regular pentagon)
-  (t) => roundedNgonRadius(t, 5, 11.4, 7.6, -Math.PI / 2),
-  // 3: Pill (rounded stadium capsule)
-  (t) => roundedNgonRadius(t, 2, 6.2, 13.0, -Math.PI / 4),
-  // 4: Sunny (8-pointed soft sun)
-  (t) => 16.8 + 2.4 * (Math.cos(8 * t) + 0.1 * Math.cos(16 * t)),
-  // 5: Cookie4Sided (4-lobed clover cookie)
-  (t) =>
-    16.2 +
-    3.1 *
-      (Math.cos(4 * (t - Math.PI / 4)) - 0.2 * Math.cos(8 * (t - Math.PI / 4))),
-  // 6: Oval (expressive ellipse)
-  (t) => {
-    const a = 19.2;
-    const b = 14.4;
-    const c = Math.cos(t - Math.PI / 4);
-    const s = Math.sin(t - Math.PI / 4);
-    return (a * b) / Math.hypot(b * c, a * s);
-  },
-];
-
-// Precompute cubic Bezier control points (startX, startY, followed by N * 6 floats: c1x, c1y, c2x, c2y, ex, ey)
-const M3E_BEZIER_SHAPES: ReadonlyArray<Float32Array> = M3E_RADIUS_FNS.map((fn) => {
-  const ptsX = new Float32Array(M3E_SAMPLES);
-  const ptsY = new Float32Array(M3E_SAMPLES);
-  for (let i = 0; i < M3E_SAMPLES; i += 1) {
-    const theta = (2 * Math.PI * i) / M3E_SAMPLES;
-    const r = fn(theta);
-    ptsX[i] = M3E_CENTER + r * Math.cos(theta);
-    ptsY[i] = M3E_CENTER + r * Math.sin(theta);
+function readLoadingColor(contained: boolean): string {
+  const fallback = contained ? '#002114' : '#246a4d';
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return fallback;
   }
-  const out = new Float32Array(2 + M3E_SAMPLES * 6);
-  out[0] = ptsX[0];
-  out[1] = ptsY[0];
-  for (let i = 0; i < M3E_SAMPLES; i += 1) {
-    const i0 = (i - 1 + M3E_SAMPLES) % M3E_SAMPLES;
-    const i1 = i;
-    const i2 = (i + 1) % M3E_SAMPLES;
-    const i3 = (i + 2) % M3E_SAMPLES;
-    const base = 2 + i * 6;
-    out[base] = ptsX[i1] + (ptsX[i2] - ptsX[i0]) / 6;
-    out[base + 1] = ptsY[i1] + (ptsY[i2] - ptsY[i0]) / 6;
-    out[base + 2] = ptsX[i2] - (ptsX[i3] - ptsX[i1]) / 6;
-    out[base + 3] = ptsY[i2] - (ptsY[i3] - ptsY[i1]) / 6;
-    out[base + 4] = ptsX[i2];
-    out[base + 5] = ptsY[i2];
-  }
-  return out;
-});
-
-function formatMorphPath(shapeA: Float32Array, shapeB: Float32Array, u: number): string {
-  const v = 1 - u;
-  const sx = (shapeA[0] * v + shapeB[0] * u).toFixed(2);
-  const sy = (shapeA[1] * v + shapeB[1] * u).toFixed(2);
-  let d = `M${sx} ${sy}`;
-  for (let i = 0; i < M3E_SAMPLES; i += 1) {
-    const base = 2 + i * 6;
-    const c1x = (shapeA[base] * v + shapeB[base] * u).toFixed(2);
-    const c1y = (shapeA[base + 1] * v + shapeB[base + 1] * u).toFixed(2);
-    const c2x = (shapeA[base + 2] * v + shapeB[base + 2] * u).toFixed(2);
-    const c2y = (shapeA[base + 3] * v + shapeB[base + 3] * u).toFixed(2);
-    const ex = (shapeA[base + 4] * v + shapeB[base + 4] * u).toFixed(2);
-    const ey = (shapeA[base + 5] * v + shapeB[base + 5] * u).toFixed(2);
-    d += `C${c1x} ${c1y} ${c2x} ${c2y} ${ex} ${ey}`;
-  }
-  return `${d}Z`;
-}
-
-const M3E_INITIAL_PATH = formatMorphPath(M3E_BEZIER_SHAPES[0], M3E_BEZIER_SHAPES[0], 0);
-
-function m3eSpringEase(p: number): number {
-  if (p <= 0) return 0;
-  if (p >= 0.88) return 1;
-  const t = p / 0.88;
-  const raw = (x: number) =>
-    1 - Math.exp(-5.6 * x) * (Math.cos(4.4 * x) + 0.55 * Math.sin(4.4 * x));
-  const end = raw(1);
-  return raw(t) + (1 - end) * (t * t * (3 - 2 * t));
+  // Canvas 2D fillStyle does not reliably resolve `currentColor` from inherited stylesheet vars in Chromium/WebView2.
+  const token = contained ? '--md-sys-color-on-primary-container' : '--md-sys-color-primary';
+  const resolved = window.getComputedStyle(document.documentElement).getPropertyValue(token).trim();
+  return resolved || fallback;
 }
 
 export function LoadingIndicator({
@@ -127,52 +55,15 @@ export function LoadingIndicator({
   contained?: boolean;
   label?: string;
 }) {
-  const svgRef = useRef<SVGSVGElement>(null);
-  const pathRef = useRef<SVGPathElement>(null);
-
-  useEffect(() => {
-    if (
-      typeof window === 'undefined' ||
-      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
-    ) {
-      return;
-    }
-
-    const shapeCount = M3E_BEZIER_SHAPES.length;
-    const stepAngle = 360 / shapeCount;
-    let frameId = 0;
-    const startTime = performance.now();
-
-    const tick = (now: number) => {
-      const elapsed = Math.max(0, now - startTime);
-      const totalSteps = elapsed / M3E_STEP_MS;
-      const stepIndex = Math.floor(totalSteps);
-      const stepProgress = totalSteps - stepIndex;
-      const eased = m3eSpringEase(stepProgress);
-
-      const fromShape = M3E_BEZIER_SHAPES[stepIndex % shapeCount];
-      const toShape = M3E_BEZIER_SHAPES[(stepIndex + 1) % shapeCount];
-
-      if (pathRef.current) {
-        pathRef.current.setAttribute('d', formatMorphPath(fromShape, toShape, eased));
-      }
-      if (svgRef.current) {
-        const angle = ((stepIndex + eased) * stepAngle) % 360;
-        const pulse =
-          stepProgress < 0.72
-            ? 1 - 0.05 * Math.sin((Math.PI * stepProgress) / 0.72)
-            : 1;
-        svgRef.current.style.transform = `rotate(${angle.toFixed(2)}deg) scale(${pulse.toFixed(4)})`;
-      }
-
-      frameId = window.requestAnimationFrame(tick);
-    };
-
-    frameId = window.requestAnimationFrame(tick);
-    return () => {
-      window.cancelAnimationFrame(frameId);
-    };
-  }, []);
+  const color = useSyncExternalStore(
+    subscribeThemeTokens,
+    () => readLoadingColor(contained),
+    () => (contained ? '#002114' : '#246a4d'),
+  );
+  const paused =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
   return (
     <span
@@ -182,17 +73,14 @@ export function LoadingIndicator({
       data-size={size}
       data-contained={contained ? 'true' : 'false'}
     >
-      <span className="md-loading-rotor" aria-hidden="true">
-        <svg
-          ref={svgRef}
-          className="md-loading-shape"
-          viewBox="0 0 48 48"
-          fill="currentColor"
-          shapeRendering="geometricPrecision"
-        >
-          <path ref={pathRef} d={M3E_INITIAL_PATH} />
-        </svg>
-      </span>
+      <M3LoadingIndicator
+        size={LOADING_SIZE_PX[size]}
+        sizeRatio={contained ? LOADING_SIZE_RATIO.contained : LOADING_SIZE_RATIO.default}
+        color={color}
+        paused={paused}
+        aria-hidden="true"
+        aria-label={undefined}
+      />
     </span>
   );
 }

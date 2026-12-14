@@ -21,4 +21,4 @@ pub(crate) use folders::{
     plan_toggle_folder, FolderTogglePlan,
 };
 pub(crate) use manage::apply_profile_checked;
-pub use manage::{apply_profile, track_workshop_collection};
+pub use manage::track_workshop_collection;

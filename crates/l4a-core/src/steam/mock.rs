@@ -128,20 +128,3 @@ impl SteamBridge for MockSteamBridge {
 
     async fn shutdown(&self) {}
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::steam::bridge::NullSteamBridge;
-
-    #[tokio::test]
-    async fn null_bridge_reports_unavailable() {
-        let bridge = NullSteamBridge::new("disabled by user");
-        let caps = bridge.capabilities().await;
-        assert!(!caps.bridge_available);
-        assert!(bridge
-            .fetch_items(&[WorkshopId::new(1).unwrap()])
-            .await
-            .is_err());
-    }
-}

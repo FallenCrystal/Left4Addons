@@ -1,6 +1,6 @@
 import { useState, type FormEvent } from 'react';
 import { Lock, Moon, Server, Sun } from 'lucide-react';
-import { loginAdmin, type AdminLoginResponse } from '../api';
+import { formatErrorMessage, loginAdmin, type AdminLoginResponse } from '../api';
 
 export interface LoginScreenProps {
   theme: 'dark' | 'light';
@@ -23,7 +23,7 @@ export function LoginScreen({ theme, onToggleTheme, onLoggedIn }: LoginScreenPro
       const res = await loginAdmin(username.trim(), password);
       onLoggedIn(res);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      setError(formatErrorMessage(err));
     } finally {
       setSubmitting(false);
     }

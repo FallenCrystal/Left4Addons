@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { FileText, KeyRound, RefreshCw, Server } from 'lucide-react';
 import {
   changeAdminPassword,
+  formatErrorMessage,
   formatIsoTime,
   getAuditLogs,
   type AuditLogEntry,
@@ -25,18 +26,12 @@ export function SettingsAuditPanel({
 
   const [logs, setLogs] = useState<AuditLogEntry[]>([]);
   const [loadingLogs, setLoadingLogs] = useState(true);
+  const [reloadTick, setReloadTick] = useState(0);
 
-  const loadLogs = useCallback(async () => {
+  const reloadLogs = () => {
     setLoadingLogs(true);
-    try {
-      const list = await getAuditLogs(200);
-      setLogs(list);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setLoadingLogs(false);
-    }
-  }, [onNotify]);
+    setReloadTick((n) => n + 1);
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -45,7 +40,7 @@ export function SettingsAuditPanel({
         if (!cancelled) setLogs(list);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(err instanceof Error ? err.message : String(err), 'error');
+        if (!cancelled) onNotify(formatErrorMessage(err), 'error');
       })
       .finally(() => {
         if (!cancelled) setLoadingLogs(false);
@@ -53,7 +48,7 @@ export function SettingsAuditPanel({
     return () => {
       cancelled = true;
     };
-  }, [onNotify]);
+  }, [onNotify, reloadTick]);
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -66,10 +61,10 @@ export function SettingsAuditPanel({
       await changeAdminPassword(currentPassword, newPassword);
       setCurrentPassword('');
       setNewPassword('');
-      await loadLogs();
+      reloadLogs();
       onNotify('管理员密码已更新并同步写入 catalog.toml');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      onNotify(formatErrorMessage(err), 'error');
     } finally {
       setSavingPw(false);
     }
@@ -84,7 +79,7 @@ export function SettingsAuditPanel({
             管理 <code className="cat-mono">catalog.toml</code> 持久化配置、修改控制台管理员密码并审阅关键运维事件。
           </p>
         </div>
-        <button type="button" className="cat-btn" onClick={() => void loadLogs()}>
+        <button type="button" className="cat-btn" onClick={reloadLogs}>
           <RefreshCw size={14} className={loadingLogs ? 'cat-spin' : undefined} />
           <span>刷新日志</span>
         </button>

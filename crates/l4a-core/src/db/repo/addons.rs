@@ -1,10 +1,12 @@
 use super::metadata::{
-    clean_addon_title, clean_author_name, clean_workshop_title, is_valid_local_cover_key,
-    local_cover_for_db, merge_categories, normalize_valid_remote_cover_url, parse_enum,
-    serialize_enum, strip_vpk_file_stem,
+    addon_author_from_info, addon_title_from_info, clean_addon_title, clean_author_name,
+    clean_workshop_title, is_valid_local_cover_key, local_cover_for_db, merge_categories,
+    normalize_valid_remote_cover_url, serialize_enum,
 };
+use super::RowExt;
 use super::{LocalDb, PhysicalFileRow};
 use crate::error::CoreError;
+use crate::ops::strip_vpk_stem;
 use chrono::Utc;
 use l4a_protocol::{
     AddonDirType, AddonId, AddonSummary, FileRole, InstallState, MapEntry, PhysicalFileRecord,
@@ -23,25 +25,21 @@ impl LocalDb {
         )?;
         let rows = stmt
             .query_map([], |r| {
-                let dir_str: String = r.get(1)?;
-                let role_str: String = r.get(4)?;
-                let wid_raw: Option<i64> = r.get(5)?;
-                let addon_raw: Option<String> = r.get(11)?;
                 Ok(PhysicalFileRow {
                     record: PhysicalFileRecord {
                         path: r.get(0)?,
-                        dir_type: parse_enum(&dir_str, AddonDirType::Loading),
+                        dir_type: r.get_enum(1, AddonDirType::Loading)?,
                         file_name: r.get(2)?,
-                        enabled: r.get::<_, i64>(3)? != 0,
-                        role: parse_enum(&role_str, FileRole::RealAddon),
-                        workshop_id: wid_raw.and_then(|v| WorkshopId::new(v as u64).ok()),
+                        enabled: r.get_bool(3)?,
+                        role: r.get_enum(4, FileRole::RealAddon)?,
+                        workshop_id: r.get_opt_wid(5)?,
                         content_hash: r.get(6)?,
                         dummy_original_hash: r.get(7)?,
                         dummy_original_time_updated: r.get(8)?,
                         file_size: r.get::<_, i64>(9)? as u64,
                         modified_at: r.get(10)?,
                     },
-                    addon_id: addon_raw.map(AddonId),
+                    addon_id: r.get::<_, Option<String>>(11)?.map(AddonId),
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -106,22 +104,11 @@ impl LocalDb {
         let mut out = stmt
             .query_map(params, |r| {
                 let id_str: String = r.get(0)?;
-                let wid_raw: Option<i64> = r.get(1)?;
-                let wid = wid_raw.and_then(|v| WorkshopId::new(v as u64).ok());
-                let state_str: String = r.get(5)?;
-                let dir_str: Option<String> = r.get(6)?;
-                let cats_json: String = r.get(14)?;
-                let content_tags_json: String = r.get(15)?;
-                let maps_json: String = r.get(16)?;
-                let info_json: String = r.get(17)?;
+                let wid = r.get_opt_wid(1)?;
                 let local_ts: Option<i64> = r.get(19)?;
 
-                let install_state = parse_enum(&state_str, InstallState::Installed);
-                let remote_status = r
-                    .get::<_, Option<String>>(20)?
-                    .as_deref()
-                    .map(|status| parse_enum(status, WorkshopItemStatus::Unknown))
-                    .unwrap_or(WorkshopItemStatus::Unknown);
+                let install_state = r.get_enum(5, InstallState::Installed)?;
+                let remote_status = r.get_enum(20, WorkshopItemStatus::Unknown)?;
                 let remote_ts = r.get::<_, Option<i64>>(21)?;
                 let update_available = match (install_state, local_ts, remote_ts) {
                     (InstallState::Installed, Some(l), Some(rt)) => rt > l,
@@ -148,15 +135,12 @@ impl LocalDb {
                 let stored_title: String = r.get(2)?;
                 let stored_author: Option<String> = r.get(3)?;
                 let current_file_name: Option<String> = r.get(8)?;
-                let stored_cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
-                let content_tags: Vec<String> =
-                    serde_json::from_str(&content_tags_json).unwrap_or_default();
-                let maps: Vec<MapEntry> = serde_json::from_str(&maps_json).unwrap_or_default();
-                let addon_info: BTreeMap<String, String> =
-                    serde_json::from_str(&info_json).unwrap_or_default();
+                let stored_cats: Vec<String> = r.get_json(14, Vec::new)?;
+                let content_tags: Vec<String> = r.get_json(15, Vec::new)?;
+                let maps: Vec<MapEntry> = r.get_json(16, Vec::new)?;
+                let addon_info: BTreeMap<String, String> = r.get_json(17, BTreeMap::new)?;
 
-                let addon_title =
-                    clean_addon_title(addon_info.get("addontitle").map(String::as_str));
+                let addon_title = addon_title_from_info(&addon_info);
                 let workshop_title =
                     clean_workshop_title(r.get::<_, Option<String>>(23)?.as_deref());
                 let creator_name = r.get::<_, Option<String>>(24)?;
@@ -167,24 +151,14 @@ impl LocalDb {
                     .or_else(|| {
                         current_file_name
                             .as_deref()
-                            .map(strip_vpk_file_stem)
+                            .map(|name| strip_vpk_stem(name.trim()).trim().to_string())
                             .filter(|s| !s.is_empty())
                     })
                     .unwrap_or(stored_title);
                 let author = clean_author_name(stored_author.as_deref())
-                    .or_else(|| {
-                        clean_author_name(
-                            addon_info
-                                .get("addonauthor")
-                                .or_else(|| addon_info.get("author"))
-                                .map(String::as_str),
-                        )
-                    })
+                    .or_else(|| addon_author_from_info(&addon_info))
                     .or_else(|| clean_author_name(creator_name.as_deref()));
-                let workshop_tags: Vec<String> = r
-                    .get::<_, Option<String>>(25)?
-                    .and_then(|tags| serde_json::from_str(&tags).ok())
-                    .unwrap_or_default();
+                let workshop_tags: Vec<String> = r.get_json(25, Vec::new)?;
                 let categories = merge_categories(
                     &stored_cats,
                     &addon_info,
@@ -202,8 +176,8 @@ impl LocalDb {
                     author,
                     version: r.get(4)?,
                     install_state,
-                    primary_dir: dir_str.map(|s| parse_enum(&s, AddonDirType::Loading)),
-                    enabled: r.get::<_, i64>(7)? != 0,
+                    primary_dir: r.get_opt_enum(6, AddonDirType::Loading)?,
+                    enabled: r.get_bool(7)?,
                     current_file_name,
                     current_path: r.get(9)?,
                     content_hash: r.get(10)?,
@@ -215,7 +189,7 @@ impl LocalDb {
                     content_tags,
                     maps,
                     dependencies: Vec::new(),
-                    has_dummy_bypass: r.get::<_, i64>(18)? != 0,
+                    has_dummy_bypass: r.get_bool(18)?,
                     remote_status,
                     local_time_updated: local_ts,
                     remote_time_updated: remote_ts,
@@ -368,12 +342,7 @@ impl LocalDb {
         let conn = self.lock_conn()?;
         let out = conn
             .prepare("SELECT id, categories_json FROM addons")?
-            .query_map([], |r| {
-                Ok((
-                    AddonId(r.get(0)?),
-                    serde_json::from_str(&r.get::<_, String>(1)?).unwrap_or_default(),
-                ))
-            })?
+            .query_map([], |r| Ok((AddonId(r.get(0)?), r.get_json(1, Vec::new)?)))?
             .collect::<Result<HashMap<_, _>, _>>()?;
         Ok(out)
     }
@@ -447,10 +416,9 @@ impl LocalDb {
             }
             let remembered_rows = tx
                 .prepare("SELECT id, last_enabled_json FROM org_folders WHERE last_enabled_json != '[]'")?
-                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get_json::<Vec<AddonId>>(1, Vec::new)?)))?
                 .collect::<Result<Vec<_>, _>>()?;
-            for (fid, raw) in remembered_rows {
-                let mut ids: Vec<AddonId> = serde_json::from_str(&raw).unwrap_or_default();
+            for (fid, mut ids) in remembered_rows {
                 let before = ids.len();
                 ids.retain(|aid| aid != id);
                 if ids.len() != before {
@@ -484,13 +452,14 @@ impl LocalDb {
         hash: &str,
     ) -> Result<Option<WorkshopId>, CoreError> {
         let conn = self.lock_conn()?;
-        let raw: Option<i64> = conn
+        let wid = conn
             .query_row(
                 "SELECT workshop_id FROM addons WHERE content_hash = ?1 AND workshop_id IS NOT NULL LIMIT 1",
                 params![hash],
-                |r| r.get(0),
+                |r| r.get_opt_wid(0),
             )
-            .optional()?;
-        Ok(raw.and_then(|v| WorkshopId::new(v as u64).ok()))
+            .optional()?
+            .flatten();
+        Ok(wid)
     }
 }

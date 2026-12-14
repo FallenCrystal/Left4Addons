@@ -37,6 +37,21 @@ pub struct VpkArchive {
     pub file: File,
 }
 
+impl VpkArchive {
+    /// Finds the first entry whose case-insensitive basename matches any name in `basenames`.
+    pub fn find_entry_by_basename(&self, basenames: &[&str]) -> Option<String> {
+        self.entries
+            .keys()
+            .find(|k| {
+                let basename = k.rsplit(['/', '\\']).next().unwrap_or(k.as_str());
+                basenames
+                    .iter()
+                    .any(|target| basename.eq_ignore_ascii_case(target))
+            })
+            .cloned()
+    }
+}
+
 pub(crate) fn read_c_string(buf: &[u8], offset: &mut usize) -> String {
     if *offset >= buf.len() {
         return String::new();
@@ -182,33 +197,40 @@ fn resolve_vpk_chunk_path(archive_path: &Path, archive_index: u16) -> Option<std
     })
 }
 
-pub fn read_vpk_entry(file: &mut File, entry: &VpkEntry) -> std::io::Result<Vec<u8>> {
+fn read_slice_into(
+    file: &mut File,
+    offset: u64,
+    entry: &VpkEntry,
+    bounds_err: &'static str,
+) -> std::io::Result<Vec<u8>> {
     let mut data = entry.preload_data.clone();
-    if entry.entry_length > 0 {
-        if entry.archive_index != 0x7fff {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "VPK 条目数据位于外置分卷中，需要目录路径以读取完整载荷",
-            ));
-        }
-        let offset = entry.header_size as u64 + entry.tree_size as u64 + entry.entry_offset as u64;
-        let file_len = file.metadata()?.len();
-        if u64::from(entry.entry_length) > MAX_VPK_ENTRY_SIZE
-            || offset
-                .checked_add(u64::from(entry.entry_length))
-                .is_none_or(|end| end > file_len)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "VPK 条目偏移或长度超出归档文件边界",
-            ));
-        }
-        file.seek(SeekFrom::Start(offset))?;
-        let mut buf = vec![0u8; entry.entry_length as usize];
-        file.read_exact(&mut buf)?;
-        data.extend_from_slice(&buf);
+    if entry.entry_length == 0 {
+        return Ok(data);
     }
+    let file_len = file.metadata()?.len();
+    let length = u64::from(entry.entry_length);
+    if length > MAX_VPK_ENTRY_SIZE || offset.checked_add(length).is_none_or(|end| end > file_len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            bounds_err,
+        ));
+    }
+    file.seek(SeekFrom::Start(offset))?;
+    let start = data.len();
+    data.resize(start + entry.entry_length as usize, 0);
+    file.read_exact(&mut data[start..])?;
     Ok(data)
+}
+
+pub fn read_vpk_entry(file: &mut File, entry: &VpkEntry) -> std::io::Result<Vec<u8>> {
+    if entry.entry_length > 0 && entry.archive_index != 0x7fff {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "VPK 条目数据位于外置分卷中，需要目录路径以读取完整载荷",
+        ));
+    }
+    let offset = entry.header_size as u64 + entry.tree_size as u64 + entry.entry_offset as u64;
+    read_slice_into(file, offset, entry, "VPK 条目偏移或长度超出归档文件边界")
 }
 
 /// 读取 VPK 条目载荷；当条目位于外置分卷（`archive_index != 0x7fff`）时自动按 `<stem>_{index:03}.vpk` 读取。
@@ -228,22 +250,10 @@ pub fn read_vpk_entry_from_path(
             )
         })?;
     let mut chunk_file = File::open(chunk_path)?;
-    let chunk_len = chunk_file.metadata()?.len();
-    let offset = u64::from(entry.entry_offset);
-    if u64::from(entry.entry_length) > MAX_VPK_ENTRY_SIZE
-        || offset
-            .checked_add(u64::from(entry.entry_length))
-            .is_none_or(|end| end > chunk_len)
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "外置 VPK 分卷条目偏移或长度超出文件边界",
-        ));
-    }
-    chunk_file.seek(SeekFrom::Start(offset))?;
-    let mut data = entry.preload_data.clone();
-    let mut buf = vec![0u8; entry.entry_length as usize];
-    chunk_file.read_exact(&mut buf)?;
-    data.extend_from_slice(&buf);
-    Ok(data)
+    read_slice_into(
+        &mut chunk_file,
+        u64::from(entry.entry_offset),
+        entry,
+        "外置 VPK 分卷条目偏移或长度超出文件边界",
+    )
 }

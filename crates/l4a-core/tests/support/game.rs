@@ -1,30 +1,13 @@
-use l4a_core::db::LocalDb;
+pub use super::RecordedEvents;
+
 use l4a_core::game::mock::MockGameHookBridge;
-use l4a_core::mirror::MirrorRouter;
 use l4a_core::steam::MockSteamBridge;
-use l4a_core::workshop::{SourceRoutingPolicy, SteamBridgeProvider, WorkshopResolver};
-use l4a_core::{AppPaths, EventSink, L4aEngine};
-use l4a_protocol::{AppConfig, CoreEvent};
+use l4a_core::L4aEngine;
+use l4a_protocol::AppConfig;
 use l4a_vpk::{write_vpk, VpkFileToWrite};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-
-#[derive(Default)]
-pub struct RecordedEvents(Mutex<Vec<CoreEvent>>);
-
-impl RecordedEvents {
-    #[allow(dead_code)]
-    pub fn drain(&self) -> Vec<CoreEvent> {
-        std::mem::take(&mut *self.0.lock().unwrap())
-    }
-}
-
-impl EventSink for RecordedEvents {
-    fn emit(&self, event: CoreEvent) {
-        self.0.lock().unwrap().push(event);
-    }
-}
+use std::sync::Arc;
 
 pub fn write_custom_vpk(
     path: &Path,
@@ -111,7 +94,6 @@ pub fn setup_fake_game_layout_with_hotplug(
     (exe_path, mod_dir, cfg)
 }
 
-#[allow(dead_code)]
 pub fn setup_fake_game_layout(root: &Path) -> (PathBuf, PathBuf, AppConfig) {
     setup_fake_game_layout_with_hotplug(root, true)
 }
@@ -122,23 +104,11 @@ pub fn make_engine_with_hook(
     hook_bridge: Arc<MockGameHookBridge>,
     events: Arc<RecordedEvents>,
 ) -> L4aEngine {
-    let paths = AppPaths::from_runtime_dir(root.join("runtime"));
-    let db = Arc::new(LocalDb::open(&paths.db_path).unwrap());
-    let mirror = Arc::new(MirrorRouter::empty());
-    let steam_bridge = Arc::new(MockSteamBridge::new(false));
-    let resolver = Arc::new(WorkshopResolver::new(
-        vec![Arc::new(SteamBridgeProvider::new(steam_bridge.clone()))],
-        SourceRoutingPolicy::default(),
-    ));
-    L4aEngine::with_dependencies_and_game_hook(
-        paths,
-        db,
+    super::make_engine_inner(
+        root,
         config,
-        mirror,
-        steam_bridge,
-        resolver,
-        hook_bridge,
+        Arc::new(MockSteamBridge::new(false)),
+        Some(hook_bridge),
         events,
     )
-    .unwrap()
 }

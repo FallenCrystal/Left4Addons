@@ -4,17 +4,21 @@ import {
   ArrowUpCircle,
   CloudOff,
   Download,
+  Folder,
   FolderOpen,
   Layers,
+  Map as MapIcon,
   ShieldCheck,
+  Store,
 } from 'lucide-react';
-import type { AddonNamePreference, AddonSummary } from '../../../api/ipc';
+import type { AddonDirType, AddonNamePreference, AddonSummary } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../../state/useAppController';
 import type {
   BundleCoverPresentation,
   resolveLibraryAddonCardFilter,
 } from '../../../utils/contentFilter';
+import { formatBytes } from '../../../utils/format';
 import { ContentTagChips } from '../../m3/ContentTagChips';
 import { FilterFailureBadge, FilterStatusPills } from '../../m3/ContentFilterIndicators';
 import { Button, IconButton, Switch } from '../../m3/primitives';
@@ -29,6 +33,69 @@ export function PriorityRankPill({ rank }: { rank: number | null }) {
   return (
     <span className="md-pill md-mono" data-tone={rank === 1 ? 'primary' : 'secondary'}>
       #{rank}
+    </span>
+  );
+}
+
+export function LibraryMetaLine({
+  authorText,
+  fileSize,
+  mapsCount = 0,
+  workshopId,
+  compact = false,
+}: {
+  authorText: string;
+  fileSize: number;
+  mapsCount?: number;
+  workshopId?: string | null;
+  compact?: boolean;
+}) {
+  return (
+    <div className="l4a-addon-meta">
+      <span className="l4a-truncate">{authorText}</span>
+      <span>·</span>
+      <span style={compact ? undefined : { flexShrink: 0 }}>{formatBytes(fileSize)}</span>
+      {mapsCount > 0 && (
+        <>
+          <span>·</span>
+          <span
+            style={{
+              flexShrink: compact ? undefined : 0,
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: 3,
+            }}
+          >
+            <MapIcon size={compact ? 11 : 12} />
+            {mapsCount}
+          </span>
+        </>
+      )}
+      {workshopId && (
+        <>
+          <span>·</span>
+          <span className="md-mono">#{workshopId}</span>
+        </>
+      )}
+    </div>
+  );
+}
+
+export function LibraryDirPill({
+  dir,
+  showIcon = false,
+  className,
+}: {
+  dir?: AddonDirType | null;
+  showIcon?: boolean;
+  className?: string;
+}) {
+  const { t } = useTranslation();
+  if (!dir) return null;
+  return (
+    <span className={className ? `md-pill ${className}` : 'md-pill'} data-tone="surface">
+      {showIcon && (dir === 'loading' ? <Folder size={11} /> : <Store size={11} />)}
+      {dir === 'loading' ? t('library.loadingDir') : t('library.workshopDir')}
     </span>
   );
 }

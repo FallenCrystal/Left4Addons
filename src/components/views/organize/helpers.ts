@@ -26,6 +26,20 @@ import {
 import { matchesAddonSearch } from '../../../utils/format';
 import type { AddonCover } from '../../m3/AddonCover';
 import type { FilterCardOverlay, FilterFailureBadge } from '../../m3/ContentFilterIndicators';
+import type { FolderTreeNode } from './treeHelpers';
+
+export type ItemControlKind = 'radio' | 'lockstep_linked' | 'switch';
+
+export function resolveItemControlKind(
+  folderNode: FolderTreeNode | null,
+  isWorkshopOnly: boolean,
+): ItemControlKind {
+  if (isWorkshopOnly) return 'switch';
+  const directMode = folderNode?.folder.mode ?? 'normal';
+  if (directMode === 'single' || directMode === 'single_random') return 'radio';
+  if (folderNode?.path.some((p) => p.mode === 'lockstep')) return 'lockstep_linked';
+  return 'switch';
+}
 
 export interface ProfileDiff {
   toEnable: AddonSummary[];
@@ -143,15 +157,18 @@ export function resolveBundlePresentation(
   t: ReturnType<typeof useTranslation>['t'],
 ): FilteredItemPresentation & {
   coverPres: ReturnType<typeof resolveBundleCoverPresentation>;
+  visibleMapsCount: number;
 } {
-  const coverPres = resolveBundleCoverPresentation(visibleMembers, filterCtx, {
+  const { coverPres, displayName, visibleMapsCount, revealAll } = resolveBundleCardState(
+    bundle,
+    visibleMembers,
     allMembers,
-    bundleCoverImage: bundle.coverImage,
-    bundleName: bundle.name,
-  });
-  const displayName = resolveFilteredBundleTitle(bundle, coverPres, visibleMembers, allMembers, t);
+    filterCtx,
+    t,
+  );
   return {
     coverPres,
+    visibleMapsCount,
     displayName,
     safeLabel: displayName,
     cover: {
@@ -165,9 +182,7 @@ export function resolveBundlePresentation(
     failureState: coverPres,
     blurWholeCard: coverPres.blurWholeCard,
     pendingEvaluation: coverPres.pendingEvaluation,
-    onReveal: () => {
-      for (const m of visibleMembers) filterCtx.revealCard(addonFilterKey(m.id));
-    },
+    onReveal: revealAll,
   };
 }
 

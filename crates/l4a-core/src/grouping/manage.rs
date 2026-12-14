@@ -46,15 +46,6 @@ pub async fn track_workshop_collection(
 
 /// 一键应用预设方案 (仅切换 `loading/` 目录中的模组)。
 /// 跳过 `workshop/` 目录中的模组，以免触发 Steam 重新下载。
-pub fn apply_profile(
-    db: &LocalDb,
-    profile_id: &ProfileId,
-    image_cache_dir: &Path,
-    config: &l4a_protocol::AppConfig,
-) -> Result<ProfileApplyReport, CoreError> {
-    apply_profile_checked(db, profile_id, image_cache_dir, config, |_| Ok(()))
-}
-
 pub(crate) fn apply_profile_checked(
     db: &LocalDb,
     profile_id: &ProfileId,

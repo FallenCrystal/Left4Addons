@@ -73,7 +73,7 @@ impl McpImageFetcher {
     ) -> Result<Vec<u8>, String> {
         let mut current = initial_url.clone();
         for hop in 0..=MAX_REDIRECT_HOPS {
-            let client = if is_loopback_url(&current) {
+            let client = if super::config::is_loopback_host(&current) {
                 &self.loopback_image_client
             } else {
                 &self.image_client
@@ -132,16 +132,6 @@ impl McpImageFetcher {
     }
 }
 
-fn is_loopback_url(url: &Url) -> bool {
-    url.scheme() == "http"
-        && matches!(
-            url.host_str()
-                .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
-                .as_deref(),
-            Some("127.0.0.1" | "localhost")
-        )
-}
-
 fn is_allowed_steam_image_host_and_path(host_lower: &str, path: &str) -> bool {
     if host_lower == "media.steampowered.com" {
         return true;
@@ -181,10 +171,7 @@ pub(crate) fn validate_allowed_image_url(raw: &str, allow_loopback: bool) -> Res
     };
     let host_lower = host.trim_end_matches('.').to_ascii_lowercase();
 
-    if allow_loopback
-        && parsed.scheme() == "http"
-        && matches!(host_lower.as_str(), "127.0.0.1" | "localhost")
-    {
+    if allow_loopback && super::config::is_loopback_host(&parsed) {
         return Ok(parsed);
     }
 
@@ -211,6 +198,41 @@ pub(crate) fn validate_allowed_image_url(raw: &str, allow_loopback: bool) -> Res
     Ok(parsed)
 }
 
+pub(crate) fn split_item_image_urls(
+    record: &WorkshopItemRecord,
+    gallery_limit: usize,
+    allow_loopback: bool,
+) -> (Option<Url>, Vec<Url>) {
+    let mut seen = HashSet::new();
+    let mut push_unique = |raw: &str| -> Option<Url> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let valid = validate_allowed_image_url(trimmed, allow_loopback).ok()?;
+        seen.insert(valid.as_str().to_string()).then_some(valid)
+    };
+
+    let preview_url = record.preview_url.as_deref().and_then(&mut push_unique);
+    let mut gallery_urls = Vec::new();
+    if gallery_limit > 0 {
+        for raw in record
+            .previews
+            .iter()
+            .filter(|p| p.preview_type == 0)
+            .filter_map(|p| p.url.as_deref())
+        {
+            if gallery_urls.len() >= gallery_limit {
+                break;
+            }
+            if let Some(valid) = push_unique(raw) {
+                gallery_urls.push(valid);
+            }
+        }
+    }
+    (preview_url, gallery_urls)
+}
+
 pub(crate) fn collect_item_preview_urls(
     record: &WorkshopItemRecord,
     max_images: usize,
@@ -219,32 +241,12 @@ pub(crate) fn collect_item_preview_urls(
     if max_images == 0 {
         return Vec::new();
     }
-    let mut seen = HashSet::new();
-    let mut urls = Vec::with_capacity(max_images);
-
-    let candidates = record.preview_url.iter().map(String::as_str).chain(
-        record
-            .previews
-            .iter()
-            .filter(|p| p.preview_type == 0)
-            .filter_map(|p| p.url.as_deref()),
-    );
-
-    for raw in candidates {
-        if urls.len() >= max_images {
-            break;
-        }
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(valid) = validate_allowed_image_url(trimmed, allow_loopback) {
-            if seen.insert(valid.as_str().to_string()) {
-                urls.push(valid);
-            }
-        }
-    }
-    urls
+    let (preview, gallery) = split_item_image_urls(record, max_images, allow_loopback);
+    preview
+        .into_iter()
+        .chain(gallery)
+        .take(max_images)
+        .collect()
 }
 
 /// Validates PNG/GIF/JPEG/WebP headers and bounds without decoding pixel buffers.
@@ -320,7 +322,8 @@ mod tests {
         }
 
         assert!(validate_allowed_image_url("http://127.0.0.1:18080/a.jpg", true).is_ok());
-        assert!(is_loopback_url(
+        assert!(validate_allowed_image_url("http://[::1]:18080/a.jpg", true).is_ok());
+        assert!(super::super::config::is_loopback_host(
             &Url::parse("http://localhost.:18080/a.jpg").unwrap()
         ));
     }
@@ -370,5 +373,17 @@ mod tests {
             None
         );
         assert_eq!(preview_mime(b"not an image"), None);
+    }
+
+    #[test]
+    fn preview_mime_comes_from_a_bounded_image_header() {
+        let mut gif = Vec::new();
+        image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))
+            .write_to(&mut Cursor::new(&mut gif), ImageFormat::Gif)
+            .unwrap();
+        assert_eq!(preview_mime(&gif), Some("image/gif"));
+        gif[6..8].copy_from_slice(&5000u16.to_le_bytes());
+        assert_eq!(preview_mime(&gif), None);
+        assert_eq!(preview_mime(b"<html>Not an image</html>"), None);
     }
 }

@@ -32,7 +32,7 @@ use windows_sys::Win32::System::Threading::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{IsWindow, PostMessageW, WM_NULL};
 
-use crate::engine_ops::{dispatch_rpc_json_line, HookStateMachine};
+use crate::engine_ops::{dispatch_rpc_json_line, hook_error_json, HookStateMachine};
 use crate::source_sdk::{SourceEngineBackend, INPUTSYS_SLOT_POLL_INPUT_STATE};
 use crate::win_util::{
     create_first_hook_pipe_instance, create_manual_reset_event, create_manual_reset_event_status,
@@ -120,10 +120,7 @@ fn hooked_poll_fn_addr() -> usize {
 fn drain_and_reconcile_main_thread(force_lock: bool) {
     let now = unsafe { GetTickCount64() };
     let mut guard = if force_lock {
-        match MAIN_THREAD_CTX.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        }
+        MAIN_THREAD_CTX.lock().unwrap_or_else(|p| p.into_inner())
     } else {
         match MAIN_THREAD_CTX.try_lock() {
             Ok(g) => g,
@@ -141,14 +138,7 @@ fn drain_and_reconcile_main_thread(force_lock: bool) {
             continue;
         }
         if UNLOADING.load(Ordering::Acquire) {
-            let err_json = serde_json::to_string(&HookRpcResponse::Error {
-                code: "shutting_down".to_string(),
-                message: "hook is unloading".to_string(),
-            })
-            .unwrap_or_else(|_| {
-                r#"{"status":"error","code":"shutting_down","message":"hook is unloading"}"#.into()
-            });
-            task.complete((err_json, false));
+            task.complete((hook_error_json("shutting_down", "hook is unloading"), false));
             continue;
         }
         let res = dispatch_rpc_json_line(&mut ctx.machine, &task.line);
@@ -221,16 +211,10 @@ unsafe extern "thiscall" fn hooked_poll_input_state(this: *mut c_void) {
     }
 }
 
-unsafe fn install_poll_input_state_hook(input_system: *mut c_void) -> bool {
-    if input_system.is_null() {
-        return false;
-    }
-    let vtable = unsafe { *(input_system as *const *mut usize) };
-    if vtable.is_null() {
-        return false;
-    }
-
-    let slot_ptr = unsafe { vtable.add(INPUTSYS_SLOT_POLL_INPUT_STATE) };
+unsafe fn with_writable_vtable_slot(
+    slot_ptr: *mut usize,
+    op: impl FnOnce(&AtomicUsize) -> bool,
+) -> bool {
     let mut old_prot: u32 = 0;
     if unsafe {
         VirtualProtect(
@@ -244,28 +228,7 @@ unsafe fn install_poll_input_state_hook(input_system: *mut c_void) -> bool {
         return false;
     }
 
-    let hook_addr = hooked_poll_fn_addr();
-    let orig_addr = unsafe { (*(slot_ptr as *const AtomicUsize)).load(Ordering::Acquire) };
-    if orig_addr == 0 || orig_addr == hook_addr {
-        let mut restore_dummy: u32 = 0;
-        unsafe {
-            let _ = VirtualProtect(
-                slot_ptr.cast::<c_void>(),
-                core::mem::size_of::<usize>(),
-                old_prot,
-                &mut restore_dummy,
-            );
-        }
-        return false;
-    }
-
-    // Publish ORIG_POLL_INPUT_STATE BEFORE writing the vtable slot so any concurrent reader
-    // immediately sees a valid original function pointer.
-    ORIG_POLL_INPUT_STATE.store(orig_addr, Ordering::SeqCst);
-    INPUT_VTABLE_SLOT_PTR.store(slot_ptr as usize, Ordering::SeqCst);
-    unsafe {
-        (*(slot_ptr as *const AtomicUsize)).store(hook_addr, Ordering::SeqCst);
-    }
+    let ok = op(unsafe { &*(slot_ptr as *const AtomicUsize) });
 
     let mut restore_dummy: u32 = 0;
     unsafe {
@@ -276,7 +239,34 @@ unsafe fn install_poll_input_state_hook(input_system: *mut c_void) -> bool {
             &mut restore_dummy,
         );
     }
-    true
+    ok
+}
+
+unsafe fn install_poll_input_state_hook(input_system: *mut c_void) -> bool {
+    if input_system.is_null() {
+        return false;
+    }
+    let vtable = unsafe { *(input_system as *const *mut usize) };
+    if vtable.is_null() {
+        return false;
+    }
+
+    let slot_ptr = unsafe { vtable.add(INPUTSYS_SLOT_POLL_INPUT_STATE) };
+    unsafe {
+        with_writable_vtable_slot(slot_ptr, |slot| {
+            let hook_addr = hooked_poll_fn_addr();
+            let orig_addr = slot.load(Ordering::Acquire);
+            if orig_addr == 0 || orig_addr == hook_addr {
+                return false;
+            }
+            // Publish ORIG_POLL_INPUT_STATE BEFORE writing the vtable slot so any concurrent reader
+            // immediately sees a valid original function pointer.
+            ORIG_POLL_INPUT_STATE.store(orig_addr, Ordering::SeqCst);
+            INPUT_VTABLE_SLOT_PTR.store(slot_ptr as usize, Ordering::SeqCst);
+            slot.store(hook_addr, Ordering::SeqCst);
+            true
+        })
+    }
 }
 
 /// Restores `vtable[9]` only if it still points to `hooked_poll_input_state`.
@@ -292,44 +282,21 @@ unsafe fn uninstall_poll_input_state_hook() -> bool {
         return false;
     }
 
-    let slot_ptr = slot_addr as *mut usize;
-    let mut old_prot: u32 = 0;
-    if unsafe {
-        VirtualProtect(
-            slot_ptr.cast::<c_void>(),
-            core::mem::size_of::<usize>(),
-            PAGE_READWRITE,
-            &mut old_prot,
-        )
-    } == FALSE
-    {
-        return false;
-    }
-
-    let hook_addr = hooked_poll_fn_addr();
-    let restored = unsafe {
-        (*(slot_ptr as *const AtomicUsize))
-            .compare_exchange(hook_addr, orig_addr, Ordering::SeqCst, Ordering::SeqCst)
-            .is_ok()
-    };
-
-    let mut restore_dummy: u32 = 0;
     unsafe {
-        let _ = VirtualProtect(
-            slot_ptr.cast::<c_void>(),
-            core::mem::size_of::<usize>(),
-            old_prot,
-            &mut restore_dummy,
-        );
+        with_writable_vtable_slot(slot_addr as *mut usize, |slot| {
+            slot.compare_exchange(
+                hooked_poll_fn_addr(),
+                orig_addr,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        })
     }
-    restored
 }
 
 fn prune_cancelled_tasks() {
-    let mut guard = match MAIN_THREAD_CTX.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = MAIN_THREAD_CTX.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(ctx) = guard.as_mut() {
         ctx.queue.retain(|t| !t.cancelled.load(Ordering::Acquire));
         if ctx.queue.is_empty() {
@@ -345,8 +312,7 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
             .unwrap_or_else(|_| r#"{"status":"shutting_down"}"#.into());
         return (s, true);
     }
-    let is_status_query = matches!(parsed_req, Some(HookRpcRequest::GetStatus));
-    let timeout_ms = if is_status_query {
+    let timeout_ms = if matches!(parsed_req, Some(HookRpcRequest::GetStatus)) {
         STATUS_RPC_TIMEOUT_MS
     } else {
         MUTATION_RPC_TIMEOUT_MS
@@ -354,19 +320,12 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
 
     let task = RpcTask::new(line.to_string());
     {
-        let mut guard = match MAIN_THREAD_CTX.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = MAIN_THREAD_CTX.lock().unwrap_or_else(|p| p.into_inner());
         let Some(ctx) = guard.as_mut() else {
-            let s = serde_json::to_string(&HookRpcResponse::Error {
-                code: "not_initialized".to_string(),
-                message: "main thread context unavailable".to_string(),
-            })
-            .unwrap_or_else(|_| {
-                r#"{"status":"error","code":"not_initialized","message":"unavailable"}"#.into()
-            });
-            return (s, false);
+            return (
+                hook_error_json("not_initialized", "main thread context unavailable"),
+                false,
+            );
         };
         ctx.queue.retain(|t| !t.cancelled.load(Ordering::Acquire));
         ctx.queue.push_back(Arc::clone(&task));
@@ -378,10 +337,7 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
     }
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut guard = match task.result.lock() {
-        Ok(g) => g,
-        Err(poisoned) => poisoned.into_inner(),
-    };
+    let mut guard = task.result.lock().unwrap_or_else(|p| p.into_inner());
 
     loop {
         if let Some(done) = guard.take() {
@@ -393,35 +349,29 @@ fn execute_rpc_on_main_thread(line: &str, game_hwnd: HWND, unhook_event: HANDLE)
             task.cancelled.store(true, Ordering::Release);
             drop(guard);
             prune_cancelled_tasks();
-            let s = serde_json::to_string(&HookRpcResponse::Error {
-                code: "shutting_down".to_string(),
-                message: "hook unhook requested during RPC".to_string(),
-            })
-            .unwrap_or_else(|_| {
-                r#"{"status":"error","code":"shutting_down","message":"unhook requested"}"#.into()
-            });
-            return (s, true);
+            return (
+                hook_error_json("shutting_down", "hook unhook requested during RPC"),
+                true,
+            );
         }
         let now = Instant::now();
         if now >= deadline {
             task.cancelled.store(true, Ordering::Release);
             drop(guard);
             prune_cancelled_tasks();
-
-            let s = serde_json::to_string(&HookRpcResponse::Error {
-                code: "main_thread_timeout".to_string(),
-                message: format!("timed out after {timeout_ms}ms waiting for L4D2 main thread"),
-            })
-            .unwrap_or_else(|_| {
-                r#"{"status":"error","code":"main_thread_timeout","message":"timeout"}"#.into()
-            });
-            return (s, false);
+            return (
+                hook_error_json(
+                    "main_thread_timeout",
+                    format!("timed out after {timeout_ms}ms waiting for L4D2 main thread"),
+                ),
+                false,
+            );
         }
         let slice = (deadline - now).min(Duration::from_millis(50));
-        let (next_guard, _) = match task.done.wait_timeout(guard, slice) {
-            Ok(pair) => pair,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let (next_guard, _) = task
+            .done
+            .wait_timeout(guard, slice)
+            .unwrap_or_else(|p| p.into_inner());
         guard = next_guard;
     }
 }
@@ -434,10 +384,10 @@ fn clear_unhook_event_slot() {
 
 fn clear_main_thread_ctx(blocking: bool) {
     let old = if blocking {
-        match MAIN_THREAD_CTX.lock() {
-            Ok(mut g) => g.take(),
-            Err(mut poisoned) => poisoned.get_mut().take(),
-        }
+        MAIN_THREAD_CTX
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
     } else {
         let start = Instant::now();
         loop {
@@ -460,14 +410,57 @@ fn clear_main_thread_ctx(blocking: bool) {
     RPC_PENDING.store(false, Ordering::Release);
     if let Some(mut ctx) = old {
         while let Some(task) = ctx.queue.pop_front() {
-            let s = serde_json::to_string(&HookRpcResponse::Error {
-                code: "shutting_down".to_string(),
-                message: "hook shut down".to_string(),
-            })
-            .unwrap_or_else(|_| {
-                r#"{"status":"error","code":"shutting_down","message":"shut down"}"#.into()
-            });
-            task.complete((s, true));
+            task.complete((hook_error_json("shutting_down", "hook shut down"), true));
+        }
+    }
+}
+
+/// Guarantees deterministic cleanup ordering across all early exits in `run_worker_lifecycle`:
+/// main-thread context -> `UNHOOK_EVENT_SLOT` -> `unhook_event` handle -> release & close mutex.
+struct WorkerLifecycleGuard {
+    instance_mutex: Option<HandleGuard>,
+    unhook_event: Option<HandleGuard>,
+    unhook_slot_published: bool,
+    main_ctx_initialized: bool,
+}
+
+impl WorkerLifecycleGuard {
+    fn new(instance_mutex: HandleGuard) -> Self {
+        Self {
+            instance_mutex: Some(instance_mutex),
+            unhook_event: None,
+            unhook_slot_published: false,
+            main_ctx_initialized: false,
+        }
+    }
+
+    fn clear_runtime_state(&mut self, blocking_ctx_clear: bool) {
+        if self.main_ctx_initialized {
+            self.main_ctx_initialized = false;
+            clear_main_thread_ctx(blocking_ctx_clear);
+        }
+        if self.unhook_slot_published {
+            self.unhook_slot_published = false;
+            clear_unhook_event_slot();
+        }
+        drop(self.unhook_event.take());
+    }
+
+    fn leak_mutex_for_inert_keepalive(mut self) {
+        if let Some(mutex) = self.instance_mutex.take() {
+            core::mem::forget(mutex);
+        }
+    }
+}
+
+impl Drop for WorkerLifecycleGuard {
+    fn drop(&mut self) {
+        self.clear_runtime_state(true);
+        if let Some(mutex) = self.instance_mutex.take() {
+            unsafe {
+                let _ = ReleaseMutex(mutex.raw());
+            }
+            drop(mutex);
         }
     }
 }
@@ -489,19 +482,14 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         drop(instance_mutex);
         return true;
     }
+    let mut cleanup = WorkerLifecycleGuard::new(instance_mutex);
 
     // 2. Named manual-reset lifecycle events (resetting any stale state from prior runs).
-    let ready_event = create_manual_reset_event(false, Some(&hook_ready_event_name(pid)));
-    let failed_event = create_manual_reset_event(false, Some(&hook_failed_event_name(pid)));
-    let unhook_event_res =
-        create_manual_reset_event_status(false, Some(&hook_unhook_event_name(pid)));
-
-    let (Some(ready_event), Some(failed_event), Some((unhook_event, unhook_already_existed))) =
-        (ready_event, failed_event, unhook_event_res)
-    else {
-        unsafe {
-            let _ = ReleaseMutex(instance_mutex.raw());
-        }
+    let (Some(ready_event), Some(failed_event), Some((unhook_event, unhook_already_existed))) = (
+        create_manual_reset_event(false, Some(&hook_ready_event_name(pid))),
+        create_manual_reset_event(false, Some(&hook_failed_event_name(pid))),
+        create_manual_reset_event_status(false, Some(&hook_unhook_event_name(pid))),
+    ) else {
         return true;
     };
 
@@ -513,11 +501,14 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         }
     }
 
+    let unhook_raw = unhook_event.raw();
+    cleanup.unhook_event = Some(unhook_event);
     if let Ok(mut slot) = UNHOOK_EVENT_SLOT.lock() {
-        *slot = Some(unhook_event.raw() as usize);
+        *slot = Some(unhook_raw as usize);
+        cleanup.unhook_slot_published = true;
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
             unsafe {
-                let _ = SetEvent(unhook_event.raw());
+                let _ = SetEvent(unhook_raw);
             }
         }
     }
@@ -528,10 +519,6 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         unsafe {
             let _ = SetEvent(failed_event.raw());
         }
-        clear_unhook_event_slot();
-        unsafe {
-            let _ = ReleaseMutex(instance_mutex.raw());
-        }
         return true;
     }
 
@@ -539,12 +526,8 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     let wait_start = Instant::now();
     let captured = loop {
         if SHUTDOWN_REQUESTED.load(Ordering::Acquire)
-            || unsafe { WaitForSingleObject(unhook_event.raw(), 0) } == WAIT_OBJECT_0
+            || unsafe { WaitForSingleObject(unhook_raw, 0) } == WAIT_OBJECT_0
         {
-            clear_unhook_event_slot();
-            unsafe {
-                let _ = ReleaseMutex(instance_mutex.raw());
-            }
             return true;
         }
 
@@ -556,19 +539,10 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
             unsafe {
                 let _ = SetEvent(failed_event.raw());
             }
-            clear_unhook_event_slot();
-            unsafe {
-                let _ = ReleaseMutex(instance_mutex.raw());
-            }
             return true;
         }
 
-        if unsafe { WaitForSingleObject(unhook_event.raw(), ENGINE_READY_POLL_MS) } == WAIT_OBJECT_0
-        {
-            clear_unhook_event_slot();
-            unsafe {
-                let _ = ReleaseMutex(instance_mutex.raw());
-            }
+        if unsafe { WaitForSingleObject(unhook_raw, ENGINE_READY_POLL_MS) } == WAIT_OBJECT_0 {
             return true;
         }
     };
@@ -586,39 +560,27 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         // Defer live engine observation to L4D2's main thread (PollInputState) so the worker
         // never dereferences whitelist or CNetChan pointers concurrently with the engine loop.
         let machine = HookStateMachine::new_deferred(captured.backend, true);
-        let mut guard = match MAIN_THREAD_CTX.lock() {
-            Ok(g) => g,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let mut guard = MAIN_THREAD_CTX.lock().unwrap_or_else(|p| p.into_inner());
         *guard = Some(MainThreadContext {
             machine,
             queue: VecDeque::new(),
             last_reconcile_exec_ms: now_ms,
         });
+        cleanup.main_ctx_initialized = true;
     }
 
     let pipe_name = hook_pipe_name(pid);
     let Ok(initial_pipe) = create_first_hook_pipe_instance(&pipe_name) else {
-        clear_main_thread_ctx(true);
         unsafe {
             let _ = SetEvent(failed_event.raw());
-        }
-        clear_unhook_event_slot();
-        unsafe {
-            let _ = ReleaseMutex(instance_mutex.raw());
         }
         return true;
     };
 
     if !unsafe { install_poll_input_state_hook(input_system) } {
         drop(initial_pipe);
-        clear_main_thread_ctx(true);
         unsafe {
             let _ = SetEvent(failed_event.raw());
-        }
-        clear_unhook_event_slot();
-        unsafe {
-            let _ = ReleaseMutex(instance_mutex.raw());
         }
         return true;
     }
@@ -629,10 +591,11 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
     }
 
     // 6. Run sequential overlapped pipe RPC server until Unhook event or Shutdown RPC.
+    let unhook_event_ref = cleanup.unhook_event.as_ref().expect("unhook event present");
     run_overlapped_pipe_server(
         &pipe_name,
         initial_pipe,
-        &unhook_event,
+        unhook_event_ref,
         || {
             if SHUTDOWN_REQUESTED.load(Ordering::Acquire) {
                 return true;
@@ -654,8 +617,7 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
             false
         },
         |line| {
-            let (resp_json, is_shutdown) =
-                execute_rpc_on_main_thread(line, game_hwnd, unhook_event.raw());
+            let (resp_json, is_shutdown) = execute_rpc_on_main_thread(line, game_hwnd, unhook_raw);
             if is_shutdown {
                 SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
             }
@@ -702,27 +664,15 @@ fn run_worker_lifecycle(_hmod: HMODULE) -> bool {
         }
     }
 
-    clear_main_thread_ctx(unhook_ok);
-    clear_unhook_event_slot();
-
-    unsafe {
-        if unhook_ok {
-            let _ = ReleaseMutex(instance_mutex.raw());
-        }
-    }
-    drop(unhook_event);
-    if unhook_ok {
-        drop(failed_event);
-        drop(ready_event);
-        drop(instance_mutex);
-    } else {
+    cleanup.clear_runtime_state(unhook_ok);
+    drop(ready_event);
+    if !unhook_ok {
         // Retain both the signaled manual-reset failed_event handle and the single-instance mutex
         // while this DLL remains mapped in fail-closed pass-through mode (`L4Tweak` AbortedInert
         // discipline): host `ensure_attached` / `detach_hook` fail fast, and no differently-named
         // DLL copy can acquire the mutex or re-hook on top of our vtable chain.
-        drop(ready_event);
         core::mem::forget(failed_event);
-        core::mem::forget(instance_mutex);
+        cleanup.leak_mutex_for_inert_keepalive();
     }
 
     unhook_ok

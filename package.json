@@ -22,7 +22,10 @@
     "server:run": "npm run catalog:build && cargo run -p l4a-server --"
   },
   "dependencies": {
+    "@alerix/m3-loading-indicator": "^1.0.5",
+    "@floating-ui/dom": "^1.8.0",
     "@tauri-apps/api": "^2.12.5",
+    "dequal": "^2.0.3",
     "i18next": "^26.7.2",
     "lucide-react": "^1.77.0",
     "react": "^19.3.1",

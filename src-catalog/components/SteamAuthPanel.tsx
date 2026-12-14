@@ -1,6 +1,7 @@
-import { useEffect, useState, type FormEvent } from 'react';
-import { KeyRound, QrCode, RefreshCw, ShieldCheck, UserCheck, UserX } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { RefreshCw, UserCheck, UserX } from 'lucide-react';
 import {
+  formatErrorMessage,
   getSteamStatus,
   reconnectSteam,
   setSteamRefreshToken,
@@ -10,6 +11,10 @@ import {
   switchSteamAnonymous,
   type CatalogSteamStatus,
 } from '../api';
+import { connectionTone } from './shared/statusTone';
+import { CredentialsAuthTab } from './steam/CredentialsAuthTab';
+import { QrAuthTab } from './steam/QrAuthTab';
+import { RefreshTokenTab } from './steam/RefreshTokenTab';
 
 export interface SteamAuthPanelProps {
   steam: CatalogSteamStatus;
@@ -21,25 +26,26 @@ type AuthTab = 'qr' | 'credentials' | 'token';
 
 export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPanelProps) {
   const [tab, setTab] = useState<AuthTab>('qr');
-  const [accountName, setAccountName] = useState('');
-  const [password, setPassword] = useState('');
-  const [guardCode, setGuardCode] = useState('');
-  const [tokenAccount, setTokenAccount] = useState('');
-  const [refreshToken, setRefreshToken] = useState('');
   const [busy, setBusy] = useState(false);
 
   const flow = steam.activeAuthFlow;
-  const flowActive =
+  const flowActive = Boolean(
     flow &&
-    (flow.state === 'waiting_for_scan' ||
-      flow.state === 'waiting_for_code' ||
-      flow.state === 'authenticating');
+      (flow.state === 'waiting_for_scan' ||
+        flow.state === 'waiting_for_code' ||
+        flow.state === 'authenticating'),
+  );
 
   useEffect(() => {
     if (!flowActive) return;
+    let cancelled = false;
+    let inFlight = false;
     const timer = window.setInterval(() => {
+      if (inFlight || cancelled) return;
+      inFlight = true;
       void getSteamStatus()
         .then((next) => {
+          if (cancelled) return;
           onSteamUpdated(next);
           if (
             next.activeAuthFlow?.state === 'succeeded' &&
@@ -50,97 +56,49 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
         })
         .catch(() => {
           // ignore transient poll failure
+        })
+        .finally(() => {
+          inFlight = false;
         });
     }, 2000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [flow?.state, flowActive, onNotify, onSteamUpdated]);
 
-  const handleStartQr = async () => {
+  const runSteamAction = async (
+    action: () => Promise<CatalogSteamStatus | unknown>,
+    options?: { refreshStatus?: boolean; toast?: string },
+  ) => {
     setBusy(true);
     try {
-      await startQrAuth();
-      const next = await getSteamStatus();
+      const result = await action();
+      const next = options?.refreshStatus
+        ? await getSteamStatus()
+        : (result as CatalogSteamStatus);
       onSteamUpdated(next);
+      if (options?.toast) onNotify(options.toast);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      onNotify(formatErrorMessage(err), 'error');
     } finally {
       setBusy(false);
     }
   };
 
-  const handleStartCredentials = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!accountName.trim() || !password) return;
-    setBusy(true);
-    try {
-      await startCredentialsAuth(accountName.trim(), password);
-      setPassword('');
-      const next = await getSteamStatus();
-      onSteamUpdated(next);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSubmitGuard = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!flow || !guardCode.trim()) return;
-    setBusy(true);
-    try {
-      await submitSteamGuardCode(flow.flowId, guardCode.trim());
-      setGuardCode('');
-      const next = await getSteamStatus();
-      onSteamUpdated(next);
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleSaveToken = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!tokenAccount.trim() || !refreshToken.trim()) return;
-    setBusy(true);
-    try {
-      const next = await setSteamRefreshToken(tokenAccount.trim(), refreshToken.trim());
-      setRefreshToken('');
-      onSteamUpdated(next);
-      onNotify('Refresh Token 已验证并写入 catalog.toml');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleAnonymous = async () => {
-    setBusy(true);
-    try {
-      const next = await switchSteamAnonymous();
-      onSteamUpdated(next);
-      onNotify('已切换回匿名 SteamKit CM 会话');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleReconnect = async () => {
-    setBusy(true);
-    try {
-      const next = await reconnectSteam();
-      onSteamUpdated(next);
-      onNotify('已重新建立 Steam CM 会话');
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
+  const handleStartQr = () => runSteamAction(() => startQrAuth(), { refreshStatus: true });
+  const handleStartCredentials = (accountName: string, password: string) =>
+    runSteamAction(() => startCredentialsAuth(accountName, password), { refreshStatus: true });
+  const handleSubmitGuard = (flowId: string, code: string) =>
+    runSteamAction(() => submitSteamGuardCode(flowId, code), { refreshStatus: true });
+  const handleSaveToken = (accountName: string, refreshToken: string) =>
+    runSteamAction(() => setSteamRefreshToken(accountName, refreshToken), {
+      toast: 'Refresh Token 已验证并写入 catalog.toml',
+    });
+  const handleAnonymous = () =>
+    runSteamAction(() => switchSteamAnonymous(), { toast: '已切换回匿名 SteamKit CM 会话' });
+  const handleReconnect = () =>
+    runSteamAction(() => reconnectSteam(), { toast: '已重新建立 Steam CM 会话' });
 
   return (
     <>
@@ -181,10 +139,7 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
             <UserCheck size={16} />
             <span>当前连接身份</span>
           </h3>
-          <span
-            className="cat-badge"
-            data-tone={steam.connectionState === 'connected' ? 'success' : 'warning'}
-          >
+          <span className="cat-badge" data-tone={connectionTone(steam.connectionState)}>
             {steam.connectionState}
           </span>
         </div>
@@ -212,10 +167,11 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
 
       <section className="cat-card">
         <div className="cat-card-header">
-          <div className="cat-tabs" role="tablist">
+          <div className="cat-tabs" role="tablist" aria-label="Steam 登录方式">
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'qr'}
               className="cat-tab"
               data-active={tab === 'qr' ? 'true' : 'false'}
               onClick={() => setTab('qr')}
@@ -225,6 +181,7 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'credentials'}
               className="cat-tab"
               data-active={tab === 'credentials' ? 'true' : 'false'}
               onClick={() => setTab('credentials')}
@@ -234,6 +191,7 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'token'}
               className="cat-tab"
               data-active={tab === 'token' ? 'true' : 'false'}
               onClick={() => setTab('token')}
@@ -257,147 +215,25 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
         )}
 
         {tab === 'qr' && (
-          <div className="cat-row" style={{ alignItems: 'flex-start', gap: 24 }}>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 420 }}>
-              <p style={{ margin: 0, color: 'var(--cat-text-muted)', fontSize: 13 }}>
-                使用手机 Steam App 扫描二维码即可直接签发持久化的 CM Refresh Token，无需在服务器输入账号密码。
-              </p>
-              <button
-                type="button"
-                className="cat-btn cat-btn-primary"
-                style={{ alignSelf: 'flex-start' }}
-                disabled={busy}
-                onClick={() => void handleStartQr()}
-              >
-                <QrCode size={15} />
-                <span>{flow?.kind === 'qr' && flowActive ? '刷新登录二维码' : '生成 Steam 登录二维码'}</span>
-              </button>
-              {flow?.kind === 'qr' && flow.challengeUrl && (
-                <div className="cat-kv">
-                  <span className="cat-kv-k">挑战链接 (状态: {flow.state})</span>
-                  <span className="cat-kv-v cat-mono" style={{ fontSize: 11.5 }}>
-                    {flow.challengeUrl}
-                  </span>
-                </div>
-              )}
-            </div>
-
-            {flow?.kind === 'qr' && flow.qrSvg && (
-              <div
-                className="cat-qr-box"
-                aria-label="Steam 登录二维码"
-                dangerouslySetInnerHTML={{ __html: flow.qrSvg }}
-              />
-            )}
-          </div>
+          <QrAuthTab
+            flow={flow}
+            flowActive={flowActive}
+            busy={busy}
+            onStartQr={handleStartQr}
+          />
         )}
 
         {tab === 'credentials' && (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 16, maxWidth: 480 }}>
-            <form
-              onSubmit={(e) => void handleStartCredentials(e)}
-              style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-            >
-              <div className="cat-field">
-                <label className="cat-label">Steam 登录用户名</label>
-                <input
-                  className="cat-input cat-mono"
-                  value={accountName}
-                  onChange={(e) => setAccountName(e.target.value)}
-                  placeholder="Steam 账号名 (非昵称)"
-                  required
-                />
-              </div>
-              <div className="cat-field">
-                <label className="cat-label">Steam 密码</label>
-                <input
-                  type="password"
-                  className="cat-input"
-                  value={password}
-                  onChange={(e) => setPassword(e.target.value)}
-                  placeholder="仅用于向 Steam CM 换取 Refresh Token，落盘不保存明文密码"
-                  required
-                />
-              </div>
-              <button
-                type="submit"
-                className="cat-btn cat-btn-primary"
-                style={{ alignSelf: 'flex-start' }}
-                disabled={busy || !accountName.trim() || !password}
-              >
-                <ShieldCheck size={15} />
-                <span>发起账号认证</span>
-              </button>
-            </form>
-
-            {flow?.kind === 'credentials' && flow.state === 'authenticating' && (
-              <div className="cat-banner">正在验证 Steam 登录。如手机 Steam App 收到确认请求，请在手机上批准。</div>
-            )}
-            {flow?.kind === 'credentials' && flow.state === 'waiting_for_code' && (
-                <form
-                  onSubmit={(e) => void handleSubmitGuard(e)}
-                  className="cat-banner"
-                  style={{ flexDirection: 'column', alignItems: 'stretch' }}
-                >
-                  <div>
-                    <strong>等待 Steam Guard 验证：</strong>{' '}
-                    {flow.codePrompt ?? '请在手机 Steam App 点击确认，或在下方输入邮箱/令牌 5 位验证码'}
-                  </div>
-                  <div className="cat-row">
-                    <input
-                      className="cat-input cat-mono"
-                      placeholder="输入 5 位 Steam Guard 验证码"
-                      value={guardCode}
-                      onChange={(e) => setGuardCode(e.target.value)}
-                    />
-                    <button
-                      type="submit"
-                      className="cat-btn cat-btn-primary"
-                      disabled={busy || !guardCode.trim()}
-                    >
-                      提交验证码
-                    </button>
-                  </div>
-                </form>
-              )}
-          </div>
+          <CredentialsAuthTab
+            flow={flow}
+            busy={busy}
+            onStartCredentials={handleStartCredentials}
+            onSubmitGuard={handleSubmitGuard}
+          />
         )}
 
         {tab === 'token' && (
-          <form
-            onSubmit={(e) => void handleSaveToken(e)}
-            style={{ display: 'flex', flexDirection: 'column', gap: 12, maxWidth: 520 }}
-          >
-            <div className="cat-field">
-              <label className="cat-label">Steam 登录账号名</label>
-              <input
-                className="cat-input cat-mono"
-                value={tokenAccount}
-                onChange={(e) => setTokenAccount(e.target.value)}
-                placeholder="例如 my_steam_account"
-                required
-              />
-            </div>
-            <div className="cat-field">
-              <label className="cat-label">Steam CM Refresh Token (JWT)</label>
-              <textarea
-                className="cat-textarea cat-mono"
-                value={refreshToken}
-                onChange={(e) => setRefreshToken(e.target.value)}
-                placeholder="eyAidHlwIjogIkpXVCIsICJhbGciOiAiRWREU0EiIH0..."
-                required
-              />
-            </div>
-            <button
-              type="submit"
-              className="cat-btn cat-btn-primary"
-              style={{ alignSelf: 'flex-start' }}
-              disabled={busy || !tokenAccount.trim() || !refreshToken.trim()}
-            >
-              <KeyRound size={15} />
-              <span>验证并保存 Token</span>
-            </button>
-          </form>
+          <RefreshTokenTab busy={busy} onSaveToken={handleSaveToken} />
         )}
       </section>
     </>

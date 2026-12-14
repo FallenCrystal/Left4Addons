@@ -63,32 +63,54 @@ pub(super) fn map_detail(
     })
 }
 
-pub fn build_search_files_proto(
+fn base_query_files_proto(
     app_id: u32,
-    request: &SteamSearchRequest,
+    query_type: u32,
+    file_type: u32,
+    num_per_page: u32,
 ) -> CPublishedFile_QueryFiles_Request {
-    let mut proto = CPublishedFile_QueryFiles_Request {
-        query_type: Some(request.query_type),
-        page: Some(request.page.max(1)),
-        numperpage: Some(request.num_per_page.clamp(1, 100)),
+    CPublishedFile_QueryFiles_Request {
+        query_type: Some(query_type),
+        numperpage: Some(num_per_page.clamp(1, 100)),
         appid: Some(app_id),
-        // Never restrict creator_appid to 550: L4D2 Authoring Tools maps use creator_appid=563.
-        creator_appid: None,
-        requiredtags: request.required_tags.clone(),
-        match_all_tags: Some(true),
-        search_text: request.search_text.clone(),
-        filetype: Some(request.file_type),
-        days: request.days,
+        filetype: Some(file_type),
         cache_max_age_seconds: Some(0),
-        language: Some(request.language),
         return_vote_data: Some(true),
         return_tags: Some(true),
         return_previews: Some(true),
         return_children: Some(true),
+        // Request full file_description instead of short_description: Steam truncates
+        // short_description on byte boundaries and can split multibyte UTF-8 characters.
         return_short_description: Some(false),
         return_details: Some(true),
         ..Default::default()
-    };
+    }
+}
+
+fn trim_non_empty(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+pub fn build_search_files_proto(
+    app_id: u32,
+    request: &SteamSearchRequest,
+) -> CPublishedFile_QueryFiles_Request {
+    let mut proto = base_query_files_proto(
+        app_id,
+        request.query_type,
+        request.file_type,
+        request.num_per_page,
+    );
+    proto.page = Some(request.page.max(1));
+    // Never restrict creator_appid to 550: L4D2 Authoring Tools maps use creator_appid=563.
+    proto.creator_appid = None;
+    proto.requiredtags = request.required_tags.clone();
+    proto.match_all_tags = Some(true);
+    proto.search_text = request.search_text.clone();
+    proto.days = request.days;
+    proto.language = Some(request.language);
     if let Some(target) = request
         .search_text_target
         .filter(|t| *t != SteamSearchTarget::All)
@@ -108,28 +130,9 @@ pub(super) fn build_query_files_proto(
     cursor: &str,
     num_per_page: u32,
 ) -> CPublishedFile_QueryFiles_Request {
-    let cursor_str = if cursor.trim().is_empty() {
-        "*".to_string()
-    } else {
-        cursor.trim().to_string()
-    };
-    CPublishedFile_QueryFiles_Request {
-        query_type: Some(query_type),
-        cursor: Some(cursor_str),
-        numperpage: Some(num_per_page.clamp(1, 100)),
-        appid: Some(app_id),
-        cache_max_age_seconds: Some(0),
-        filetype: Some(file_type),
-        return_vote_data: Some(true),
-        return_tags: Some(true),
-        return_previews: Some(true),
-        return_children: Some(true),
-        // Request full file_description instead of short_description: Steam truncates
-        // short_description on byte boundaries and can split multibyte UTF-8 characters.
-        return_short_description: Some(false),
-        return_details: Some(true),
-        ..Default::default()
-    }
+    let mut proto = base_query_files_proto(app_id, query_type, file_type, num_per_page);
+    proto.cursor = Some(trim_non_empty(Some(cursor)).unwrap_or_else(|| "*".to_string()));
+    proto
 }
 
 pub(super) fn can_resolve_by_id(d: &PublishedFileDetails) -> bool {
@@ -172,17 +175,7 @@ pub(super) fn details_to_record(
         .tags
         .iter()
         .filter_map(|t| {
-            t.tag
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    t.display_name
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                })
-                .map(ToString::to_string)
+            trim_non_empty(t.tag.as_deref()).or_else(|| trim_non_empty(t.display_name.as_deref()))
         })
         .collect();
 
@@ -191,56 +184,19 @@ pub(super) fn details_to_record(
         .iter()
         .map(|p| WorkshopPreview {
             preview_id: p.previewid.filter(|id| *id > 0).map(|id| id.to_string()),
-            url: p
-                .url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            youtube_video_id: p
-                .youtubevideoid
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+            url: trim_non_empty(p.url.as_deref()),
+            youtube_video_id: trim_non_empty(p.youtubevideoid.as_deref()),
             preview_type: p.preview_type.unwrap_or(0),
         })
         .collect();
 
-    let title = d
-        .title
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .unwrap_or_else(|| format!("Workshop #{wid}"));
+    let title = trim_non_empty(d.title.as_deref()).unwrap_or_else(|| format!("Workshop #{wid}"));
 
-    let description = d
-        .file_description
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or_else(|| {
-            d.short_description
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        })
-        .map(ToString::to_string);
+    let description = trim_non_empty(d.file_description.as_deref())
+        .or_else(|| trim_non_empty(d.short_description.as_deref()));
 
-    let preview_url = d
-        .preview_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
-
-    let file_url = d
-        .file_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string);
+    let preview_url = trim_non_empty(d.preview_url.as_deref());
+    let file_url = trim_non_empty(d.file_url.as_deref());
 
     WorkshopItemRecord {
         workshop_id: wid,

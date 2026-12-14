@@ -212,36 +212,6 @@
 .md-loading-indicator[data-contained='true'] {
   background-color: var(--md-sys-color-primary-container);
   color: var(--md-sys-color-on-primary-container);
-  padding: calc(var(--md-li-size) * 0.125);
-}
-
-.md-loading-rotor {
-  position: relative;
-  width: 100%;
-  height: 100%;
-  display: grid;
-  place-items: center;
-  overflow: visible;
-  transform-origin: 50% 50%;
-  animation: md-expressive-spin 3.2s linear infinite;
-}
-
-.md-loading-shape {
-  display: block;
-  width: 100%;
-  height: 100%;
-  overflow: visible;
-  transform-origin: 50% 50%;
-  will-change: transform;
-}
-
-@keyframes md-expressive-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
 }
 
 .md-progress {

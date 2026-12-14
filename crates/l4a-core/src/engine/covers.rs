@@ -12,6 +12,54 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path};
 use std::time::{Duration, SystemTime};
 
+const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
+const COVER_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+const CACHED_COVER_FORMATS: &[(&str, &str)] = &[
+    ("jpg", "image/jpeg"),
+    ("png", "image/png"),
+    ("webp", "image/webp"),
+    ("gif", "image/gif"),
+];
+
+pub(crate) fn write_cached_cover(
+    cache_dir: &Path,
+    cache_stem: &str,
+    detected: Option<image::ImageFormat>,
+    bytes: &[u8],
+    allow_gif: bool,
+) -> Option<String> {
+    // 仅当字节头通过真实图片格式探测时才落盘缓存，避免网关 HTML 错误页伪造 Content-Type 污染磁盘缓存。
+    let ext = match detected {
+        Some(image::ImageFormat::Jpeg) => "jpg",
+        Some(image::ImageFormat::Png) => "png",
+        Some(image::ImageFormat::WebP) => "webp",
+        Some(image::ImageFormat::Gif) if allow_gif => "gif",
+        _ => return None,
+    };
+    let file_name = format!("{cache_stem}.{ext}");
+    let dest = cache_dir.join(&file_name);
+    if !allow_gif && fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        return Some(file_name);
+    }
+    if let Ok(mut tmp) = tempfile::Builder::new()
+        .prefix(".ws_cover_")
+        .tempfile_in(cache_dir)
+    {
+        if tmp.write_all(bytes).is_ok() && tmp.persist(&dest).is_ok() {
+            if allow_gif {
+                for &(other_ext, _) in CACHED_COVER_FORMATS {
+                    if other_ext != ext {
+                        let _ =
+                            fs::remove_file(cache_dir.join(format!("{cache_stem}.{other_ext}")));
+                    }
+                }
+            }
+            return Some(file_name);
+        }
+    }
+    None
+}
+
 impl L4aEngine {
     pub fn read_cached_image(&self, cache_key: &str) -> Result<Vec<u8>, CoreError> {
         let key = Path::new(cache_key);
@@ -73,15 +121,6 @@ impl L4aEngine {
         url: &str,
         for_filter: bool,
     ) -> Result<(String, Vec<u8>), CoreError> {
-        const MAX_COVER_BYTES: usize = 16 * 1024 * 1024;
-        const COVER_CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
-        const CACHED_COVER_FORMATS: &[(&str, &str)] = &[
-            ("jpg", "image/jpeg"),
-            ("png", "image/png"),
-            ("webp", "image/webp"),
-            ("gif", "image/gif"),
-        ];
-
         let url = normalize_valid_remote_cover_url(url)
             .ok_or_else(|| CoreError::InvalidInput("无效的封面图片地址".into()))?;
         let https_only = self.config.read().unwrap().https_only;
@@ -103,14 +142,12 @@ impl L4aEngine {
                 hex::encode(&Sha256::digest(url.as_bytes())[..16])
             )
         };
-        let path_for_ext = |ext: &str| {
-            self.paths
-                .image_cache_dir
-                .join(format!("{cache_stem}.{ext}"))
-        };
         let mut stale_cached: Option<(&'static str, Vec<u8>)> = None;
         for &(ext, cached_mime) in CACHED_COVER_FORMATS {
-            let cache_path = path_for_ext(ext);
+            let cache_path = self
+                .paths
+                .image_cache_dir
+                .join(format!("{cache_stem}.{ext}"));
             if let Ok(meta) = fs::symlink_metadata(&cache_path) {
                 if meta.is_file() && meta.len() > 0 && meta.len() <= MAX_COVER_BYTES as u64 {
                     if let Ok(bytes) = fs::read(&cache_path) {
@@ -226,29 +263,13 @@ impl L4aEngine {
             .or(header_mime)
             .ok_or_else(|| CoreError::InvalidInput("无法识别封面图片格式".into()))?;
 
-        // 仅当字节头通过真实图片格式探测时才落盘缓存，避免网关 HTML 错误页伪造 Content-Type 污染磁盘缓存。
-        let cache_ext = match detected {
-            Some(image::ImageFormat::Jpeg) => Some("jpg"),
-            Some(image::ImageFormat::Png) => Some("png"),
-            Some(image::ImageFormat::WebP) => Some("webp"),
-            Some(image::ImageFormat::Gif) => Some("gif"),
-            _ => None,
-        };
-        if let Some(ext) = cache_ext {
-            let dest = path_for_ext(ext);
-            if let Ok(mut tmp) = tempfile::Builder::new()
-                .prefix(".ws_cover_")
-                .tempfile_in(&self.paths.image_cache_dir)
-            {
-                if tmp.write_all(&bytes).is_ok() && tmp.persist(&dest).is_ok() {
-                    for &(other_ext, _) in CACHED_COVER_FORMATS {
-                        if other_ext != ext {
-                            let _ = fs::remove_file(path_for_ext(other_ext));
-                        }
-                    }
-                }
-            }
-        }
+        write_cached_cover(
+            &self.paths.image_cache_dir,
+            &cache_stem,
+            detected,
+            &bytes,
+            true,
+        );
 
         Ok((mime, bytes))
     }

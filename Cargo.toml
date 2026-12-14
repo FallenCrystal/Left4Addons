@@ -60,7 +60,7 @@ steam-vent = "0.5.0"
 steam-vent-proto-steam = "0.5.2"
 steam-vent-proto-common = "0.5.1"
 qrcode = { version = "0.15", default-features = false, features = ["svg"] }
-pinyin = "0.11"
+pinyin = { version = "0.11", default-features = false, features = ["plain", "with_tone", "heteronym"] }
 base64 = "0.22"
 libc = "0.2"
 tauri = { version = "2.11.5", features = [] }
@@ -68,6 +68,13 @@ tauri-build = { version = "2.6.3", features = [] }
 encoding_rs = "0.8"
 tikv-jemallocator = { version = "0.7", features = ["override_allocator_on_supported_platforms"] }
 moka = { version = "0.12", default-features = false, features = ["sync"] }
+fastrand = "2"
+keyvalues-parser = "0.2"
+data-url = "0.3"
+directories = "6"
+windows-sys = "0.61"
+subtle = "2"
+rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
 
 l4a-protocol = { path = "crates/l4a-protocol" }
 l4a-logging = { path = "crates/l4a-logging" }

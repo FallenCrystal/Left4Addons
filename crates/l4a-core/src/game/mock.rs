@@ -113,10 +113,6 @@ impl MockGameHookBridge {
         }
     }
 
-    pub fn set_hook_dll_staged(&self, staged: bool) {
-        self.inner.lock().unwrap().hook_dll_staged = staged;
-    }
-
     pub fn set_detach_error(&self, err: Option<String>) {
         self.inner.lock().unwrap().detach_error = err;
     }

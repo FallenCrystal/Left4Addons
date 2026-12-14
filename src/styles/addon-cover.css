@@ -1,0 +1,260 @@
+/* ==========================================================================
+   Addon Cover Media, Overlays, Selection Check & Status Pills
+   ========================================================================== */
+.l4a-addon-cover-wrap {
+  position: relative;
+  aspect-ratio: 16 / 9;
+  width: 100%;
+  min-height: 0;
+  flex-shrink: 0;
+  background-color: var(--md-sys-color-surface-container-highest);
+  overflow: hidden;
+}
+
+.l4a-addon-cover-wrap > .l4a-card-trigger,
+.l4a-addon-cover-wrap > .l4a-cover-img,
+.l4a-addon-cover-wrap > .l4a-cover-fallback,
+.l4a-addon-cover-wrap > .l4a-cover-filtered,
+.l4a-addon-cover-wrap > .l4a-cover-blur-wrap {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+
+.l4a-cover-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.l4a-cover-fallback {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  overflow: hidden;
+}
+
+.l4a-cover-filtered {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 10px;
+  text-align: center;
+  background-color: var(--md-sys-color-surface-container-high);
+  color: var(--md-sys-color-on-surface-variant);
+  position: relative;
+  overflow: hidden;
+}
+
+.l4a-cover-filtered[data-compact='true'] {
+  padding: 2px;
+  gap: 2px;
+}
+
+.l4a-cover-filter-label {
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.l4a-cover-lazy-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid var(--md-sys-color-outline-variant);
+  background-color: var(--md-sys-color-surface-container-lowest);
+  color: var(--md-sys-color-on-surface);
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-cover-lazy-btn[data-compact='true'] {
+  padding: 4px;
+  width: 100%;
+  height: 100%;
+  border-radius: 0;
+  border: 0;
+  background-color: var(--md-sys-color-surface-container-high);
+}
+
+.l4a-cover-lazy-btn:hover {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.l4a-cover-lazy-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.l4a-cover-blur-wrap {
+  width: 100%;
+  height: 100%;
+  position: relative;
+  overflow: hidden;
+}
+
+.l4a-cover-blur-stage {
+  width: 100%;
+  height: 100%;
+  transition:
+    filter var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard),
+    transform var(--md-sys-motion-duration-short) var(--md-sys-motion-easing-standard);
+}
+
+.l4a-cover-blur-stage[data-blurred='true'] {
+  filter: blur(20px);
+  transform: scale(1.08);
+}
+
+.l4a-cover-blur-overlay {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  z-index: 2;
+}
+
+.l4a-cover-blur-overlay[data-compact='true'] {
+  inset: 0;
+  right: auto;
+  bottom: auto;
+  width: 100%;
+  height: 100%;
+  justify-content: center;
+  pointer-events: none;
+}
+
+.l4a-cover-peek-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: var(--md-sys-shape-corner-full);
+  border: 1px solid color-mix(in srgb, var(--md-sys-color-outline-variant) 80%, transparent);
+  background-color: color-mix(in srgb, var(--md-sys-color-surface-container-high) 90%, transparent);
+  color: var(--md-sys-color-on-surface);
+  font-size: 11px;
+  font-weight: 500;
+  cursor: pointer;
+  box-shadow: var(--md-sys-elevation-1);
+}
+
+.l4a-cover-peek-btn:hover {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.l4a-cover-peek-btn:focus-visible {
+  outline: 2px solid var(--md-sys-color-primary);
+  outline-offset: 2px;
+}
+
+.l4a-cover-overlay-top {
+  position: absolute;
+  top: 8px;
+  left: 8px;
+  right: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  pointer-events: none;
+}
+
+.l4a-cover-overlay-top > * {
+  pointer-events: auto;
+}
+
+.l4a-cover-overlay-top .md-pill {
+  box-shadow:
+    0 0 0 1px color-mix(in srgb, var(--md-sys-color-surface) 55%, transparent),
+    var(--md-sys-elevation-1);
+}
+
+.l4a-card-check {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--md-sys-shape-corner-small);
+  background-color: color-mix(in srgb, var(--md-sys-color-surface) 84%, transparent);
+  display: grid;
+  place-items: center;
+  visibility: hidden;
+  opacity: 0;
+}
+
+.md-card:hover .l4a-card-check,
+.md-card:focus-within .l4a-card-check,
+.md-card[data-selected='true'] .l4a-card-check,
+.l4a-card-check[data-visible='true'] {
+  visibility: visible;
+  opacity: 1;
+}
+
+.l4a-status-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.md-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: var(--md-sys-shape-corner-full);
+  font-size: 11px;
+  line-height: 16px;
+  font-weight: 500;
+  letter-spacing: 0.3px;
+  white-space: nowrap;
+}
+
+.md-pill[data-tone='surface'] {
+  background-color: color-mix(in srgb, var(--md-sys-color-surface-container-highest) 92%, transparent);
+  color: var(--md-sys-color-on-surface-variant);
+}
+
+.md-pill[data-tone='primary'] {
+  background-color: var(--md-sys-color-primary-container);
+  color: var(--md-sys-color-on-primary-container);
+}
+
+.md-pill[data-tone='secondary'] {
+  background-color: var(--md-sys-color-secondary-container);
+  color: var(--md-sys-color-on-secondary-container);
+}
+
+.md-pill[data-tone='tertiary'] {
+  background-color: var(--md-sys-color-tertiary-container);
+  color: var(--md-sys-color-on-tertiary-container);
+}
+
+.md-pill[data-tone='error'] {
+  background-color: var(--md-sys-color-error-container);
+  color: var(--md-sys-color-on-error-container);
+}

@@ -433,6 +433,52 @@ unsafe fn query_process_info_from_handle(h_proc: HANDLE) -> Option<(bool, Option
     }
 }
 
+fn is_l4d2_exe_path(exe_path: Option<&str>) -> bool {
+    exe_path.is_some_and(|p| {
+        Path::new(p)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("left4dead2.exe"))
+    })
+}
+
+unsafe fn read_remote_bytes(h_proc: HANDLE, addr: usize, dst: &mut [u8]) -> bool {
+    let mut bytes_read = 0usize;
+    unsafe {
+        ReadProcessMemory(
+            h_proc,
+            addr as *const c_void,
+            dst.as_mut_ptr().cast(),
+            dst.len(),
+            &mut bytes_read,
+        ) != 0
+            && bytes_read == dst.len()
+    }
+}
+
+unsafe fn read_remote<T: Copy>(h_proc: HANDLE, addr: usize) -> Option<T> {
+    let mut out: T = unsafe { zeroed() };
+    let mut bytes_read = 0usize;
+    let ok = unsafe {
+        ReadProcessMemory(
+            h_proc,
+            addr as *const c_void,
+            (&mut out as *mut T).cast(),
+            size_of::<T>(),
+            &mut bytes_read,
+        )
+    };
+    (ok != 0 && bytes_read == size_of::<T>()).then_some(out)
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct UnicodeString32 {
+    length: u16,
+    _max_length: u16,
+    buffer: u32,
+}
+
 unsafe fn verify_target_l4d2_process_handle(
     h_proc: HANDLE,
     expected_creation_time: Option<u64>,
@@ -443,16 +489,7 @@ unsafe fn verify_target_l4d2_process_handle(
     else {
         return false;
     };
-    if !is_wow64 {
-        return false;
-    }
-    let is_l4d2 = exe_path.as_deref().is_some_and(|p| {
-        Path::new(p)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("left4dead2.exe"))
-    });
-    if !is_l4d2 {
+    if !is_wow64 || !is_l4d2_exe_path(exe_path.as_deref()) {
         return false;
     }
     if let Some(expected_time) = expected_creation_time.filter(|&t| t != 0) {
@@ -486,16 +523,7 @@ fn find_l4d2_via_valve_window() -> Option<(u32, Option<String>, u64)> {
         let Some((is_wow64, exe_path, creation_time)) = query_process_exe_and_wow64(pid) else {
             continue;
         };
-        if !is_wow64 {
-            continue;
-        }
-        let is_l4d2 = exe_path.as_deref().is_some_and(|p| {
-            Path::new(p)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|name| name.eq_ignore_ascii_case("left4dead2.exe"))
-        });
-        if is_l4d2 {
+        if is_wow64 && is_l4d2_exe_path(exe_path.as_deref()) {
             return Some((pid, exe_path, creation_time));
         }
     }
@@ -533,8 +561,8 @@ unsafe fn probe_wow64_insecure_flag_on_handle(h_proc: HANDLE) -> InsecureProbe {
         if ntdll.is_null() {
             return InsecureProbe::Unreadable;
         }
-        let proc_addr = GetProcAddress(ntdll, c"NtQueryInformationProcess".as_ptr().cast());
-        let Some(nt_query_fn) = proc_addr else {
+        let Some(nt_query_fn) = GetProcAddress(ntdll, c"NtQueryInformationProcess".as_ptr().cast())
+        else {
             return InsecureProbe::Unreadable;
         };
         let nt_query: NtQueryInformationProcessFn = std::mem::transmute(nt_query_fn);
@@ -552,64 +580,34 @@ unsafe fn probe_wow64_insecure_flag_on_handle(h_proc: HANDLE) -> InsecureProbe {
         }
 
         // PEB32 + 0x10 -> RTL_USER_PROCESS_PARAMETERS32* (u32)
-        let mut proc_params32 = [0u8; 4];
-        let mut bytes_read: usize = 0;
-        if ReadProcessMemory(
-            h_proc,
-            (peb32_addr + 0x10) as *const c_void,
-            proc_params32.as_mut_ptr().cast(),
-            4,
-            &mut bytes_read,
-        ) == 0
-            || bytes_read != 4
-        {
+        let Some(params_addr) =
+            read_remote::<u32>(h_proc, peb32_addr + 0x10).filter(|&addr| addr != 0)
+        else {
             return InsecureProbe::Unreadable;
-        }
-        let params_addr = u32::from_le_bytes(proc_params32) as usize;
-        if params_addr == 0 {
-            return InsecureProbe::Unreadable;
-        }
+        };
 
-        // RTL_USER_PROCESS_PARAMETERS32 + 0x40 -> UNICODE_STRING32 { Length: u16, MaximumLength: u16, Buffer: u32 }
-        let mut unicode_str = [0u8; 8];
-        if ReadProcessMemory(
-            h_proc,
-            (params_addr + 0x40) as *const c_void,
-            unicode_str.as_mut_ptr().cast(),
-            8,
-            &mut bytes_read,
-        ) == 0
-            || bytes_read != 8
-        {
+        // RTL_USER_PROCESS_PARAMETERS32 + 0x40 -> UNICODE_STRING32
+        let Some(unicode_str) = read_remote::<UnicodeString32>(h_proc, params_addr as usize + 0x40)
+        else {
             return InsecureProbe::Unreadable;
-        }
-        let byte_len = u16::from_le_bytes([unicode_str[0], unicode_str[1]]) as usize;
-        let buf_addr = u32::from_le_bytes([
-            unicode_str[4],
-            unicode_str[5],
-            unicode_str[6],
-            unicode_str[7],
-        ]) as usize;
+        };
+        let byte_len = unicode_str.length as usize;
+        let buf_addr = unicode_str.buffer as usize;
         if byte_len == 0 || buf_addr == 0 {
             return InsecureProbe::Unreadable;
         }
 
         let clamped_bytes = (byte_len & !1).min(65_536);
         let mut raw = vec![0u8; clamped_bytes];
-        if ReadProcessMemory(
-            h_proc,
-            buf_addr as *const c_void,
-            raw.as_mut_ptr().cast(),
-            clamped_bytes,
-            &mut bytes_read,
-        ) == 0
-            || bytes_read != clamped_bytes
-        {
+        if !read_remote_bytes(h_proc, buf_addr, &mut raw) {
             return InsecureProbe::Unreadable;
         }
 
-        let wide: Vec<u16> = (0..(clamped_bytes / 2))
-            .map(|i| u16::from_le_bytes([raw[i * 2], raw[i * 2 + 1]]))
+        let wide: Vec<u16> = raw
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         let cmdline = String::from_utf16_lossy(&wide);
 
@@ -772,15 +770,7 @@ fn resolve_remote_module_export(
     export_name: &str,
 ) -> Option<usize> {
     let rva = find_pe32_export_rva(module_size, export_name, |rva, dst| unsafe {
-        let mut read = 0usize;
-        ReadProcessMemory(
-            h_proc,
-            (module_base + rva as usize) as *const c_void,
-            dst.as_mut_ptr().cast(),
-            dst.len(),
-            &mut read,
-        ) != 0
-            && read == dst.len()
+        read_remote_bytes(h_proc, module_base + rva as usize, dst)
     })?;
     Some(module_base + rva as usize)
 }
@@ -1039,55 +1029,61 @@ fn send_pipe_rpc_internal(
 }
 
 fn is_event_handle_signaled(handle: Option<&HandleGuard>) -> bool {
-    let Some(g) = handle else {
-        return false;
-    };
-    unsafe { WaitForSingleObject(g.0, 0) == WAIT_OBJECT_0 }
+    handle.is_some_and(|g| unsafe { WaitForSingleObject(g.0, 0) == WAIT_OBJECT_0 })
+}
+
+fn is_event_or_named_signaled(handle: Option<&HandleGuard>, name: &str) -> bool {
+    is_event_handle_signaled(handle) || is_named_event_signaled(name)
 }
 
 fn create_or_open_manual_event(name: &str) -> Option<HandleGuard> {
     let wide = to_wide_nul(name);
     let h = unsafe { CreateEventW(null(), 1, 0, wide.as_ptr()) };
-    if h.is_null() || h == INVALID_HANDLE_VALUE {
-        None
-    } else {
-        Some(HandleGuard(h))
+    (!h.is_null() && h != INVALID_HANDLE_VALUE).then_some(HandleGuard(h))
+}
+
+fn with_named_event<R>(name: &str, access: u32, f: impl FnOnce(HANDLE) -> R) -> Option<R> {
+    let wide = to_wide_nul(name);
+    unsafe {
+        let h = OpenEventW(access, 0, wide.as_ptr());
+        if h.is_null() {
+            return None;
+        }
+        let _guard = HandleGuard(h);
+        Some(f(h))
     }
 }
 
 fn is_named_event_signaled(name: &str) -> bool {
-    let wide = to_wide_nul(name);
-    unsafe {
-        let h = OpenEventW(SYNCHRONIZE, 0, wide.as_ptr());
-        if h.is_null() {
-            return false;
-        }
-        let _guard = HandleGuard(h);
+    with_named_event(name, SYNCHRONIZE, |h| unsafe {
         WaitForSingleObject(h, 0) == WAIT_OBJECT_0
-    }
+    })
+    .unwrap_or(false)
 }
 
 fn signal_named_event(name: &str) -> bool {
-    let wide = to_wide_nul(name);
-    unsafe {
-        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
-        if h.is_null() {
-            return false;
-        }
-        let _guard = HandleGuard(h);
-        SetEvent(h) != 0
-    }
+    with_named_event(name, EVENT_MODIFY_STATE, |h| unsafe { SetEvent(h) != 0 }).unwrap_or(false)
 }
 
 fn reset_named_event(name: &str) {
-    let wide = to_wide_nul(name);
-    unsafe {
-        let h = OpenEventW(EVENT_MODIFY_STATE, 0, wide.as_ptr());
-        if !h.is_null() {
-            let _guard = HandleGuard(h);
-            let _ = ResetEvent(h);
-        }
-    }
+    let _ = with_named_event(name, EVENT_MODIFY_STATE, |h| unsafe {
+        let _ = ResetEvent(h);
+    });
+}
+
+fn probe_verified_hook_status(pid: u32, connect_timeout_ms: u32) -> Option<HookRuntimeSnapshot> {
+    let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
+        pid,
+        &HookRpcRequest::GetStatus,
+        connect_timeout_ms,
+        PIPE_STATUS_IO_TIMEOUT_MS,
+    ) else {
+        return None;
+    };
+    (snapshot.pid == pid
+        && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
+        && snapshot.insecure_verified)
+        .then_some(snapshot)
 }
 
 impl GameHookBridge for WindowsGameHookBridge {
@@ -1108,16 +1104,7 @@ impl GameHookBridge for WindowsGameHookBridge {
     }
 
     fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
-        let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
-            pid,
-            &HookRpcRequest::GetStatus,
-            500,
-            PIPE_STATUS_IO_TIMEOUT_MS,
-        ) else {
-            return None;
-        };
-        (snapshot.protocol_version == HOOK_PROTOCOL_VERSION && snapshot.insecure_verified)
-            .then_some(snapshot)
+        probe_verified_hook_status(pid, 500)
     }
 
     fn hook_is_present(&self, pid: u32) -> bool {
@@ -1216,9 +1203,7 @@ impl GameHookBridge for WindowsGameHookBridge {
                 return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
             }
             ModulePresence::Present { .. } => {
-                if is_event_handle_signaled(failed_event_guard.as_ref())
-                    || is_named_event_signaled(&failed_name)
-                {
+                if is_event_or_named_signaled(failed_event_guard.as_ref(), &failed_name) {
                     tracing::warn!(
                         pid,
                         "In-process hook is in fail-closed pass-through mode due to a vtable conflict"
@@ -1389,47 +1374,23 @@ impl GameHookBridge for WindowsGameHookBridge {
         let deadline = Instant::now() + Duration::from_secs(20);
 
         while Instant::now() < deadline {
-            if is_event_handle_signaled(failed_event_guard.as_ref())
-                || is_named_event_signaled(&failed_name)
-            {
+            if is_event_or_named_signaled(failed_event_guard.as_ref(), &failed_name) {
                 tracing::warn!(pid, "In-process hook initialization self-check failed");
                 return Err(CoreError::Conflict(
                     "game.errors.hookSelfCheckFailed".into(),
                 ));
             }
-            if is_event_handle_signaled(ready_event_guard.as_ref())
-                || is_named_event_signaled(&ready_name)
-            {
-                if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
-                    pid,
-                    &HookRpcRequest::GetStatus,
-                    1_000,
-                    PIPE_STATUS_IO_TIMEOUT_MS,
-                ) {
-                    if snapshot.pid == pid
-                        && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
-                        && snapshot.insecure_verified
-                    {
-                        return Ok(snapshot);
-                    }
-                }
-            } else if let Ok(HookRpcResponse::Status { snapshot }) = send_pipe_rpc(
-                pid,
-                &HookRpcRequest::GetStatus,
-                100,
-                PIPE_STATUS_IO_TIMEOUT_MS,
-            ) {
-                if snapshot.pid == pid
-                    && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
-                    && snapshot.insecure_verified
-                {
-                    return Ok(snapshot);
-                }
+            let connect_timeout_ms =
+                if is_event_or_named_signaled(ready_event_guard.as_ref(), &ready_name) {
+                    1_000
+                } else {
+                    100
+                };
+            if let Some(snapshot) = probe_verified_hook_status(pid, connect_timeout_ms) {
+                return Ok(snapshot);
             }
             if matches!(query_any_hook_module(pid), ModulePresence::Absent) {
-                if is_event_handle_signaled(failed_event_guard.as_ref())
-                    || is_named_event_signaled(&failed_name)
-                {
+                if is_event_or_named_signaled(failed_event_guard.as_ref(), &failed_name) {
                     tracing::warn!(pid, "In-process hook exited after self-check failure");
                     return Err(CoreError::Conflict(
                         "game.errors.hookSelfCheckFailed".into(),

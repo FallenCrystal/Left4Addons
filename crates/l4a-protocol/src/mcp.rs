@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogMcpToolDescriptionsDto {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -12,6 +13,7 @@ pub struct CatalogMcpToolDescriptionsDto {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogMcpConfigDto {
     pub enabled: bool,
@@ -62,14 +64,17 @@ impl Default for CatalogMcpConfigDto {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogMcpStatus {
     pub config: CatalogMcpConfigDto,
     #[serde(default)]
     pub config_revision: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<String>", optional))]
     pub default_instructions: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<CatalogMcpToolDescriptionsDto>", optional))]
     pub default_tool_descriptions: CatalogMcpToolDescriptionsDto,
     pub active: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

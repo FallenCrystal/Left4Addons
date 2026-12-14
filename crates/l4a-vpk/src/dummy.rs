@@ -58,17 +58,7 @@ pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
         .unwrap_or("Workshop Addon");
     let mut addon_title = strip_vpk_suffixes(raw_file_name).to_string();
 
-    if let Some(key) = archive
-        .entries
-        .keys()
-        .find(|k| {
-            let lower = k.to_ascii_lowercase();
-            lower == "addoninfo.txt"
-                || lower.ends_with("/addoninfo.txt")
-                || lower.ends_with("\\addoninfo.txt")
-        })
-        .cloned()
-    {
+    if let Some(key) = archive.find_entry_by_basename(&["addoninfo.txt"]) {
         if let Some(entry) = archive.entries.get(&key) {
             if let Ok(bytes) =
                 read_vpk_entry_from_path(original_vpk_path.as_ref(), &mut archive.file, entry)
@@ -90,17 +80,7 @@ pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let mut files_to_write = Vec::new();
     for (ext, target) in [("jpg", "addonimage.jpg"), ("vtf", "addonimage.vtf")] {
-        let found = archive
-            .entries
-            .keys()
-            .find(|k| {
-                let lower = k.to_ascii_lowercase();
-                lower == target
-                    || lower.ends_with(&format!("/{target}"))
-                    || lower.ends_with(&format!("\\{target}"))
-            })
-            .cloned();
-        if let Some(key) = found {
+        if let Some(key) = archive.find_entry_by_basename(&[target]) {
             if let Some(entry) = archive.entries.get(&key) {
                 if let Ok(bytes) =
                     read_vpk_entry_from_path(original_vpk_path.as_ref(), &mut archive.file, entry)
@@ -246,17 +226,7 @@ fn read_archive_addoninfo_kv(
     path: &Path,
     archive: &mut crate::reader::VpkArchive,
 ) -> (String, BTreeMap<String, String>) {
-    let Some(key) = archive
-        .entries
-        .keys()
-        .find(|k| {
-            let lower = k.to_ascii_lowercase();
-            lower == "addoninfo.txt"
-                || lower.ends_with("/addoninfo.txt")
-                || lower.ends_with("\\addoninfo.txt")
-        })
-        .cloned()
-    else {
+    let Some(key) = archive.find_entry_by_basename(&["addoninfo.txt"]) else {
         return (String::new(), BTreeMap::new());
     };
     let Some(entry) = archive.entries.get(&key) else {

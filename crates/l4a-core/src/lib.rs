@@ -1,3 +1,6 @@
+#[cfg(test)]
+extern crate self as l4a_core;
+
 pub mod config;
 pub mod db;
 mod download_gate;

@@ -47,7 +47,6 @@ const FS_SLOT_ASYNC_FINISH_ALL: usize = 42; // +0x0A8 (`void AsyncFinishAll(int)
 const FS_SLOT_ASYNC_SUSPEND: usize = 45; // +0x0B4 (`void AsyncSuspend()`, retail `ResourceLocker`)
 const FS_SLOT_ASYNC_RESUME: usize = 46; // +0x0B8 (`void AsyncResume()`, retail `ResourceLocker`)
 const FS_SLOT_REGISTER_FILE_WHITELIST: usize = 92; // +0x170 (`filesystem_stdio.dll+0x49A0`, `mov edi, [esi+0x10]`)
-const FS_SLOT_ADD_VPK_FILE: usize = 107; // +0x1AC
 const FS_SLOT_REMOVE_VPK_FILE: usize = 108; // +0x1B0 (returns void in binary; do NOT type as bool!)
 const FS_SLOT_REORDER_OR_ADD_VPK_FILE: usize = 109; // +0x1B4
 const FS_SLOT_GET_VPK_FILE_NAMES: usize = 110; // +0x1B8
@@ -115,49 +114,36 @@ const FSOLID_NOT_SOLID: u16 = 0x0004;
 // InputSystemVersion001 (`CInputSystem` primary vtable in `inputsystem.dll`)
 pub const INPUTSYS_SLOT_POLL_INPUT_STATE: usize = 9; // +0x024 (`engine.dll` +0x1FFC88 -> `inputsystem.dll+0x2CD0`)
 
-type CreateInterfaceFn = unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void;
-
-type FsGetSearchPathFn =
-    unsafe extern "thiscall" fn(*mut c_void, *const c_char, bool, *mut c_char, i32) -> i32;
-type FsAsyncFinishAllFn = unsafe extern "thiscall" fn(*mut c_void, i32);
-type FsAsyncSuspendFn = unsafe extern "thiscall" fn(*mut c_void);
-type FsAsyncResumeFn = unsafe extern "thiscall" fn(*mut c_void);
-type FsAddVpkFileFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char, i32) -> *mut c_void;
-type FsRemoveVpkFileFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char);
-type FsReorderOrAddVpkFileFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char, i32);
-type FsGetVpkFileNamesFn = unsafe extern "thiscall" fn(*mut c_void, *mut CUtlVectorUtlString);
-
-type MemAllocFreeFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void);
-
-type EngineIsInGameFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
-type EngineIsConnectedFn = unsafe extern "thiscall" fn(*mut c_void) -> bool;
-type EngineGetLevelNameFn = unsafe extern "thiscall" fn(*mut c_void) -> *const c_char;
-type EngineGetNetChannelInfoFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
-type EngineExecuteClientCmdFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char);
-
 type GetBaseLocalClientFn = unsafe extern "C" fn() -> *mut c_void;
 type PureWhitelistIsFullyPureFn = unsafe extern "thiscall" fn(*const c_void) -> bool;
-type NetMsgGetIntFn = unsafe extern "thiscall" fn(*const c_void) -> i32;
-type NetMsgGetNameFn = unsafe extern "thiscall" fn(*const c_void) -> *const c_char;
-
-type MatSysVoidFn = unsafe extern "thiscall" fn(*mut c_void);
-type MatSysLockFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
-type MatSysUnlockFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void);
-
-type CvarFindCommandFn = unsafe extern "thiscall" fn(*mut c_void, *const c_char) -> *mut c_void;
 type ConCommandCallbackV1Fn = unsafe extern "C" fn();
-
-type ClientReloadSystemsFn = unsafe extern "thiscall" fn(*mut c_void);
-type ClientEntListGetClientEntityFn = unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void;
-type ClientEntityGetBaseAnimatingFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
-type ClientAnimatingOnNewModelFn = unsafe extern "thiscall" fn(*mut c_void) -> *mut c_void;
 
 type ServerNextEntFn = unsafe extern "thiscall" fn(*mut c_void, *mut c_void) -> *mut c_void;
 type RtDynamicCastFn =
     unsafe extern "C" fn(*mut c_void, i32, *const c_void, *const c_void, i32) -> *mut c_void;
 type StudioDestroyBoneCacheFn = unsafe extern "C" fn(u32);
 type ServerThiscallVoidFn = unsafe extern "thiscall" fn(*mut c_void);
-type CollisionSetSolidFlagsFn = unsafe extern "thiscall" fn(*mut c_void, i32);
+
+macro_rules! vcall {
+    (try $obj:expr, $slot:expr, ($($arg:expr => $arg_ty:ty),* $(,)?) -> $ret:ty) => {{
+        let obj: *mut c_void = $obj;
+        match vtable_fn(obj, $slot) {
+            Some(raw_fn) => {
+                let f: unsafe extern "thiscall" fn(*mut c_void, $($arg_ty),*) -> $ret =
+                    core::mem::transmute(raw_fn.as_ptr());
+                Some(f(obj, $($arg),*))
+            }
+            None => None,
+        }
+    }};
+    ($obj:expr, $slot:expr, ($($arg:expr => $arg_ty:ty),* $(,)?) -> $ret:ty) => {{
+        let obj: *mut c_void = $obj;
+        let raw_fn = vtable_fn(obj, $slot).expect("vtable slot must be non-null");
+        let f: unsafe extern "thiscall" fn(*mut c_void, $($arg_ty),*) -> $ret =
+            core::mem::transmute(raw_fn.as_ptr());
+        f(obj, $($arg),*)
+    }};
+}
 
 /// Binary-verified Source Engine `CUtlString` (`0x10` bytes in L4D2 `filesystem_stdio.dll`).
 #[repr(C)]
@@ -250,7 +236,8 @@ unsafe fn query_interface_raw(
         return None;
     }
     let proc = unsafe { GetProcAddress(hmod, c"CreateInterface".as_ptr().cast::<u8>()) }?;
-    let create_interface: CreateInterfaceFn = unsafe { core::mem::transmute(proc) };
+    let create_interface: unsafe extern "C" fn(*const c_char, *mut i32) -> *mut c_void =
+        unsafe { core::mem::transmute(proc) };
 
     for ver in iface_versions {
         let mut rc = 0i32;
@@ -282,36 +269,45 @@ unsafe fn resolve_tier0_mem_alloc() -> Option<*mut c_void> {
 }
 
 #[inline]
-unsafe fn vtable_fn(instance: *mut c_void, slot: usize) -> *const c_void {
-    let vtable = unsafe { *(instance as *const *const *const c_void) };
-    unsafe { *vtable.add(slot) }
+unsafe fn vtable_fn(instance: *mut c_void, slot: usize) -> Option<core::ptr::NonNull<c_void>> {
+    if instance.is_null() {
+        return None;
+    }
+    let vtable = unsafe { *(instance as *const *const *mut c_void) };
+    if vtable.is_null() {
+        return None;
+    }
+    core::ptr::NonNull::new(unsafe { *vtable.add(slot) })
+}
+
+unsafe fn find_concommand_callback(
+    cvar: *mut c_void,
+    name: &core::ffi::CStr,
+    disallowed_flags_mask: u8,
+) -> Option<usize> {
+    if cvar.is_null() {
+        return None;
+    }
+    let cmd = unsafe {
+        vcall!(try cvar, CVAR_SLOT_FIND_COMMAND, (name.as_ptr() => *const c_char) -> *mut c_void)
+    }?;
+    if cmd.is_null() {
+        return None;
+    }
+    let callback_flags = unsafe { *cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_FLAGS) };
+    if (callback_flags & disallowed_flags_mask) != 0 {
+        return None;
+    }
+    let addr = unsafe { *(cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_V1) as *const usize) };
+    (addr != 0).then_some(addr)
 }
 
 /// Resolves `r_flushlod`'s synchronous 0-arg `FnCommandCallbackVoid_t` (`engine.dll+0xD83A0`)
 /// directly from `VEngineCvar007::FindCommand("r_flushlod")` without hardcoding RVAs.
 unsafe fn resolve_r_flushlod_callback(cvar: *mut c_void) -> Option<ConCommandCallbackV1Fn> {
-    if cvar.is_null() {
-        return None;
-    }
-    let raw_find = unsafe { vtable_fn(cvar, CVAR_SLOT_FIND_COMMAND) };
-    if raw_find.is_null() {
-        return None;
-    }
-    let find_cmd: CvarFindCommandFn = unsafe { core::mem::transmute(raw_find) };
-    let cmd = unsafe { find_cmd(cvar, c"r_flushlod".as_ptr()) };
-    if cmd.is_null() {
-        return None;
-    }
-    // Verify bitfield byte at +0x20 has m_bUsingNewCommandCallback == 0 && m_bUsingCommandCallbackInterface == 0
-    // (bits 1 and 2 clear; verified in dump at engine.dll+0x6038DC where +0x20 == 0).
-    let callback_flags = unsafe { *cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_FLAGS) };
-    if (callback_flags & 0x06) != 0 {
-        return None;
-    }
-    unsafe {
-        *(cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_V1)
-            as *const Option<ConCommandCallbackV1Fn>)
-    }
+    // Require m_bUsingNewCommandCallback == 0 && m_bUsingCommandCallbackInterface == 0 (bits 1 & 2 clear).
+    let addr = unsafe { find_concommand_callback(cvar, c"r_flushlod", 0x06) }?;
+    Some(unsafe { core::mem::transmute::<usize, ConCommandCallbackV1Fn>(addr) })
 }
 
 #[derive(Clone, Copy)]
@@ -332,15 +328,21 @@ struct CUtlVectorPtr {
 
 const _: () = assert!(core::mem::size_of::<CUtlVectorPtr>() == 0x14);
 
-unsafe fn query_pe32_image_bounds(module_name: &str) -> Option<(usize, usize)> {
+struct Pe32NtHeaders {
+    base: usize,
+    nt: usize,
+    opt: usize,
+    size_of_image: usize,
+}
+
+unsafe fn parse_pe32_nt_headers(module_name: &str) -> Option<Pe32NtHeaders> {
     let mod_w = wide_null(module_name);
     let hmod = unsafe { GetModuleHandleW(mod_w.as_ptr()) };
     if hmod.is_null() {
         return None;
     }
     let base = hmod as usize;
-    let dos_magic = unsafe { core::ptr::read_unaligned(base as *const u16) };
-    if dos_magic != 0x5A4D {
+    if unsafe { core::ptr::read_unaligned(base as *const u16) } != 0x5A4D {
         return None;
     }
     let lfanew = unsafe { core::ptr::read_unaligned((base + 0x3C) as *const i32) };
@@ -348,17 +350,25 @@ unsafe fn query_pe32_image_bounds(module_name: &str) -> Option<(usize, usize)> {
         return None;
     }
     let nt = base.wrapping_add(lfanew as usize);
-    let pe_sig = unsafe { core::ptr::read_unaligned(nt as *const u32) };
-    if pe_sig != 0x0000_4550 {
+    if unsafe { core::ptr::read_unaligned(nt as *const u32) } != 0x0000_4550 {
         return None;
     }
     let opt = nt + 24;
-    let opt_magic = unsafe { core::ptr::read_unaligned(opt as *const u16) };
-    if opt_magic != 0x010B {
+    if unsafe { core::ptr::read_unaligned(opt as *const u16) } != 0x010B {
         return None;
     }
     let size_of_image = unsafe { core::ptr::read_unaligned((opt + 56) as *const u32) } as usize;
-    (size_of_image >= 0x1000).then_some((base, size_of_image))
+    (size_of_image >= 0x1000).then_some(Pe32NtHeaders {
+        base,
+        nt,
+        opt,
+        size_of_image,
+    })
+}
+
+unsafe fn query_pe32_image_bounds(module_name: &str) -> Option<(usize, usize)> {
+    let pe = unsafe { parse_pe32_nt_headers(module_name) }?;
+    Some((pe.base, pe.size_of_image))
 }
 
 #[inline]
@@ -421,11 +431,11 @@ unsafe fn decode_e8_call_target(call_addr: usize, bounds: (usize, usize)) -> Opt
     if !addr_in_bounds(call_addr, 5, bounds) {
         return None;
     }
-    let op = unsafe { *(call_addr as *const u8) };
-    if op != 0xE8 {
+    let bytes = unsafe { core::slice::from_raw_parts(call_addr as *const u8, 5) };
+    if bytes[0] != 0xE8 {
         return None;
     }
-    let rel = unsafe { core::ptr::read_unaligned((call_addr + 1) as *const i32) };
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let target = (call_addr as u32).wrapping_add(5).wrapping_add(rel as u32) as usize;
     addr_in_bounds(target, 8, bounds).then_some(target)
 }
@@ -439,32 +449,15 @@ unsafe fn resolve_pure_whitelist_introspection(
     cvar: *mut c_void,
     engine_bounds: (usize, usize),
 ) -> Option<PureWhitelistIntrospection> {
-    if engine_client.is_null() || cvar.is_null() {
-        return None;
-    }
-    let slot26 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_IN_GAME) } as usize;
-    let slot27 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_CONNECTED) } as usize;
+    let slot26 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_IN_GAME) }?.as_ptr() as usize;
+    let slot27 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_CONNECTED) }?.as_ptr() as usize;
     let get_cl = unsafe { decode_e8_call_target(slot26, engine_bounds) }?;
     if unsafe { decode_e8_call_target(slot27, engine_bounds) } != Some(get_cl) {
         return None;
     }
 
-    let raw_find = unsafe { vtable_fn(cvar, CVAR_SLOT_FIND_COMMAND) };
-    if raw_find.is_null() {
-        return None;
-    }
-    let find_cmd: CvarFindCommandFn = unsafe { core::mem::transmute(raw_find) };
-    let cmd = unsafe { find_cmd(cvar, c"sv_pure".as_ptr()) };
-    if cmd.is_null() {
-        return None;
-    }
     // `sv_pure` uses `FnCommandCallback_t` (`m_bUsingNewCommandCallback == 1`, `m_bUsingCommandCallbackInterface == 0`).
-    let callback_flags = unsafe { *cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_FLAGS) };
-    if (callback_flags & 0x04) != 0 {
-        return None;
-    }
-    let sv_pure_fn =
-        unsafe { *(cmd.cast::<u8>().add(CONCOMMAND_OFFSET_CALLBACK_V1) as *const usize) };
+    let sv_pure_fn = unsafe { find_concommand_callback(cvar, c"sv_pure", 0x04) }?;
     if !addr_in_bounds(sv_pure_fn, 0xE0, engine_bounds) {
         return None;
     }
@@ -530,54 +523,31 @@ unsafe fn verify_fs_whitelist_ptr_layout(file_system: *mut c_void) -> bool {
     let Some(fs_bounds) = (unsafe { query_pe32_image_bounds("filesystem_stdio.dll") }) else {
         return false;
     };
-    let slot_fn = unsafe { vtable_fn(file_system, FS_SLOT_REGISTER_FILE_WHITELIST) } as usize;
+    let Some(slot_ptr) = (unsafe { vtable_fn(file_system, FS_SLOT_REGISTER_FILE_WHITELIST) })
+    else {
+        return false;
+    };
+    let slot_fn = slot_ptr.as_ptr() as usize;
     if !addr_in_bounds(slot_fn, 0x30, fs_bounds) {
         return false;
     }
-    for off in 0..0x2Cusize {
-        let p = (slot_fn + off) as *const u8;
-        if unsafe {
-            *p == 0x8B && *p.add(1) == 0x7E && *p.add(2) == (FS_WHITELIST_PTR_OFFSET as u8)
-        } {
-            return true;
-        }
-    }
-    false
+    let code = unsafe { core::slice::from_raw_parts(slot_fn as *const u8, 0x30) };
+    code[..0x2E]
+        .windows(3)
+        .any(|w| w == [0x8B, 0x7E, FS_WHITELIST_PTR_OFFSET as u8])
 }
 
 /// Enumerates committed, initialized, non-executable, non-discardable PE32 data sections
 /// (`.rdata` / `.data`) so RTTI & vtable scans never touch uncommitted BSS/gap pages.
 unsafe fn query_pe32_data_sections(module_name: &str) -> Option<Vec<(usize, usize)>> {
-    let mod_w = wide_null(module_name);
-    let hmod = unsafe { GetModuleHandleW(mod_w.as_ptr()) };
-    if hmod.is_null() {
-        return None;
-    }
-    let base = hmod as usize;
-    let dos_magic = unsafe { core::ptr::read_unaligned(base as *const u16) };
-    if dos_magic != 0x5A4D {
-        return None;
-    }
-    let lfanew = unsafe { core::ptr::read_unaligned((base + 0x3C) as *const i32) };
-    if !(0x40..=0x1000).contains(&lfanew) {
-        return None;
-    }
-    let nt = base.wrapping_add(lfanew as usize);
-    if unsafe { core::ptr::read_unaligned(nt as *const u32) } != 0x0000_4550 {
-        return None;
-    }
-    let num_sections = unsafe { core::ptr::read_unaligned((nt + 6) as *const u16) } as usize;
-    let opt_hdr_size = unsafe { core::ptr::read_unaligned((nt + 20) as *const u16) } as usize;
+    let pe = unsafe { parse_pe32_nt_headers(module_name) }?;
+    let num_sections = unsafe { core::ptr::read_unaligned((pe.nt + 6) as *const u16) } as usize;
+    let opt_hdr_size = unsafe { core::ptr::read_unaligned((pe.nt + 20) as *const u16) } as usize;
     if !(1..=64).contains(&num_sections) || opt_hdr_size < 0xE0 {
         return None;
     }
-    let opt = nt + 24;
-    if unsafe { core::ptr::read_unaligned(opt as *const u16) } != 0x010B {
-        return None;
-    }
-    let size_of_image = unsafe { core::ptr::read_unaligned((opt + 56) as *const u32) } as usize;
-    let bounds = (base, size_of_image);
-    let sec_table = opt + opt_hdr_size;
+    let bounds = (pe.base, pe.size_of_image);
+    let sec_table = pe.opt + opt_hdr_size;
     if !addr_in_bounds(sec_table, num_sections * 40, bounds) {
         return None;
     }
@@ -602,7 +572,7 @@ unsafe fn query_pe32_data_sections(module_name: &str) -> Option<Vec<(usize, usiz
             continue;
         }
         let span = virtual_size.min(raw_size);
-        let sec_start = base.wrapping_add(virtual_addr);
+        let sec_start = pe.base.wrapping_add(virtual_addr);
         if addr_in_bounds(sec_start, span, bounds) {
             sections.push((sec_start, span));
         }
@@ -779,7 +749,7 @@ impl ServerAnimIntrospection {
         if list_mem.is_null() {
             return;
         }
-        let set_solid_flags: CollisionSetSolidFlagsFn =
+        let set_solid_flags: unsafe extern "thiscall" fn(*mut c_void, i32) =
             unsafe { core::mem::transmute(sync.set_solid_flags_va as usize) };
         let cap = (num_bones as usize).min(256);
         for i in 0..cap {
@@ -815,7 +785,8 @@ unsafe fn resolve_server_anim_introspection() -> Option<ServerAnimIntrospection>
         )
     }?;
 
-    let inv_fn = unsafe { vtable_fn(server_game_dll, SERVER_SLOT_INVALIDATE_MDL_CACHE) } as usize;
+    let inv_fn =
+        unsafe { vtable_fn(server_game_dll, SERVER_SLOT_INVALIDATE_MDL_CACHE) }?.as_ptr() as usize;
     if !addr_in_bounds(inv_fn, 0x60, server_bounds) {
         return None;
     }
@@ -1035,22 +1006,21 @@ impl SourceEngineBackend {
         if self.mem_alloc.is_null() || ptr_to_free.is_null() {
             return;
         }
-        let raw_fn = unsafe { vtable_fn(self.mem_alloc, MEMALLOC_SLOT_FREE) };
-        let free_fn: MemAllocFreeFn = unsafe { core::mem::transmute(raw_fn) };
-        unsafe { free_fn(self.mem_alloc, ptr_to_free) };
+        unsafe { vcall!(self.mem_alloc, MEMALLOC_SLOT_FREE, (ptr_to_free => *mut c_void) -> ()) };
     }
 
     fn query_mod_dir(&self) -> String {
         let mut buf = vec![0u8; 1024];
-        let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_GET_SEARCH_PATH) };
-        let get_search_path: FsGetSearchPathFn = unsafe { core::mem::transmute(raw_fn) };
         let written = unsafe {
-            get_search_path(
+            vcall!(
                 self.file_system,
-                c"MOD".as_ptr(),
-                false,
-                buf.as_mut_ptr().cast::<c_char>(),
-                buf.len() as i32,
+                FS_SLOT_GET_SEARCH_PATH,
+                (
+                    c"MOD".as_ptr() => *const c_char,
+                    false => bool,
+                    buf.as_mut_ptr().cast::<c_char>() => *mut c_char,
+                    buf.len() as i32 => i32,
+                ) -> i32
             )
         };
         if written <= 0 {
@@ -1089,9 +1059,13 @@ impl SourceEngineBackend {
             p_elements: ptr::null_mut(),
         };
 
-        let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_GET_VPK_FILE_NAMES) };
-        let get_vpk_names: FsGetVpkFileNamesFn = unsafe { core::mem::transmute(raw_fn) };
-        unsafe { get_vpk_names(self.file_system, &mut vec_utl) };
+        unsafe {
+            vcall!(
+                self.file_system,
+                FS_SLOT_GET_VPK_FILE_NAMES,
+                (&mut vec_utl => *mut CUtlVectorUtlString) -> ()
+            );
+        }
 
         let count = vec_utl.size.max(0) as usize;
         let mut out = Vec::with_capacity(count);
@@ -1142,29 +1116,8 @@ impl SourceEngineBackend {
         out
     }
 
-    fn is_in_game_call(&self) -> bool {
-        let raw_fn = unsafe { vtable_fn(self.engine_client, ENGINE_SLOT_IS_IN_GAME) };
-        let f: EngineIsInGameFn = unsafe { core::mem::transmute(raw_fn) };
-        unsafe { f(self.engine_client) }
-    }
-
-    fn is_connected_call(&self) -> bool {
-        let raw_fn = unsafe { vtable_fn(self.engine_client, ENGINE_SLOT_IS_CONNECTED) };
-        let f: EngineIsConnectedFn = unsafe { core::mem::transmute(raw_fn) };
-        unsafe { f(self.engine_client) }
-    }
-
-    fn level_name_call(&self) -> String {
-        let raw_fn = unsafe { vtable_fn(self.engine_client, ENGINE_SLOT_GET_LEVEL_NAME) };
-        let f: EngineGetLevelNameFn = unsafe { core::mem::transmute(raw_fn) };
-        let ptr_c = unsafe { f(self.engine_client) };
-        unsafe { acp_ptr_to_utf8(ptr_c.cast::<u8>()) }
-    }
-
-    fn level_name_short_call(&self) -> String {
-        let raw_fn = unsafe { vtable_fn(self.engine_client, ENGINE_SLOT_GET_LEVEL_NAME_SHORT) };
-        let f: EngineGetLevelNameFn = unsafe { core::mem::transmute(raw_fn) };
-        let ptr_c = unsafe { f(self.engine_client) };
+    fn query_level_name(&self, slot: usize) -> String {
+        let ptr_c = unsafe { vcall!(self.engine_client, slot, () -> *const c_char) };
         unsafe { acp_ptr_to_utf8(ptr_c.cast::<u8>()) }
     }
 
@@ -1206,16 +1159,16 @@ impl SourceEngineBackend {
             if !is_readable_range(net_chan as usize, 4) {
                 return None;
             }
-            let reg_fn = unsafe { vtable_fn(net_chan, NETCHAN_SLOT_REGISTER_MESSAGE) } as usize;
+            let reg_fn =
+                unsafe { vtable_fn(net_chan, NETCHAN_SLOT_REGISTER_MESSAGE) }?.as_ptr() as usize;
             if !addr_in_bounds(reg_fn, 0x60, bounds) {
                 return None;
             }
-            for off in 0..0x5Ausize {
-                let p = (reg_fn + off) as *const u8;
+            let code = unsafe { core::slice::from_raw_parts(reg_fn as *const u8, 0x60) };
+            for w in code[..0x5F].windows(6) {
                 // `lea ecx, [ebx + disp32]` (`8D 8B <disp32>`, `engine.dll+0x1BA36E` -> `0x4210`)
-                if unsafe { *p == 0x8D && *p.add(1) == 0x8B } {
-                    let disp =
-                        unsafe { core::ptr::read_unaligned(p.add(2).cast::<u32>()) } as usize;
+                if w[0] == 0x8D && w[1] == 0x8B {
+                    let disp = u32::from_le_bytes([w[2], w[3], w[4], w[5]]) as usize;
                     if (0x100..=0x10_000).contains(&disp) && disp.is_multiple_of(4) {
                         return Some(disp);
                     }
@@ -1237,12 +1190,11 @@ impl SourceEngineBackend {
             return (false, String::new());
         }
         unsafe {
-            let raw_fn = vtable_fn(self.engine_client, ENGINE_SLOT_GET_NET_CHANNEL_INFO);
-            if raw_fn.is_null() {
+            let Some(net_chan) =
+                vcall!(try self.engine_client, ENGINE_SLOT_GET_NET_CHANNEL_INFO, () -> *mut c_void)
+            else {
                 return (false, String::new());
-            }
-            let get_net_chan: EngineGetNetChannelInfoFn = core::mem::transmute(raw_fn);
-            let net_chan = get_net_chan(self.engine_client);
+            };
             if net_chan.is_null() {
                 return (false, String::new());
             }
@@ -1264,34 +1216,17 @@ impl SourceEngineBackend {
                 if msg.is_null() {
                     continue;
                 }
-                let msg_vtable = *(msg as *const *const *const c_void);
-                if msg_vtable.is_null() {
+                if vcall!(try msg, NETMSG_SLOT_GET_TYPE, () -> i32) != Some(SVC_SERVER_INFO_TYPE) {
                     continue;
                 }
-                let get_type_raw = *msg_vtable.add(NETMSG_SLOT_GET_TYPE);
-                if get_type_raw.is_null() {
+                if vcall!(try msg, NETMSG_SLOT_GET_SIZE, () -> i32) != Some(SVC_SERVER_INFO_SIZE) {
                     continue;
                 }
-                let get_type: NetMsgGetIntFn = core::mem::transmute(get_type_raw);
-                if get_type(msg) != SVC_SERVER_INFO_TYPE {
+                let Some(name_ptr) = vcall!(try msg, NETMSG_SLOT_GET_NAME, () -> *const c_char)
+                else {
                     continue;
-                }
-
-                let get_size_raw = *msg_vtable.add(NETMSG_SLOT_GET_SIZE);
-                if get_size_raw.is_null() {
-                    continue;
-                }
-                let get_size: NetMsgGetIntFn = core::mem::transmute(get_size_raw);
-                if get_size(msg) != SVC_SERVER_INFO_SIZE {
-                    continue;
-                }
-
-                let get_name_raw = *msg_vtable.add(NETMSG_SLOT_GET_NAME);
-                if get_name_raw.is_null() {
-                    continue;
-                }
-                let get_name: NetMsgGetNameFn = core::mem::transmute(get_name_raw);
-                let name_ptr = get_name(msg).cast::<u8>();
+                };
+                let name_ptr = name_ptr.cast::<u8>();
                 let mut name_buf = [0u8; 32];
                 let mut name_len = 0usize;
                 if name_ptr.is_null() {
@@ -1347,42 +1282,37 @@ impl SourceEngineBackend {
     /// `numbones`; if a newly hot-plugged `.mdl` has more bones (e.g. `2 -> 3`), `SetupBones()`
     /// writes past `m_CachedBoneData` and corrupts adjacent `tier0` heap headers!
     unsafe fn refresh_client_animating_models(&self) {
-        if self.client_entity_list.is_null() || !self.is_connected_call() {
+        if self.client_entity_list.is_null()
+            || !unsafe { vcall!(self.engine_client, ENGINE_SLOT_IS_CONNECTED, () -> bool) }
+        {
             return;
         }
-        let get_ent_raw = unsafe {
+        let Some(get_ent_raw) = (unsafe {
             vtable_fn(
                 self.client_entity_list,
                 CLIENT_ENTLIST_SLOT_GET_CLIENT_ENTITY,
             )
-        };
-        if get_ent_raw.is_null() {
+        }) else {
             return;
-        }
-        let get_ent: ClientEntListGetClientEntityFn = unsafe { core::mem::transmute(get_ent_raw) };
+        };
+        let get_ent: unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void =
+            unsafe { core::mem::transmute(get_ent_raw.as_ptr()) };
 
         for entnum in 0..CLIENT_ENTLIST_NUM_ENTRIES {
             let ent = unsafe { get_ent(self.client_entity_list, entnum) };
             if ent.is_null() {
                 continue;
             }
-            let get_anim_raw = unsafe { vtable_fn(ent, CLIENT_ENTITY_SLOT_GET_BASE_ANIMATING) };
-            if get_anim_raw.is_null() {
+            let Some(anim) = (unsafe {
+                vcall!(try ent, CLIENT_ENTITY_SLOT_GET_BASE_ANIMATING, () -> *mut c_void)
+            }) else {
                 continue;
-            }
-            let get_anim: ClientEntityGetBaseAnimatingFn =
-                unsafe { core::mem::transmute(get_anim_raw) };
-            let anim = unsafe { get_anim(ent) };
+            };
             if anim.is_null() {
                 continue;
             }
-            let on_new_model_raw = unsafe { vtable_fn(anim, CLIENT_ANIMATING_SLOT_ON_NEW_MODEL) };
-            if on_new_model_raw.is_null() {
-                continue;
-            }
-            let on_new_model: ClientAnimatingOnNewModelFn =
-                unsafe { core::mem::transmute(on_new_model_raw) };
-            let _ = unsafe { on_new_model(anim) };
+            let _ =
+                unsafe { vcall!(try anim, CLIENT_ANIMATING_SLOT_ON_NEW_MODEL, () -> *mut c_void) };
         }
     }
 
@@ -1420,7 +1350,7 @@ impl SourceEngineBackend {
     ///    `boneIndex >= 56` causes `GetBoneTransform` (`+0x035068`) to return early without writing
     ///    its output `matrix3x4_t`, again feeding uninitialized stack `NaN`s into `vphysics`.
     unsafe fn refresh_server_animating_models(&mut self) {
-        if !self.is_connected_call() {
+        if !unsafe { vcall!(self.engine_client, ENGINE_SLOT_IS_CONNECTED, () -> bool) } {
             return;
         }
         let Some(sa) = (unsafe { self.ensure_server_anim_introspection() }) else {
@@ -1487,27 +1417,29 @@ impl EngineBackend for SourceEngineBackend {
     }
 
     fn observe_lightweight(&mut self) -> LightweightSessionState {
-        let is_connected = self.is_connected_call();
+        let is_connected =
+            unsafe { vcall!(self.engine_client, ENGINE_SLOT_IS_CONNECTED, () -> bool) };
         let sv_pure_level = self.query_sv_pure_level(is_connected);
         let (server_vanilla_mode, _) = self.query_server_info(is_connected);
         LightweightSessionState {
             is_connected,
-            is_in_game: self.is_in_game_call(),
-            level_name_short: self.level_name_short_call(),
+            is_in_game: unsafe { vcall!(self.engine_client, ENGINE_SLOT_IS_IN_GAME, () -> bool) },
+            level_name_short: self.query_level_name(ENGINE_SLOT_GET_LEVEL_NAME_SHORT),
             sv_pure_level,
             server_vanilla_mode,
         }
     }
 
     fn observe(&mut self) -> EngineObservation {
-        let is_connected = self.is_connected_call();
+        let is_connected =
+            unsafe { vcall!(self.engine_client, ENGINE_SLOT_IS_CONNECTED, () -> bool) };
         let sv_pure_level = self.query_sv_pure_level(is_connected);
         let (server_vanilla_mode, game_mode) = self.query_server_info(is_connected);
         EngineObservation {
             is_connected,
-            is_in_game: self.is_in_game_call(),
-            level_name: self.level_name_call(),
-            level_name_short: self.level_name_short_call(),
+            is_in_game: unsafe { vcall!(self.engine_client, ENGINE_SLOT_IS_IN_GAME, () -> bool) },
+            level_name: self.query_level_name(ENGINE_SLOT_GET_LEVEL_NAME),
+            level_name_short: self.query_level_name(ENGINE_SLOT_GET_LEVEL_NAME_SHORT),
             mod_dir: self.query_mod_dir(),
             mounted_vpks: self.query_mounted_vpks(),
             sv_pure_level,
@@ -1518,21 +1450,16 @@ impl EngineBackend for SourceEngineBackend {
 
     fn begin_filesystem_mutation(&mut self, lock_render_thread: bool) {
         unsafe {
-            let finish_raw = vtable_fn(self.file_system, FS_SLOT_ASYNC_FINISH_ALL);
-            let finish_fn: FsAsyncFinishAllFn = core::mem::transmute(finish_raw);
-            finish_fn(self.file_system, 0);
+            vcall!(self.file_system, FS_SLOT_ASYNC_FINISH_ALL, (0 => i32) -> ());
 
             if !self.map_access_active {
-                let begin_raw = vtable_fn(self.file_system, FS_SLOT_ASYNC_SUSPEND);
-                let begin_fn: FsAsyncSuspendFn = core::mem::transmute(begin_raw);
-                begin_fn(self.file_system);
+                vcall!(self.file_system, FS_SLOT_ASYNC_SUSPEND, () -> ());
                 self.map_access_active = true;
             }
 
             if lock_render_thread && !self.mat_lock_active {
-                let lock_raw = vtable_fn(self.material_system, MATSYS_SLOT_LOCK);
-                let lock_fn: MatSysLockFn = core::mem::transmute(lock_raw);
-                self.mat_lock_token = lock_fn(self.material_system);
+                self.mat_lock_token =
+                    vcall!(self.material_system, MATSYS_SLOT_LOCK, () -> *mut c_void);
                 self.mat_lock_active = true;
             }
         }
@@ -1544,9 +1471,7 @@ impl EngineBackend for SourceEngineBackend {
                 let token = self.mat_lock_token;
                 self.mat_lock_token = ptr::null_mut();
                 self.mat_lock_active = false;
-                let unlock_raw = vtable_fn(self.material_system, MATSYS_SLOT_UNLOCK);
-                let unlock_fn: MatSysUnlockFn = core::mem::transmute(unlock_raw);
-                unlock_fn(self.material_system, token);
+                vcall!(self.material_system, MATSYS_SLOT_UNLOCK, (token => *mut c_void) -> ());
             }
         }
     }
@@ -1556,29 +1481,8 @@ impl EngineBackend for SourceEngineBackend {
         unsafe {
             if self.map_access_active {
                 self.map_access_active = false;
-                let end_raw = vtable_fn(self.file_system, FS_SLOT_ASYNC_RESUME);
-                let end_fn: FsAsyncResumeFn = core::mem::transmute(end_raw);
-                end_fn(self.file_system);
+                vcall!(self.file_system, FS_SLOT_ASYNC_RESUME, () -> ());
             }
-        }
-    }
-
-    fn add_vpk_head(&mut self, path: &str) {
-        let norm = canonicalize_engine_vpk_path(path);
-        let Some((c_str, used_short)) = utf8_vpk_path_to_acp_cstring(&norm) else {
-            return;
-        };
-        if used_short {
-            self.record_short_path_alias(&norm, &c_str);
-        }
-        let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_ADD_VPK_FILE) };
-        let add_vpk: FsAddVpkFileFn = unsafe { core::mem::transmute(raw_fn) };
-        unsafe {
-            let _ = add_vpk(
-                self.file_system,
-                c_str.as_ptr().cast::<c_char>(),
-                PATH_ADD_TO_HEAD,
-            );
         }
     }
 
@@ -1590,21 +1494,16 @@ impl EngineBackend for SourceEngineBackend {
         if used_short {
             self.record_short_path_alias(&norm, &c_str);
         }
-        let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_REORDER_OR_ADD_VPK_FILE) };
-        let reorder_or_add: FsReorderOrAddVpkFileFn = unsafe { core::mem::transmute(raw_fn) };
         unsafe {
-            reorder_or_add(
+            vcall!(
                 self.file_system,
-                c_str.as_ptr().cast::<c_char>(),
-                PATH_ADD_TO_HEAD,
+                FS_SLOT_REORDER_OR_ADD_VPK_FILE,
+                (c_str.as_ptr().cast::<c_char>() => *const c_char, PATH_ADD_TO_HEAD => i32) -> ()
             );
         }
     }
 
     fn remove_vpk(&mut self, path: &str) {
-        let raw_fn = unsafe { vtable_fn(self.file_system, FS_SLOT_REMOVE_VPK_FILE) };
-        let remove_vpk: FsRemoveVpkFileFn = unsafe { core::mem::transmute(raw_fn) };
-
         let mut candidates: Vec<Vec<u8>> = Vec::new();
         if let Some(c_str) = utf8_to_acp_cstring(path) {
             candidates.push(c_str);
@@ -1628,7 +1527,11 @@ impl EngineBackend for SourceEngineBackend {
 
         for c_str in candidates {
             unsafe {
-                remove_vpk(self.file_system, c_str.as_ptr().cast::<c_char>());
+                vcall!(
+                    self.file_system,
+                    FS_SLOT_REMOVE_VPK_FILE,
+                    (c_str.as_ptr().cast::<c_char>() => *const c_char) -> ()
+                );
             }
         }
     }
@@ -1637,10 +1540,12 @@ impl EngineBackend for SourceEngineBackend {
         let Some(c_cmd) = utf8_to_acp_cstring(cmd) else {
             return;
         };
-        let raw_fn = unsafe { vtable_fn(self.engine_client, ENGINE_SLOT_EXECUTE_CLIENT_CMD) };
-        let exec_cmd: EngineExecuteClientCmdFn = unsafe { core::mem::transmute(raw_fn) };
         unsafe {
-            exec_cmd(self.engine_client, c_cmd.as_ptr().cast::<c_char>());
+            vcall!(
+                self.engine_client,
+                ENGINE_SLOT_EXECUTE_CLIENT_CMD,
+                (c_cmd.as_ptr().cast::<c_char>() => *const c_char) -> ()
+            );
         }
     }
 
@@ -1648,9 +1553,7 @@ impl EngineBackend for SourceEngineBackend {
         unsafe {
             // 1. UncacheAllMaterials (slot 65, +0x104): uncaches unused .vmts & evicts unused .vtfs
             //    WITHOUT calling CacheUsedMaterials (slot 67) before CMDLCache headers are flushed!
-            let uncache_raw = vtable_fn(self.material_system, MATSYS_SLOT_UNCACHE_ALL_MATERIALS);
-            let uncache_fn: MatSysVoidFn = core::mem::transmute(uncache_raw);
-            uncache_fn(self.material_system);
+            vcall!(self.material_system, MATSYS_SLOT_UNCACHE_ALL_MATERIALS, () -> ());
 
             // 2. Synchronous r_flushlod (`CModelLoader::Studio_ReloadModels(true)`):
             //    invalidates client & server CStudioHdr pointers, calls `g_pMDLCache->Flush(0x7FFFFF7B)`
@@ -1674,9 +1577,7 @@ impl EngineBackend for SourceEngineBackend {
 
             // 3. CacheUsedMaterials (slot 67, +0x10C): re-precaches active .vmt materials now that
             //    CMDLCache headers & hardware meshes have matching checksums.
-            let cache_used_raw = vtable_fn(self.material_system, MATSYS_SLOT_CACHE_USED_MATERIALS);
-            let cache_used_fn: MatSysVoidFn = core::mem::transmute(cache_used_raw);
-            cache_used_fn(self.material_system);
+            vcall!(self.material_system, MATSYS_SLOT_CACHE_USED_MATERIALS, () -> ());
 
             // 4. CHLClient::vslot[87] (+0x15C -> `client.dll+0x150BB0`): rebuilds global
             //    `particles_manifest.txt` via `CParticleSystemMgr::DeallocateAllParticleSystems`.
@@ -1684,11 +1585,10 @@ impl EngineBackend for SourceEngineBackend {
             //    `ShouldLoadAddons` ONLY runs at the Main Menu (`!is_connected`)! Calling slot 87
             //    in-game wipes `m_pDef` on live `CNewParticleEffect`s and evicts per-map
             //    `maps/<map>_particles.txt` definitions (e.g. Deathcraft II `'torchsmoke'`).
-            if !self.client_dll.is_null() && !self.is_connected_call() {
-                let client_reload_raw = vtable_fn(self.client_dll, CLIENT_SLOT_RELOAD_SYSTEMS);
-                let client_reload_fn: ClientReloadSystemsFn =
-                    core::mem::transmute(client_reload_raw);
-                client_reload_fn(self.client_dll);
+            if !self.client_dll.is_null()
+                && !vcall!(self.engine_client, ENGINE_SLOT_IS_CONNECTED, () -> bool)
+            {
+                vcall!(self.client_dll, CLIENT_SLOT_RELOAD_SYSTEMS, () -> ());
             }
         }
     }
@@ -1703,9 +1603,7 @@ impl EngineBackend for SourceEngineBackend {
         // 100% symmetric and lets `BeginFrame` (+0x13D36) seamlessly resume `mat_queue_mode 2`.
         self.unlock_render_thread();
         unsafe {
-            let reload_tex_raw = vtable_fn(self.material_system, MATSYS_SLOT_RELOAD_TEXTURES);
-            let reload_tex_fn: MatSysVoidFn = core::mem::transmute(reload_tex_raw);
-            reload_tex_fn(self.material_system);
+            vcall!(self.material_system, MATSYS_SLOT_RELOAD_TEXTURES, () -> ());
         }
     }
 

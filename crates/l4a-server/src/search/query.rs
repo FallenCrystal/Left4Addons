@@ -174,22 +174,7 @@ fn build_primary_fts_query_inner(query: &ParsedQuery, include_creator: bool) -> 
                 }
 
                 if sub_tokens.len() >= 2 {
-                    let sub_expr = sub_tokens
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, sub)| {
-                            let sq = fts_quote(sub);
-                            if idx + 1 == sub_tokens.len()
-                                && !*exact_only
-                                && sub.chars().count() >= MIN_PREFIX_LEN
-                            {
-                                format!("{sq}*")
-                            } else {
-                                sq
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
+                    let sub_expr = format_sub_tokens_fts_clause(sub_tokens, *exact_only);
                     if include_creator {
                         branches.push(format!("{{title_tokens creator_tokens}} : ({sub_expr})"));
                     } else {
@@ -249,22 +234,7 @@ pub fn build_desc_fts_query(query: &ParsedQuery) -> Option<String> {
                     format!("{{desc_tokens desc_aliases}} : {q}*")
                 };
                 if sub_tokens.len() >= 2 {
-                    let sub_expr = sub_tokens
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, sub)| {
-                            let sq = fts_quote(sub);
-                            if idx + 1 == sub_tokens.len()
-                                && !*exact_only
-                                && sub.chars().count() >= MIN_PREFIX_LEN
-                            {
-                                format!("{sq}*")
-                            } else {
-                                sq
-                            }
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" AND ");
+                    let sub_expr = format_sub_tokens_fts_clause(sub_tokens, *exact_only);
                     term_clauses.push(format!("({base} OR desc_tokens : ({sub_expr}))"));
                 } else {
                     term_clauses.push(base);
@@ -282,6 +252,22 @@ pub fn build_desc_fts_query(query: &ParsedQuery) -> Option<String> {
     } else {
         Some(and_expr)
     }
+}
+
+fn format_sub_tokens_fts_clause(sub_tokens: &[String], exact_only: bool) -> String {
+    sub_tokens
+        .iter()
+        .enumerate()
+        .map(|(idx, sub)| {
+            let sq = fts_quote(sub);
+            if idx + 1 == sub_tokens.len() && !exact_only && sub.chars().count() >= MIN_PREFIX_LEN {
+                format!("{sq}*")
+            } else {
+                sq
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ")
 }
 
 fn parse_query_terms(raw: &str, exact_only_words: &HashSet<String>) -> Vec<QueryTerm> {

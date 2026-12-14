@@ -1,3 +1,4 @@
+use crate::default_true;
 use crate::ids::{AddonId, WorkshopId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -8,25 +9,10 @@ const STOCK_CORPSE_THRESHOLD: f32 = 0.3854;
 const STOCK_CORPSE_PILE_THRESHOLD: f32 = 0.1985;
 const STOCK_CORPSE_REVIEW_FLOOR: f32 = 0.20;
 
-fn default_true() -> bool {
-    true
-}
-
-fn default_max_images() -> u32 {
-    2
-}
-
-fn default_flag_threshold() -> f32 {
-    0.72
-}
-
-fn default_modality_threshold() -> f32 {
-    0.30
-}
-
 /// Sensitivity probabilities in `[0, 1]` (with optional unimodal breakdown).
 /// Returned by a local `Left4Filters` stdio worker or custom HTTP prediction endpoint.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterProbabilities {
     pub prob: f32,
@@ -63,6 +49,7 @@ pub struct FilterProbabilities {
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
+    #[cfg_attr(test, ts(as = "Option<Vec<usize>>", optional))]
     pub corpse_image_indices: Vec<usize>,
     #[serde(alias = "text_prob", default, skip_serializing_if = "Option::is_none")]
     pub text_prob: Option<f32>,
@@ -105,6 +92,7 @@ pub struct FilterProbabilities {
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
+    #[cfg_attr(test, ts(as = "Option<Vec<f32>>", optional))]
     pub per_image_probs: Vec<f32>,
     #[serde(
         alias = "scoring_revision",
@@ -213,6 +201,7 @@ pub struct RawFilterPredictRequest {
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FilterScoreTarget {
     #[default]
@@ -223,6 +212,7 @@ pub enum FilterScoreTarget {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FlaggedItemAction {
     MarkOnly,
@@ -233,6 +223,7 @@ pub enum FlaggedItemAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FilterFailureDisplay {
     #[default]
@@ -242,6 +233,7 @@ pub enum FilterFailureDisplay {
 
 /// Progressive display levels for Library Exclusions (`排除项展示页面等级`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum ExclusionDisplayLevel {
     Normal,
@@ -253,41 +245,29 @@ pub enum ExclusionDisplayLevel {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields = nullable))]
+#[serde(rename_all = "camelCase", default)]
 pub struct ClientFilterConfig {
-    #[serde(default)]
     pub enabled: bool,
-    #[serde(default = "default_true")]
     pub apply_to_workshop: bool,
-    #[serde(default = "default_true")]
     pub apply_to_library: bool,
 
     // Local stdio command settings (Left4Filters `l4filter.py --stdio` / `jsonl_api.py`)
-    #[serde(default)]
     pub local_command: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub local_working_dir: Option<String>,
-    #[serde(default = "default_true")]
     pub auto_start_local_service: bool,
-    #[serde(default = "default_max_images")]
     pub max_images: u32,
 
     // Threshold routing
-    #[serde(default)]
     pub score_target: FilterScoreTarget,
-    #[serde(default = "default_true")]
     pub enable_direct_flag: bool,
-    #[serde(default = "default_flag_threshold")]
     pub flag_threshold: f32,
 
     // Flagged UI actions & unimodal subdivision
-    #[serde(default)]
     pub flagged_action: FlaggedItemAction,
-    #[serde(default)]
     pub failure_display: FilterFailureDisplay,
-    #[serde(default = "default_true")]
     pub subdivide_modalities: bool,
-    #[serde(default = "default_modality_threshold")]
     pub modality_threshold: f32,
 }
 
@@ -300,19 +280,20 @@ impl Default for ClientFilterConfig {
             local_command: String::new(),
             local_working_dir: None,
             auto_start_local_service: true,
-            max_images: default_max_images(),
+            max_images: 2,
             score_target: FilterScoreTarget::Overall,
             enable_direct_flag: true,
-            flag_threshold: default_flag_threshold(),
+            flag_threshold: 0.72,
             flagged_action: FlaggedItemAction::BlurCard,
             failure_display: FilterFailureDisplay::default(),
             subdivide_modalities: true,
-            modality_threshold: default_modality_threshold(),
+            modality_threshold: 0.30,
         }
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterCacheClearResult {
     pub count: u64,
@@ -320,6 +301,7 @@ pub struct FilterCacheClearResult {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum LocalFilterServiceState {
     #[default]
@@ -330,6 +312,7 @@ pub enum LocalFilterServiceState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct LocalFilterStatus {
     pub configured: bool,
@@ -351,6 +334,7 @@ pub struct LocalFilterStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterExclusionRecord {
     pub addon_id: AddonId,
@@ -368,6 +352,7 @@ pub struct FilterExclusionRecord {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct UpsertFilterExclusionRequest {
     pub addon_id: AddonId,
@@ -380,6 +365,7 @@ pub struct UpsertFilterExclusionRequest {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "snake_case")]
 pub enum FilterDecisionSource {
     ModelSafe,
@@ -387,6 +373,7 @@ pub enum FilterDecisionSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterEvaluationTarget {
     /// Stable client-side target identifier (`addon:<AddonId>` or `ws:<WorkshopId>`).
@@ -406,10 +393,12 @@ pub struct FilterEvaluationTarget {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision_hint: Option<String>,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<bool>", optional))]
     pub bypass_cache: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS), ts(optional_fields))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterItemVerdict {
     pub target_key: String,
@@ -437,6 +426,7 @@ pub struct FilterItemVerdict {
 
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(
     tag = "status",
     rename_all = "snake_case",
@@ -453,6 +443,7 @@ pub enum FilterTargetOutcome {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterEvaluationItemResult {
     pub target_key: String,
@@ -461,10 +452,12 @@ pub struct FilterEvaluationItemResult {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
 #[serde(rename_all = "camelCase")]
 pub struct FilterEvaluationBatchResponse {
     pub policy_signature: String,
     #[serde(default)]
+    #[cfg_attr(test, ts(as = "Option<u64>", optional))]
     pub cache_generation: u64,
     pub items: Vec<FilterEvaluationItemResult>,
 }

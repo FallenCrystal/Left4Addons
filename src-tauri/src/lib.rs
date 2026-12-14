@@ -1,5 +1,6 @@
 mod audit;
 mod commands;
+mod platform;
 
 use l4a_core::{EventSink, L4aEngine};
 use l4a_protocol::CoreEvent;
@@ -23,17 +24,7 @@ impl EventSink for TauriEventSink {
 }
 
 fn dir_is_writable(dir: &Path) -> bool {
-    if std::fs::create_dir_all(dir).is_err() {
-        return false;
-    }
-    let probe = dir.join(format!(".l4a_write_probe_{}", std::process::id()));
-    match std::fs::write(&probe, b"ok") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
-        }
-        Err(_) => false,
-    }
+    std::fs::create_dir_all(dir).is_ok() && tempfile::NamedTempFile::new_in(dir).is_ok()
 }
 
 fn resolve_writable_runtime_dir(app: &tauri::App, preferred: PathBuf) -> PathBuf {

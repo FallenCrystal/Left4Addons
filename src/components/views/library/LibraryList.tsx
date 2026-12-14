@@ -1,9 +1,7 @@
 import { useTranslation } from 'react-i18next';
-import { Map as MapIcon } from 'lucide-react';
 import type { AddonSummary } from '../../../api/ipc';
-import { formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
-import { FilterCardOverlay } from '../../m3/ContentFilterIndicators';
+import { FilterableItemFrame, RevealedDescription } from '../../m3/ContentFilterIndicators';
 import { Button, Checkbox } from '../../m3/primitives';
 import { FolderBadgeChip } from '../organize/OrganizeShared';
 import type { LibraryDisplayItem } from './helpers';
@@ -13,6 +11,8 @@ import {
   BundleStatusPills,
   BundleTrailingControls,
   LibraryCardContentTags,
+  LibraryDirPill,
+  LibraryMetaLine,
   PriorityRankPill,
 } from './LibraryItemShared';
 import {
@@ -80,109 +80,86 @@ function BundleListRow({
   };
 
   return (
-    <div
+    <FilterableItemFrame
+      as="div"
       className="l4a-list-row"
-      data-selected={selected ? 'true' : 'false'}
-      data-muted={muted ? 'true' : 'false'}
-      data-blur-card={coverPres.blurWholeCard ? 'true' : 'false'}
-      data-pending-eval={coverPres.pendingEvaluation ? 'true' : undefined}
+      innerClassName="l4a-blur-row-inner"
+      selected={selected}
+      muted={muted}
+      state={coverPres}
+      onReveal={() => {
+        if (batchMode) onToggleSelectMany(visibleIds);
+        else revealAll();
+      }}
     >
-      <FilterCardOverlay
-        state={coverPres}
-        onReveal={() => {
-          if (batchMode) onToggleSelectMany(visibleIds);
-          else revealAll();
-        }}
+      <Checkbox
+        checked={selected}
+        label={bundleDisplayName}
+        onChange={() => onToggleSelectMany(visibleIds)}
       />
-
       <div
-        className="l4a-blur-row-inner"
-        inert={coverPres.blurWholeCard || undefined}
-        aria-hidden={coverPres.blurWholeCard || undefined}
+        className="l4a-list-thumb"
+        style={{ cursor: 'pointer' }}
+        onClick={handleOpenOrSelect}
       >
-        <Checkbox
-          checked={selected}
-          label={bundleDisplayName}
-          onChange={() => onToggleSelectMany(visibleIds)}
+        <AddonCover
+          compact
+          src={coverPres.src}
+          fallbackSrc={coverPres.fallbackSrc}
+          title={bundleDisplayName}
+          category="Campaign"
+          filterMode={coverPres.coverMode}
+          evaluation={coverPres.coverEvaluation}
         />
-        <div
-          className="l4a-list-thumb"
-          style={{ cursor: 'pointer' }}
-          onClick={handleOpenOrSelect}
-        >
-          <AddonCover
-            compact
-            src={coverPres.src}
-            fallbackSrc={coverPres.fallbackSrc}
-            title={bundleDisplayName}
-            category="Campaign"
-            filterMode={coverPres.coverMode}
-            evaluation={coverPres.coverEvaluation}
-          />
-        </div>
-        <div className="l4a-list-main">
-          <button type="button" className="l4a-card-trigger" onClick={handleOpenOrSelect}>
-            <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              <PriorityRankPill rank={priorityRank} />
-              <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
-              <BundleStatusPills
-                coverPres={coverPres}
-                partsCount={allMembers.length}
-                summary={summary}
-                iconSize={11}
-                visibleSummaryForPartial={visibleSummary}
-              />
-            </div>
-            <div className="l4a-addon-meta">
-              <span className="l4a-truncate">{authorText}</span>
-              <span>·</span>
-              <span>{formatBytes(summary.totalSize)}</span>
-              {visibleMapsCount > 0 && (
-                <>
-                  <span>·</span>
-                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
-                    <MapIcon size={11} />
-                    {visibleMapsCount}
-                  </span>
-                </>
-              )}
-            </div>
-          </button>
-          <LibraryCardContentTags
-            tags={contentTags}
-            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-            activeTag={activeContentTag}
-            onSelectTag={onSelectContentTag}
-            onOverflowClick={() => onInspectBundle(bundle.id)}
-          />
-        </div>
-        <div className="l4a-list-trailing">
-          {folderBadge && (
-            <FolderBadgeChip
-              badge={folderBadge}
-              tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
-              onClick={() => onOpenFolder?.(folderBadge.id)}
-            />
-          )}
-          {visibleSummary.primaryDir && (
-            <span className="md-pill l4a-list-dir-pill" data-tone="surface">
-              {visibleSummary.primaryDir === 'loading'
-                ? t('library.loadingDir')
-                : t('library.workshopDir')}
-            </span>
-          )}
-          <BundleTrailingControls
-            firstPath={firstPath}
-            loadingIds={loadingIds}
-            allLoadingEnabled={visibleSummary.allLoadingEnabled}
-            busy={busy}
-            label={bundleDisplayName}
-            onOpenInFileManager={onOpenInFileManager}
-            onBatchToggle={onBatchToggle}
-          />
-        </div>
       </div>
-    </div>
+      <div className="l4a-list-main">
+        <button type="button" className="l4a-card-trigger" onClick={handleOpenOrSelect}>
+          <div className="l4a-row-wrap" style={{ gap: 6 }}>
+            <PriorityRankPill rank={priorityRank} />
+            <span className="md-title-small l4a-truncate">{bundleDisplayName}</span>
+            <BundleStatusPills
+              coverPres={coverPres}
+              partsCount={allMembers.length}
+              summary={summary}
+              iconSize={11}
+              visibleSummaryForPartial={visibleSummary}
+            />
+          </div>
+          <LibraryMetaLine
+            authorText={authorText}
+            fileSize={summary.totalSize}
+            mapsCount={visibleMapsCount}
+            compact
+          />
+        </button>
+        <LibraryCardContentTags
+          tags={contentTags}
+          useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+          activeTag={activeContentTag}
+          onSelectTag={onSelectContentTag}
+          onOverflowClick={() => onInspectBundle(bundle.id)}
+        />
+      </div>
+      <div className="l4a-list-trailing">
+        {folderBadge && (
+          <FolderBadgeChip
+            badge={folderBadge}
+            tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+            onClick={() => onOpenFolder?.(folderBadge.id)}
+          />
+        )}
+        <LibraryDirPill dir={visibleSummary.primaryDir} className="l4a-list-dir-pill" />
+        <BundleTrailingControls
+          firstPath={firstPath}
+          loadingIds={loadingIds}
+          allLoadingEnabled={visibleSummary.allLoadingEnabled}
+          busy={busy}
+          label={bundleDisplayName}
+          onOpenInFileManager={onOpenInFileManager}
+          onBatchToggle={onBatchToggle}
+        />
+      </div>
+    </FilterableItemFrame>
   );
 }
 
@@ -235,118 +212,96 @@ function AddonListRow({
   };
 
   return (
-    <div
+    <FilterableItemFrame
+      as="div"
       className="l4a-list-row"
-      data-selected={selected ? 'true' : 'false'}
-      data-muted={installed && !addon.enabled ? 'true' : 'false'}
-      data-blur-card={cardFilter.blurWholeCard ? 'true' : 'false'}
-      data-pending-eval={cardFilter.pendingEvaluation ? 'true' : undefined}
+      innerClassName="l4a-blur-row-inner"
+      selected={selected}
+      muted={installed && !addon.enabled}
+      state={cardFilter}
+      onReveal={() => {
+        if (batchMode) onToggleSelect(addon.id);
+        else reveal();
+      }}
     >
-      <FilterCardOverlay
-        state={cardFilter}
-        onReveal={() => {
-          if (batchMode) onToggleSelect(addon.id);
-          else reveal();
-        }}
+      <Checkbox
+        checked={selected}
+        label={displayName}
+        onChange={() => onToggleSelect(addon.id)}
       />
-
       <div
-        className="l4a-blur-row-inner"
-        inert={cardFilter.blurWholeCard || undefined}
-        aria-hidden={cardFilter.blurWholeCard || undefined}
+        className="l4a-list-thumb"
+        style={{ cursor: 'pointer' }}
+        onClick={handleOpenOrSelect}
       >
-        <Checkbox
-          checked={selected}
-          label={displayName}
-          onChange={() => onToggleSelect(addon.id)}
+        <AddonCover
+          compact
+          src={addon.coverImage}
+          fallbackSrc={fallbackCoverSrc}
+          title={displayName}
+          category={addon.categories[0]}
+          filterMode={cardFilter.coverMode}
+          evaluation={cardFilter}
         />
-        <div
-          className="l4a-list-thumb"
-          style={{ cursor: 'pointer' }}
-          onClick={handleOpenOrSelect}
-        >
-          <AddonCover
-            compact
-            src={addon.coverImage}
-            fallbackSrc={fallbackCoverSrc}
-            title={displayName}
-            category={addon.categories[0]}
-            filterMode={cardFilter.coverMode}
-            evaluation={cardFilter}
-          />
-        </div>
-        <div className="l4a-list-main">
-          <button type="button" className="l4a-card-trigger" onClick={handleOpenOrSelect}>
-            <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              <PriorityRankPill rank={priorityRank} />
-              <span className="md-title-small l4a-truncate">{displayName}</span>
-              <AddonStatusPills
-                addon={addon}
-                cardFilter={cardFilter}
-                verdict={verdict}
-                variant="list"
-              />
-            </div>
-            <div className="l4a-addon-meta">
-              <span className="l4a-truncate">{authorText}</span>
-              <span>·</span>
-              <span>{formatBytes(addon.fileSize)}</span>
-              {addon.workshopId && (
-                <>
-                  <span>·</span>
-                  <span className="md-mono">#{addon.workshopId}</span>
-                </>
-              )}
-            </div>
-            {cardFilter.isBlurCardRevealed && (
-              <div className="l4a-revealed-desc">
-                {cardFilter.redactDescription
-                  ? t('filter.redactedDescription')
-                  : description?.trim() || t('filter.noDescription')}
-              </div>
-            )}
-          </button>
-          <LibraryCardContentTags
-            tags={contentTags}
-            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
-            activeTag={activeContentTag}
-            onSelectTag={onSelectContentTag}
-            onOverflowClick={() => onSelectAddon(addon)}
-          />
-        </div>
-        <div className="l4a-list-trailing">
-          {cardFilter.isBlurCardRevealed && (
-            <Button variant="text" size="sm" onClick={() => onSelectAddon(addon)}>
-              {t('common.inspect')}
-            </Button>
-          )}
-          {folderBadge && (
-            <FolderBadgeChip
-              badge={folderBadge}
-              tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
-              onClick={() => onOpenFolder?.(folderBadge.id)}
-            />
-          )}
-          {addon.primaryDir && (
-            <span className="md-pill l4a-list-dir-pill" data-tone="surface">
-              {addon.primaryDir === 'loading'
-                ? t('library.loadingDir')
-                : t('library.workshopDir')}
-            </span>
-          )}
-          <AddonActionControls
-            addon={addon}
-            namePreference={namePreference}
-            displayName={displayName}
-            dl={dl}
-            busy={busy}
-            onOpenInFileManager={onOpenInFileManager}
-            onToggleSingle={onToggleSingle}
-            onDownloadItem={onDownloadItem}
-          />
-        </div>
       </div>
-    </div>
+      <div className="l4a-list-main">
+        <button type="button" className="l4a-card-trigger" onClick={handleOpenOrSelect}>
+          <div className="l4a-row-wrap" style={{ gap: 6 }}>
+            <PriorityRankPill rank={priorityRank} />
+            <span className="md-title-small l4a-truncate">{displayName}</span>
+            <AddonStatusPills
+              addon={addon}
+              cardFilter={cardFilter}
+              verdict={verdict}
+              variant="list"
+            />
+          </div>
+          <LibraryMetaLine
+            authorText={authorText}
+            fileSize={addon.fileSize}
+            workshopId={addon.workshopId}
+            compact
+          />
+          <RevealedDescription
+            state={cardFilter}
+            description={description}
+            showWhenUnrevealed={false}
+          />
+        </button>
+        <LibraryCardContentTags
+          tags={contentTags}
+          useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+          activeTag={activeContentTag}
+          onSelectTag={onSelectContentTag}
+          onOverflowClick={() => onSelectAddon(addon)}
+        />
+      </div>
+      <div className="l4a-list-trailing">
+        {cardFilter.isBlurCardRevealed && (
+          <Button variant="text" size="sm" onClick={() => onSelectAddon(addon)}>
+            {t('common.inspect')}
+          </Button>
+        )}
+        {folderBadge && (
+          <FolderBadgeChip
+            badge={folderBadge}
+            tooltip={t('organize.openFolder', { name: folderBadge.pathLabel })}
+            onClick={() => onOpenFolder?.(folderBadge.id)}
+          />
+        )}
+        <LibraryDirPill dir={addon.primaryDir} className="l4a-list-dir-pill" />
+        <AddonActionControls
+          addon={addon}
+          namePreference={namePreference}
+          displayName={displayName}
+          dl={dl}
+          busy={busy}
+          onOpenInFileManager={onOpenInFileManager}
+          onToggleSingle={onToggleSingle}
+          onDownloadItem={onDownloadItem}
+        />
+      </div>
+    </FilterableItemFrame>
   );
 }
 

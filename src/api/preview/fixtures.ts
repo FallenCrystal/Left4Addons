@@ -1,11 +1,31 @@
-import type { DashboardSnapshot, WorkshopItemRecord } from '../ipc';
+import type { AddonSummary, DashboardSnapshot, MapEntry, WorkshopItemRecord } from '../ipc';
 import { computeFilterPolicySignature, createDefaultFilterConfig } from '../../utils/contentFilter';
 
-export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
-  {
-    workshopId: '2814104912',
+const PREVIEW_LOADING_DIR = '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons';
+const PREVIEW_WORKSHOP_DIR = `${PREVIEW_LOADING_DIR}/workshop`;
+const PREVIEW_FETCHED_AT = '2026-11-20T00:00:00Z';
+
+function catalogItem(
+  item: Pick<
+    WorkshopItemRecord,
+    'workshopId' | 'title' | 'description' | 'creatorSteamId' | 'creatorName' | 'timeCreated' | 'timeUpdated' | 'tags' | 'subscriptions' | 'favorites'
+  > &
+    Partial<WorkshopItemRecord>,
+): WorkshopItemRecord {
+  return {
     fileType: 'item',
     status: 'active',
+    dependencies: [],
+    collectionChildren: [],
+    source: 'catalog_server',
+    fetchedAt: PREVIEW_FETCHED_AT,
+    ...item,
+  };
+}
+
+export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
+  catalogItem({
+    workshopId: '2814104912',
     title: 'Chernobyl: Chapter One',
     description: 'Custom five-chapter survival campaign set in Pripyat.',
     creatorSteamId: '76561198011223344',
@@ -15,16 +35,11 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeUpdated: 1762000000,
     tags: ['Campaigns', 'Maps'],
     dependencies: [{ workshopId: '2814105100', title: 'Chernobyl Assets Pack', required: true }],
-    collectionChildren: [],
     subscriptions: 342_180,
     favorites: 28_400,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '2814105100',
-    fileType: 'item',
-    status: 'active',
     title: 'Chernobyl Assets Pack',
     description: 'Shared textures and models required by Chernobyl campaigns.',
     creatorSteamId: '76561198011223344',
@@ -33,17 +48,11 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1690000000,
     timeUpdated: 1761500000,
     tags: ['Campaigns', 'Maps'],
-    dependencies: [],
-    collectionChildren: [],
     subscriptions: 310_420,
     favorites: 14_200,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '3011942811',
-    fileType: 'item',
-    status: 'active',
     title: 'Yama Campaign Remastered',
     description: 'Japanese mountain temple campaign featuring custom weather and finale.',
     creatorSteamId: '76561198022334455',
@@ -52,17 +61,11 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1701000000,
     timeUpdated: 1763100000,
     tags: ['Campaigns', 'Maps'],
-    dependencies: [],
-    collectionChildren: [],
     subscriptions: 518_920,
     favorites: 49_110,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '3120481120',
-    fileType: 'item',
-    status: 'active',
     title: 'Tactical M4A1 SOPMOD',
     description: 'High-fidelity weapon replacement with custom reload animations.',
     creatorSteamId: '76561198033445566',
@@ -71,17 +74,11 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1712000000,
     timeUpdated: 1762800000,
     tags: ['Weapons', 'Sounds'],
-    dependencies: [],
-    collectionChildren: [],
     subscriptions: 194_200,
     favorites: 16_300,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '3209812304',
-    fileType: 'item',
-    status: 'active',
     title: 'Minimalist HUD v3',
     description: 'Clean vector HUD with readable health bars and teammate indicators.',
     creatorSteamId: '76561198044556677',
@@ -90,17 +87,11 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1720000000,
     timeUpdated: 1763400000,
     tags: ['UI'],
-    dependencies: [],
-    collectionChildren: [],
     subscriptions: 267_500,
     favorites: 31_900,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '3350912881',
-    fileType: 'item',
-    status: 'active',
     title: 'Improved Bot AI Director',
     description: 'VScript enhancement for survivor bots pathfinding and medkit usage.',
     creatorSteamId: '76561198055667788',
@@ -109,17 +100,11 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1730000000,
     timeUpdated: 1763500000,
     tags: ['Scripts'],
-    dependencies: [],
-    collectionChildren: [],
     subscriptions: 412_000,
     favorites: 52_000,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '3410887766',
-    fileType: 'item',
-    status: 'active',
     title: 'Crimson Gore Dissolve FX',
     description: 'Extreme visceral dismemberment and gore shaders for infected closeups.',
     creatorSteamId: '76561198077889900',
@@ -142,17 +127,12 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1735000000,
     timeUpdated: 1763520000,
     tags: ['Infected'],
-    dependencies: [],
-    collectionChildren: [],
     subscriptions: 84_500,
     favorites: 9_120,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
-  {
+  }),
+  catalogItem({
     workshopId: '3499001245',
     fileType: 'collection',
-    status: 'active',
     title: 'Friday Coop Essential Pack',
     description: 'Curated co-op campaigns and QoL tweaks.',
     creatorSteamId: '76561198066778899',
@@ -160,21 +140,102 @@ export const PREVIEW_CATALOG: WorkshopItemRecord[] = [
     timeCreated: 1738000000,
     timeUpdated: 1763550000,
     tags: ['Campaigns', 'UI'],
-    dependencies: [],
     collectionChildren: ['2814104912', '2814105100', '3011942811', '3350912881'],
     subscriptions: 42_100,
     favorites: 5_400,
-    source: 'catalog_server',
-    fetchedAt: '2026-11-20T00:00:00Z',
-  },
+  }),
 ];
 
+const CATALOG_BY_ID = new Map(PREVIEW_CATALOG.map((item) => [item.workshopId, item]));
+
+const CHERNOBYL_MAPS: MapEntry[] = [
+  { code: 'l4d2_chernobyl_01', name: 'Outer Exclusion Zone' },
+  { code: 'l4d2_chernobyl_02', name: 'Rail Yard' },
+  { code: 'l4d2_chernobyl_03', name: 'Pripyat Suburbs' },
+  { code: 'l4d2_chernobyl_04', name: 'Reactor Approach' },
+  { code: 'l4d2_chernobyl_05', name: 'Sarcophagus Finale' },
+];
+
+type AddonOverrides = Partial<AddonSummary> & {
+  id: string;
+  categories: string[];
+  contentTags: string[];
+  filesCount: number;
+};
+
+function makeAddon(spec: AddonOverrides): AddonSummary {
+  const cat = spec.workshopId ? CATALOG_BY_ID.get(spec.workshopId) : undefined;
+  const title = spec.title ?? cat?.title ?? '';
+  const addonTitle = spec.addonTitle ?? title;
+  const author = spec.author ?? cat?.creatorName;
+  const primaryDir = spec.installState === 'uninstalled_known' ? undefined : (spec.primaryDir ?? 'loading');
+  const enabled = spec.enabled ?? true;
+  const dirBase = primaryDir === 'workshop' ? PREVIEW_WORKSHOP_DIR : PREVIEW_LOADING_DIR;
+  const currentFileName =
+    spec.currentFileName ??
+    (primaryDir === 'workshop' && spec.workshopId
+      ? `${spec.workshopId}.vpk`
+      : primaryDir === 'loading' && spec.workshopId
+        ? `[${spec.workshopId}] ${title.replace(/[:\s]+/g, '_')}.vpk`
+        : undefined);
+  const currentPath =
+    spec.currentPath ??
+    (currentFileName
+      ? `${dirBase}/${currentFileName}${primaryDir === 'loading' && !enabled && !currentFileName.endsWith('.disabled') ? '.disabled' : ''}`
+      : undefined);
+
+  const defaultInfo: Record<string, string> = { addontitle: addonTitle };
+  if (author && spec.id.startsWith('ws:')) defaultInfo.addonauthor = author;
+  if (spec.version && spec.installState !== 'uninstalled_known' && spec.remoteStatus !== 'removed' && spec.id.startsWith('ws:')) {
+    defaultInfo.addonversion = spec.version;
+  }
+
+  return {
+    id: spec.id,
+    workshopId: spec.workshopId,
+    title,
+    addonTitle,
+    workshopTitle: spec.workshopId ? (spec.workshopTitle ?? title) : spec.workshopTitle,
+    author,
+    version: spec.version,
+    installState: spec.installState ?? 'installed',
+    primaryDir,
+    enabled,
+    currentFileName,
+    currentPath,
+    contentHash: spec.contentHash,
+    fileSize: spec.fileSize ?? cat?.fileSize ?? 0,
+    filesCount: spec.filesCount,
+    categories: spec.categories,
+    contentTags: spec.contentTags,
+    maps: spec.maps ?? [],
+    ...(cat && cat.dependencies.length > 0 ? { dependencies: structuredClone(cat.dependencies) } : {}),
+    hasDummyBypass: spec.hasDummyBypass ?? false,
+    remoteStatus: spec.remoteStatus ?? 'active',
+    localTimeUpdated:
+      'localTimeUpdated' in spec
+        ? spec.localTimeUpdated
+        : spec.installState === 'uninstalled_known'
+          ? undefined
+          : cat?.timeUpdated,
+    remoteTimeUpdated: 'remoteTimeUpdated' in spec ? spec.remoteTimeUpdated : cat?.timeUpdated,
+    updateAvailable: spec.updateAvailable ?? false,
+    addonInfo: spec.addonInfo ?? defaultInfo,
+  };
+}
+
 export function createInitialSnapshot(): DashboardSnapshot {
+  const filterConfig = {
+    ...createDefaultFilterConfig(),
+    localCommand: 'python /opt/Left4Filters/deploy/l4filter.py --stdio',
+  };
+  const collectionMeta = CATALOG_BY_ID.get('3499001245')!;
+
   return {
     hostOs: 'linux',
     config: {
-      loadingDir: '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons',
-      workshopDir: '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/workshop',
+      loadingDir: PREVIEW_LOADING_DIR,
+      workshopDir: PREVIEW_WORKSHOP_DIR,
       gameExePath: null,
       gameLaunchArgs: '',
       inheritSteamLaunchArgs: true,
@@ -204,45 +265,21 @@ export function createInitialSnapshot(): DashboardSnapshot {
       addonNamePreference: 'workshop_title',
       collapseCampaignBundles: true,
       useIdiomaticWeaponNames: true,
-      filter: {
-        ...createDefaultFilterConfig(),
-        localCommand: 'python /opt/Left4Filters/deploy/l4filter.py --stdio',
-      },
+      filter: filterConfig,
     },
     addons: [
-      {
+      makeAddon({
         id: 'ws:2814104912',
         workshopId: '2814104912',
-        title: 'Chernobyl: Chapter One',
-        addonTitle: 'Chernobyl: Chapter One',
-        workshopTitle: 'Chernobyl: Chapter One',
-        author: 'PripyatTeam',
         version: '2.4',
-        installState: 'installed',
-        primaryDir: 'loading',
-        enabled: true,
         currentFileName: '[2814104912] Chernobyl_Chapter_One.vpk',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/[2814104912] Chernobyl_Chapter_One.vpk',
         contentHash: '9f8e7d6c5b4a3210fedcba9876543210',
-        fileSize: 486_539_264,
         filesCount: 842,
         categories: ['Campaign', 'Map'],
         contentTags: ['content:campaign'],
-        maps: [
-          { code: 'l4d2_chernobyl_01', name: 'Outer Exclusion Zone' },
-          { code: 'l4d2_chernobyl_02', name: 'Rail Yard' },
-          { code: 'l4d2_chernobyl_03', name: 'Pripyat Suburbs' },
-          { code: 'l4d2_chernobyl_04', name: 'Reactor Approach' },
-          { code: 'l4d2_chernobyl_05', name: 'Sarcophagus Finale' },
-        ],
-        dependencies: [
-          { workshopId: '2814105100', title: 'Chernobyl Assets Pack', required: true },
-        ],
+        maps: structuredClone(CHERNOBYL_MAPS),
         hasDummyBypass: true,
-        remoteStatus: 'active',
         localTimeUpdated: 1760000000,
-        remoteTimeUpdated: 1762000000,
         updateAvailable: true,
         addonInfo: {
           addontitle: 'Chernobyl: Chapter One',
@@ -252,54 +289,23 @@ export function createInitialSnapshot(): DashboardSnapshot {
           addonurl0: 'https://steamcommunity.com/sharedfiles/filedetails/?id=2814104912',
           addoncontent_campaign: '1',
         },
-      },
-      {
+      }),
+      makeAddon({
         id: 'ws:2814105100',
         workshopId: '2814105100',
-        title: 'Chernobyl Assets Pack',
-        addonTitle: 'Chernobyl Assets Pack',
-        workshopTitle: 'Chernobyl Assets Pack',
-        author: 'PripyatTeam',
         version: '2.4',
-        installState: 'installed',
-        primaryDir: 'loading',
-        enabled: true,
-        currentFileName: '[2814105100] Chernobyl_Assets_Pack.vpk',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/[2814105100] Chernobyl_Assets_Pack.vpk',
         contentHash: '1a2b3c4d5e6f7890abcdef1234567890',
-        fileSize: 218_103_808,
         filesCount: 1420,
         categories: ['Campaign'],
         contentTags: ['content:model', 'content:texture'],
-        maps: [],
         hasDummyBypass: true,
-        remoteStatus: 'active',
-        localTimeUpdated: 1761500000,
-        remoteTimeUpdated: 1761500000,
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Chernobyl Assets Pack',
-          addonauthor: 'PripyatTeam',
-          addonversion: '2.4',
-        },
-      },
-      {
+      }),
+      makeAddon({
         id: 'ws:3011942811',
         workshopId: '3011942811',
-        title: 'Yama Campaign Remastered',
         addonTitle: 'Yama',
-        workshopTitle: 'Yama Campaign Remastered',
-        author: 'Kuroda',
         version: '3.1',
-        installState: 'installed',
-        primaryDir: 'loading',
-        enabled: true,
-        currentFileName: '[3011942811] Yama_Campaign_Remastered.vpk',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/[3011942811] Yama_Campaign_Remastered.vpk',
         contentHash: '4d5e6f7a8b9c0123456789abcdef0123',
-        fileSize: 312_475_648,
         filesCount: 615,
         categories: ['Campaign', 'Map'],
         contentTags: ['content:campaign'],
@@ -310,157 +316,73 @@ export function createInitialSnapshot(): DashboardSnapshot {
           { code: 'l4d_yama_4', name: 'Cable Car Summit' },
         ],
         hasDummyBypass: true,
-        remoteStatus: 'active',
-        localTimeUpdated: 1763100000,
-        remoteTimeUpdated: 1763100000,
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Yama',
-          addonauthor: 'Kuroda',
-          addonversion: '3.1',
-        },
-      },
-      {
+      }),
+      makeAddon({
         id: 'ws:3120481120',
         workshopId: '3120481120',
-        title: 'Tactical M4A1 SOPMOD',
-        addonTitle: 'Tactical M4A1 SOPMOD',
-        workshopTitle: 'Tactical M4A1 SOPMOD',
-        author: 'Maverick',
         version: '1.2',
-        installState: 'installed',
-        primaryDir: 'loading',
         enabled: false,
-        currentFileName: '[3120481120] Tactical_M4A1_SOPMOD.vpk',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/[3120481120] Tactical_M4A1_SOPMOD.vpk.disabled',
         contentHash: 'aa11bb22cc33dd44ee55ff6677889900',
-        fileSize: 44_040_192,
         filesCount: 96,
         categories: ['Weapon', 'Audio'],
-        contentTags: ['weapon:rifle_m16', 'weapon:pump_shotgun', 'weapon:smg_silenced', 'content:model', 'content:sound'],
-        maps: [],
+        contentTags: [
+          'weapon:rifle_m16',
+          'weapon:pump_shotgun',
+          'weapon:smg_silenced',
+          'content:model',
+          'content:sound',
+        ],
         hasDummyBypass: true,
-        remoteStatus: 'active',
-        localTimeUpdated: 1762800000,
-        remoteTimeUpdated: 1762800000,
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Tactical M4A1 SOPMOD',
-          addonauthor: 'Maverick',
-          addonversion: '1.2',
-        },
-      },
-      {
+      }),
+      makeAddon({
         id: 'ws:3209812304',
         workshopId: '3209812304',
-        title: 'Minimalist HUD v3',
-        addonTitle: 'Minimalist HUD v3',
-        workshopTitle: 'Minimalist HUD v3',
-        author: 'UICraft',
         version: '3.0',
-        installState: 'installed',
         primaryDir: 'workshop',
-        enabled: true,
-        currentFileName: '3209812304.vpk',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/workshop/3209812304.vpk',
         contentHash: 'bb22cc33dd44ee55ff66001122334455',
-        fileSize: 12_582_912,
         filesCount: 48,
         categories: ['UI'],
         contentTags: ['content:ui'],
-        maps: [],
-        hasDummyBypass: false,
-        remoteStatus: 'active',
-        localTimeUpdated: 1763400000,
-        remoteTimeUpdated: 1763400000,
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Minimalist HUD v3',
-          addonauthor: 'UICraft',
-          addonversion: '3.0',
-        },
-      },
-      {
+      }),
+      makeAddon({
         id: 'ws:2991004512',
         workshopId: '2991004512',
         title: 'Legacy Rain Overhaul',
-        addonTitle: 'Legacy Rain Overhaul',
-        workshopTitle: 'Legacy Rain Overhaul',
         author: 'StormFX',
         version: '1.0',
-        installState: 'installed',
-        primaryDir: 'loading',
-        enabled: true,
-        currentFileName: '[2991004512] Legacy_Rain_Overhaul.vpk',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/[2991004512] Legacy_Rain_Overhaul.vpk',
         contentHash: 'cc33dd44ee55ff6677889900aabbccdd',
         fileSize: 28_311_552,
         filesCount: 64,
         categories: ['Skin', 'Audio'],
         contentTags: ['content:particle', 'content:skybox', 'content:sound'],
-        maps: [],
-        hasDummyBypass: false,
         remoteStatus: 'removed',
         localTimeUpdated: 1740000000,
         remoteTimeUpdated: undefined,
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Legacy Rain Overhaul',
-          addonauthor: 'StormFX',
-        },
-      },
-      {
+      }),
+      makeAddon({
         id: 'hash:7f6e5d4c3b2a1098',
         title: 'Local Custom Soundboard',
-        addonTitle: 'Local Custom Soundboard',
         author: 'Local',
         version: '1.0',
-        installState: 'installed',
-        primaryDir: 'loading',
         enabled: false,
         currentFileName: 'local_custom_soundboard.vpk.disabled',
-        currentPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/local_custom_soundboard.vpk.disabled',
         contentHash: '7f6e5d4c3b2a10987f6e5d4c3b2a1098',
         fileSize: 9_437_184,
         filesCount: 22,
         categories: ['Audio'],
         contentTags: ['survivor:rochelle', 'infected:tank', 'content:sound', 'content:music'],
-        maps: [],
-        hasDummyBypass: false,
         remoteStatus: 'unknown',
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Local Custom Soundboard',
-        },
-      },
-      {
+      }),
+      makeAddon({
         id: 'ws:3350912881',
         workshopId: '3350912881',
-        title: 'Improved Bot AI Director',
-        addonTitle: 'Improved Bot AI Director',
-        workshopTitle: 'Improved Bot AI Director',
-        author: 'ScriptLab',
         version: '4.2',
         installState: 'uninstalled_known',
         enabled: false,
-        fileSize: 4_194_304,
         filesCount: 15,
         categories: ['Script'],
         contentTags: ['content:vscript'],
-        maps: [],
-        hasDummyBypass: false,
-        remoteStatus: 'active',
-        remoteTimeUpdated: 1763500000,
-        updateAvailable: false,
-        addonInfo: {
-          addontitle: 'Improved Bot AI Director',
-          addonauthor: 'ScriptLab',
-        },
-      },
+      }),
     ],
     bundles: [
       {
@@ -469,22 +391,16 @@ export function createInitialSnapshot(): DashboardSnapshot {
         kind: 'dependency_graph',
         locked: false,
         memberAddonIds: ['ws:2814104912', 'ws:2814105100'],
-        maps: [
-          { code: 'l4d2_chernobyl_01', name: 'Outer Exclusion Zone' },
-          { code: 'l4d2_chernobyl_02', name: 'Rail Yard' },
-          { code: 'l4d2_chernobyl_03', name: 'Pripyat Suburbs' },
-          { code: 'l4d2_chernobyl_04', name: 'Reactor Approach' },
-          { code: 'l4d2_chernobyl_05', name: 'Sarcophagus Finale' },
-        ],
+        maps: structuredClone(CHERNOBYL_MAPS),
       },
     ],
     collections: [
       {
-        collectionId: '3499001245',
-        title: 'Friday Coop Essential Pack',
-        description: 'Curated co-op campaigns and QoL tweaks.',
+        collectionId: collectionMeta.workshopId,
+        title: collectionMeta.title,
+        description: collectionMeta.description,
         autoSync: true,
-        memberWorkshopIds: ['2814104912', '2814105100', '3011942811', '3350912881'],
+        memberWorkshopIds: [...collectionMeta.collectionChildren],
         removedUpstreamIds: ['2991004512'],
         lastSyncedAt: '2026-11-20T00:10:00Z',
       },
@@ -566,10 +482,8 @@ export function createInitialSnapshot(): DashboardSnapshot {
         kind: 'dummy_overwritten_by_game_update',
         workshopId: '2814104912',
         addonId: 'ws:2814104912',
-        loadingPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/[2814104912] Chernobyl_Chapter_One.vpk',
-        workshopPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/workshop/2814104912.vpk',
+        loadingPath: `${PREVIEW_LOADING_DIR}/[2814104912] Chernobyl_Chapter_One.vpk`,
+        workshopPath: `${PREVIEW_WORKSHOP_DIR}/2814104912.vpk`,
         summary: 'Workshop 2814104912 dummy overwritten by game update',
         recommendedAction: 'adopt_workshop_update',
         availableActions: [
@@ -586,8 +500,7 @@ export function createInitialSnapshot(): DashboardSnapshot {
         kind: 'new_workshop_auto_download',
         workshopId: '3209812304',
         addonId: 'ws:3209812304',
-        workshopPath:
-          '/SteamLibrary/steamapps/common/Left 4 Dead 2/left4dead2/addons/workshop/3209812304.vpk',
+        workshopPath: `${PREVIEW_WORKSHOP_DIR}/3209812304.vpk`,
         summary: 'New workshop addon 3209812304 detected',
         recommendedAction: 'import_to_loading_and_create_dummy',
         availableActions: ['import_to_loading_and_create_dummy', 'leave_in_workshop', 'ignore'],
@@ -609,11 +522,6 @@ export function createInitialSnapshot(): DashboardSnapshot {
     ],
     filterExclusions: [],
     cachedFilterVerdicts: [],
-    filterPolicySignature: computeFilterPolicySignature(
-      {
-        ...createDefaultFilterConfig(),
-        localCommand: 'python /opt/Left4Filters/deploy/l4filter.py --stdio',
-      },
-    ),
+    filterPolicySignature: computeFilterPolicySignature(filterConfig),
   };
 }

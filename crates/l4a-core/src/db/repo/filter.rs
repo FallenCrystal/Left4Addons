@@ -1,87 +1,75 @@
 use super::metadata::{parse_enum, serialize_enum};
 use super::LocalDb;
+use super::RowExt;
 use crate::error::CoreError;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 use l4a_protocol::{
     AddonId, ExclusionDisplayLevel, FilterExclusionRecord, FilterItemVerdict, InstallState,
     UpsertFilterExclusionRequest,
 };
 use rusqlite::{params, Connection, OptionalExtension};
 
-fn parse_rfc3339_utc(raw: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(raw)
-        .map(|dt| dt.with_timezone(&Utc))
-        .unwrap_or_else(|_| Utc::now())
-}
-
 fn map_exclusion_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FilterExclusionRecord> {
-    let addon_raw: String = r.get(0)?;
-    let level_raw: String = r.get(1)?;
-    let bind_fingerprint = r.get::<_, i64>(2)? != 0;
+    let bind_fingerprint = r.get_bool(2)?;
     let bound_fingerprint: Option<String> = r.get(3)?;
     let note: Option<String> = r.get(4)?;
-    let created_raw: String = r.get(5)?;
-    let updated_raw: String = r.get(6)?;
-    let install_state_raw: Option<String> = r.get(7)?;
     let addon_hash: Option<String> = r.get(8)?;
 
-    let current_fingerprint = match install_state_raw.as_deref() {
-        Some(state) if parse_enum(state, InstallState::MissingFile) == InstallState::Installed => {
+    let current_fingerprint =
+        if r.get_opt_enum(7, InstallState::MissingFile)? == Some(InstallState::Installed) {
             addon_hash.filter(|h| !h.trim().is_empty())
-        }
-        _ => None,
-    };
+        } else {
+            None
+        };
 
     let fingerprint_valid = !bind_fingerprint
         || (bound_fingerprint.is_some() && bound_fingerprint == current_fingerprint);
 
     Ok(FilterExclusionRecord {
-        addon_id: AddonId(addon_raw),
-        display_level: parse_enum(&level_raw, ExclusionDisplayLevel::LazyLoad),
+        addon_id: AddonId(r.get(0)?),
+        display_level: r.get_enum(1, ExclusionDisplayLevel::LazyLoad)?,
         bind_fingerprint,
         bound_fingerprint,
         current_fingerprint,
         fingerprint_valid,
         note,
-        created_at: parse_rfc3339_utc(&created_raw),
-        updated_at: parse_rfc3339_utc(&updated_raw),
+        created_at: r.get_rfc3339(5)?,
+        updated_at: r.get_rfc3339(6)?,
     })
 }
 
 impl LocalDb {
-    pub fn list_filter_exclusions(&self) -> Result<Vec<FilterExclusionRecord>, CoreError> {
-        let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+    fn query_filter_exclusions_tx(
+        conn: &Connection,
+        only_addon_id: Option<&AddonId>,
+    ) -> Result<Vec<FilterExclusionRecord>, CoreError> {
+        let mut stmt = conn.prepare_cached(
             "SELECT fe.addon_id, fe.display_level, fe.bind_fingerprint, fe.bound_fingerprint,
                     fe.note, fe.created_at, fe.updated_at, a.install_state, a.content_hash
              FROM filter_exclusions fe
              LEFT JOIN addons a ON a.id = fe.addon_id
+             WHERE (?1 IS NULL OR fe.addon_id = ?1)
              ORDER BY fe.updated_at DESC, fe.addon_id ASC",
         )?;
-        let rows = stmt.query_map([], map_exclusion_row)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
+        let out = stmt
+            .query_map(
+                params![only_addon_id.map(AddonId::as_str)],
+                map_exclusion_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(out)
+    }
+
+    pub fn list_filter_exclusions(&self) -> Result<Vec<FilterExclusionRecord>, CoreError> {
+        let conn = self.lock_conn()?;
+        Self::query_filter_exclusions_tx(&conn, None)
     }
 
     fn get_filter_exclusion_tx(
         tx: &Connection,
         addon_id: &AddonId,
     ) -> Result<Option<FilterExclusionRecord>, CoreError> {
-        let record = tx
-            .query_row(
-                "SELECT fe.addon_id, fe.display_level, fe.bind_fingerprint, fe.bound_fingerprint,
-                        fe.note, fe.created_at, fe.updated_at, a.install_state, a.content_hash
-                 FROM filter_exclusions fe
-                 LEFT JOIN addons a ON a.id = fe.addon_id
-                 WHERE fe.addon_id = ?1",
-                params![addon_id.as_str()],
-                map_exclusion_row,
-            )
-            .optional()?;
-        Ok(record)
+        Ok(Self::query_filter_exclusions_tx(tx, Some(addon_id))?.pop())
     }
 
     pub fn upsert_filter_exclusion(

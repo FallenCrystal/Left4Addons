@@ -1,7 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
-import { overlayStack } from './modalBehavior';
+import { computeFloatingPosition, createPointVirtualElement } from './floatingPosition';
+import { overlayStack, useDismissableLayer } from './modalBehavior';
 
 export interface ContextMenuItem {
   type?: 'item';
@@ -64,25 +65,25 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
 
   useLayoutEffect(() => {
     if (!menu || entries.length === 0 || !menuRef.current) return;
-    const width = menuRef.current.offsetWidth;
-    const height = menuRef.current.offsetHeight;
-    const margin = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
+    let cancelled = false;
+    const vh = window.innerHeight || 768;
 
-    let left = menu.x;
-    let top = menu.y;
+    void computeFloatingPosition({
+      reference: createPointVirtualElement(menu.x, menu.y),
+      floating: menuRef.current,
+      placement: 'bottom-start',
+      fallbackPlacements: ['bottom-end', 'top-start', 'top-end'],
+      offsetPx: 0,
+      padding: 8,
+      maxHeightCap: Math.max(120, vh - 16),
+    }).then((pos) => {
+      if (cancelled) return;
+      setCoords({ left: pos.x, top: pos.y });
+    });
 
-    if (left + width + margin > vw) {
-      left = Math.max(margin, menu.x - width);
-    }
-    if (top + height + margin > vh) {
-      top = Math.max(margin, menu.y - height);
-    }
-    left = Math.max(margin, Math.min(vw - width - margin, left));
-    top = Math.max(margin, Math.min(vh - height - margin, top));
-
-    setCoords({ left, top });
+    return () => {
+      cancelled = true;
+    };
   }, [menu, entries.length]);
 
   useEffect(() => {
@@ -91,38 +92,15 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
     }
   }, [isOpen, menu]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    closedBySelectRef.current = false;
-    const token = Symbol('context-menu');
-    overlayStack.push(token);
-    const menuEl = menuRef.current;
-    const previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    menuEl?.focus({ preventScroll: true });
-
-    const closeMenu = () => onCloseRef.current();
-
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
-      closeMenu();
-    };
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (overlayStack[overlayStack.length - 1] !== token) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        closeMenu();
-        return;
-      }
-      if (e.key === 'Tab') {
-        closeMenu();
-        return;
-      }
+  // Registered before focus restoration so cleanup pops overlayStack first.
+  useDismissableLayer({
+    open: isOpen,
+    label: 'context-menu',
+    insideRefs: [menuRef],
+    scrollContainerRef: menuRef,
+    dismissOnWindowBlur: true,
+    onDismiss: () => onCloseRef.current(),
+    onKeyDown: (e) => {
       const root = menuRef.current;
       if (!root) return;
       const items = Array.from(
@@ -145,28 +123,18 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
         e.preventDefault();
         items[items.length - 1].focus();
       }
-    };
+    },
+  });
 
-    const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
-      closeMenu();
-    };
+  useEffect(() => {
+    if (!isOpen) return;
+    closedBySelectRef.current = false;
+    const menuEl = menuRef.current;
+    const previouslyFocused =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    menuEl?.focus({ preventScroll: true });
 
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('scroll', onScroll, true);
-    window.addEventListener('resize', closeMenu);
-    window.addEventListener('blur', closeMenu);
     return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('scroll', onScroll, true);
-      window.removeEventListener('resize', closeMenu);
-      window.removeEventListener('blur', closeMenu);
-      const idx = overlayStack.lastIndexOf(token);
-      if (idx >= 0) overlayStack.splice(idx, 1);
       const active = document.activeElement;
       const focusLeftBehind =
         !active || active === document.body || Boolean(menuEl?.contains(active));

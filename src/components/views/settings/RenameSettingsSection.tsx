@@ -7,28 +7,9 @@ import {
   type InvalidCharReplace,
   type RenameRuleConfig,
 } from '../../../api/ipc';
-import { previewFilenameByRules } from '../../../utils/format';
+import { RENAME_BOOL_RULE_OPTIONS, previewFilenameByRules } from '../../../utils/format';
 import { Button, SegmentedButton, Switch, TextField } from '../../m3/primitives';
-
-export type RenameBoolRuleKey =
-  | 'enableWorkshopIdPrefix'
-  | 'enableGroupPrefix'
-  | 'convertFullwidthToHalfwidth'
-  | 'replaceDots'
-  | 'cleanNonAscii'
-  | 'enableRemoveDoubleSpaces';
-
-export const RENAME_BOOL_RULE_OPTIONS: ReadonlyArray<{
-  key: RenameBoolRuleKey;
-  labelKey: string;
-}> = [
-  { key: 'enableWorkshopIdPrefix', labelKey: 'settings.workshopIdPrefix' },
-  { key: 'enableGroupPrefix', labelKey: 'settings.groupPrefix' },
-  { key: 'convertFullwidthToHalfwidth', labelKey: 'settings.convertFullwidthToHalfwidth' },
-  { key: 'replaceDots', labelKey: 'settings.replaceDots' },
-  { key: 'cleanNonAscii', labelKey: 'settings.cleanNonAscii' },
-  { key: 'enableRemoveDoubleSpaces', labelKey: 'settings.removeDoubleSpaces' },
-];
+import { SettingRow } from './SettingPrimitives';
 
 const DEFAULT_RENAME_PREVIEW_SAMPLE = {
   workshopId: '2814104912',
@@ -118,17 +99,15 @@ export function RenameSettingsSection({
         return (
           <Fragment key={key}>
             <div className="l4a-divider" />
-            <div className="l4a-setting-row">
-              <span className="md-title-small">{label}</span>
+            <SettingRow label={label}>
               <Switch
                 checked={effectiveRenameRules[key]}
                 label={label}
                 onChange={(v) => updateRule(key, v)}
               />
-            </div>
+            </SettingRow>
             {key === 'cleanNonAscii' && effectiveRenameRules.cleanNonAscii && (
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.invalidCharReplace')}</span>
+              <SettingRow label={t('settings.invalidCharReplace')}>
                 <SegmentedButton<InvalidCharReplace>
                   ariaLabel={t('settings.invalidCharReplace')}
                   value={effectiveRenameRules.invalidCharReplace}
@@ -139,25 +118,21 @@ export function RenameSettingsSection({
                     { value: 'empty', label: t('settings.replace.empty') },
                   ]}
                 />
-              </div>
+              </SettingRow>
             )}
           </Fragment>
         );
       })}
 
       <div className="l4a-divider" />
-      <div className="l4a-setting-row">
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-          <span className="md-title-small">{t('settings.measureUtf8PathLimit')}</span>
-          <span
-            className="md-body-small"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
-            {isWindows
-              ? t('settings.measureUtf8PathLimitHintWindows')
-              : t('settings.measureUtf8PathLimitHintFixed')}
-          </span>
-        </div>
+      <SettingRow
+        label={t('settings.measureUtf8PathLimit')}
+        hint={
+          isWindows
+            ? t('settings.measureUtf8PathLimitHintWindows')
+            : t('settings.measureUtf8PathLimitHintFixed')
+        }
+      >
         <Switch
           checked={effectiveRenameRules.measureUtf8PathLimit}
           disabled={!isWindows}
@@ -168,7 +143,7 @@ export function RenameSettingsSection({
             }
           }}
         />
-      </div>
+      </SettingRow>
 
       <div className="l4a-divider" />
       <TextField

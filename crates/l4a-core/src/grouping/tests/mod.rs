@@ -103,3 +103,97 @@ fn make_ws_snapshot(
         fetched_at: Utc::now(),
     }
 }
+
+fn seed_ws_addon(
+    db: &crate::db::LocalDb,
+    wid: u64,
+    file_name: &str,
+    addon_title: Option<&str>,
+    author: Option<&str>,
+    categories: &[&str],
+    map_codes: &[&str],
+) {
+    db.upsert_addon(&make_addon(
+        &format!("ws:{wid}"),
+        Some(wid),
+        file_name,
+        addon_title,
+        author,
+        categories,
+        map_codes,
+    ))
+    .unwrap();
+}
+
+fn seed_local_addon(
+    db: &crate::db::LocalDb,
+    id: &str,
+    file_name: &str,
+    addon_title: Option<&str>,
+    author: Option<&str>,
+    categories: &[&str],
+    map_codes: &[&str],
+) {
+    db.upsert_addon(&make_addon(
+        id,
+        None,
+        file_name,
+        addon_title,
+        author,
+        categories,
+        map_codes,
+    ))
+    .unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn seed_local_desc(
+    db: &crate::db::LocalDb,
+    id: &str,
+    file_name: &str,
+    addon_title: Option<&str>,
+    author: Option<&str>,
+    description: &str,
+    categories: &[&str],
+    map_codes: &[&str],
+) {
+    let mut addon = make_addon(
+        id,
+        None,
+        file_name,
+        addon_title,
+        author,
+        categories,
+        map_codes,
+    );
+    addon
+        .addon_info
+        .insert("addondescription".into(), description.into());
+    db.upsert_addon(&addon).unwrap();
+}
+
+fn seed_ws(
+    db: &crate::db::LocalDb,
+    wid: u64,
+    title: &str,
+    creator_id: &str,
+    tags: &[&str],
+    deps: &[u64],
+) {
+    db.upsert_workshop_snapshot(&make_ws_snapshot(wid, title, creator_id, tags, deps), true)
+        .unwrap();
+}
+
+fn seed_ws_creator(
+    db: &crate::db::LocalDb,
+    wid: u64,
+    title: &str,
+    creator_id: &str,
+    creator_name: &str,
+    tags: &[&str],
+    deps: &[u64],
+) {
+    let mut snap = make_ws_snapshot(wid, title, creator_id, tags, deps);
+    snap.creator_name = Some(creator_name.into());
+    db.upsert_workshop_snapshot(&snap, true).unwrap();
+}

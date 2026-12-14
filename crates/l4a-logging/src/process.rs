@@ -10,7 +10,7 @@
 //! of stderr under the `l4a::process` target. Environment variable values are never logged.
 
 use crate::redact::{error_chain, format_command_line, truncate};
-use std::process::{ExitStatus, Output};
+use std::process::Output;
 use std::time::Instant;
 
 /// Log target used for all external command records.
@@ -47,18 +47,6 @@ pub struct CommandAudit {
     purpose: String,
     command: String,
     started: Instant,
-    quiet: bool,
-}
-
-/// Emits at DEBUG for quiet audits, otherwise at the given level.
-macro_rules! audit_event {
-    ($self:ident, $level:ident, $($rest:tt)+) => {
-        if $self.quiet {
-            tracing::debug!(target: PROCESS_TARGET, $($rest)+)
-        } else {
-            tracing::$level!(target: PROCESS_TARGET, $($rest)+)
-        }
-    };
 }
 
 impl CommandAudit {
@@ -86,21 +74,6 @@ impl CommandAudit {
             purpose,
             command,
             started: Instant::now(),
-            quiet: false,
-        }
-    }
-
-    /// Same as [`CommandAudit::start`] but every record is logged at DEBUG, for frequent
-    /// environment probes (`git --version`, Python discovery) that would otherwise flood logs.
-    pub fn start_quiet(purpose: impl Into<String>, cmd: &std::process::Command) -> Self {
-        let purpose = purpose.into();
-        let command = describe_command(cmd);
-        tracing::debug!(target: PROCESS_TARGET, purpose = %purpose, command = %command, "Running external command");
-        Self {
-            purpose,
-            command,
-            started: Instant::now(),
-            quiet: true,
         }
     }
 
@@ -121,8 +94,8 @@ impl CommandAudit {
         let elapsed_ms = self.elapsed_ms();
         let code = output.status.code();
         if output.status.success() {
-            audit_event!(
-                self, info,
+            tracing::info!(
+                target: PROCESS_TARGET,
                 purpose = %self.purpose,
                 command = %self.command,
                 exit_code = code,
@@ -140,8 +113,8 @@ impl CommandAudit {
                 );
             }
         } else {
-            audit_event!(
-                self, warn,
+            tracing::warn!(
+                target: PROCESS_TARGET,
                 purpose = %self.purpose,
                 command = %self.command,
                 exit_code = code,
@@ -153,34 +126,10 @@ impl CommandAudit {
         }
     }
 
-    /// Records the result of `Command::status()`.
-    pub fn finish_status(self, result: &std::io::Result<ExitStatus>) {
-        let elapsed_ms = self.elapsed_ms();
-        match result {
-            Ok(status) if status.success() => audit_event!(
-                self, info,
-                purpose = %self.purpose,
-                command = %self.command,
-                exit_code = status.code(),
-                elapsed_ms,
-                "External command succeeded"
-            ),
-            Ok(status) => audit_event!(
-                self, warn,
-                purpose = %self.purpose,
-                command = %self.command,
-                exit_code = status.code(),
-                elapsed_ms,
-                "External command failed"
-            ),
-            Err(err) => self.finish_error(err),
-        }
-    }
-
     /// Records that a long-running child process was spawned (it keeps running afterwards).
     pub fn finish_spawned(self, pid: Option<u32>) {
-        audit_event!(
-            self, info,
+        tracing::info!(
+            target: PROCESS_TARGET,
             purpose = %self.purpose,
             command = %self.command,
             pid,
@@ -191,24 +140,12 @@ impl CommandAudit {
 
     /// Records a spawn/wait failure, timeout or cancellation.
     pub fn finish_error(self, err: &(dyn std::error::Error + 'static)) {
-        audit_event!(
-            self, warn,
+        tracing::warn!(
+            target: PROCESS_TARGET,
             purpose = %self.purpose,
             command = %self.command,
             elapsed_ms = self.elapsed_ms(),
             error = %truncate(&error_chain(err), OUTPUT_TAIL_CHARS),
-            "External command did not complete"
-        );
-    }
-
-    /// Records a failure described only by a message (e.g. timeout).
-    pub fn finish_message(self, message: &str) {
-        audit_event!(
-            self, warn,
-            purpose = %self.purpose,
-            command = %self.command,
-            elapsed_ms = self.elapsed_ms(),
-            error = %message,
             "External command did not complete"
         );
     }

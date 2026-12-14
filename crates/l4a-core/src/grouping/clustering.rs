@@ -1,7 +1,8 @@
 use super::candidate::BundleCandidate;
 use super::parsing::{
     clean_root_title, is_generic_file_stem, normalize_comparison_text, root_key_len_valid,
-    strip_trailing_version,
+    strip_trailing_version, ASSET_FULL_PAT, CN_ASSET_OPT_PACK_PAT, CN_SEP_PAT, MIXED_SEP_PAT,
+    NUM_WORDS_EN_PAT, PART_WORDS_PAT,
 };
 use super::partition::{
     authors_compatible, explicit_releases_compatible, group_authors_consistent,
@@ -75,9 +76,10 @@ fn shared_part_prefix_key<'a>(a: &'a str, b: &'a str) -> Option<&'a str> {
 fn is_recognized_subpackage_qualifier(s: &str) -> bool {
     static RE_QUAL: OnceLock<Regex> = OnceLock::new();
     let re = RE_QUAL.get_or_init(|| {
-        Regex::new(
-            r"(?i)^(?:(?:part|pt|partie|pts|pack|vol|volume|chapter|ch|ep|episode)\s*(?:\d+|[ivxldcm]+|one|two|three|four|five|six|seven|eight|nine|ten)?(?:\s*[/\-]\s*\d+)?|(?:textures?|materials?|models?|sounds?|audio|music|assets?(?:\s+pack)?|resources?(?:\s+pack)?|maps?(?:\s+pack)?|main|base|media|props|content)(?:\s*(?:&|and|/|\+|、|与|及)\s*(?:textures?|materials?|models?|sounds?|audio|music|assets?(?:\s+pack)?|resources?(?:\s+pack)?|maps?(?:\s+pack)?|main|base|media|props|content))*|分[包卷]\s*\d*|第\s*[\d一二三四五六七八九十]+\s*(?:部分|[部章分卷包])|(?:材质包?|贴图包?|模型包?|音效包?|音频包?|资源包?|地图包?|主包)(?:\s*(?:&|/|、|与|及)\s*(?:材质包?|贴图包?|模型包?|音效包?|音频包?|资源包?|地图包?|主包))*)[\s\)\]]*$",
-        )
+        let qual_assets = format!("{ASSET_FULL_PAT}|base|content");
+        Regex::new(&format!(
+            r"(?i)^(?:(?:{PART_WORDS_PAT})\s*(?:\d+|[ivxldcm]+|{NUM_WORDS_EN_PAT})?(?:\s*[/\-]\s*\d+)?|(?:{qual_assets})(?:\s*(?:{MIXED_SEP_PAT})\s*(?:{qual_assets}))*|分[包卷]\s*\d*|第\s*[\d一二三四五六七八九十]+\s*(?:部分|[部章分卷包])|(?:{CN_ASSET_OPT_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_OPT_PACK_PAT}))*)[\s\)\]]*$"
+        ))
         .unwrap()
     });
     re.is_match(s.trim())

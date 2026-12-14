@@ -32,7 +32,6 @@ export const en = {
     edit: 'Edit',
     delete: 'Delete',
     rename: 'Rename',
-    move: 'Move',
     download: 'Download',
     update: 'Update',
     retry: 'Retry',
@@ -303,7 +302,6 @@ export const en = {
     batchDone: 'Resolved {{ok}} issues',
     batchPartial: '{{ok}} resolved, {{failed}} failed',
     selectAll: 'Select all',
-    help: 'Help',
     helpTitle: 'Reconcile & Action Effects Guide',
     helpIntro:
       'Issues appear here when your manual addons folder (addons/) and Steam workshop folder (addons/workshop/) drift out of sync.',

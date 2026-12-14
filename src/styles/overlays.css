@@ -264,22 +264,22 @@
 @keyframes md-snackbar-in {
   from {
     opacity: 0;
-    transform: translate(-50%, 12px);
+    transform: translate(var(--md-snackbar-x, -50%), 12px);
   }
   to {
     opacity: 1;
-    transform: translate(-50%, 0);
+    transform: translate(var(--md-snackbar-x, -50%), 0);
   }
 }
 
 @keyframes md-snackbar-out {
   from {
     opacity: 1;
-    transform: translate(-50%, 0);
+    transform: translate(var(--md-snackbar-x, -50%), 0);
   }
   to {
     opacity: 0;
-    transform: translate(-50%, 10px);
+    transform: translate(var(--md-snackbar-x, -50%), 10px);
   }
 }
 
@@ -299,18 +299,13 @@
 }
 
 .md-toast-stack > .md-snackbar {
+  --md-snackbar-x: 0;
   position: relative;
   left: auto;
   bottom: auto;
   transform: none;
   max-width: min(640px, 92vw);
   pointer-events: auto;
-  animation: md-toast-stack-in 200ms var(--md-sys-motion-easing-emphasized-decelerate) both;
-}
-
-.md-toast-stack > .md-snackbar[data-state='closing'] {
-  pointer-events: none;
-  animation: md-toast-stack-out 150ms var(--md-sys-motion-easing-emphasized-accelerate) forwards;
 }
 
 .md-persistent-toast {
@@ -338,26 +333,4 @@
 .md-snackbar-action[data-variant='subtle'] {
   color: inherit;
   opacity: 0.82;
-}
-
-@keyframes md-toast-stack-in {
-  from {
-    opacity: 0;
-    transform: translateY(12px);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0);
-  }
-}
-
-@keyframes md-toast-stack-out {
-  from {
-    opacity: 1;
-    transform: translateY(0);
-  }
-  to {
-    opacity: 0;
-    transform: translateY(10px);
-  }
 }

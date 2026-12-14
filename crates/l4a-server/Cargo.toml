@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-l4a-protocol.workspace = true
+l4a-protocol = { workspace = true, features = ["rusqlite"] }
 l4a-logging.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -16,7 +16,6 @@ chrono.workspace = true
 uuid.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-futures-util.workspace = true
 async-trait.workspace = true
 tracing.workspace = true
 axum.workspace = true
@@ -25,6 +24,7 @@ tower-http.workspace = true
 rusqlite = { workspace = true, features = ["hooks"] }
 sha2.workspace = true
 hex.workspace = true
+subtle.workspace = true
 bytes.workspace = true
 clap.workspace = true
 url.workspace = true
@@ -38,7 +38,7 @@ base64.workspace = true
 tempfile.workspace = true
 image.workspace = true
 moka.workspace = true
-rmcp = { version = "3.12.1", default-features = false, features = ["server", "transport-streamable-http-server"] }
+rmcp.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -47,5 +47,4 @@ libc.workspace = true
 tikv-jemallocator.workspace = true
 
 [dev-dependencies]
-http-body-util = "0.1"
 l4a-core.workspace = true

@@ -1,52 +1,30 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Activity,
-  AlertCircle,
-  AlertTriangle,
-  Check,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  FlaskConical,
-  Play,
-  RefreshCw,
-  ShieldAlert,
-  Square,
-  Terminal,
-  Trash2,
-} from 'lucide-react';
-import {
-  LEFT4FILTERS_DOCS_URL,
-  type AddonId,
-  type AddonNamePreference,
-  type AddonSummary,
-  type AppConfig,
-  type ClientFilterConfig,
-  type ExclusionDisplayLevel,
-  type FilterEvaluationTarget,
-  type FilterExclusionRecord,
-  type FilterFailureDisplay,
-  type FilterItemVerdict,
-  type FilterScoreTarget,
-  type FlaggedItemAction,
-  type LocalFilterStatus,
-  type UpsertFilterExclusionRequest,
+import { AlertTriangle, Trash2 } from 'lucide-react';
+import type {
+  AddonId,
+  AddonNamePreference,
+  AddonSummary,
+  AppConfig,
+  ClientFilterConfig,
+  FilterEvaluationTarget,
+  FilterExclusionRecord,
+  FilterFailureDisplay,
+  FilterItemVerdict,
+  FilterScoreTarget,
+  FlaggedItemAction,
+  LocalFilterStatus,
+  UpsertFilterExclusionRequest,
 } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { FilterEvaluationLogEntry } from '../../../state/controller/useContentFilter';
-import {
-  isAddonTitleRedacted,
-  isAutomaticFilterTargetEnabled,
-} from '../../../utils/contentFilter';
-import { formatAddonDisplayName, formatTimestamp } from '../../../utils/format';
-import {
-  Button,
-  IconButton,
-  Select,
-  Switch,
-  TextField,
-} from '../../m3/primitives';
+import { isAutomaticFilterTargetEnabled } from '../../../utils/contentFilter';
+import { formatTimestamp } from '../../../utils/format';
+import { Button, Select, Switch } from '../../m3/primitives';
+import { FilterExclusionsList } from './FilterExclusionsList';
+import { FilterSandboxBox } from './FilterSandboxBox';
+import { FilterWorkerCard } from './FilterWorkerCard';
+import { NumericTextField, SettingRow } from './SettingPrimitives';
 
 export interface FilterSettingsSectionProps {
   effectiveConfig: AppConfig;
@@ -90,123 +68,6 @@ const FLAGGED_ACTION_OPTIONS: FlaggedItemAction[] = [
   'hide_card',
 ];
 
-const EXCLUSION_LEVEL_OPTIONS: ExclusionDisplayLevel[] = [
-  'normal',
-  'lazy_load',
-  'blur_image',
-  'hide_image',
-  'hide_text',
-];
-
-function clampNumber(
-  raw: string,
-  fallback: number,
-  min: number,
-  max: number,
-  integer: boolean,
-): number {
-  const trimmed = raw.trim();
-  const pattern = integer ? /^-?\d+$/ : /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
-  if (!pattern.test(trimmed)) return fallback;
-  const parsed = Number.parseFloat(trimmed);
-  if (!Number.isFinite(parsed)) return fallback;
-  const clamped = Math.min(max, Math.max(min, parsed));
-  if (integer) return Math.round(clamped);
-  const rounded = Number(clamped.toFixed(4));
-  return Object.is(rounded, -0) ? 0 : rounded;
-}
-
-function formatWorkerModelSummary(status: LocalFilterStatus): string | null {
-  const parts = [status.modelName, status.modelVersion, status.visionProvider].filter(Boolean);
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-function NumericTextField({
-  label,
-  value,
-  min,
-  max,
-  integer = false,
-  disabled = false,
-  onCommit,
-}: {
-  label: string;
-  value: number;
-  min: number;
-  max: number;
-  integer?: boolean;
-  disabled?: boolean;
-  onCommit: (next: number) => void;
-}) {
-  const [focused, setFocused] = useState(false);
-  const [draftText, setDraftText] = useState<string | null>(null);
-  const [trackedValue, setTrackedValue] = useState(value);
-
-  if (trackedValue !== value) {
-    setTrackedValue(value);
-    if (!focused && draftText !== null) {
-      setDraftText(null);
-    }
-  }
-
-  const displayValue = draftText ?? String(value);
-
-  return (
-    <TextField
-      label={label}
-      type="text"
-      inputMode={integer ? 'numeric' : 'decimal'}
-      disabled={disabled}
-      value={displayValue}
-      onFocus={() => {
-        setFocused(true);
-        setDraftText((curr) => curr ?? String(value));
-      }}
-      onChange={(e) => {
-        const raw = e.target.value;
-        setDraftText(raw);
-        const trimmed = raw.trim();
-        const completePattern = integer ? /^-?\d+$/ : /^-?(?:\d+(?:\.\d+)?|\.\d+)$/;
-        if (completePattern.test(trimmed)) {
-          const parsed = Number.parseFloat(trimmed);
-          if (Number.isFinite(parsed) && parsed >= min && parsed <= max) {
-            const normalized = integer
-              ? Math.round(parsed)
-              : Object.is(parsed, -0)
-                ? 0
-                : Number(parsed.toFixed(4));
-            setTrackedValue(normalized);
-            if (normalized !== value) {
-              onCommit(normalized);
-            }
-          }
-        }
-      }}
-      onKeyDown={(e) => {
-        if (e.key === 'Enter' && draftText !== null) {
-          const clamped = clampNumber(draftText, value, min, max, integer);
-          setDraftText(String(clamped));
-          setTrackedValue(clamped);
-          if (clamped !== value) {
-            onCommit(clamped);
-          }
-        }
-      }}
-      onBlur={() => {
-        setFocused(false);
-        if (draftText !== null) {
-          const clamped = clampNumber(draftText, value, min, max, integer);
-          setDraftText(null);
-          setTrackedValue(clamped);
-          if (clamped !== value) {
-            onCommit(clamped);
-          }
-        }
-      }}
-    />
-  );
-}
-
 export function FilterSettingsSection({
   effectiveConfig,
   dirty,
@@ -233,111 +94,15 @@ export function FilterSettingsSection({
 }: FilterSettingsSectionProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-  const sandboxDescId = useId();
 
   const filter = effectiveConfig.filter;
   const hasFailedTargets = Array.from(filterCtx.failedTargetKeys).some((targetKey) =>
     isAutomaticFilterTargetEnabled(targetKey, filterCtx.filterConfig),
   );
 
-  const [lastPing, setLastPing] = useState<{
-    command: string;
-    workingDir: string;
-    status: LocalFilterStatus;
-  } | null>(null);
-  const [revealedExclusionIds, setRevealedExclusionIds] = useState<Set<string>>(new Set());
-
-  const [sandboxTitle, setSandboxTitle] = useState('');
-  const [sandboxDesc, setSandboxDesc] = useState('');
-  const [sandboxImage, setSandboxImage] = useState('');
-  const [sandboxBusy, setSandboxBusy] = useState(false);
-  const [sandboxResult, setSandboxResult] = useState<FilterItemVerdict | null>(null);
-
   useEffect(() => {
     void onRefreshLocalStatus();
   }, [onRefreshLocalStatus]);
-
-  const addonsById = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
-    for (const a of addons) map.set(a.id, a);
-    return map;
-  }, [addons]);
-
-  const serviceRunning = localStatus?.serviceState === 'running';
-  const serviceTransitioning = localStatus?.serviceState === 'starting';
-  const hasLocalCommand = filter.localCommand.trim().length > 0;
-  const activePingSummary =
-    lastPing &&
-    lastPing.command === filter.localCommand.trim() &&
-    lastPing.workingDir === (filter.localWorkingDir?.trim() ?? '')
-      ? formatWorkerModelSummary(lastPing.status) ?? 'OK'
-      : null;
-  const statusModelSummary = localStatus ? formatWorkerModelSummary(localStatus) : null;
-
-  const handleTestCommand = async () => {
-    const command = filter.localCommand.trim();
-    if (!command) return;
-    const workingDir = filter.localWorkingDir?.trim() || null;
-    setLastPing(null);
-    const result = await onTestLocalCommand(command, workingDir);
-    if (result) {
-      setLastPing({
-        command,
-        workingDir: workingDir ?? '',
-        status: result,
-      });
-    }
-  };
-
-  const handleStartLocalService = async () => {
-    if (!hasLocalCommand) return;
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-    }
-    await onStartLocalService();
-  };
-
-  const handleOpenDocs = () => {
-    if (onOpenExternalUrl) {
-      void onOpenExternalUrl(LEFT4FILTERS_DOCS_URL);
-      return;
-    }
-    window.open(LEFT4FILTERS_DOCS_URL, '_blank', 'noopener,noreferrer');
-  };
-
-  const toggleRevealExclusionTitle = (addonId: string) => {
-    setRevealedExclusionIds((prev) => {
-      const next = new Set(prev);
-      if (next.has(addonId)) next.delete(addonId);
-      else next.add(addonId);
-      return next;
-    });
-  };
-
-  const handleRunSandbox = async () => {
-    if (!sandboxTitle.trim() && !sandboxDesc.trim() && !sandboxImage.trim()) {
-      return;
-    }
-    setSandboxBusy(true);
-    try {
-      if (dirty) {
-        const saved = await onSaveDraftFirst();
-        if (!saved) return;
-      }
-      const verdict = await onEvaluateSandbox({
-        targetKey: `sandbox:${Date.now()}`,
-        title: sandboxTitle.trim(),
-        description: sandboxDesc.trim() || undefined,
-        tags: [],
-        imageSources: sandboxImage.trim() ? [sandboxImage.trim()] : [],
-        bypassCache: true,
-      });
-      setSandboxResult(verdict);
-    } finally {
-      setSandboxBusy(false);
-    }
-  };
 
   return (
     <>
@@ -354,25 +119,27 @@ export function FilterSettingsSection({
 
         <div className="l4a-divider" />
 
-        <div className="l4a-setting-row">
-          <span className="md-title-small">{t('filter.settings.applyToWorkshop')}</span>
+        <SettingRow label={t('filter.settings.applyToWorkshop')}>
           <Switch
             checked={filter.applyToWorkshop}
             label={t('filter.settings.applyToWorkshop')}
-            onChange={(next) => onUpdateFilter((curr) => ({ ...curr, applyToWorkshop: next }))}
+            onChange={(next) =>
+              onUpdateFilter((curr) => ({ ...curr, applyToWorkshop: next }))
+            }
           />
-        </div>
+        </SettingRow>
 
         <div className="l4a-divider" />
 
-        <div className="l4a-setting-row">
-          <span className="md-title-small">{t('filter.settings.applyToLibrary')}</span>
+        <SettingRow label={t('filter.settings.applyToLibrary')}>
           <Switch
             checked={filter.applyToLibrary}
             label={t('filter.settings.applyToLibrary')}
-            onChange={(next) => onUpdateFilter((curr) => ({ ...curr, applyToLibrary: next }))}
+            onChange={(next) =>
+              onUpdateFilter((curr) => ({ ...curr, applyToLibrary: next }))
+            }
           />
-        </div>
+        </SettingRow>
 
         <div className="l4a-divider" />
 
@@ -411,188 +178,26 @@ export function FilterSettingsSection({
       </section>
 
       {/* 2. Local CLI Worker (Left4Filters stdio) */}
-      <section className="l4a-section-card">
-        <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-          <div className="l4a-row-wrap" style={{ gap: 8 }}>
-            <Terminal size={17} style={{ color: 'var(--md-sys-color-primary)' }} />
-            <span className="md-title-medium">{t('filter.settings.localCommandTitle')}</span>
-          </div>
-          <Button
-            variant="text"
-            size="sm"
-            disabled={filterStatusBusy}
-            icon={<RefreshCw size={14} className={filterStatusBusy ? 'md-spin' : undefined} />}
-            onClick={() => void onRefreshLocalStatus()}
-          >
-            {t('filter.settings.refreshStatusBtn')}
-          </Button>
-        </div>
-
-        <span
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
-          {t('filter.settings.localCommandHint')}
-        </span>
-
-        {localStatus && (
-          <div className="l4a-filter-box">
-            <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-              <div className="l4a-row-wrap" style={{ gap: 8 }}>
-                <span className="md-label-medium">{t('filter.settings.serviceStateLabel')}</span>
-                <span
-                  className="md-pill"
-                  data-tone={
-                    localStatus.serviceState === 'running'
-                      ? 'primary'
-                      : localStatus.serviceState === 'error'
-                        ? 'error'
-                        : serviceTransitioning
-                          ? 'tertiary'
-                          : 'surface'
-                  }
-                >
-                  {t(`filter.settings.serviceState.${localStatus.serviceState}`)}
-                </span>
-                {!localStatus.configured && (
-                  <span className="md-pill" data-tone="surface">
-                    {t('filter.settings.notConfigured')}
-                  </span>
-                )}
-                {statusModelSummary && (
-                  <span className="md-pill md-mono" data-tone="secondary">
-                    {statusModelSummary}
-                  </span>
-                )}
-              </div>
-              {localStatus.runningPid && (
-                <span
-                  className="md-body-small md-mono"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  PID {localStatus.runningPid}
-                </span>
-              )}
-            </div>
-
-            {localStatus.stageMessage && (
-              <span
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
-                {localStatus.stageMessage}
-              </span>
-            )}
-
-            {localStatus.lastError && (
-              <div className="l4a-callout" data-tone="error">
-                <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
-                <span className="md-body-small selectable">{localStatus.lastError}</span>
-              </div>
-            )}
-          </div>
-        )}
-
-        <TextField
-          label={t('filter.settings.localCommandInput')}
-          placeholder={t('filter.settings.localCommandPlaceholder')}
-          value={filter.localCommand}
-          onChange={(e) => onUpdateFilter((curr) => ({ ...curr, localCommand: e.target.value }))}
-        />
-
-        <TextField
-          label={t('filter.settings.localWorkingDirInput')}
-          placeholder={t('filter.settings.localWorkingDirPlaceholder')}
-          value={filter.localWorkingDir ?? ''}
-          onChange={(e) =>
-            onUpdateFilter((curr) => ({
-              ...curr,
-              localWorkingDir: e.target.value || null,
-            }))
-          }
-        />
-
-        <span
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
-          {t('filter.settings.localFlagsTip')}
-        </span>
-
-        <div className="l4a-setting-row">
-          <span className="md-title-small">{t('filter.settings.autoStartService')}</span>
-          <Switch
-            checked={filter.autoStartLocalService}
-            label={t('filter.settings.autoStartService')}
-            onChange={(next) =>
-              onUpdateFilter((curr) => ({ ...curr, autoStartLocalService: next }))
-            }
-          />
-        </div>
-
-        {activePingSummary && (
-          <div className="l4a-callout">
-            <Check
-              size={14}
-              style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0, marginTop: 2 }}
-            />
-            <span className="md-body-small md-mono selectable">
-              {t('filter.settings.lastPingOk', { model: activePingSummary })}
-            </span>
-          </div>
-        )}
-
-        <div className="l4a-row-wrap">
-          <Button
-            variant="filled"
-            size="sm"
-            disabled={busy || filterStatusBusy || serviceTransitioning || !hasLocalCommand}
-            icon={<Activity size={14} />}
-            onClick={() => void handleTestCommand()}
-          >
-            {t('filter.settings.pingCommandBtn')}
-          </Button>
-
-          {serviceRunning ? (
-            <Button
-              variant="outlined"
-              tone="error"
-              size="sm"
-              disabled={busy || filterStatusBusy || serviceTransitioning}
-              icon={<Square size={13} />}
-              onClick={() => void onStopLocalService()}
-            >
-              {t('filter.settings.stopServiceBtn')}
-            </Button>
-          ) : (
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={busy || filterStatusBusy || serviceTransitioning || !hasLocalCommand}
-              icon={<Play size={14} />}
-              onClick={() => void handleStartLocalService()}
-            >
-              {t('filter.settings.startServiceBtn')}
-            </Button>
-          )}
-
-          <Button
-            variant="outlined"
-            size="sm"
-            icon={<ExternalLink size={14} />}
-            onClick={handleOpenDocs}
-          >
-            {t('filter.settings.setupDocsBtn')}
-          </Button>
-        </div>
-      </section>
+      <FilterWorkerCard
+        filter={filter}
+        dirty={dirty}
+        busy={busy}
+        filterStatusBusy={filterStatusBusy}
+        localStatus={localStatus}
+        onUpdateFilter={onUpdateFilter}
+        onSaveDraftFirst={onSaveDraftFirst}
+        onRefreshLocalStatus={onRefreshLocalStatus}
+        onTestLocalCommand={onTestLocalCommand}
+        onOpenExternalUrl={onOpenExternalUrl}
+        onStartLocalService={onStartLocalService}
+        onStopLocalService={onStopLocalService}
+      />
 
       {/* 3. Score Target, Flagging Threshold & Image Budget */}
       <section className="l4a-section-card">
         <span className="md-title-medium">{t('filter.settings.routingTitle')}</span>
 
-        <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-          <span className="md-title-small">{t('filter.settings.scoreTarget')}</span>
+        <SettingRow label={t('filter.settings.scoreTarget')} wrap>
           <Select<FilterScoreTarget>
             ariaLabel={t('filter.settings.scoreTarget')}
             value={filter.scoreTarget}
@@ -602,7 +207,7 @@ export function FilterSettingsSection({
               label: t(`filter.settings.scoreTargets.${st}`),
             }))}
           />
-        </div>
+        </SettingRow>
 
         <div className="l4a-filter-box">
           <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
@@ -664,8 +269,7 @@ export function FilterSettingsSection({
       <section className="l4a-section-card">
         <span className="md-title-medium">{t('filter.settings.actionsTitle')}</span>
 
-        <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-          <span className="md-title-small">{t('filter.settings.flaggedAction')}</span>
+        <SettingRow label={t('filter.settings.flaggedAction')} wrap>
           <Select<FlaggedItemAction>
             ariaLabel={t('filter.settings.flaggedAction')}
             value={filter.flaggedAction}
@@ -675,7 +279,7 @@ export function FilterSettingsSection({
               label: t(`filter.settings.actions.${act}`),
             }))}
           />
-        </div>
+        </SettingRow>
 
         <span
           className="md-body-small"
@@ -686,8 +290,7 @@ export function FilterSettingsSection({
 
         <div className="l4a-divider" />
 
-        <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-          <span className="md-title-small">{t('filter.settings.failureDisplay')}</span>
+        <SettingRow label={t('filter.settings.failureDisplay')} wrap>
           <Select<FilterFailureDisplay>
             ariaLabel={t('filter.settings.failureDisplay')}
             value={filter.failureDisplay ?? 'notice'}
@@ -697,12 +300,11 @@ export function FilterSettingsSection({
               { value: 'as_flagged', label: t('filter.settings.failureOptions.as_flagged') },
             ]}
           />
-        </div>
+        </SettingRow>
 
         <div className="l4a-divider" />
 
-        <div className="l4a-setting-row">
-          <span className="md-title-small">{t('filter.settings.subdivideModalities')}</span>
+        <SettingRow label={t('filter.settings.subdivideModalities')}>
           <Switch
             checked={filter.subdivideModalities}
             label={t('filter.settings.subdivideModalities')}
@@ -710,7 +312,7 @@ export function FilterSettingsSection({
               onUpdateFilter((curr) => ({ ...curr, subdivideModalities: next }))
             }
           />
-        </div>
+        </SettingRow>
 
         <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
           <div style={{ flex: '1 1 220px', maxWidth: 280 }}>
@@ -739,267 +341,26 @@ export function FilterSettingsSection({
         <div className="l4a-divider" />
 
         {/* Quick Test Sandbox */}
-        <div className="l4a-filter-box">
-          <div className="l4a-row-wrap" style={{ gap: 8 }}>
-            <FlaskConical size={16} style={{ color: 'var(--md-sys-color-primary)' }} />
-            <span className="md-title-small">{t('filter.settings.sandboxHeading')}</span>
-          </div>
-
-          <div className="l4a-filter-param-grid">
-            <TextField
-              label={t('filter.settings.sandboxTitleInput')}
-              value={sandboxTitle}
-              onChange={(e) => setSandboxTitle(e.target.value)}
-            />
-            <TextField
-              label={t('filter.settings.sandboxImageInput')}
-              placeholder="https://..."
-              value={sandboxImage}
-              onChange={(e) => setSandboxImage(e.target.value)}
-            />
-          </div>
-
-          <div className="md-field">
-            <label htmlFor={sandboxDescId} className="md-field-label">
-              {t('filter.settings.sandboxDescInput')}
-            </label>
-            <textarea
-              id={sandboxDescId}
-              className="md-field-textarea"
-              rows={2}
-              value={sandboxDesc}
-              onChange={(e) => setSandboxDesc(e.target.value)}
-            />
-          </div>
-
-          <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={
-                busy ||
-                filterStatusBusy ||
-                sandboxBusy ||
-                (!sandboxTitle.trim() && !sandboxDesc.trim() && !sandboxImage.trim())
-              }
-              icon={<Play size={14} />}
-              onClick={() => void handleRunSandbox()}
-            >
-              {sandboxBusy
-                ? t('filter.settings.sandboxRunning')
-                : dirty
-                  ? t('filter.settings.sandboxSaveAndRunBtn')
-                  : t('filter.settings.sandboxRunBtn')}
-            </Button>
-          </div>
-
-          {sandboxResult && (
-            <div className="l4a-callout">
-              <ShieldAlert
-                size={15}
-                style={{
-                  color: sandboxResult.flagged
-                    ? 'var(--md-sys-color-error)'
-                    : 'var(--md-sys-color-primary)',
-                  flexShrink: 0,
-                  marginTop: 2,
-                }}
-              />
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
-                <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                  <span
-                    className="md-pill"
-                    data-tone={sandboxResult.flagged ? 'error' : 'primary'}
-                  >
-                    {sandboxResult.flagged
-                      ? t('filter.settings.sandboxVerdictFlagged')
-                      : t('filter.settings.sandboxVerdictSafe')}
-                  </span>
-                  <span className="md-pill" data-tone="secondary">
-                    {t(`filter.decisionSource.${sandboxResult.decisionSource}`)}
-                  </span>
-                  {sandboxResult.imageSensitive && (
-                    <span className="md-pill" data-tone="tertiary">
-                      [{t('filter.modImageShort')}]
-                    </span>
-                  )}
-                  {sandboxResult.textSensitive && (
-                    <span className="md-pill" data-tone="tertiary">
-                      [{t('filter.modTextShort')}]
-                    </span>
-                  )}
-                </div>
-                <div className="md-body-small md-mono selectable">
-                  {[
-                    `score=${sandboxResult.evaluatedScore.toFixed(3)}`,
-                    `prob=${sandboxResult.probabilities.prob.toFixed(3)}`,
-                    `nsfw=${sandboxResult.probabilities.nsfwProb.toFixed(3)}`,
-                    `gore=${sandboxResult.probabilities.goreProb.toFixed(3)}`,
-                    sandboxResult.probabilities.corpseProb !== undefined
-                      ? `corpse=${sandboxResult.probabilities.corpseProb.toFixed(3)}`
-                      : null,
-                    sandboxResult.probabilities.corpsePileProb !== undefined
-                      ? `corpsePile=${sandboxResult.probabilities.corpsePileProb.toFixed(3)}`
-                      : null,
-                    sandboxResult.probabilities.textProb !== undefined
-                      ? `text=${sandboxResult.probabilities.textProb.toFixed(3)}`
-                      : null,
-                    sandboxResult.probabilities.imageProb !== undefined
-                      ? `image=${sandboxResult.probabilities.imageProb.toFixed(3)}`
-                      : null,
-                  ]
-                    .filter(Boolean)
-                    .join(' · ')}
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
+        <FilterSandboxBox
+          dirty={dirty}
+          busy={busy}
+          filterStatusBusy={filterStatusBusy}
+          onSaveDraftFirst={onSaveDraftFirst}
+          onEvaluateSandbox={onEvaluateSandbox}
+        />
 
         <div className="l4a-divider" />
 
         {/* Library Exclusions Overview */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <span className="md-title-small">
-            {t('filter.settings.exclusionsHeading', { count: exclusions.length })}
-          </span>
-
-          {exclusions.length === 0 ? (
-            <span
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
-              {t('filter.settings.exclusionsEmpty')}
-            </span>
-          ) : (
-            <div className="l4a-list">
-              {exclusions.map((excl) => {
-                const addon = addonsById.get(excl.addonId);
-                const canBindFingerprint =
-                  addon?.installState === 'installed' && Boolean(addon.contentHash);
-                const shouldRedactTitle =
-                  excl.displayLevel === 'hide_text' ||
-                  Boolean(addon && isAddonTitleRedacted(addon, filterCtx));
-                const isTitleRevealed = revealedExclusionIds.has(excl.addonId);
-                const rawLabel = addon
-                  ? formatAddonDisplayName(addon, namePreference)
-                  : excl.addonId;
-                const widFromId =
-                  addon?.workshopId ??
-                  (excl.addonId.startsWith('ws:') ? excl.addonId.slice(3) : undefined);
-                const redactedLabel = widFromId
-                  ? t('filter.redactedTitleWithId', { id: widFromId })
-                  : `${t('filter.redactedTitle')} · ${excl.addonId.slice(0, 16)}`;
-                const label =
-                  shouldRedactTitle && !isTitleRevealed ? redactedLabel : rawLabel;
-
-                return (
-                  <div
-                    key={excl.addonId}
-                    className="l4a-list-row l4a-list-row-dense"
-                    style={{ cursor: addon && onSelectAddon ? 'pointer' : 'default' }}
-                  >
-                    <button
-                      type="button"
-                      className="l4a-card-trigger l4a-list-main"
-                      disabled={!addon || !onSelectAddon}
-                      onClick={() => {
-                        if (addon && onSelectAddon) onSelectAddon(addon);
-                      }}
-                    >
-                      <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                        <span className="md-title-small l4a-truncate">{label}</span>
-                        {excl.bindFingerprint ? (
-                          excl.fingerprintValid ? (
-                            <span className="md-pill md-mono" data-tone="primary">
-                              {t('filter.settings.fingerprintValidPill', {
-                                hash: excl.boundFingerprint?.slice(0, 8) ?? '—',
-                              })}
-                            </span>
-                          ) : (
-                            <span className="md-pill" data-tone="error">
-                              <AlertTriangle size={11} />
-                              {t('filter.settings.fingerprintInvalidBadge')}
-                            </span>
-                          )
-                        ) : (
-                          <span className="md-pill" data-tone="surface">
-                            {t('filter.settings.fingerprintUnboundPill')}
-                          </span>
-                        )}
-                      </div>
-                      <span
-                        className="md-body-small md-mono"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
-                        {widFromId ? `#${widFromId}` : excl.addonId.slice(0, 20)}
-                      </span>
-                    </button>
-
-                    <div className="l4a-list-trailing">
-                      {shouldRedactTitle && Boolean(addon) && (
-                        <IconButton
-                          size="sm"
-                          label={
-                            isTitleRevealed ? t('filter.hideTitle') : t('filter.revealTitle')
-                          }
-                          onClick={() => toggleRevealExclusionTitle(excl.addonId)}
-                        >
-                          {isTitleRevealed ? <EyeOff size={15} /> : <Eye size={15} />}
-                        </IconButton>
-                      )}
-
-                      <Select<ExclusionDisplayLevel>
-                        ariaLabel={t('filter.exclusionLevelLabel')}
-                        value={excl.displayLevel}
-                        disabled={busy}
-                        onChange={(nextLevel) =>
-                          void onUpsertExclusion({
-                            addonId: excl.addonId,
-                            displayLevel: nextLevel,
-                            note: excl.note,
-                          })
-                        }
-                        options={EXCLUSION_LEVEL_OPTIONS.map((lvl) => ({
-                          value: lvl,
-                          label: t(`filter.levels.${lvl}`),
-                        }))}
-                      />
-
-                      {excl.bindFingerprint && !excl.fingerprintValid && canBindFingerprint && (
-                        <Button
-                          variant="tonal"
-                          size="sm"
-                          disabled={busy}
-                          icon={<RefreshCw size={13} />}
-                          onClick={() =>
-                            void onUpsertExclusion({
-                              addonId: excl.addonId,
-                              displayLevel: excl.displayLevel,
-                              bindFingerprint: true,
-                              note: excl.note,
-                            })
-                          }
-                        >
-                          {t('filter.settings.rebindShort')}
-                        </Button>
-                      )}
-
-                      <IconButton
-                        size="sm"
-                        label={t('common.remove')}
-                        disabled={busy}
-                        onClick={() => void onDeleteExclusion(excl.addonId)}
-                      >
-                        <Trash2 size={15} />
-                      </IconButton>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        <FilterExclusionsList
+          addons={addons}
+          exclusions={exclusions}
+          namePreference={namePreference}
+          busy={busy}
+          onUpsertExclusion={onUpsertExclusion}
+          onDeleteExclusion={onDeleteExclusion}
+          onSelectAddon={onSelectAddon}
+        />
       </section>
     </>
   );

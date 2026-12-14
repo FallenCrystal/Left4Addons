@@ -46,10 +46,6 @@ pub struct ResolvedRequest {
 }
 
 impl ResolvedRequest {
-    pub(crate) fn has_mirror_overrides(&self, effective_insecure_tls: bool) -> bool {
-        effective_insecure_tls || self.original_host.is_some() || !self.headers.is_empty()
-    }
-
     pub(crate) fn rewrites_authority(&self, source: &url::Url) -> bool {
         self.matched_rule
             && url::Url::parse(&self.url)
@@ -237,32 +233,50 @@ pub(crate) fn apply_resolved_headers(
     req
 }
 
+pub(crate) fn is_steam_cdn_image_host(url: &url::Url) -> bool {
+    matches_steam_cdn_host(url, false)
+}
+
 fn is_legacy_steam_cdn_url(url: &url::Url) -> bool {
-    url.scheme() == "http"
-        && url.port().is_none()
-        && url.host_str().is_some_and(|host| {
-            let host = host.trim_end_matches('.').to_ascii_lowercase();
-            let is_cloud_host = host.strip_suffix(".steampowered.com").is_some_and(|sub| {
-                !sub.contains('.')
-                    && (sub == "cloud"
-                        || sub.starts_with("cloud-")
-                        || sub.strip_prefix("cloud").is_some_and(|digits| {
-                            !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
-                        }))
+    url.scheme() == "http" && url.port().is_none() && matches_steam_cdn_host(url, true)
+}
+
+fn matches_steam_cdn_host(url: &url::Url, allow_apex_domains: bool) -> bool {
+    let Some(raw_host) = url.host_str() else {
+        return false;
+    };
+    let host = raw_host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "media.steampowered.com"
+        || (allow_apex_domains && (host == "steamusercontent.com" || host == "steamstatic.com"))
+        || host
+            .strip_suffix(".steamusercontent.com")
+            .is_some_and(|sub| !sub.is_empty() && !sub.starts_with('.') && !sub.ends_with('.'))
+        || host
+            .strip_suffix(".steamstatic.com")
+            .is_some_and(|sub| !sub.is_empty() && !sub.starts_with('.') && !sub.ends_with('.'))
+    {
+        return true;
+    }
+    if let Some(sub) = host.strip_suffix(".steampowered.com") {
+        let is_cloud_host = sub == "cloud"
+            || sub.starts_with("cloud-")
+            || sub.strip_prefix("cloud").is_some_and(|digits| {
+                !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
             });
-            host == "steamusercontent.com"
-                || host.ends_with(".steamusercontent.com")
-                || host == "steamstatic.com"
-                || host.ends_with(".steamstatic.com")
-                || host == "media.steampowered.com"
-                || (is_cloud_host && url.path().starts_with("/ugc/"))
-                || host.strip_suffix(".akamaihd.net").is_some_and(|prefix| {
-                    !prefix.contains('.')
-                        && (matches!(prefix, "steamuserimages" | "steamcdn")
-                            || prefix.starts_with("steamuserimages-")
-                            || prefix.starts_with("steamcdn-"))
-                })
-        })
+        if !sub.contains('.') && is_cloud_host && url.path().starts_with("/ugc/") {
+            return true;
+        }
+    }
+    if let Some(prefix) = host.strip_suffix(".akamaihd.net") {
+        if !prefix.contains('.')
+            && (matches!(prefix, "steamuserimages" | "steamcdn")
+                || prefix.starts_with("steamuserimages-")
+                || prefix.starts_with("steamcdn-"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn rule_pattern(rule: &MirrorRule) -> Option<String> {

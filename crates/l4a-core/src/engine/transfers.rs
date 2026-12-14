@@ -646,76 +646,41 @@ fn downloaded_summary(
         return Err(CoreError::Vpk(err));
     }
     let size = fs::metadata(staged_path)?.len();
-    let aid = AddonId::from_workshop_id(wid);
-    let addon_title =
-        crate::db::repo::clean_addon_title(meta.addon_info.get("addontitle").map(String::as_str));
-    let workshop_title = crate::db::repo::clean_workshop_title(Some(item.title.as_str()));
-    let title = workshop_title
-        .clone()
-        .or_else(|| addon_title.clone())
-        .unwrap_or_else(|| {
-            dest_path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("Workshop Addon")
-                .to_string()
-        });
-    let author = crate::db::repo::clean_author_name(item.creator_name.as_deref()).or_else(|| {
-        crate::db::repo::clean_author_name(
-            meta.addon_info
-                .get("addonauthor")
-                .or_else(|| meta.addon_info.get("author"))
-                .map(String::as_str),
-        )
-    });
-    let version = meta
-        .addon_info
-        .get("addonversion")
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let categories = crate::db::repo::merge_categories(
-        &[],
-        &meta.addon_info,
-        &meta.maps,
-        &item.tags,
-        &meta.content_tags,
-    );
-    let local_cover = meta.image_path;
-    let workshop_cover = item
+    let local_cover = meta.image_path.clone();
+    let remote_cover = item
         .preview_url
         .as_deref()
         .and_then(crate::db::repo::normalize_valid_remote_cover_url);
-    let summary = AddonSummary {
-        id: aid.clone(),
-        workshop_id: Some(wid),
-        title,
-        addon_title,
-        workshop_title,
-        author,
-        version,
-        install_state: InstallState::Installed,
-        primary_dir: Some(AddonDirType::Loading),
-        enabled: true,
-        current_file_name: dest_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .map(ToString::to_string),
-        current_path: Some(dest_path.to_string_lossy().into_owned()),
-        content_hash: Some(meta.content_hash),
-        file_size: size,
-        files_count: meta.files_count,
-        cover_image: workshop_cover.or_else(|| local_cover.clone()),
-        local_cover_image: local_cover,
-        categories,
-        content_tags: meta.content_tags,
-        maps: meta.maps,
-        dependencies: Vec::new(),
-        has_dummy_bypass: config.enable_dummy_bypass,
-        remote_status: item.status,
-        local_time_updated: item.time_updated,
-        remote_time_updated: item.time_updated,
-        update_available: false,
-        addon_info: meta.addon_info,
-    };
-    Ok(summary)
+    Ok(crate::db::repo::metadata::assemble_installed_addon_summary(
+        crate::db::repo::metadata::InstalledAddonSummaryInput {
+            id: AddonId::from_workshop_id(wid),
+            workshop_id: Some(wid),
+            workshop_title: crate::db::repo::clean_workshop_title(Some(item.title.as_str())),
+            fallback_title: dest_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Workshop Addon")
+                .to_string(),
+            author_override: crate::db::repo::clean_author_name(item.creator_name.as_deref()),
+            author_fallback: None,
+            primary_dir: AddonDirType::Loading,
+            enabled: true,
+            current_file_name: dest_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(ToString::to_string),
+            current_path: dest_path.to_string_lossy().into_owned(),
+            file_size: size,
+            local_cover,
+            remote_cover,
+            workshop_tags: &item.tags,
+            dependencies: Vec::new(),
+            has_dummy_bypass: config.enable_dummy_bypass,
+            remote_status: item.status,
+            local_time_updated: item.time_updated,
+            remote_time_updated: item.time_updated,
+            update_available: false,
+            meta,
+        },
+    ))
 }

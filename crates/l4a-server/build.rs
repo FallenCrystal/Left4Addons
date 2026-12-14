@@ -10,8 +10,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
     paths.sort();
     for path in paths {
         if path.is_dir() {
+            println!("cargo:rerun-if-changed={}", path.display());
             collect_files(root, &path, out);
         } else if path.is_file() {
+            println!("cargo:rerun-if-changed={}", path.display());
             if let Ok(rel) = path.strip_prefix(root) {
                 let rel_str = rel.to_string_lossy().replace('\\', "/");
                 out.push((rel_str, path));
@@ -45,13 +47,15 @@ fn mime_for(path: &str) -> &'static str {
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let web_dist = manifest_dir.join("web-dist");
+    let index_html = web_dist.join("index.html");
     println!("cargo:rerun-if-changed={}", web_dist.display());
+    println!("cargo:rerun-if-changed={}", index_html.display());
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let dest = out_dir.join("web_assets_gen.rs");
 
     let mut files = Vec::new();
-    if web_dist.join("index.html").is_file() {
+    if index_html.is_file() {
         collect_files(&web_dist, &web_dist, &mut files);
     }
 

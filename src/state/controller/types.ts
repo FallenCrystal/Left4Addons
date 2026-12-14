@@ -1,7 +1,6 @@
 import type { useTranslation } from 'react-i18next';
 import * as ipc from '../../api/ipc';
 import type { AddonBatchReport, CoreEvent, WorkshopDependency } from '../../api/ipc';
-import { previewEngine } from '../../api/previewStore';
 
 export type TranslateFn = ReturnType<typeof useTranslation>['t'];
 
@@ -72,17 +71,30 @@ export type DesktopClient = Omit<
   | 'workshopCoverUrl'
 >;
 
+let previewStorePromise: Promise<typeof import('../../api/previewStore')> | null = null;
+
+function loadPreviewEngine() {
+  previewStorePromise ??= import('../../api/previewStore');
+  return previewStorePromise.then((mod) => mod.previewEngine);
+}
+
 export function getClient(tauri: boolean): DesktopClient {
   if (tauri) {
     return ipc satisfies DesktopClient;
   }
   return new Proxy({} as DesktopClient, {
-    get(_target, prop: string) {
-      if (prop === 'subscribeCoreEvents') {
-        return async (handler: (ev: CoreEvent) => void) => previewEngine.subscribe(handler);
+    get(_target, prop) {
+      if (typeof prop !== 'string' || prop === 'then') {
+        return undefined;
       }
-      const fn = Reflect.get(previewEngine, prop);
-      return typeof fn === 'function' ? fn.bind(previewEngine) : fn;
+      return (...args: unknown[]) =>
+        loadPreviewEngine().then((previewEngine) => {
+          if (prop === 'subscribeCoreEvents') {
+            return previewEngine.subscribe(args[0] as (ev: CoreEvent) => void);
+          }
+          const fn = Reflect.get(previewEngine, prop);
+          return typeof fn === 'function' ? fn.apply(previewEngine, args) : fn;
+        });
     },
   });
 }

@@ -1,13 +1,9 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
-  ArrowDown,
   ArrowRightLeft,
-  ArrowUp,
   ArrowUpCircle,
-  ArrowUpDown,
-  ArrowUpToLine,
   CloudOff,
   Copy,
   Download,
@@ -17,9 +13,6 @@ import {
   Layers,
   Map as MapIcon,
   Pencil,
-  Plus,
-  RefreshCw,
-  ShieldAlert,
   ShieldCheck,
   Store,
   Tag,
@@ -31,60 +24,45 @@ import type {
   AddonSummary,
   BundleRecord,
   DependencyCheckResult,
-  ExclusionDisplayLevel,
   LoadPriorityState,
-  WorkshopItemRecord,
 } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import type { LiveDownloadState } from '../../state/useAppController';
 import {
-  addonFilterKey,
   buildFilteredAddonMaps,
   formatRedactedAddonLabel,
   getFilteredAddonFallbackCover,
   isAddonTitleRedacted,
-  matchesEvaluatedAddonTitle,
   resolveAddonVerdict,
   resolveBundleCoverPresentation,
   resolveLibraryAddonCardFilter,
   resolveLibraryAddonDetailFilter,
   shouldRedactAddonContentTags,
-  workshopFilterKey,
 } from '../../utils/contentFilter';
 import {
   buildSteamProtocolUrl,
   buildWorkshopUrl,
   formatAddonDisplayName,
-  formatBytes,
-  formatTimestamp,
   resolveAddonMetadataTitle,
 } from '../../utils/format';
 import { AddonCover } from '../m3/AddonCover';
 import { ContentTagChips } from '../m3/ContentTagChips';
 import { FilterFailureBadge } from '../m3/ContentFilterIndicators';
 import { WorkshopDependenciesSection } from '../m3/WorkshopDependenciesSection';
-import { useWorkshopDependencyCheck } from '../m3/useWorkshopDependencyCheck';
-import {
-  Button,
-  IconButton,
-  Select,
-  SideSheet,
-  Switch,
-  Tabs,
-} from '../m3/primitives';
+import { Button, SideSheet, Switch, Tabs } from '../m3/primitives';
 import { BundleMapsList, SheetFolderSection } from '../views/organize/OrganizeShared';
-import {
-  boostAddonIdsToTop,
-  buildPriorityDisplayRows,
-  buildPriorityRankMaps,
-  reorderPriorityRow,
-  resolveEffectiveLoadOrder,
-} from '../views/organize/priorityHelpers';
 import {
   buildCohesiveFolderLookup,
   getFolderPathString,
   type FolderBadgeInfo,
 } from '../views/organize/treeHelpers';
+import { AddonDetailFilterSection } from './detail/AddonDetailFilterSection';
+import {
+  AddonDetailKvGrid,
+  AddonDetailMetadataSection,
+} from './detail/AddonDetailMetadataSection';
+import { AddonDetailPrioritySection } from './detail/AddonDetailPrioritySection';
+import { useAddonDetailFilterSync } from './detail/useAddonDetailFilterSync';
 
 export interface AddonDetailSheetProps {
   addon: AddonSummary | null;
@@ -119,22 +97,6 @@ export interface AddonDetailSheetProps {
   onCopy: (text: string) => void;
 }
 
-function isHttpUrl(value: string): boolean {
-  return /^https?:\/\/\S+$/i.test(value.trim());
-}
-
-function isZeroContentFlag(key: string, value: string): boolean {
-  return key.startsWith('addoncontent_') && value.trim() === '0';
-}
-
-const EXCLUSION_LEVELS: ExclusionDisplayLevel[] = [
-  'normal',
-  'lazy_load',
-  'blur_image',
-  'hide_image',
-  'hide_text',
-];
-
 export function AddonDetailSheet({
   addon,
   addons = [],
@@ -167,20 +129,12 @@ export function AddonDetailSheet({
   const { t } = useTranslation();
   const [trackedAddonId, setTrackedAddonId] = useState<string | null>(addon?.id ?? null);
   const [tab, setTab] = useState<'info' | 'maps'>('info');
-  const [showZeroFlags, setShowZeroFlags] = useState(false);
-  const [draftExclAddonId, setDraftExclAddonId] = useState<string | null>(null);
-  const [draftLevel, setDraftLevel] = useState<ExclusionDisplayLevel>('lazy_load');
-  const [draftBindFingerprint, setDraftBindFingerprint] = useState<boolean>(true);
   const tabsId = useId();
 
   const currentAddonId = addon?.id ?? null;
   if (trackedAddonId !== currentAddonId) {
     setTrackedAddonId(currentAddonId);
     setTab('info');
-    setShowZeroFlags(false);
-    setDraftExclAddonId(null);
-    setDraftLevel('lazy_load');
-    setDraftBindFingerprint(true);
   }
 
   const { addonsById, addonsByWid } = useMemo(() => {
@@ -196,172 +150,24 @@ export function AddonDetailSheet({
     return { addonsById: byId, addonsByWid: byWid };
   }, [addon, addons]);
 
-  const currentWorkshopId = addon?.workshopId;
-  const currentRemoteUnavailable =
-    addon?.remoteStatus === 'removed' || addon?.remoteStatus === 'private_or_unavailable';
-  const canAutoCheckDeps = Boolean(
-    currentWorkshopId && !currentRemoteUnavailable && onCheckDependencies,
-  );
-  const depCheck = useWorkshopDependencyCheck({
-    workshopId: currentWorkshopId,
-    canAutoCheck: canAutoCheckDeps,
-    fallbackDependencies: addon?.dependencies,
+  const filterCtx = useContentFilterContext();
+  const depCheck = useAddonDetailFilterSync({
+    addon,
+    addonsByWid,
+    filterCtx,
     onCheckDependencies,
   });
   const { effectiveDependencies } = depCheck;
 
-  const filterCtx = useContentFilterContext();
-  const {
-    filterConfig,
-    exclusionsByAddonId,
-    prioritizeFilterTargets,
-    registerWorkshopItems,
-    upsertFilterExclusion,
-    deleteFilterExclusion,
-  } = filterCtx;
-
-  const detailPriorityKeysSig = useMemo(() => {
-    if (!currentAddonId) return '';
-    const keys: string[] = [addonFilterKey(currentAddonId)];
-    const seen = new Set<string>(keys);
-    for (const dep of effectiveDependencies) {
-      const depTitle = dep.title?.trim();
-      if (!depTitle) continue;
-      const depLocal = addonsByWid.get(dep.workshopId);
-      const key =
-        filterConfig.applyToLibrary && depLocal && matchesEvaluatedAddonTitle(depLocal, depTitle)
-          ? addonFilterKey(depLocal.id)
-          : workshopFilterKey(dep.workshopId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    }
-    return keys.join('\0');
-  }, [addonsByWid, currentAddonId, effectiveDependencies, filterConfig.applyToLibrary]);
-
-  useEffect(() => {
-    if (effectiveDependencies.length === 0) return;
-    const nowIso = new Date().toISOString();
-    const stubs: WorkshopItemRecord[] = [];
-    const seen = new Set<string>();
-    for (const dep of effectiveDependencies) {
-      const depTitle = dep.title?.trim();
-      if (!depTitle || seen.has(dep.workshopId)) continue;
-      const depLocal = addonsByWid.get(dep.workshopId);
-      if (
-        filterConfig.applyToLibrary &&
-        depLocal &&
-        matchesEvaluatedAddonTitle(depLocal, depTitle)
-      ) {
-        continue;
-      }
-      seen.add(dep.workshopId);
-      stubs.push({
-        workshopId: dep.workshopId,
-        fileType: 'item',
-        status: 'active',
-        title: depTitle,
-        tags: [],
-        dependencies: [],
-        collectionChildren: [],
-        source: 'catalog_server',
-        fetchedAt: nowIso,
-      });
-    }
-    if (stubs.length > 0) {
-      registerWorkshopItems(stubs, { onlyIfMissing: true, priority: 'front' });
-    }
-  }, [addonsByWid, effectiveDependencies, filterConfig.applyToLibrary, registerWorkshopItems]);
-
-  useEffect(() => {
-    prioritizeFilterTargets(detailPriorityKeysSig ? detailPriorityKeysSig.split('\0') : [], {
-      urgent: true,
-      owner: 'addon-detail',
-    });
-  }, [detailPriorityKeysSig, prioritizeFilterTargets]);
-
-  useEffect(() => {
-    return () => {
-      prioritizeFilterTargets([], { urgent: true, owner: 'addon-detail' });
-    };
-  }, [prioritizeFilterTargets]);
-
-  const { primaryInfoEntries, zeroFlagEntries } = useMemo(() => {
-    if (!addon) {
-      return {
-        primaryInfoEntries: [] as [string, string][],
-        zeroFlagEntries: [] as [string, string][],
-      };
-    }
-    const primary: [string, string][] = [];
-    const zeros: [string, string][] = [];
-    for (const [k, v] of Object.entries(addon.addonInfo)) {
-      const trimmed = v.trim();
-      if (!trimmed || k === 'addondescription' || k === 'description') continue;
-      if (isZeroContentFlag(k, trimmed)) {
-        zeros.push([k, trimmed]);
-      } else {
-        primary.push([k, trimmed]);
-      }
-    }
-    return { primaryInfoEntries: primary, zeroFlagEntries: zeros };
-  }, [addon]);
-
-  const hiddenAddonIds = useMemo(() => {
-    const hidden = new Set<string>();
-    if (!addon || !filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) {
-      return hidden;
-    }
-    for (const a of addons) {
-      if (a.id !== addon.id && resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) {
-        hidden.add(a.id);
-      }
-    }
-    return hidden;
-  }, [addons, addon, filterCtx]);
-
-  const effectiveLoadOrder = useMemo(
-    () => (addon ? resolveEffectiveLoadOrder(addons, loadPriority) : []),
-    [addon, addons, loadPriority],
-  );
-
-  const priorityRankMaps = useMemo(
-    () =>
-      addon
-        ? buildPriorityRankMaps(effectiveLoadOrder, addonsById, hiddenAddonIds)
-        : {
-            enabledRankById: new Map<string, number>(),
-            allRankById: new Map<string, number>(),
-            enabledCount: 0,
-            totalCount: 0,
-          },
-    [addon, effectiveLoadOrder, addonsById, hiddenAddonIds],
-  );
-
   if (!addon) return null;
 
   const installed = addon.installState === 'installed';
-  const exclusion = exclusionsByAddonId.get(addon.id);
+  const exclusion = filterCtx.exclusionsByAddonId.get(addon.id);
   const verdict = resolveAddonVerdict(addon, filterCtx) ?? undefined;
   const detailFilter = resolveLibraryAddonDetailFilter(addon, filterCtx);
 
   const canBindFingerprint = installed && Boolean(addon.contentHash);
   const activeFingerprint = installed ? addon.contentHash : exclusion?.currentFingerprint;
-
-  const isSameDraftAddon = draftExclAddonId === addon.id;
-  const effectiveDraftLevel: ExclusionDisplayLevel = exclusion
-    ? exclusion.displayLevel
-    : isSameDraftAddon
-      ? draftLevel
-      : 'lazy_load';
-  const effectiveDraftBind: boolean = exclusion
-    ? exclusion.bindFingerprint
-    : !canBindFingerprint
-      ? false
-      : isSameDraftAddon
-        ? draftBindFingerprint
-        : true;
 
   const rawDisplayName = formatAddonDisplayName(addon, namePreference);
   const displayName = detailFilter.redactText
@@ -397,10 +203,6 @@ export function AddonDetailSheet({
             pathLabel: getFolderPathString(found.id, folders) ?? found.name,
           };
         })();
-  const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
-  const visibleInfoEntries = showZeroFlags
-    ? [...primaryInfoEntries, ...zeroFlagEntries]
-    : primaryInfoEntries;
   const remoteUnavailable =
     addon.remoteStatus === 'removed' || addon.remoteStatus === 'private_or_unavailable';
 
@@ -611,82 +413,15 @@ export function AddonDetailSheet({
               </div>
             )}
 
-            <div className="l4a-kv-grid">
-              <div className="l4a-kv-item">
-                <span className="l4a-kv-label">{t('detail.author')}</span>
-                <span className="l4a-kv-value">
-                  {detailFilter.redactText
-                    ? t('filter.redactedAuthor')
-                    : addon.author || t('common.unknown')}
-                </span>
-              </div>
-              <div className="l4a-kv-item">
-                <span className="l4a-kv-label">{t('detail.version')}</span>
-                <span className="l4a-kv-value">{addon.version || '—'}</span>
-              </div>
-              <div className="l4a-kv-item">
-                <span className="l4a-kv-label">{t('detail.size')}</span>
-                <span className="l4a-kv-value">{formatBytes(addon.fileSize)}</span>
-              </div>
-              <div className="l4a-kv-item">
-                <span className="l4a-kv-label">{t('detail.filesCount')}</span>
-                <span className="l4a-kv-value">{addon.filesCount}</span>
-              </div>
-              {!detailFilter.redactText && workshopTitle && workshopTitle !== displayName && (
-                <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-                  <span className="l4a-kv-label">{t('detail.workshopTitle')}</span>
-                  <span className="l4a-kv-value selectable">{workshopTitle}</span>
-                </div>
-              )}
-              {!detailFilter.redactText &&
-                addonInfoTitle &&
-                addonInfoTitle !== displayName &&
-                addonInfoTitle !== workshopTitle && (
-                  <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-                    <span className="l4a-kv-label">{t('detail.addonTitle')}</span>
-                    <span className="l4a-kv-value selectable">{addonInfoTitle}</span>
-                  </div>
-                )}
-              <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-                <span className="l4a-kv-label">{t('detail.fileName')}</span>
-                <span className="l4a-kv-value md-mono selectable">
-                  {detailFilter.redactText
-                    ? addon.workshopId
-                      ? `#${addon.workshopId}`
-                      : '—'
-                    : addon.currentFileName || '—'}
-                </span>
-              </div>
-              {activeFingerprint && (
-                <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-                  <span className="l4a-kv-label">{t('detail.hash')}</span>
-                  <div className="l4a-row-wrap">
-                    <span className="l4a-kv-value md-mono">
-                      {activeFingerprint.slice(0, 16)}
-                    </span>
-                    <IconButton
-                      size="sm"
-                      label={t('common.copy')}
-                      onClick={() => onCopy(activeFingerprint)}
-                    >
-                      <Copy size={14} />
-                    </IconButton>
-                  </div>
-                </div>
-              )}
-              {addon.localTimeUpdated && (
-                <div className="l4a-kv-item">
-                  <span className="l4a-kv-label">{t('detail.localUpdated')}</span>
-                  <span className="l4a-kv-value">{formatTimestamp(addon.localTimeUpdated)}</span>
-                </div>
-              )}
-              {addon.remoteTimeUpdated && (
-                <div className="l4a-kv-item">
-                  <span className="l4a-kv-label">{t('detail.remoteUpdated')}</span>
-                  <span className="l4a-kv-value">{formatTimestamp(addon.remoteTimeUpdated)}</span>
-                </div>
-              )}
-            </div>
+            <AddonDetailKvGrid
+              addon={addon}
+              displayName={displayName}
+              workshopTitle={workshopTitle}
+              addonInfoTitle={addonInfoTitle}
+              activeFingerprint={activeFingerprint}
+              redactText={detailFilter.redactText}
+              onCopy={onCopy}
+            />
 
             {!detailFilter.redactText && addon.contentTags && addon.contentTags.length > 0 && (
               <div className="l4a-detail-tags-section">
@@ -742,110 +477,17 @@ export function AddonDetailSheet({
             />
 
             {installed && (
-              <div className="l4a-detail-priority-section">
-                <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                  <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                    <span
-                      className="md-label-medium"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
-                      {t('priority.detailTitle')}
-                    </span>
-                    {(() => {
-                      const activeRank = addon.enabled
-                        ? priorityRankMaps.enabledRankById.get(addon.id)
-                        : priorityRankMaps.allRankById.get(addon.id);
-                      const scopeTotal = addon.enabled
-                        ? priorityRankMaps.enabledCount
-                        : priorityRankMaps.totalCount;
-                      if (!activeRank) return null;
-                      return (
-                        <span
-                          className="md-pill md-mono"
-                          data-tone={addon.enabled && activeRank === 1 ? 'primary' : 'secondary'}
-                        >
-                          #{activeRank} / {scopeTotal}
-                        </span>
-                      );
-                    })()}
-                    {loadPriority?.customOrderActive && (
-                      <span className="md-pill" data-tone="surface">
-                        {t('priority.statusCustom')}
-                      </span>
-                    )}
-                  </div>
-                  {onOpenLoadPriority && (
-                    <Button
-                      variant="text"
-                      size="sm"
-                      icon={<ArrowUpDown size={13} />}
-                      onClick={() => {
-                        onClose();
-                        onOpenLoadPriority();
-                      }}
-                    >
-                      {t('priority.manageInOrganize')}
-                    </Button>
-                  )}
-                </div>
-
-                {onSaveLoadOrder && (() => {
-                  const scope = addon.enabled ? 'enabled' : 'all';
-                  const scopeRows = buildPriorityDisplayRows({
-                    orderedAddonIds: effectiveLoadOrder,
-                    addonsById,
-                    bundles: [],
-                    collapseBundles: false,
-                    scope,
-                    hiddenAddonIds,
-                  });
-                  const rowIdx = scopeRows.findIndex((r) => r.memberIds.includes(addon.id));
-                  if (rowIdx < 0 || scopeRows.length < 2) return null;
-                  const isFirst = rowIdx === 0;
-                  const isLast = rowIdx === scopeRows.length - 1;
-                  return (
-                    <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                      <Button
-                        variant="tonal"
-                        size="sm"
-                        disabled={busy || isFirst}
-                        icon={<ArrowUpToLine size={13} />}
-                        onClick={() => {
-                          void onSaveLoadOrder(boostAddonIdsToTop(effectiveLoadOrder, [addon.id]));
-                        }}
-                      >
-                        {t('priority.moveTop')}
-                      </Button>
-                      <Button
-                        variant="outlined"
-                        size="sm"
-                        disabled={busy || isFirst}
-                        icon={<ArrowUp size={13} />}
-                        onClick={() => {
-                          void onSaveLoadOrder(
-                            reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx - 1),
-                          );
-                        }}
-                      >
-                        {t('priority.moveUp')}
-                      </Button>
-                      <Button
-                        variant="outlined"
-                        size="sm"
-                        disabled={busy || isLast}
-                        icon={<ArrowDown size={13} />}
-                        onClick={() => {
-                          void onSaveLoadOrder(
-                            reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx + 1),
-                          );
-                        }}
-                      >
-                        {t('priority.moveDown')}
-                      </Button>
-                    </div>
-                  );
-                })()}
-              </div>
+              <AddonDetailPrioritySection
+                addon={addon}
+                addons={addons}
+                addonsById={addonsById}
+                loadPriority={loadPriority}
+                filterCtx={filterCtx}
+                busy={busy}
+                onClose={onClose}
+                onSaveLoadOrder={onSaveLoadOrder}
+                onOpenLoadPriority={onOpenLoadPriority}
+              />
             )}
 
             {memberBundles.length > 0 && (
@@ -887,193 +529,16 @@ export function AddonDetailSheet({
 
             <div className="l4a-divider" />
 
-            {/* Content Filter Verdict & Library Exclusion Controls */}
-            <div className="l4a-filter-box">
-              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                  <ShieldAlert
-                    size={15}
-                    style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }}
-                  />
-                  <span className="md-label-large">{t('filter.detailSectionTitle')}</span>
-                </div>
-                {exclusion && (
-                  <span
-                    className="md-pill"
-                    data-tone={exclusion.fingerprintValid ? 'primary' : 'error'}
-                  >
-                    {exclusion.fingerprintValid
-                      ? t(`filter.levels.${exclusion.displayLevel}`)
-                      : t('filter.exclusionInvalidPill')}
-                  </span>
-                )}
-              </div>
-
-              {detailFilter.flagged && verdict && (
-                <div className="l4a-callout">
-                  <ShieldAlert
-                    size={15}
-                    style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-                  />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                    <div className="l4a-row-wrap" style={{ gap: 6 }}>
-                      <span className="md-label-medium">{t('filter.flaggedBannerTitle')}</span>
-                      <span className="md-pill" data-tone="tertiary">
-                        {t(`filter.decisionSource.${verdict.decisionSource}`)}
-                      </span>
-                      {detailFilter.imageSensitive && (
-                        <span className="md-pill" data-tone="secondary">
-                          [{t('filter.modImageShort')}]
-                        </span>
-                      )}
-                      {detailFilter.textSensitive && (
-                        <span className="md-pill" data-tone="secondary">
-                          [{t('filter.modTextShort')}]
-                        </span>
-                      )}
-                    </div>
-                    <span
-                      className="md-body-small"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
-                      {t('filter.scoreSummary', {
-                        score: verdict.evaluatedScore.toFixed(2),
-                        nsfw: verdict.probabilities.nsfwProb.toFixed(2),
-                        gore: verdict.probabilities.goreProb.toFixed(2),
-                      })}
-                    </span>
-                  </div>
-                </div>
-              )}
-
-              {exclusion && !exclusion.fingerprintValid && (
-                <div className="l4a-callout" data-tone="error">
-                  <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
-                    <span className="md-label-large">{t('filter.fingerprintInvalidBanner')}</span>
-                    <span className="md-body-small md-mono">
-                      {t('filter.fingerprintChangedDetail', {
-                        bound: exclusion.boundFingerprint?.slice(0, 12) ?? '—',
-                        current:
-                          (exclusion.currentFingerprint ?? activeFingerprint)?.slice(0, 12) ?? '—',
-                      })}
-                    </span>
-                    <div>
-                      <Button
-                        variant="filled"
-                        size="sm"
-                        disabled={busy || !canBindFingerprint}
-                        icon={<RefreshCw size={14} />}
-                        onClick={() =>
-                          void upsertFilterExclusion({
-                            addonId: addon.id,
-                            displayLevel: exclusion.displayLevel,
-                            bindFingerprint: canBindFingerprint,
-                            note: exclusion.note,
-                          })
-                        }
-                      >
-                        {t('filter.rebindFingerprint')}
-                      </Button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <span className="md-body-small">{t('filter.exclusionLevelLabel')}</span>
-                <Select<ExclusionDisplayLevel>
-                  ariaLabel={t('filter.exclusionLevelLabel')}
-                  value={effectiveDraftLevel}
-                  disabled={busy}
-                  onChange={(nextLevel) => {
-                    setDraftExclAddonId(addon.id);
-                    setDraftLevel(nextLevel);
-                    if (exclusion) {
-                      void upsertFilterExclusion({
-                        addonId: addon.id,
-                        displayLevel: nextLevel,
-                        note: exclusion.note,
-                      });
-                    }
-                  }}
-                  options={EXCLUSION_LEVELS.map((lvl) => ({
-                    value: lvl,
-                    label: t(`filter.levels.${lvl}`),
-                  }))}
-                />
-              </div>
-
-              <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-                  <span className="md-body-small">{t('filter.bindFingerprint')}</span>
-                  <span
-                    className="md-body-small md-mono"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)', fontSize: 11 }}
-                  >
-                    {activeFingerprint
-                      ? activeFingerprint.slice(0, 16)
-                      : t('filter.noFingerprintHint')}
-                  </span>
-                </div>
-                <Switch
-                  compact
-                  checked={effectiveDraftBind}
-                  disabled={busy || (!canBindFingerprint && !effectiveDraftBind)}
-                  label={t('filter.bindFingerprint')}
-                  onChange={(nextBind) => {
-                    setDraftExclAddonId(addon.id);
-                    setDraftBindFingerprint(nextBind);
-                    if (exclusion) {
-                      void upsertFilterExclusion({
-                        addonId: addon.id,
-                        displayLevel: exclusion.displayLevel,
-                        bindFingerprint: nextBind,
-                        note: exclusion.note,
-                      });
-                    }
-                  }}
-                />
-              </div>
-
-              <div className="l4a-row-wrap" style={{ justifyContent: 'flex-end' }}>
-                {exclusion ? (
-                  <Button
-                    variant="text"
-                    tone="error"
-                    size="sm"
-                    disabled={busy}
-                    icon={<Trash2 size={14} />}
-                    onClick={async () => {
-                      const ok = await deleteFilterExclusion(addon.id);
-                      if (ok) {
-                        setDraftExclAddonId(null);
-                        setDraftLevel('lazy_load');
-                        setDraftBindFingerprint(true);
-                      }
-                    }}
-                  >
-                    {t('filter.removeExclusion')}
-                  </Button>
-                ) : (
-                  <Button
-                    variant="tonal"
-                    size="sm"
-                    disabled={busy}
-                    icon={<Plus size={14} />}
-                    onClick={() =>
-                      void upsertFilterExclusion({
-                        addonId: addon.id,
-                        displayLevel: effectiveDraftLevel,
-                        bindFingerprint: effectiveDraftBind && canBindFingerprint,
-                      })
-                    }
-                  >
-                    {t('filter.addExclusion')}
-                  </Button>
-                )}
-              </div>
-            </div>
+            <AddonDetailFilterSection
+              addon={addon}
+              busy={busy}
+              filterCtx={filterCtx}
+              exclusion={exclusion}
+              verdict={verdict}
+              detailFilter={detailFilter}
+              canBindFingerprint={canBindFingerprint}
+              activeFingerprint={activeFingerprint}
+            />
 
             {(addon.workshopId || effectiveDependencies.length > 0) && (
               <WorkshopDependenciesSection
@@ -1089,95 +554,12 @@ export function AddonDetailSheet({
               />
             )}
 
-            {description && (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
-                  {t('detail.description')}
-                </span>
-                <div className="md-body-small selectable l4a-description-box">
-                  {detailFilter.redactText
-                    ? detailFilter.pendingEvaluation
-                      ? t('filter.evaluatingMedia')
-                      : t('filter.redactedDescription')
-                    : description}
-                </div>
-              </div>
-            )}
-
-            {detailFilter.redactText ? (
-              <div className="md-body-small l4a-description-box">
-                {detailFilter.pendingEvaluation
-                  ? t('filter.evaluatingMedia')
-                  : detailFilter.exclusionActive
-                    ? t('filter.redactedMeta')
-                    : t('filter.redactedDescription')}
-              </div>
-            ) : (
-              (visibleInfoEntries.length > 0 || zeroFlagEntries.length > 0) && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                    <span
-                      className="md-label-medium"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
-                      {t('detail.metadata')}
-                    </span>
-                    {zeroFlagEntries.length > 0 && (
-                      <Button
-                        variant="text"
-                        size="sm"
-                        onClick={() => setShowZeroFlags((v) => !v)}
-                      >
-                        {showZeroFlags
-                          ? t('detail.hideZeroFlags')
-                          : t('detail.showAllFields', {
-                              count: primaryInfoEntries.length + zeroFlagEntries.length,
-                            })}
-                      </Button>
-                    )}
-                  </div>
-                  <div className="l4a-list">
-                    {visibleInfoEntries.map(([k, v]) => {
-                      const urlValue = isHttpUrl(v);
-                      const stacked = urlValue || v.length > 28 || v.includes('\n');
-                      return (
-                        <div
-                          key={k}
-                          className="l4a-info-row"
-                          data-stacked={stacked ? 'true' : 'false'}
-                        >
-                          <span className="l4a-info-key md-body-small md-mono">{k}</span>
-                          {urlValue ? (
-                            <div className="l4a-info-url-wrap">
-                              <button
-                                type="button"
-                                className="l4a-info-link md-body-small selectable"
-                                onClick={() => onOpenExternal(v.trim())}
-                              >
-                                <span>{v.trim()}</span>
-                                <ExternalLink size={12} style={{ flexShrink: 0 }} />
-                              </button>
-                              <IconButton
-                                size="sm"
-                                label={t('common.copy')}
-                                onClick={() => onCopy(v.trim())}
-                              >
-                                <Copy size={13} />
-                              </IconButton>
-                            </div>
-                          ) : (
-                            <span className="l4a-info-value md-body-small selectable">{v}</span>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </div>
-              )
-            )}
+            <AddonDetailMetadataSection
+              addon={addon}
+              detailFilter={detailFilter}
+              onOpenExternal={onOpenExternal}
+              onCopy={onCopy}
+            />
           </>
         ) : addon.maps.length === 0 ? (
           <div className="md-empty" style={{ padding: '40px 12px' }}>
