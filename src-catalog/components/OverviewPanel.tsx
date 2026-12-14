@@ -1,5 +1,7 @@
 import { RefreshCw } from 'lucide-react';
 import type { CatalogOverviewResponse } from '../api';
+import { Button } from '../../src/components/m3/primitives';
+import { CatalogPageHeader } from './shared/CatalogPageHeader';
 import { OnDemandFetchCard } from './overview/OnDemandFetchCard';
 import { OverviewKpiGrid } from './overview/OverviewKpiGrid';
 import { SteamStatusCard } from './overview/SteamStatusCard';
@@ -25,18 +27,20 @@ export function OverviewPanel({
 
   return (
     <>
-      <div className="cat-page-header">
-        <div>
-          <h2 className="cat-page-title">运行总览与缓存同步引擎</h2>
-          <p className="cat-page-desc">
-            服务端通过纯协议层 SteamKit CM 直接拉取创意工坊元数据、依赖树与 VPK 下载直链，替代客户端侧受 VAC 限制的 Steamworks SDK。
-          </p>
-        </div>
-        <button type="button" className="cat-btn" onClick={() => void onRefresh()}>
-          <RefreshCw size={14} />
-          <span>刷新状态</span>
-        </button>
-      </div>
+      <CatalogPageHeader
+        title="运行总览与缓存同步引擎"
+        description={
+          <>
+            服务端通过纯协议层 SteamKit CM 直接拉取创意工坊元数据、依赖树与 VPK
+            下载直链，替代客户端侧受 VAC 限制的 Steamworks SDK。
+          </>
+        }
+        actions={
+          <Button variant="tonal" icon={<RefreshCw size={14} />} onClick={() => void onRefresh()}>
+            刷新状态
+          </Button>
+        }
+      />
 
       <OverviewKpiGrid stats={stats} />
 

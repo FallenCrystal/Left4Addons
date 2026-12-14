@@ -20,7 +20,7 @@ import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import type { FilterEvaluationLogEntry } from '../../../state/controller/useContentFilter';
 import { isAutomaticFilterTargetEnabled } from '../../../utils/contentFilter';
 import { formatTimestamp } from '../../../utils/format';
-import { Button, Select, Switch } from '../../m3/primitives';
+import { Button, Callout, Select, Switch } from '../../m3/primitives';
 import { FilterExclusionsList } from './FilterExclusionsList';
 import { FilterSandboxBox } from './FilterSandboxBox';
 import { FilterWorkerCard } from './FilterWorkerCard';
@@ -253,15 +253,18 @@ export function FilterSettingsSection({
         </span>
 
         {!filter.enableDirectFlag && (
-          <div className="l4a-callout">
-            <AlertTriangle
-              size={15}
-              style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
-            />
+          <Callout
+            icon={
+              <AlertTriangle
+                size={15}
+                style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0, marginTop: 2 }}
+              />
+            }
+          >
             <span className="md-body-small">
               {t('filter.settings.routingDisabledWarning')}
             </span>
-          </div>
+          </Callout>
         )}
       </section>
 

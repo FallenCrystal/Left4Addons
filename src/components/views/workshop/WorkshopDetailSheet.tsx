@@ -25,7 +25,7 @@ import { AddonCover } from '../../m3/AddonCover';
 import { FilterFailureBadge, FlaggedVerdictCallout } from '../../m3/ContentFilterIndicators';
 import { WorkshopDependenciesSection } from '../../m3/WorkshopDependenciesSection';
 import type { WorkshopDependencyCheckController } from '../../m3/useWorkshopDependencyCheck';
-import { Button, SideSheet } from '../../m3/primitives';
+import { Button, KvGrid, SideSheet } from '../../m3/primitives';
 import { WorkshopPrimaryAction } from './WorkshopCard';
 
 export interface WorkshopDetailSheetProps {
@@ -246,40 +246,45 @@ export function WorkshopDetailSheet({
             </div>
           )}
 
-          <div className="l4a-kv-grid">
-            <div className="l4a-kv-item">
-              <span className="l4a-kv-label">{t('detail.workshopId')}</span>
-              <span className="l4a-kv-value md-mono selectable">{activeItem.workshopId}</span>
-            </div>
-            <div className="l4a-kv-item">
-              <span className="l4a-kv-label">{t('detail.author')}</span>
-              <span className="l4a-kv-value">
-                {activeDetailTextShielded
+          <KvGrid
+            items={[
+              {
+                key: 'workshopId',
+                label: t('detail.workshopId'),
+                value: activeItem.workshopId,
+                mono: true,
+                selectable: true,
+              },
+              {
+                key: 'author',
+                label: t('detail.author'),
+                value: activeDetailTextShielded
                   ? t('filter.redactedAuthor')
-                  : activeItem.creatorName || t('common.unknown')}
-              </span>
-            </div>
-            <div className="l4a-kv-item">
-              <span className="l4a-kv-label">{t('detail.size')}</span>
-              <span className="l4a-kv-value">
-                {activeItem.fileSize ? formatBytes(activeItem.fileSize) : '—'}
-              </span>
-            </div>
-            <div className="l4a-kv-item">
-              <span className="l4a-kv-label">{t('workshop.subscriptions')}</span>
-              <span className="l4a-kv-value">
-                {formatCompactNumber(activeItem.subscriptions)}
-              </span>
-            </div>
-            <div className="l4a-kv-item">
-              <span className="l4a-kv-label">{t('detail.remoteUpdated')}</span>
-              <span className="l4a-kv-value">{formatTimestamp(activeItem.timeUpdated)}</span>
-            </div>
-            <div className="l4a-kv-item">
-              <span className="l4a-kv-label">{t('workshop.source')}</span>
-              <span className="l4a-kv-value md-mono">{activeItem.source}</span>
-            </div>
-          </div>
+                  : activeItem.creatorName || t('common.unknown'),
+              },
+              {
+                key: 'size',
+                label: t('detail.size'),
+                value: activeItem.fileSize ? formatBytes(activeItem.fileSize) : '—',
+              },
+              {
+                key: 'subscriptions',
+                label: t('workshop.subscriptions'),
+                value: formatCompactNumber(activeItem.subscriptions),
+              },
+              {
+                key: 'remoteUpdated',
+                label: t('detail.remoteUpdated'),
+                value: formatTimestamp(activeItem.timeUpdated),
+              },
+              {
+                key: 'source',
+                label: t('workshop.source'),
+                value: activeItem.source,
+                mono: true,
+              },
+            ]}
+          />
 
           {!activeDetailTextShielded && activeItem.tags.length > 0 && (
             <div className="md-chip-row">

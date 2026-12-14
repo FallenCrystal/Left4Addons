@@ -6,7 +6,13 @@ export interface ThemePreference {
   seed: ThemeSeed;
 }
 
-const STORAGE_KEY = 'l4a.v2.theme';
+export interface ThemePreferenceOptions {
+  storageKey?: string;
+  defaultMode?: ThemeMode;
+  defaultSeed?: ThemeSeed;
+}
+
+const DEFAULT_STORAGE_KEY = 'l4a.v2.theme';
 
 export const THEME_SEEDS: { id: ThemeSeed; swatch: string }[] = [
   { id: 'sage', swatch: '#2D6A4F' },
@@ -15,28 +21,36 @@ export const THEME_SEEDS: { id: ThemeSeed; swatch: string }[] = [
   { id: 'violet', swatch: '#6750A4' },
 ];
 
-export function loadThemePreference(): ThemePreference {
+function normalizeSeed(raw: unknown, fallback: ThemeSeed): ThemeSeed {
+  return raw === 'sage' || raw === 'ocean' || raw === 'terracotta' || raw === 'violet'
+    ? raw
+    : fallback;
+}
+
+function normalizeMode(raw: unknown, fallback: ThemeMode): ThemeMode {
+  return raw === 'light' || raw === 'dark' || raw === 'system' ? raw : fallback;
+}
+
+export function loadThemePreference(options?: ThemePreferenceOptions): ThemePreference {
+  const storageKey = options?.storageKey ?? DEFAULT_STORAGE_KEY;
+  const defaultMode = options?.defaultMode ?? 'system';
+  const defaultSeed = options?.defaultSeed ?? 'sage';
   if (typeof window === 'undefined') {
-    return { mode: 'system', seed: 'sage' };
+    return { mode: defaultMode, seed: defaultSeed };
   }
   try {
-    const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (!raw) return { mode: 'system', seed: 'sage' };
+    const raw = window.localStorage.getItem(storageKey);
+    if (!raw) return { mode: defaultMode, seed: defaultSeed };
+    if (raw === 'light' || raw === 'dark' || raw === 'system') {
+      return { mode: raw, seed: defaultSeed };
+    }
     const parsed = JSON.parse(raw) as Partial<ThemePreference>;
-    const mode: ThemeMode =
-      parsed.mode === 'light' || parsed.mode === 'dark' || parsed.mode === 'system'
-        ? parsed.mode
-        : 'system';
-    const seed: ThemeSeed =
-      parsed.seed === 'sage' ||
-      parsed.seed === 'ocean' ||
-      parsed.seed === 'terracotta' ||
-      parsed.seed === 'violet'
-        ? parsed.seed
-        : 'sage';
-    return { mode, seed };
+    return {
+      mode: normalizeMode(parsed.mode, defaultMode),
+      seed: normalizeSeed(parsed.seed, defaultSeed),
+    };
   } catch {
-    return { mode: 'system', seed: 'sage' };
+    return { mode: defaultMode, seed: defaultSeed };
   }
 }
 
@@ -48,7 +62,10 @@ export function resolveColorScheme(mode: ThemeMode): 'light' | 'dark' {
   return 'light';
 }
 
-export function applyThemePreference(pref: ThemePreference): 'light' | 'dark' {
+export function applyThemePreference(
+  pref: ThemePreference,
+  storageKey = DEFAULT_STORAGE_KEY,
+): 'light' | 'dark' {
   const resolved = resolveColorScheme(pref.mode);
   if (typeof document !== 'undefined') {
     document.documentElement.dataset.theme = resolved;
@@ -57,7 +74,7 @@ export function applyThemePreference(pref: ThemePreference): 'light' | 'dark' {
   }
   if (typeof window !== 'undefined') {
     try {
-      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(pref));
+      window.localStorage.setItem(storageKey, JSON.stringify(pref));
     } catch {
       // Ignore storage quota errors in restricted webviews.
     }

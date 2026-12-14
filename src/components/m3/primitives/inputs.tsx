@@ -1,4 +1,9 @@
-import type { InputHTMLAttributes, KeyboardEvent as ReactKeyboardEvent, ReactNode } from 'react';
+import type {
+  InputHTMLAttributes,
+  KeyboardEvent as ReactKeyboardEvent,
+  ReactNode,
+  TextareaHTMLAttributes,
+} from 'react';
 import { useId, useRef } from 'react';
 import { Check, Search, X } from 'lucide-react';
 import { IconButton } from './actions';
@@ -90,21 +95,81 @@ export function Radio({ checked, onSelect, disabled, label, tooltip }: RadioProp
 
 export interface TextFieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label: string;
+  labelTrailing?: ReactNode;
   trailing?: ReactNode;
+  hint?: ReactNode;
 }
 
-export function TextField({ label, trailing, id, ...rest }: TextFieldProps) {
+export function TextField({
+  label,
+  labelTrailing,
+  trailing,
+  hint,
+  id,
+  className = '',
+  ...rest
+}: TextFieldProps) {
   const autoId = useId();
   const fieldId = id ?? autoId;
   return (
     <div className="md-field">
-      <label className="md-field-label" htmlFor={fieldId}>
-        {label}
-      </label>
+      {labelTrailing ? (
+        <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+          <label className="md-field-label" htmlFor={fieldId}>
+            {label}
+          </label>
+          {labelTrailing}
+        </div>
+      ) : (
+        <label className="md-field-label" htmlFor={fieldId}>
+          {label}
+        </label>
+      )}
       <span className="md-field-control">
-        <input id={fieldId} className="md-field-input" {...rest} />
+        <input id={fieldId} className={`md-field-input ${className}`.trim()} {...rest} />
         {trailing}
       </span>
+      {hint}
+    </div>
+  );
+}
+
+export interface TextAreaFieldProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
+  label: string;
+  labelTrailing?: ReactNode;
+  hint?: ReactNode;
+}
+
+export function TextAreaField({
+  label,
+  labelTrailing,
+  hint,
+  id,
+  className = '',
+  ...rest
+}: TextAreaFieldProps) {
+  const autoId = useId();
+  const fieldId = id ?? autoId;
+  return (
+    <div className="md-field">
+      {labelTrailing ? (
+        <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
+          <label className="md-field-label" htmlFor={fieldId}>
+            {label}
+          </label>
+          {labelTrailing}
+        </div>
+      ) : (
+        <label className="md-field-label" htmlFor={fieldId}>
+          {label}
+        </label>
+      )}
+      <textarea
+        id={fieldId}
+        className={`md-field-textarea ${className}`.trim()}
+        {...rest}
+      />
+      {hint}
     </div>
   );
 }

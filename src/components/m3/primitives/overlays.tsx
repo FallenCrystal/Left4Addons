@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
-import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
 import { IconButton } from './actions';
 import { computeFloatingPosition, createRectVirtualElement } from './floatingPosition';
+import { usePrimitiveLabel } from './labels';
 import { useModalBehavior } from './modalBehavior';
 
 export function Dialog({
@@ -58,6 +58,8 @@ export function SideSheet({
   title,
   onClose,
   headerTrailing,
+  className = '',
+  closeLabel,
   children,
   footer,
 }: {
@@ -65,10 +67,12 @@ export function SideSheet({
   title: string;
   onClose: () => void;
   headerTrailing?: ReactNode;
+  className?: string;
+  closeLabel?: string;
   children: ReactNode;
   footer?: ReactNode;
 }) {
-  const { t } = useTranslation();
+  const resolvedCloseLabel = usePrimitiveLabel('common.close', closeLabel);
   const sheetRef = useRef<HTMLElement>(null);
   const titleId = useId();
   useModalBehavior(open, sheetRef, onClose);
@@ -79,7 +83,7 @@ export function SideSheet({
       <aside
         ref={sheetRef}
         tabIndex={-1}
-        className="md-side-sheet"
+        className={`md-side-sheet ${className}`.trim()}
         role="dialog"
         aria-modal="true"
         aria-labelledby={titleId}
@@ -90,7 +94,7 @@ export function SideSheet({
             {title}
           </h2>
           {headerTrailing}
-          <IconButton label={t('common.close')} onClick={onClose}>
+          <IconButton label={resolvedCloseLabel} onClick={onClose}>
             <X size={20} />
           </IconButton>
         </div>

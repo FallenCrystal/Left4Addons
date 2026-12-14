@@ -27,7 +27,7 @@ it('keeps the recheck TTL editable and normalizes it on blur and save', async ()
   vi.stubGlobal('fetch', fetchMock);
   renderOverview(overview);
 
-  const input = screen.getByRole<HTMLInputElement>('spinbutton', {
+  const input = screen.getByRole<HTMLInputElement>('textbox', {
     name: '目录可见性复查周期 (秒)',
   });
   for (const value of ['', '3', '36', '360', '3600']) {
@@ -81,7 +81,7 @@ it.each([false, true])(
 
     renderOverview(overview);
 
-    const input = screen.getByRole<HTMLInputElement>('spinbutton', {
+    const input = screen.getByRole<HTMLInputElement>('textbox', {
       name: '目录可见性复查周期 (秒)',
     });
     fireEvent.change(input, { target: { value: '3600' } });
@@ -121,7 +121,7 @@ it('preserves committed listingRecheckTtlSecs when another sync field is edited 
   const onRefresh = vi.fn(async () => {});
   const { rerender } = renderOverview(initialOverview, onRefresh);
 
-  const recheckInput = screen.getByRole<HTMLInputElement>('spinbutton', {
+  const recheckInput = screen.getByRole<HTMLInputElement>('textbox', {
     name: '目录可见性复查周期 (秒)',
   });
   fireEvent.change(recheckInput, { target: { value: '3600' } });
@@ -129,9 +129,11 @@ it('preserves committed listingRecheckTtlSecs when another sync field is edited 
   expect(resolveSave).not.toBeNull();
 
   // While saving listingRecheckTtlSecs=3600, concurrently toggle Read-Through before onRefresh returns.
-  const readThroughToggle = screen.getAllByRole<HTMLInputElement>('checkbox')[0];
+  const readThroughToggle = screen.getByRole('switch', {
+    name: 'Read-Through 穿透缓存与过期刷新',
+  });
   fireEvent.click(readThroughToggle);
-  expect(readThroughToggle.checked).toBe(false);
+  expect(readThroughToggle.getAttribute('aria-checked')).toBe('false');
 
   const updatedOverview = createOverviewFixture({ syncConfig: { listingRecheckTtlSecs: 3600 } });
   await act(async () => {
@@ -148,7 +150,7 @@ it('preserves committed listingRecheckTtlSecs when another sync field is edited 
   });
 
   expect(recheckInput.value).toBe('3600');
-  expect(readThroughToggle.checked).toBe(false);
+  expect(readThroughToggle.getAttribute('aria-checked')).toBe('false');
 
   await act(async () => {
     fireEvent.click(screen.getByRole('button', { name: '保存策略' }));

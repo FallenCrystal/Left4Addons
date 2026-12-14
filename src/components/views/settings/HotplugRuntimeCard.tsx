@@ -14,7 +14,7 @@ import {
   type HotplugSyncReport,
 } from '../../../api/ipc';
 import { translateBackendMessage } from '../../../utils/format';
-import { Button } from '../../m3/primitives';
+import { Button, Callout, KvGrid } from '../../m3/primitives';
 
 export interface HotplugRuntimeCardProps {
   busy: boolean;
@@ -107,28 +107,29 @@ export function HotplugRuntimeCard({
       </div>
 
       <div className="l4a-filter-box">
-        <div className="l4a-kv-grid">
-          <div className="l4a-kv-item">
-            <span className="l4a-kv-label">{t('game.settings.phaseLabel')}</span>
-            <span className="l4a-kv-value">{phaseText}</span>
-          </div>
-          <div className="l4a-kv-item">
-            <span className="l4a-kv-label">{t('game.settings.pidLabel')}</span>
-            <span className="l4a-kv-value md-mono">{gameStatus.pid ?? '—'}</span>
-          </div>
-          <div className="l4a-kv-item">
-            <span className="l4a-kv-label">{t('game.settings.mountedVpksLabel')}</span>
-            <span className="l4a-kv-value">
-              {t('game.settings.mountedVpksCount', { count: gameStatus.mountedVpkCount })}
-            </span>
-          </div>
-          <div className="l4a-kv-item">
-            <span className="l4a-kv-label">{t('game.settings.exeResolvedLabel')}</span>
-            <span className="l4a-kv-value md-mono selectable">
-              {gameStatus.exePath ?? gameStatus.resolvedExePath ?? '—'}
-            </span>
-          </div>
-        </div>
+        <KvGrid
+          items={[
+            { key: 'phase', label: t('game.settings.phaseLabel'), value: phaseText },
+            {
+              key: 'pid',
+              label: t('game.settings.pidLabel'),
+              value: gameStatus.pid ?? '—',
+              mono: true,
+            },
+            {
+              key: 'mountedVpks',
+              label: t('game.settings.mountedVpksLabel'),
+              value: t('game.settings.mountedVpksCount', { count: gameStatus.mountedVpkCount }),
+            },
+            {
+              key: 'exeResolved',
+              label: t('game.settings.exeResolvedLabel'),
+              value: gameStatus.exePath ?? gameStatus.resolvedExePath ?? '—',
+              mono: true,
+              selectable: true,
+            },
+          ]}
+        />
 
         {lastHotplugReport && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -171,26 +172,23 @@ export function HotplugRuntimeCard({
       </div>
 
       {gameStatus.addonsRestrictedByServer && (
-        <div className="l4a-callout">
-          <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <Callout icon={<ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />}>
           <span className="md-body-small">
             {t('game.settings.serverRestrictedNote', { reason: restrictionReason })}
           </span>
-        </div>
+        </Callout>
       )}
 
       {gameStatus.state === 'running_secured' && (
-        <div className="l4a-callout">
-          <Shield size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <Callout icon={<Shield size={16} style={{ flexShrink: 0, marginTop: 2 }} />}>
           <span className="md-body-small">{t('game.settings.securedSafetyNote')}</span>
-        </div>
+        </Callout>
       )}
 
       {gameStatus.state === 'elevation_required' && (
-        <div className="l4a-callout">
-          <ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <Callout icon={<ShieldAlert size={16} style={{ flexShrink: 0, marginTop: 2 }} />}>
           <span className="md-body-small">{t('game.settings.elevationNote')}</span>
-        </div>
+        </Callout>
       )}
 
       {translatedLastError && (

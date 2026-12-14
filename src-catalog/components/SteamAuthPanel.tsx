@@ -11,6 +11,8 @@ import {
   switchSteamAnonymous,
   type CatalogSteamStatus,
 } from '../api';
+import { Button, Callout, KvGrid, Tabs } from '../../src/components/m3/primitives';
+import { CatalogPageHeader } from './shared/CatalogPageHeader';
 import { connectionTone } from './shared/statusTone';
 import { CredentialsAuthTab } from './steam/CredentialsAuthTab';
 import { QrAuthTab } from './steam/QrAuthTab';
@@ -102,116 +104,96 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
 
   return (
     <>
-      <div className="cat-page-header">
-        <div>
-          <h2 className="cat-page-title">SteamKit CM 会话与账号登录</h2>
-          <p className="cat-page-desc">
-            匿名 CM 会话默认即可获取模组详情、前置依赖、合集与 <code className="cat-mono">file_url</code> 直链；登录普通 Steam 账号后可额外解析创作者昵称并提升受限工坊条目访问配额。
-          </p>
-        </div>
-        <div className="cat-row">
-          <button
-            type="button"
-            className="cat-btn"
-            disabled={busy}
-            onClick={() => void handleReconnect()}
-          >
-            <RefreshCw size={14} />
-            <span>重连 CM</span>
-          </button>
-          {steam.mode === 'account' && (
-            <button
-              type="button"
-              className="cat-btn cat-btn-danger"
+      <CatalogPageHeader
+        title="SteamKit CM 会话与账号登录"
+        description={
+          <>
+            匿名 CM 会话默认即可获取模组详情、前置依赖、合集与{' '}
+            <code className="md-mono">file_url</code> 直链；登录普通 Steam
+            账号后可额外解析创作者昵称并提升受限工坊条目访问配额。
+          </>
+        }
+        actions={
+          <>
+            <Button
+              variant="tonal"
+              icon={<RefreshCw size={14} />}
               disabled={busy}
-              onClick={() => void handleAnonymous()}
+              onClick={() => void handleReconnect()}
             >
-              <UserX size={14} />
-              <span>退出账号并切回匿名</span>
-            </button>
-          )}
-        </div>
-      </div>
+              重连 CM
+            </Button>
+            {steam.mode === 'account' && (
+              <Button
+                variant="tonal"
+                tone="error"
+                icon={<UserX size={14} />}
+                disabled={busy}
+                onClick={() => void handleAnonymous()}
+              >
+                退出账号并切回匿名
+              </Button>
+            )}
+          </>
+        }
+      />
 
-      <section className="cat-card">
-        <div className="cat-card-header">
-          <h3 className="cat-card-title">
+      <section className="l4a-section-card">
+        <div className="l4a-row-wrap cat-between">
+          <h3 className="md-title-medium l4a-row-wrap">
             <UserCheck size={16} />
             <span>当前连接身份</span>
           </h3>
-          <span className="cat-badge" data-tone={connectionTone(steam.connectionState)}>
+          <span className="md-pill" data-tone={connectionTone(steam.connectionState)}>
             {steam.connectionState}
           </span>
         </div>
-        <div className="cat-kv-list">
-          <div className="cat-kv">
-            <span className="cat-kv-k">身份模式</span>
-            <span className="cat-kv-v">
-              {steam.mode === 'account' ? '已登录 Steam 账号 (持久化 Refresh Token)' : '匿名客户端 (Anonymous CM)'}
-            </span>
-          </div>
-          <div className="cat-kv">
-            <span className="cat-kv-k">账号名</span>
-            <span className="cat-kv-v cat-mono">{steam.accountName ?? 'anonymous'}</span>
-          </div>
-          <div className="cat-kv">
-            <span className="cat-kv-k">SteamID64</span>
-            <span className="cat-kv-v cat-mono">{steam.steamId ?? '—'}</span>
-          </div>
-          <div className="cat-kv">
-            <span className="cat-kv-k">协议后端</span>
-            <span className="cat-kv-v cat-mono">{steam.providerName}</span>
-          </div>
-        </div>
+        <KvGrid
+          items={[
+            {
+              key: 'mode',
+              label: '身份模式',
+              value:
+                steam.mode === 'account'
+                  ? '已登录 Steam 账号 (持久化 Refresh Token)'
+                  : '匿名客户端 (Anonymous CM)',
+            },
+            {
+              key: 'account',
+              label: '账号名',
+              value: steam.accountName ?? 'anonymous',
+              mono: true,
+            },
+            { key: 'steamId', label: 'SteamID64', value: steam.steamId ?? '—', mono: true },
+            { key: 'provider', label: '协议后端', value: steam.providerName, mono: true },
+          ]}
+        />
       </section>
 
-      <section className="cat-card">
-        <div className="cat-card-header">
-          <div className="cat-tabs" role="tablist" aria-label="Steam 登录方式">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'qr'}
-              className="cat-tab"
-              data-active={tab === 'qr' ? 'true' : 'false'}
-              onClick={() => setTab('qr')}
-            >
-              手机令牌扫码登录
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'credentials'}
-              className="cat-tab"
-              data-active={tab === 'credentials' ? 'true' : 'false'}
-              onClick={() => setTab('credentials')}
-            >
-              账号密码 + Steam Guard
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={tab === 'token'}
-              className="cat-tab"
-              data-active={tab === 'token' ? 'true' : 'false'}
-              onClick={() => setTab('token')}
-            >
-              导入 Refresh Token
-            </button>
-          </div>
-        </div>
+      <section className="l4a-section-card">
+        <Tabs<AuthTab>
+          compact
+          value={tab}
+          tabs={[
+            { value: 'qr', label: '手机令牌扫码登录' },
+            { value: 'credentials', label: '账号密码 + Steam Guard' },
+            { value: 'token', label: '直接导入 Refresh Token' },
+          ]}
+          onChange={setTab}
+        />
 
-        {flow?.error && (
-          <div className="cat-banner" data-tone="error">
-            <span>认证失败：{flow.error}</span>
-          </div>
+        {flow?.state === 'failed' && flow.error && (
+          <Callout tone="error">
+            <span className="md-body-small">认证失败：{flow.error}</span>
+          </Callout>
         )}
         {flow?.state === 'succeeded' && (
-          <div className="cat-banner" data-tone="success">
-            <span>
-              已成功登录账号 <strong className="cat-mono">{flow.accountName}</strong>，Refresh Token 已自动写入 <code className="cat-mono">catalog.toml</code>。
+          <Callout tone="success">
+            <span className="md-body-small">
+              已成功登录账号 <strong className="md-mono">{flow.accountName}</strong>，Refresh Token
+              已自动写入 <code className="md-mono">catalog.toml</code>。
             </span>
-          </div>
+          </Callout>
         )}
 
         {tab === 'qr' && (

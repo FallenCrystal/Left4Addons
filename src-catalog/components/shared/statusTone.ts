@@ -1,25 +1,25 @@
 import type { SteamConnectionState, WorkshopItemStatus } from '../../api';
 
-export type BadgeTone = 'success' | 'warning' | 'danger' | 'info';
+export type PillTone = 'primary' | 'secondary' | 'tertiary' | 'error' | 'surface';
 
-export function connectionTone(state: SteamConnectionState): BadgeTone {
+export function connectionTone(state: SteamConnectionState): PillTone {
   switch (state) {
     case 'connected':
-      return 'success';
+      return 'primary';
     case 'error':
-      return 'danger';
+      return 'error';
     default:
-      return 'warning';
+      return 'tertiary';
   }
 }
 
-export function itemStatusTone(status: WorkshopItemStatus): BadgeTone {
+export function itemStatusTone(status: WorkshopItemStatus): PillTone {
   switch (status) {
     case 'active':
-      return 'success';
+      return 'primary';
     case 'removed':
-      return 'danger';
+      return 'error';
     default:
-      return 'warning';
+      return 'tertiary';
   }
 }

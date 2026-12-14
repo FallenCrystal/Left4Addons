@@ -7,13 +7,22 @@ export type {
   SegmentedOption,
 } from './primitives/actions';
 
-export { Checkbox, Radio, SearchField, Switch, Tabs, TextField } from './primitives/inputs';
+export {
+  Checkbox,
+  Radio,
+  SearchField,
+  Switch,
+  Tabs,
+  TextAreaField,
+  TextField,
+} from './primitives/inputs';
 export type {
   CheckboxProps,
   RadioProps,
   SearchFieldProps,
   SwitchProps,
   TabItem,
+  TextAreaFieldProps,
   TextFieldProps,
 } from './primitives/inputs';
 
@@ -38,3 +47,25 @@ export type {
   ContextMenuProps,
   ContextMenuState,
 } from './primitives/ContextMenu';
+
+export {
+  FloatingSaveBar,
+  NumberStepper,
+  NumericTextField,
+  SettingRow,
+  type FloatingSaveBarProps,
+  type NumberStepperProps,
+  type NumericTextFieldProps,
+  type SettingRowProps,
+} from './SettingPrimitives';
+
+export {
+  Callout,
+  KvGrid,
+  PaginationBar,
+  type CalloutProps,
+  type KvGridItem,
+  type KvGridProps,
+  type PaginationBarProps,
+} from './shared';
+

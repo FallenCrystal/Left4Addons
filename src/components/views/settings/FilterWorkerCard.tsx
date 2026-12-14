@@ -16,7 +16,7 @@ import {
   type ClientFilterConfig,
   type LocalFilterStatus,
 } from '../../../api/ipc';
-import { Button, Switch, TextField } from '../../m3/primitives';
+import { Button, Callout, Switch, TextField } from '../../m3/primitives';
 import { SettingRow } from './SettingPrimitives';
 
 function formatWorkerModelSummary(status: LocalFilterStatus): string | null {
@@ -181,10 +181,12 @@ export function FilterWorkerCard({
           )}
 
           {localStatus.lastError && (
-            <div className="l4a-callout" data-tone="error">
-              <AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />
+            <Callout
+              tone="error"
+              icon={<AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />}
+            >
               <span className="md-body-small selectable">{localStatus.lastError}</span>
-            </div>
+            </Callout>
           )}
         </div>
       )}
@@ -226,15 +228,18 @@ export function FilterWorkerCard({
       </SettingRow>
 
       {activePingSummary && (
-        <div className="l4a-callout">
-          <Check
-            size={14}
-            style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0, marginTop: 2 }}
-          />
+        <Callout
+          icon={
+            <Check
+              size={14}
+              style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0, marginTop: 2 }}
+            />
+          }
+        >
           <span className="md-body-small md-mono selectable">
             {t('filter.settings.lastPingOk', { model: activePingSummary })}
           </span>
-        </div>
+        </Callout>
       )}
 
       <div className="l4a-row-wrap">

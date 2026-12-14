@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FlaskConical, Play, ShieldAlert } from 'lucide-react';
 import type {
@@ -6,7 +6,7 @@ import type {
   FilterEvaluationTarget,
   FilterItemVerdict,
 } from '../../../api/ipc';
-import { Button, TextField } from '../../m3/primitives';
+import { Button, Callout, TextAreaField, TextField } from '../../m3/primitives';
 
 export interface FilterSandboxBoxProps {
   dirty: boolean;
@@ -24,7 +24,6 @@ export function FilterSandboxBox({
   onEvaluateSandbox,
 }: FilterSandboxBoxProps) {
   const { t } = useTranslation();
-  const sandboxDescId = useId();
   const [sandboxTitle, setSandboxTitle] = useState('');
   const [sandboxDesc, setSandboxDesc] = useState('');
   const [sandboxImage, setSandboxImage] = useState('');
@@ -76,18 +75,12 @@ export function FilterSandboxBox({
         />
       </div>
 
-      <div className="md-field">
-        <label htmlFor={sandboxDescId} className="md-field-label">
-          {t('filter.settings.sandboxDescInput')}
-        </label>
-        <textarea
-          id={sandboxDescId}
-          className="md-field-textarea"
-          rows={2}
-          value={sandboxDesc}
-          onChange={(e) => setSandboxDesc(e.target.value)}
-        />
-      </div>
+      <TextAreaField
+        label={t('filter.settings.sandboxDescInput')}
+        rows={2}
+        value={sandboxDesc}
+        onChange={(e) => setSandboxDesc(e.target.value)}
+      />
 
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
         <Button
@@ -111,17 +104,20 @@ export function FilterSandboxBox({
       </div>
 
       {sandboxResult && (
-        <div className="l4a-callout">
-          <ShieldAlert
-            size={15}
-            style={{
-              color: sandboxResult.flagged
-                ? 'var(--md-sys-color-error)'
-                : 'var(--md-sys-color-primary)',
-              flexShrink: 0,
-              marginTop: 2,
-            }}
-          />
+        <Callout
+          icon={
+            <ShieldAlert
+              size={15}
+              style={{
+                color: sandboxResult.flagged
+                  ? 'var(--md-sys-color-error)'
+                  : 'var(--md-sys-color-primary)',
+                flexShrink: 0,
+                marginTop: 2,
+              }}
+            />
+          }
+        >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
               <span
@@ -169,7 +165,7 @@ export function FilterSandboxBox({
                 .join(' · ')}
             </div>
           </div>
-        </div>
+        </Callout>
       )}
     </div>
   );

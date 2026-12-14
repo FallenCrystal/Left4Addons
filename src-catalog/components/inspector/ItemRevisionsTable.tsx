@@ -1,4 +1,5 @@
-import { formatIsoTime, type ItemRevisionEntry } from '../../api';
+import { formatTimestamp, type ItemRevisionEntry } from '../../api';
+import { itemStatusTone } from '../shared/statusTone';
 
 export interface ItemRevisionsTableProps {
   revisions: ItemRevisionEntry[];
@@ -7,7 +8,7 @@ export interface ItemRevisionsTableProps {
 export function ItemRevisionsTable({ revisions }: ItemRevisionsTableProps) {
   return (
     <div>
-      <div className="cat-label" style={{ marginBottom: 8 }}>
+      <div className="md-label-medium cat-muted" style={{ marginBottom: 8 }}>
         历史快照修订时间线 ({revisions.length})
       </div>
       <div className="cat-table-wrap">
@@ -24,17 +25,15 @@ export function ItemRevisionsTable({ revisions }: ItemRevisionsTableProps) {
           <tbody>
             {revisions.map((rev) => (
               <tr key={rev.id}>
-                <td style={{ fontSize: 12 }}>{formatIsoTime(rev.recordedAt)}</td>
+                <td className="md-body-small">{formatTimestamp(rev.recordedAt)}</td>
                 <td>
-                  <span className="cat-badge">{rev.status}</span>
+                  <span className="md-pill" data-tone={itemStatusTone(rev.status)}>
+                    {rev.status}
+                  </span>
                 </td>
-                <td className="cat-mono" style={{ fontSize: 12 }}>
-                  {rev.timeUpdated ?? '—'}
-                </td>
-                <td className="cat-mono">{rev.dependencies.length}</td>
-                <td className="cat-mono" style={{ fontSize: 12 }}>
-                  {rev.source}
-                </td>
+                <td className="md-mono md-body-small">{rev.timeUpdated ?? '—'}</td>
+                <td className="md-mono md-body-small">{rev.dependencies.length}</td>
+                <td className="md-mono md-body-small">{rev.source}</td>
               </tr>
             ))}
           </tbody>

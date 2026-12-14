@@ -4,7 +4,7 @@ import { Copy, ExternalLink } from 'lucide-react';
 import type { AddonSummary } from '../../../api/ipc';
 import type { resolveLibraryAddonDetailFilter } from '../../../utils/contentFilter';
 import { formatBytes, formatTimestamp } from '../../../utils/format';
-import { Button, IconButton } from '../../m3/primitives';
+import { Button, IconButton, KvGrid, type KvGridItem } from '../../m3/primitives';
 
 function isHttpUrl(value: string): boolean {
   return /^https?:\/\/\S+$/i.test(value.trim());
@@ -34,81 +34,94 @@ export function AddonDetailKvGrid({
   onCopy,
 }: AddonDetailKvGridProps) {
   const { t } = useTranslation();
+  const items: KvGridItem[] = [
+    {
+      key: 'author',
+      label: t('detail.author'),
+      value: redactText ? t('filter.redactedAuthor') : addon.author || t('common.unknown'),
+    },
+    { key: 'version', label: t('detail.version'), value: addon.version || '—' },
+    { key: 'size', label: t('detail.size'), value: formatBytes(addon.fileSize) },
+    { key: 'filesCount', label: t('detail.filesCount'), value: addon.filesCount },
+    ...(!redactText && workshopTitle && workshopTitle !== displayName
+      ? [
+          {
+            key: 'workshopTitle',
+            label: t('detail.workshopTitle'),
+            value: workshopTitle,
+            selectable: true,
+            fullWidth: true,
+          },
+        ]
+      : []),
+    ...(!redactText &&
+    addonInfoTitle &&
+    addonInfoTitle !== displayName &&
+    addonInfoTitle !== workshopTitle
+      ? [
+          {
+            key: 'addonTitle',
+            label: t('detail.addonTitle'),
+            value: addonInfoTitle,
+            selectable: true,
+            fullWidth: true,
+          },
+        ]
+      : []),
+    {
+      key: 'fileName',
+      label: t('detail.fileName'),
+      value: redactText
+        ? addon.workshopId
+          ? `#${addon.workshopId}`
+          : '—'
+        : addon.currentFileName || '—',
+      mono: true,
+      selectable: true,
+      fullWidth: true,
+    },
+    ...(activeFingerprint
+      ? [
+          {
+            key: 'hash',
+            label: t('detail.hash'),
+            fullWidth: true,
+            value: (
+              <div className="l4a-row-wrap">
+                <span className="l4a-kv-value md-mono">{activeFingerprint.slice(0, 16)}</span>
+                <IconButton
+                  size="sm"
+                  label={t('common.copy')}
+                  onClick={() => onCopy(activeFingerprint)}
+                >
+                  <Copy size={14} />
+                </IconButton>
+              </div>
+            ),
+          },
+        ]
+      : []),
+    ...(addon.localTimeUpdated
+      ? [
+          {
+            key: 'localUpdated',
+            label: t('detail.localUpdated'),
+            value: formatTimestamp(addon.localTimeUpdated),
+          },
+        ]
+      : []),
+    ...(addon.remoteTimeUpdated
+      ? [
+          {
+            key: 'remoteUpdated',
+            label: t('detail.remoteUpdated'),
+            value: formatTimestamp(addon.remoteTimeUpdated),
+          },
+        ]
+      : []),
+  ];
 
-  return (
-    <div className="l4a-kv-grid">
-      <div className="l4a-kv-item">
-        <span className="l4a-kv-label">{t('detail.author')}</span>
-        <span className="l4a-kv-value">
-          {redactText ? t('filter.redactedAuthor') : addon.author || t('common.unknown')}
-        </span>
-      </div>
-      <div className="l4a-kv-item">
-        <span className="l4a-kv-label">{t('detail.version')}</span>
-        <span className="l4a-kv-value">{addon.version || '—'}</span>
-      </div>
-      <div className="l4a-kv-item">
-        <span className="l4a-kv-label">{t('detail.size')}</span>
-        <span className="l4a-kv-value">{formatBytes(addon.fileSize)}</span>
-      </div>
-      <div className="l4a-kv-item">
-        <span className="l4a-kv-label">{t('detail.filesCount')}</span>
-        <span className="l4a-kv-value">{addon.filesCount}</span>
-      </div>
-      {!redactText && workshopTitle && workshopTitle !== displayName && (
-        <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-          <span className="l4a-kv-label">{t('detail.workshopTitle')}</span>
-          <span className="l4a-kv-value selectable">{workshopTitle}</span>
-        </div>
-      )}
-      {!redactText &&
-        addonInfoTitle &&
-        addonInfoTitle !== displayName &&
-        addonInfoTitle !== workshopTitle && (
-          <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-            <span className="l4a-kv-label">{t('detail.addonTitle')}</span>
-            <span className="l4a-kv-value selectable">{addonInfoTitle}</span>
-          </div>
-        )}
-      <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-        <span className="l4a-kv-label">{t('detail.fileName')}</span>
-        <span className="l4a-kv-value md-mono selectable">
-          {redactText
-            ? addon.workshopId
-              ? `#${addon.workshopId}`
-              : '—'
-            : addon.currentFileName || '—'}
-        </span>
-      </div>
-      {activeFingerprint && (
-        <div className="l4a-kv-item" style={{ gridColumn: '1 / -1' }}>
-          <span className="l4a-kv-label">{t('detail.hash')}</span>
-          <div className="l4a-row-wrap">
-            <span className="l4a-kv-value md-mono">{activeFingerprint.slice(0, 16)}</span>
-            <IconButton
-              size="sm"
-              label={t('common.copy')}
-              onClick={() => onCopy(activeFingerprint)}
-            >
-              <Copy size={14} />
-            </IconButton>
-          </div>
-        </div>
-      )}
-      {addon.localTimeUpdated && (
-        <div className="l4a-kv-item">
-          <span className="l4a-kv-label">{t('detail.localUpdated')}</span>
-          <span className="l4a-kv-value">{formatTimestamp(addon.localTimeUpdated)}</span>
-        </div>
-      )}
-      {addon.remoteTimeUpdated && (
-        <div className="l4a-kv-item">
-          <span className="l4a-kv-label">{t('detail.remoteUpdated')}</span>
-          <span className="l4a-kv-value">{formatTimestamp(addon.remoteTimeUpdated)}</span>
-        </div>
-      )}
-    </div>
-  );
+  return <KvGrid items={items} />;
 }
 
 export interface AddonDetailMetadataSectionProps {

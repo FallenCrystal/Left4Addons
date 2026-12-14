@@ -1,20 +1,38 @@
-import { useEffect, useState, type FormEvent, type MouseEvent } from 'react';
-import { ChevronLeft, ChevronRight, Link2, RefreshCw, Search } from 'lucide-react';
+import { useEffect, useState } from 'react';
+import { Link2, RefreshCw, Search } from 'lucide-react';
+import type { FormEvent, MouseEvent } from 'react';
 import {
   formatBytes,
   formatErrorMessage,
-  formatUnixSeconds,
+  formatTimestamp,
   refreshAdminItem,
   searchCatalogItems,
   type SearchResponse,
   type WorkshopItemStatus,
 } from '../api';
+import { Button, PaginationBar, Select, TextField } from '../../src/components/m3/primitives';
+import { CatalogPageHeader } from './shared/CatalogPageHeader';
 import { itemStatusTone } from './shared/statusTone';
 
 export interface WorkshopCachePanelProps {
   onInspectItem: (workshopId: string) => void;
   onNotify: (msg: string, tone?: 'default' | 'error') => void;
 }
+
+const STATUS_OPTIONS: { value: WorkshopItemStatus | ''; label: string }[] = [
+  { value: '', label: '全部状态' },
+  { value: 'active', label: 'Active (正常)' },
+  { value: 'removed', label: 'Removed (下架墓碑)' },
+  { value: 'private_or_unavailable', label: 'Private (私密/不可用)' },
+];
+
+const SORT_OPTIONS: { value: string; label: string }[] = [
+  { value: 'updated', label: '最近更新' },
+  { value: 'subscriptions', label: '最高订阅' },
+  { value: 'newest', label: '最新发布' },
+  { value: 'title', label: '标题排序' },
+  { value: 'relevance', label: '搜索相关度' },
+];
 
 export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePanelProps) {
   const [q, setQ] = useState('');
@@ -53,11 +71,8 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
 
   const handleSearchSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (page === 1) {
-      reloadPage();
-    } else {
-      setPage(1);
-    }
+    if (page === 1) reloadPage();
+    else setPage(1);
   };
 
   const handleQuickRefresh = async (e: MouseEvent, workshopId: string) => {
@@ -78,80 +93,64 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
 
   return (
     <>
-      <div className="cat-page-header">
-        <div>
-          <h2 className="cat-page-title">工坊缓存库与墓碑检视</h2>
-          <p className="cat-page-desc">
-            浏览本地 SQLite 已归档的模组与合集、检查 <code className="cat-mono">file_url</code> 直链新鲜度、强制重刷或执行管理员覆写。
-          </p>
-        </div>
-        <button type="button" className="cat-btn" onClick={reloadPage}>
-          <RefreshCw size={14} className={loading ? 'cat-spin' : undefined} />
-          <span>刷新列表</span>
-        </button>
-      </div>
+      <CatalogPageHeader
+        title="工坊缓存库与墓碑检视"
+        description={
+          <>
+            浏览本地 SQLite 已归档的模组与合集、检查 <code className="md-mono">file_url</code>{' '}
+            直链新鲜度、强制重刷或执行管理员覆写。
+          </>
+        }
+        actions={
+          <Button
+            variant="tonal"
+            icon={<RefreshCw size={14} className={loading ? 'md-spin' : undefined} />}
+            onClick={reloadPage}
+          >
+            刷新列表
+          </Button>
+        }
+      />
 
-      <form className="cat-card" onSubmit={handleSearchSubmit}>
-        <div className="cat-row">
-          <div className="cat-field" style={{ flex: 2 }}>
-            <label className="cat-label">关键词 / Workshop ID</label>
-            <input
-              className="cat-input"
+      <form className="l4a-section-card" onSubmit={handleSearchSubmit}>
+        <div className="l4a-row-wrap" style={{ alignItems: 'flex-end' }}>
+          <div style={{ flex: 2, minWidth: 200 }}>
+            <TextField
+              label="关键词 / Workshop ID"
               placeholder="搜索标题、简介或 Workshop ID…"
               value={q}
               onChange={(e) => setQ(e.target.value)}
             />
           </div>
-          <div className="cat-field">
-            <label className="cat-label">标签 (Tag)</label>
-            <input
-              className="cat-input"
+          <div style={{ flex: 1, minWidth: 160 }}>
+            <TextField
+              label="标签 (Tag)"
               placeholder="如 Campaigns, Weapons"
               value={tag}
               onChange={(e) => setTag(e.target.value)}
             />
           </div>
-          <div className="cat-field">
-            <label className="cat-label">状态筛选</label>
-            <select
-              className="cat-select"
-              value={status}
-              onChange={(e) => {
-                setStatus(e.target.value as WorkshopItemStatus | '');
-                setPage(1);
-              }}
-            >
-              <option value="">全部状态</option>
-              <option value="active">Active (正常)</option>
-              <option value="removed">Removed (下架墓碑)</option>
-              <option value="private_or_unavailable">Private (私密/不可用)</option>
-            </select>
-          </div>
-          <div className="cat-field">
-            <label className="cat-label">排序方式</label>
-            <select
-              className="cat-select"
-              value={sort}
-              onChange={(e) => {
-                setSort(e.target.value);
-                setPage(1);
-              }}
-            >
-              <option value="updated">最近更新</option>
-              <option value="subscriptions">最高订阅</option>
-              <option value="newest">最新发布</option>
-              <option value="title">标题排序</option>
-              <option value="relevance">搜索相关度</option>
-            </select>
-          </div>
-          <button
-            type="submit"
-            className="cat-btn cat-btn-primary"
-            style={{ alignSelf: 'flex-end' }}
-          >
-            <Search size={14} />
-            <span>查询</span>
-          </button>
+          <Select<WorkshopItemStatus | ''>
+            label="状态筛选"
+            value={status}
+            options={STATUS_OPTIONS}
+            onChange={(next) => {
+              setStatus(next);
+              setPage(1);
+            }}
+          />
+          <Select<string>
+            label="排序方式"
+            value={sort}
+            options={SORT_OPTIONS}
+            onChange={(next) => {
+              setSort(next);
+              setPage(1);
+            }}
+          />
+          <Button type="submit" variant="filled" icon={<Search size={14} />}>
+            查询
+          </Button>
         </div>
       </form>
 
@@ -172,117 +171,105 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
           <tbody>
             {!data || data.items.length === 0 ? (
               <tr>
-                <td colSpan={8} style={{ textAlign: 'center', padding: 32, color: 'var(--cat-text-muted)' }}>
+                <td colSpan={8} className="cat-table-empty">
                   {loading ? '正在检索缓存数据库…' : '当前筛选条件下暂无缓存记录'}
                 </td>
               </tr>
             ) : (
-              data.items.map((item) => {
-                const statusTone = itemStatusTone(item.status);
-                return (
-                  <tr
-                    key={item.workshopId}
-                    className="cat-clickable-row"
-                    onClick={() => onInspectItem(item.workshopId)}
-                  >
-                    <td className="cat-mono">#{item.workshopId}</td>
-                    <td>
-                      <span
-                        className="cat-badge"
-                        data-tone={item.fileType === 'collection' ? 'info' : undefined}
-                      >
-                        {item.fileType === 'collection' ? '合集' : '组件'}
+              data.items.map((item) => (
+                <tr
+                  key={item.workshopId}
+                  className="cat-clickable-row"
+                  onClick={() => onInspectItem(item.workshopId)}
+                >
+                  <td className="md-mono">#{item.workshopId}</td>
+                  <td>
+                    <span
+                      className="md-pill"
+                      data-tone={item.fileType === 'collection' ? 'secondary' : 'surface'}
+                    >
+                      {item.fileType === 'collection' ? '合集' : '组件'}
+                    </span>
+                  </td>
+                  <td>
+                    <div className="md-label-large">{item.title}</div>
+                    <div className="md-body-small cat-muted">
+                      {item.creatorName ?? item.creatorSteamId ?? '—'}
+                    </div>
+                  </td>
+                  <td>
+                    <div className="l4a-row-wrap" style={{ gap: 6 }}>
+                      <span className="md-pill" data-tone={itemStatusTone(item.status)}>
+                        {item.status}
                       </span>
-                    </td>
-                    <td>
-                      <div style={{ fontWeight: 580 }}>{item.title}</div>
-                      <div style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
-                        {item.creatorName ?? item.creatorSteamId ?? '—'}
-                      </div>
-                    </td>
-                    <td>
-                      <div className="cat-row" style={{ gap: 5 }}>
-                        <span className="cat-badge" data-tone={statusTone}>
-                          {item.status}
+                      {item.source === 'admin_override' && (
+                        <span className="md-pill" data-tone="tertiary">
+                          覆写锁定
                         </span>
-                        {item.source === 'admin_override' && (
-                          <span className="cat-badge" data-tone="warning">
-                            覆写锁定
-                          </span>
-                        )}
-                      </div>
-                    </td>
-                    <td>
-                      {item.fileUrl ? (
-                        <span className="cat-badge" data-tone="success">
-                          <Link2 size={11} />
-                          <span>{formatBytes(item.fileSize)}</span>
-                        </span>
-                      ) : (
-                        <span style={{ color: 'var(--cat-text-dim)', fontSize: 12 }}>无直链</span>
                       )}
-                    </td>
-                    <td className="cat-mono" style={{ fontSize: 12.5 }}>
-                      {item.fileType === 'collection'
-                        ? `${item.collectionChildren.length} 子项`
-                        : `${item.dependencies.length} 依赖`}
-                    </td>
-                    <td style={{ fontSize: 12, color: 'var(--cat-text-muted)' }}>
-                      {formatUnixSeconds(item.timeUpdated)}
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="cat-btn cat-btn-sm"
-                        disabled={refreshingId === item.workshopId}
-                        title="强制从 Steam CM 重新拉取"
-                        onClick={(e) => void handleQuickRefresh(e, item.workshopId)}
-                      >
+                    </div>
+                  </td>
+                  <td>
+                    {item.fileUrl ? (
+                      <span className="md-pill" data-tone="primary">
+                        <Link2 size={11} />
+                        <span>{formatBytes(item.fileSize)}</span>
+                      </span>
+                    ) : (
+                      <span className="md-body-small cat-muted">无直链</span>
+                    )}
+                  </td>
+                  <td className="md-mono md-body-small">
+                    {item.fileType === 'collection'
+                      ? `${item.collectionChildren.length} 子项`
+                      : `${item.dependencies.length} 依赖`}
+                  </td>
+                  <td className="md-body-small cat-muted">
+                    {formatTimestamp(item.timeUpdated)}
+                  </td>
+                  <td>
+                    <Button
+                      variant="outlined"
+                      size="sm"
+                      title="强制从 Steam CM 重新拉取"
+                      disabled={refreshingId === item.workshopId}
+                      icon={
                         <RefreshCw
                           size={12}
-                          className={refreshingId === item.workshopId ? 'cat-spin' : undefined}
+                          className={refreshingId === item.workshopId ? 'md-spin' : undefined}
                         />
-                        <span>重刷</span>
-                      </button>
-                    </td>
-                  </tr>
-                );
-              })
+                      }
+                      onClick={(e) => void handleQuickRefresh(e, item.workshopId)}
+                    >
+                      重刷
+                    </Button>
+                  </td>
+                </tr>
+              ))
             )}
           </tbody>
         </table>
       </div>
 
       {data && (
-        <div className="cat-row" style={{ justifyContent: 'space-between' }}>
-          <span style={{ fontSize: 12.5, color: 'var(--cat-text-muted)' }}>
-            共 <strong className="cat-mono">{data.total.toLocaleString()}</strong> 条缓存记录 · 第{' '}
-            <span className="cat-mono">
+        <PaginationBar
+          page={data.page}
+          totalPages={totalPages}
+          disabled={loading}
+          prevLabel="上一页"
+          nextLabel="下一页"
+          label={
+            <span className="md-mono md-body-small">
               {data.page} / {totalPages}
-            </span>{' '}
-            页
-          </span>
-          <div className="cat-row">
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              disabled={page <= 1 || loading}
-              onClick={() => setPage((p) => Math.max(1, p - 1))}
-            >
-              <ChevronLeft size={14} />
-              <span>上一页</span>
-            </button>
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              disabled={page >= totalPages || loading}
-              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
-            >
-              <span>下一页</span>
-              <ChevronRight size={14} />
-            </button>
-          </div>
-        </div>
+            </span>
+          }
+          summary={
+            <span className="md-body-small cat-muted">
+              共 <strong className="md-mono">{data.total.toLocaleString()}</strong> 条缓存记录
+            </span>
+          }
+          onPageChange={setPage}
+        />
       )}
     </>
   );

@@ -4,10 +4,12 @@ import {
   loadThemePreference,
   resolveColorScheme,
   type ThemePreference,
+  type ThemePreferenceOptions,
 } from '../utils/theme';
 
-export function useThemePreference() {
-  const [themePref, setThemePref] = useState<ThemePreference>(() => loadThemePreference());
+export function useThemePreference(options?: ThemePreferenceOptions) {
+  const storageKey = options?.storageKey;
+  const [themePref, setThemePref] = useState<ThemePreference>(() => loadThemePreference(options));
   const [systemScheme, setSystemScheme] = useState<'light' | 'dark'>(() =>
     resolveColorScheme('system'),
   );
@@ -29,18 +31,18 @@ export function useThemePreference() {
   }, [handleChangeTheme, resolvedTheme, themePref]);
 
   useEffect(() => {
-    applyThemePreference(themePref);
+    applyThemePreference(themePref, storageKey);
     if (themePref.mode !== 'system' || typeof window.matchMedia !== 'function') {
       return;
     }
     const mq = window.matchMedia('(prefers-color-scheme: dark)');
     const listener = () => {
-      const next = applyThemePreference(themePref);
+      const next = applyThemePreference(themePref, storageKey);
       setSystemScheme(next);
     };
     mq.addEventListener('change', listener);
     return () => mq.removeEventListener('change', listener);
-  }, [themePref]);
+  }, [storageKey, themePref]);
 
   return {
     themePref,

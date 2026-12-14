@@ -19,6 +19,7 @@ import { SettingsView } from './components/views/SettingsView';
 import { WorkshopView } from './components/views/WorkshopView';
 import { useThemePreference } from './hooks/useThemePreference';
 import { setAppLanguage } from './i18n';
+import { useCopyToClipboard } from './shared/useCopyToClipboard';
 import { ContentFilterContext } from './state/ContentFilterContext';
 import { useAppController } from './state/useAppController';
 import { useAppOverlays } from './state/useAppOverlays';
@@ -64,20 +65,19 @@ export function App() {
   );
   const language: 'zh' | 'en' = i18n.language?.startsWith('en') ? 'en' : 'zh';
 
+  const notifyClipboard = useCallback(
+    (msg: string, tone?: 'default' | 'error') => ctrl.notify(msg, { tone }),
+    [ctrl],
+  );
+  const { copyText } = useCopyToClipboard(notifyClipboard, {
+    successMessage: t('common.copied'),
+    errorMessage: t('common.copyFailed'),
+  });
   const handleCopy = useCallback(
-    async (text: string) => {
-      if (!navigator.clipboard?.writeText) {
-        ctrl.notify(t('common.copyFailed'), { tone: 'error' });
-        return;
-      }
-      try {
-        await navigator.clipboard.writeText(text);
-        ctrl.notify(t('common.copied'));
-      } catch {
-        ctrl.notify(t('common.copyFailed'), { tone: 'error' });
-      }
+    (text: string) => {
+      void copyText(text);
     },
-    [ctrl, t],
+    [copyText],
   );
 
   const handleToggleSingle = useCallback(

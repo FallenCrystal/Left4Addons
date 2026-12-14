@@ -1,6 +1,11 @@
-import { formatBytes as formatByteCount, formatErrorMessage } from '../../src/shared/format';
+import {
+  buildWorkshopUrl,
+  formatBytes as formatByteCount,
+  formatErrorMessage,
+  formatTimestamp,
+} from '../../src/shared/format';
 
-export { formatErrorMessage };
+export { buildWorkshopUrl, formatErrorMessage, formatTimestamp };
 
 export function parseWorkshopIdsInput(raw: string): string[] {
   const matches = raw.match(/\b[1-9]\d{2,19}\b/g);
@@ -10,16 +15,4 @@ export function parseWorkshopIdsInput(raw: string): string[] {
 
 export function formatBytes(bytes?: number): string {
   return bytes === undefined || bytes === null ? '—' : formatByteCount(bytes, false);
-}
-
-export function formatUnixSeconds(ts?: number): string {
-  if (!ts) return '—';
-  return new Date(ts * 1000).toLocaleString();
-}
-
-export function formatIsoTime(iso?: string): string {
-  if (!iso) return '—';
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  return d.toLocaleString();
 }

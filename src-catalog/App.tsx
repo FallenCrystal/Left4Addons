@@ -1,94 +1,115 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Activity,
+  Cable,
   Database,
-  Gauge,
   LogOut,
   Moon,
-  Plug,
-  Radio,
   RefreshCw,
   Server,
   Shield,
+  Sliders,
   Sun,
 } from 'lucide-react';
 import {
   ApiError,
-  DEFAULT_MCP_STATUS,
   formatErrorMessage,
   getAdminSession,
   getOverview,
   logoutAdmin,
   setSessionToken,
+  type AdminLoginResponse,
   type CatalogMcpStatus,
   type CatalogOverviewResponse,
   type CatalogSteamStatus,
 } from './api';
-import { ItemInspectorDrawer } from './components/ItemInspectorDrawer';
-import { LoginScreen } from './components/LoginScreen';
-import { McpPanel } from './components/McpPanel';
-import { OverviewPanel } from './components/OverviewPanel';
-import { SettingsAuditPanel } from './components/SettingsAuditPanel';
-import { SteamAuthPanel } from './components/SteamAuthPanel';
-import { WorkshopCachePanel } from './components/WorkshopCachePanel';
+import {
+  Button,
+  Callout,
+  EmptyState,
+  IconButton,
+  LoadingIndicator,
+  Snackbar,
+  TooltipHost,
+} from '../src/components/m3/primitives';
+import { useThemePreference } from '../src/hooks/useThemePreference';
+import { useSnackbar } from '../src/shared/useSnackbar';
 import { connectionTone } from './components/shared/statusTone';
+import { LoginScreen } from './components/LoginScreen';
+import { OverviewPanel } from './components/OverviewPanel';
+import { WorkshopCachePanel } from './components/WorkshopCachePanel';
+import { SteamAuthPanel } from './components/SteamAuthPanel';
+import { McpPanel } from './components/McpPanel';
+import { SettingsAuditPanel } from './components/SettingsAuditPanel';
+import { ItemInspectorDrawer } from './components/ItemInspectorDrawer';
 
-type NavTab = 'overview' | 'cache' | 'steam' | 'mcp' | 'settings';
+type NavTab = 'overview' | 'items' | 'steam' | 'mcp' | 'settings';
+
+const NAV_ITEMS: { id: NavTab; label: string; icon: typeof Activity }[] = [
+  { id: 'overview', label: '概览与同步', icon: Activity },
+  { id: 'items', label: '缓存条目', icon: Database },
+  { id: 'steam', label: 'Steam 会话', icon: Shield },
+  { id: 'mcp', label: 'MCP 接入', icon: Cable },
+  { id: 'settings', label: '账号与审计', icon: Sliders },
+];
 
 export function App() {
-  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
-    const saved = window.localStorage.getItem('l4a_catalog_theme');
-    return saved === 'light' ? 'light' : 'dark';
+  const { resolvedTheme, toggleTheme } = useThemePreference({
+    storageKey: 'l4a_catalog_theme',
+    defaultMode: 'dark',
   });
-  const [checkingSession, setCheckingSession] = useState(true);
+  const { snackbar, notify: showSnackbar, dismissSnackbar } = useSnackbar(3800);
+
+  const [checking, setChecking] = useState(true);
   const [username, setUsername] = useState<string | null>(null);
-  const [loggingOut, setLoggingOut] = useState(false);
-  const [activeTab, setActiveTab] = useState<NavTab>('overview');
+  const [tab, setTab] = useState<NavTab>('overview');
   const [overview, setOverview] = useState<CatalogOverviewResponse | null>(null);
   const [overviewError, setOverviewError] = useState<string | null>(null);
-  const hasOverviewRef = useRef(false);
+  const [inspectedId, setInspectedId] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
   const overviewEpochRef = useRef(0);
   const inFlightOverviewEpochRef = useRef<number | null>(null);
-  const [inspectId, setInspectId] = useState<string | null>(null);
-  const closeInspector = useCallback(() => setInspectId(null), []);
-  const [toast, setToast] = useState<{ msg: string; tone: 'default' | 'error' } | null>(null);
+  const hasOverviewRef = useRef(false);
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    window.localStorage.setItem('l4a_catalog_theme', theme);
-  }, [theme]);
-
-  const notify = useCallback((msg: string, tone: 'default' | 'error' = 'default') => {
-    setToast({ msg, tone });
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
 
-  useEffect(() => {
-    if (!toast) return;
-    const t = window.setTimeout(() => setToast(null), 3800);
-    return () => window.clearTimeout(t);
-  }, [toast]);
+  const notify = useCallback(
+    (message: string, tone: 'default' | 'error' = 'default') => {
+      showSnackbar(message, { tone });
+    },
+    [showSnackbar],
+  );
+
+  const resetSession = useCallback(() => {
+    overviewEpochRef.current += 1;
+    inFlightOverviewEpochRef.current = null;
+    hasOverviewRef.current = false;
+    setSessionToken(null);
+    setUsername(null);
+    setOverview(null);
+    setOverviewError(null);
+    setInspectedId(null);
+  }, []);
 
   const refreshOverview = useCallback(async () => {
     const reqEpoch = ++overviewEpochRef.current;
     inFlightOverviewEpochRef.current = reqEpoch;
     try {
       const data = await getOverview();
-      if (reqEpoch !== overviewEpochRef.current) {
-        return;
-      }
+      if (!mountedRef.current || reqEpoch !== overviewEpochRef.current) return;
       hasOverviewRef.current = true;
       setOverview(data);
       setOverviewError(null);
     } catch (err) {
-      if (reqEpoch !== overviewEpochRef.current) {
-        return;
-      }
+      if (!mountedRef.current || reqEpoch !== overviewEpochRef.current) return;
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        overviewEpochRef.current += 1;
-        hasOverviewRef.current = false;
-        setOverview(null);
-        setOverviewError(null);
-        setUsername(null);
-        setSessionToken(null);
+        resetSession();
         return;
       }
       const message = formatErrorMessage(err);
@@ -101,26 +122,30 @@ export function App() {
         inFlightOverviewEpochRef.current = null;
       }
     }
-  }, [notify]);
+  }, [notify, resetSession]);
 
   useEffect(() => {
-    void getAdminSession()
-      .then((session) => {
-        if (session.authenticated) {
-          setUsername(session.username ?? 'admin');
+    let cancelled = false;
+    getAdminSession()
+      .then((res) => {
+        if (cancelled) return;
+        if (res.authenticated && res.username) {
+          setUsername(res.username);
           void refreshOverview();
         }
       })
       .catch(() => {
-        setUsername(null);
+        // Ignore session check failures and fall back to LoginScreen.
       })
       .finally(() => {
-        setCheckingSession(false);
+        if (!cancelled) setChecking(false);
       });
+    return () => {
+      cancelled = true;
+    };
   }, [refreshOverview]);
 
   const isBootstrapRetrying = overview === null && overviewError !== null;
-
   useEffect(() => {
     if (!username) return;
     const pollIfActive = () => {
@@ -137,249 +162,233 @@ export function App() {
         pollIfActive();
       }
     };
-    const timer = window.setInterval(pollIfActive, isBootstrapRetrying ? 3000 : 8000);
+    const intervalMs = isBootstrapRetrying ? 3000 : 8000;
+    const pollTimer = window.setInterval(pollIfActive, intervalMs);
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
-      window.clearInterval(timer);
+      window.clearInterval(pollTimer);
       document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [isBootstrapRetrying, refreshOverview, username]);
+  }, [username, isBootstrapRetrying, refreshOverview]);
+
+  const handleLoggedIn = (session: AdminLoginResponse) => {
+    setSessionToken(session.token);
+    setUsername(session.username);
+    setTab('overview');
+    void refreshOverview();
+  };
 
   const handleLogout = async () => {
-    setLoggingOut(true);
     try {
       await logoutAdmin();
-      overviewEpochRef.current += 1;
-      hasOverviewRef.current = false;
-      setUsername(null);
-      setOverview(null);
-      setOverviewError(null);
-      closeInspector();
+      resetSession();
     } catch (err) {
-      const message = formatErrorMessage(err);
-      notify(`退出未完成，请重试。 ${message}`, 'error');
-    } finally {
-      setLoggingOut(false);
+      notify(`退出未完成，请重试。 ${formatErrorMessage(err)}`, 'error');
     }
   };
 
+  const closeInspector = useCallback(() => setInspectedId(null), []);
+  const handleInspectorUpdated = useCallback(() => {
+    void refreshOverview();
+  }, [refreshOverview]);
   const handleSteamUpdated = useCallback((nextSteam: CatalogSteamStatus) => {
     overviewEpochRef.current += 1;
     setOverview((prev) => (prev ? { ...prev, steam: nextSteam } : prev));
   }, []);
-
   const handleMcpUpdated = useCallback((nextMcp: CatalogMcpStatus) => {
     overviewEpochRef.current += 1;
     setOverview((prev) => (prev ? { ...prev, mcp: nextMcp } : prev));
   }, []);
 
-  if (checkingSession) {
+  if (checking) {
     return (
       <div className="cat-login-shell">
-        <div style={{ color: 'var(--cat-text-muted)' }}>正在初始化 Catalog 控制台…</div>
+        <TooltipHost />
+        <div className="l4a-loading-center">
+          <LoadingIndicator size="lg" contained label="正在检查管理会话…" />
+          <span className="md-body-medium">正在检查管理会话…</span>
+        </div>
       </div>
     );
   }
 
   if (!username) {
     return (
-      <LoginScreen
-        theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-        onLoggedIn={(session) => {
-          setUsername(session.username);
-          void refreshOverview();
-        }}
-      />
+      <>
+        <TooltipHost />
+        <LoginScreen
+          theme={resolvedTheme}
+          onToggleTheme={toggleTheme}
+          onLoggedIn={handleLoggedIn}
+        />
+        <Snackbar item={snackbar} onClose={dismissSnackbar} dismissLabel="关闭" />
+      </>
     );
   }
 
   return (
     <div className="cat-app">
+      <TooltipHost />
       <aside className="cat-sidebar">
-        <div className="cat-brand">
-          <div className="cat-brand-mark">
-            <Server size={18} />
+        <div className="l4a-row-wrap cat-between">
+          <div className="cat-brand">
+            <div className="cat-brand-mark">
+              <Server size={18} />
+            </div>
+            <div>
+              <div className="md-title-medium">Left4Addons</div>
+              <div className="md-body-small cat-muted">Catalog Console</div>
+            </div>
           </div>
-          <div>
-            <h1 className="cat-brand-title">L4A Catalog</h1>
-            <p className="cat-brand-sub">SteamKit CM Backend</p>
-          </div>
+          <IconButton
+            variant="standard"
+            size="sm"
+            label="切换深浅色主题"
+            onClick={toggleTheme}
+          >
+            {resolvedTheme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
+          </IconButton>
         </div>
 
-        <nav className="cat-nav" aria-label="控制台主导航">
-          <button
-            type="button"
-            className="cat-nav-btn"
-            data-active={activeTab === 'overview' ? 'true' : 'false'}
-            onClick={() => setActiveTab('overview')}
-          >
-            <Gauge size={16} />
-            <span>总览与同步引擎</span>
-          </button>
-          <button
-            type="button"
-            className="cat-nav-btn"
-            data-active={activeTab === 'cache' ? 'true' : 'false'}
-            onClick={() => setActiveTab('cache')}
-          >
-            <Database size={16} />
-            <span>工坊缓存库</span>
-          </button>
-          <button
-            type="button"
-            className="cat-nav-btn"
-            data-active={activeTab === 'steam' ? 'true' : 'false'}
-            onClick={() => setActiveTab('steam')}
-          >
-            <Radio size={16} />
-            <span>SteamKit 账号会话</span>
-          </button>
-          <button
-            type="button"
-            className="cat-nav-btn"
-            data-active={activeTab === 'mcp' ? 'true' : 'false'}
-            onClick={() => setActiveTab('mcp')}
-          >
-            <Plug size={16} />
-            <span>MCP 接入</span>
-          </button>
-          <button
-            type="button"
-            className="cat-nav-btn"
-            data-active={activeTab === 'settings' ? 'true' : 'false'}
-            onClick={() => setActiveTab('settings')}
-          >
-            <Shield size={16} />
-            <span>配置与审计日志</span>
-          </button>
+        <nav className="l4a-settings-nav" style={{ width: '100%' }} aria-label="主导航">
+          {NAV_ITEMS.map((item) => {
+            const Icon = item.icon;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                className="l4a-settings-nav-item"
+                data-active={tab === item.id}
+                onClick={() => setTab(item.id)}
+              >
+                <Icon size={16} />
+                <span>{item.label}</span>
+              </button>
+            );
+          })}
         </nav>
 
         <div className="cat-sidebar-footer">
           {overview && (
             <div className="cat-steam-mini">
-              <div className="cat-row" style={{ justifyContent: 'space-between' }}>
-                <span style={{ fontWeight: 600 }}>Steam CM</span>
-                <span
-                  className="cat-badge"
-                  data-tone={connectionTone(overview.steam.connectionState)}
-                >
+              <div className="l4a-row-wrap cat-between">
+                <span className="md-label-medium">Steam CM</span>
+                <span className="md-pill" data-tone={connectionTone(overview.steam.connectionState)}>
                   {overview.steam.connectionState}
                 </span>
               </div>
-              <span className="cat-mono" style={{ color: 'var(--cat-text-muted)', fontSize: 11.5 }}>
+              <span className="md-body-small md-mono cat-muted">
                 {overview.steam.mode === 'account'
-                  ? overview.steam.accountName ?? 'account'
-                  : 'anonymous'}
+                  ? overview.steam.accountName ?? '已登录账号'
+                  : '匿名 CM 会话'}
               </span>
             </div>
           )}
 
-          <div className="cat-row" style={{ justifyContent: 'space-between' }}>
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              onClick={() => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))}
-              title="切换主题"
-            >
-              {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
-              <span>{theme === 'dark' ? '浅色' : '深色'}</span>
-            </button>
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              onClick={() => void handleLogout()}
-              disabled={loggingOut}
-            >
-              <LogOut size={14} />
-              <span>退出 ({username})</span>
-            </button>
-          </div>
+          <Button
+            variant="outlined"
+            size="sm"
+            icon={<LogOut size={14} />}
+            onClick={() => void handleLogout()}
+          >
+            退出 ({username})
+          </Button>
         </div>
       </aside>
 
       <main className="cat-main">
-        {activeTab === 'cache' && (
+        {tab === 'items' && (
           <WorkshopCachePanel
-            onInspectItem={(wid) => setInspectId(wid)}
+            onInspectItem={setInspectedId}
             onNotify={notify}
           />
         )}
-        {!overview ? (
-          activeTab !== 'cache' && (
-            <div className="cat-card" style={{ padding: 24 }}>
-              <div
-                className="cat-row"
-                style={{ justifyContent: 'space-between', alignItems: 'center', gap: 16 }}
-              >
-                <div>
-                  <div style={{ fontWeight: 600, marginBottom: 6 }}>
-                    {overviewError ? '服务状态暂未就绪' : '正在加载服务状态…'}
-                  </div>
-                  <div style={{ color: 'var(--cat-text-muted)', fontSize: 13 }}>
-                    {overviewError ?? '正在读取目录统计、Steam 会话与后台同步状态，请稍候…'}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  className="cat-btn cat-btn-sm"
-                  onClick={() => void refreshOverview()}
-                >
-                  <RefreshCw size={14} />
-                  <span>立即刷新</span>
-                </button>
-              </div>
-            </div>
-          )
-        ) : (
+
+        {overview ? (
           <>
-            {activeTab === 'overview' && (
+            {tab === 'overview' && (
               <OverviewPanel
                 overview={overview}
                 onRefresh={refreshOverview}
-                onInspectItem={(wid) => setInspectId(wid)}
-                onOpenSteamAuth={() => setActiveTab('steam')}
+                onInspectItem={setInspectedId}
+                onOpenSteamAuth={() => setTab('steam')}
                 onNotify={notify}
               />
             )}
-            {activeTab === 'steam' && (
+
+            {tab === 'steam' && (
               <SteamAuthPanel
                 steam={overview.steam}
                 onSteamUpdated={handleSteamUpdated}
                 onNotify={notify}
               />
             )}
-            <McpPanel
-              hidden={activeTab !== 'mcp'}
-              mcp={overview.mcp ?? DEFAULT_MCP_STATUS}
-              onMcpUpdated={handleMcpUpdated}
-              onNotify={notify}
-            />
-            {activeTab === 'settings' && (
+
+            {overview.mcp ? (
+              <McpPanel
+                mcp={overview.mcp}
+                hidden={tab !== 'mcp'}
+                onMcpUpdated={handleMcpUpdated}
+                onNotify={notify}
+              />
+            ) : (
+              tab === 'mcp' && (
+                <Callout tone="warning">
+                  <span className="md-body-small">当前服务端未返回 MCP 配置状态。</span>
+                </Callout>
+              )
+            )}
+
+            {tab === 'settings' && (
               <SettingsAuditPanel
                 overview={overview}
-                onInspectItem={(wid) => setInspectId(wid)}
+                onInspectItem={setInspectedId}
                 onNotify={notify}
               />
             )}
           </>
+        ) : (
+          tab !== 'items' && (
+            <section className="l4a-section-card">
+              <EmptyState
+                icon={
+                  overviewError ? (
+                    <RefreshCw size={26} />
+                  ) : (
+                    <LoadingIndicator size="lg" contained label="正在加载服务状态…" />
+                  )
+                }
+                title={overviewError ? '服务状态暂未就绪' : '正在加载服务状态…'}
+                description={
+                  overviewError ??
+                  '服务正在完成初始化与索引校验，几秒后将自动接入控制台。'
+                }
+                action={
+                  overviewError ? (
+                    <Button
+                      variant="tonal"
+                      icon={<RefreshCw size={14} />}
+                      onClick={() => void refreshOverview()}
+                    >
+                      立即刷新
+                    </Button>
+                  ) : undefined
+                }
+              />
+            </section>
+          )
         )}
       </main>
 
       <ItemInspectorDrawer
-        key={inspectId}
-        workshopId={inspectId}
+        workshopId={inspectedId}
         onClose={closeInspector}
-        onSelectWorkshopId={(nextId) => setInspectId(nextId)}
-        onUpdated={() => void refreshOverview()}
+        onSelectWorkshopId={setInspectedId}
+        onUpdated={handleInspectorUpdated}
         onNotify={notify}
       />
 
-      {toast && (
-        <div className="cat-toast" data-tone={toast.tone} role="status">
-          {toast.msg}
-        </div>
-      )}
+      <Snackbar item={snackbar} onClose={dismissSnackbar} dismissLabel="关闭" />
     </div>
   );
 }

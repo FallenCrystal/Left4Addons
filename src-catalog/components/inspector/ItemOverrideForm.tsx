@@ -6,6 +6,13 @@ import {
   type WorkshopItemRecord,
   type WorkshopItemStatus,
 } from '../../api';
+import { Button, Select, TextField } from '../../../src/components/m3/primitives';
+
+const OVERRIDE_STATUS_OPTIONS: { value: WorkshopItemStatus; label: string }[] = [
+  { value: 'active', label: 'active' },
+  { value: 'removed', label: 'removed' },
+  { value: 'private_or_unavailable', label: 'private_or_unavailable' },
+];
 
 export interface ItemOverrideFormProps {
   item: WorkshopItemRecord;
@@ -37,73 +44,51 @@ export function ItemOverrideForm({ item, busy, onSubmit }: ItemOverrideFormProps
   };
 
   return (
-    <form
-      onSubmit={(e) => void handleSubmit(e)}
-      className="cat-card"
-      style={{ padding: 14 }}
-    >
-      <h4 className="cat-card-title" style={{ fontSize: 13.5 }}>
+    <form onSubmit={(e) => void handleSubmit(e)} className="l4a-filter-box">
+      <h4 className="md-title-small l4a-row-wrap">
         <Lock size={14} />
         <span>管理员手动覆写与状态锁定</span>
       </h4>
-      <div className="cat-row">
-        <div className="cat-field">
-          <label className="cat-label">状态</label>
-          <select
-            className="cat-select"
-            value={ovStatus}
-            onChange={(e) => setOvStatus(e.target.value as WorkshopItemStatus)}
-          >
-            <option value="active">active</option>
-            <option value="removed">removed</option>
-            <option value="private_or_unavailable">private_or_unavailable</option>
-          </select>
-        </div>
-        <div className="cat-field" style={{ flex: 2 }}>
-          <label className="cat-label">标题覆写</label>
-          <input
-            className="cat-input"
+      <div className="l4a-row-wrap" style={{ alignItems: 'flex-end' }}>
+        <Select<WorkshopItemStatus>
+          label="状态"
+          value={ovStatus}
+          options={OVERRIDE_STATUS_OPTIONS}
+          onChange={setOvStatus}
+        />
+        <div style={{ flex: 2, minWidth: 200 }}>
+          <TextField
+            label="标题覆写"
             value={ovTitle}
             onChange={(e) => setOvTitle(e.target.value)}
           />
         </div>
       </div>
-      <div className="cat-field">
-        <label className="cat-label">备用直链覆写 (file_url)</label>
-        <input
-          className="cat-input cat-mono"
-          value={ovFileUrl}
-          onChange={(e) => setOvFileUrl(e.target.value)}
-          placeholder="https://..."
-        />
+      <TextField
+        label="备用直链覆写 (file_url)"
+        className="md-mono"
+        value={ovFileUrl}
+        onChange={(e) => setOvFileUrl(e.target.value)}
+        placeholder="https://..."
+      />
+      <TextField
+        label="前置依赖 ID 列表 (逗号分隔)"
+        className="md-mono"
+        value={ovDepsText}
+        onChange={(e) => setOvDepsText(e.target.value)}
+        placeholder="2814105100, ..."
+      />
+      <TextField
+        label="覆写原因 (写入审计日志)"
+        value={ovReason}
+        onChange={(e) => setOvReason(e.target.value)}
+        placeholder="如：上游误删，锁定历史元数据与依赖边"
+      />
+      <div>
+        <Button type="submit" variant="filled" size="sm" icon={<Lock size={13} />} disabled={busy}>
+          保存并锁定覆写
+        </Button>
       </div>
-      <div className="cat-field">
-        <label className="cat-label">前置依赖 ID 列表 (逗号分隔)</label>
-        <input
-          className="cat-input cat-mono"
-          value={ovDepsText}
-          onChange={(e) => setOvDepsText(e.target.value)}
-          placeholder="2814105100, ..."
-        />
-      </div>
-      <div className="cat-field">
-        <label className="cat-label">覆写原因 (写入审计日志)</label>
-        <input
-          className="cat-input"
-          value={ovReason}
-          onChange={(e) => setOvReason(e.target.value)}
-          placeholder="如：上游误删，锁定历史元数据与依赖边"
-        />
-      </div>
-      <button
-        type="submit"
-        className="cat-btn cat-btn-primary cat-btn-sm"
-        style={{ alignSelf: 'flex-start' }}
-        disabled={busy}
-      >
-        <Lock size={13} />
-        <span>保存并锁定覆写</span>
-      </button>
     </form>
   );
 }

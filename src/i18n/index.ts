@@ -1,5 +1,6 @@
 import i18n from 'i18next';
 import { initReactI18next } from 'react-i18next';
+import { registerPrimitiveLabelResolver } from '../components/m3/primitives/labels';
 import { en } from './en';
 import { zh } from './zh';
 
@@ -51,5 +52,15 @@ if (!i18n.isInitialized) {
     document.documentElement.lang = lng === 'zh' ? 'zh-CN' : 'en';
   }
 }
+
+registerPrimitiveLabelResolver(
+  (key) => i18n.t(key),
+  (listener) => {
+    i18n.on('languageChanged', listener);
+    return () => {
+      i18n.off('languageChanged', listener);
+    };
+  },
+);
 
 export default i18n;

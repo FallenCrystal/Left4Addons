@@ -6,6 +6,7 @@ import {
   parseWorkshopIdsInput,
   type AdminFetchUpstreamResponse,
 } from '../../api';
+import { Button, Callout, TextField } from '../../../src/components/m3/primitives';
 
 export interface OnDemandFetchCardProps {
   onRefresh: () => Promise<void>;
@@ -44,58 +45,61 @@ export function OnDemandFetchCard({
   };
 
   return (
-    <section className="cat-card">
-      <div className="cat-card-header">
-        <h3 className="cat-card-title">
-          <DownloadCloud size={16} />
-          <span>按需预热与指定 ID 抓取</span>
-        </h3>
-      </div>
-      <p style={{ margin: 0, fontSize: 12.5, color: 'var(--cat-text-muted)' }}>
-        输入一个或多个 Workshop ID 或 Steam 创意工坊链接，立即向 Steam CM 请求最新元数据与 <code className="cat-mono">file_url</code> 直链（若为合集也会自动拉取子条目）。
+    <section className="l4a-section-card">
+      <h3 className="md-title-medium l4a-row-wrap">
+        <DownloadCloud size={16} />
+        <span>按需预热与指定 ID 抓取</span>
+      </h3>
+      <p className="md-body-small cat-muted">
+        输入一个或多个 Workshop ID 或 Steam 创意工坊链接，立即向 Steam CM 请求最新元数据与{' '}
+        <code className="md-mono">file_url</code> 直链（若为合集也会自动拉取子条目）。
       </p>
-      <div className="cat-row">
-        <input
-          className="cat-input cat-mono"
-          placeholder="例如 2814104912, https://steamcommunity.com/sharedfiles/filedetails/?id=..."
-          value={fetchInput}
-          onChange={(e) => setFetchInput(e.target.value)}
-        />
-        <button
-          type="button"
-          className="cat-btn cat-btn-primary"
+      <div className="l4a-row-wrap" style={{ alignItems: 'flex-end' }}>
+        <div style={{ flex: 1, minWidth: 220 }}>
+          <TextField
+            label="Workshop ID 或工坊链接"
+            className="md-mono"
+            placeholder="例如 2814104912, https://steamcommunity.com/sharedfiles/filedetails/?id=..."
+            value={fetchInput}
+            onChange={(e) => setFetchInput(e.target.value)}
+          />
+        </div>
+        <Button
+          variant="filled"
+          icon={<DownloadCloud size={14} />}
           disabled={fetchingIds || !fetchInput.trim()}
           onClick={() => void handleFetchIds()}
         >
-          <DownloadCloud size={14} />
-          <span>{fetchingIds ? '拉取中…' : '立即拉取'}</span>
-        </button>
+          {fetchingIds ? '拉取中…' : '立即拉取'}
+        </Button>
       </div>
 
       {lastFetchResult && (
-        <div className="cat-banner" style={{ flexDirection: 'column', gap: 6 }}>
-          <div>
-            已缓存 <strong>{lastFetchResult.items.length}</strong> 项
-            {lastFetchResult.removedIds.length > 0 &&
-              ` · 下架 ${lastFetchResult.removedIds.join(', ')}`}
-            {lastFetchResult.unavailableIds.length > 0 &&
-              ` · 不可用 ${lastFetchResult.unavailableIds.join(', ')}`}
-          </div>
-          {lastFetchResult.items.length > 0 && (
-            <div className="cat-row">
-              {lastFetchResult.items.slice(0, 6).map((item) => (
-                <button
-                  key={item.workshopId}
-                  type="button"
-                  className="cat-btn cat-btn-sm"
-                  onClick={() => onInspectItem(item.workshopId)}
-                >
-                  #{item.workshopId} {item.title}
-                </button>
-              ))}
+        <Callout>
+          <div className="cat-stack-sm" style={{ width: '100%' }}>
+            <div className="md-body-small">
+              已缓存 <strong>{lastFetchResult.items.length}</strong> 项
+              {lastFetchResult.removedIds.length > 0 &&
+                ` · 下架 ${lastFetchResult.removedIds.join(', ')}`}
+              {lastFetchResult.unavailableIds.length > 0 &&
+                ` · 不可用 ${lastFetchResult.unavailableIds.join(', ')}`}
             </div>
-          )}
-        </div>
+            {lastFetchResult.items.length > 0 && (
+              <div className="l4a-row-wrap">
+                {lastFetchResult.items.slice(0, 6).map((item) => (
+                  <Button
+                    key={item.workshopId}
+                    variant="outlined"
+                    size="sm"
+                    onClick={() => onInspectItem(item.workshopId)}
+                  >
+                    #{item.workshopId} {item.title}
+                  </Button>
+                ))}
+              </div>
+            )}
+          </div>
+        </Callout>
       )}
     </section>
   );

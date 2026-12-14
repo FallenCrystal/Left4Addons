@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { AlertTriangle } from 'lucide-react';
-import { Button, Dialog } from '../../m3/primitives';
+import { Button, Callout, Dialog } from '../../m3/primitives';
 
 const HOTPLUG_NOTICE_COUNTDOWN_SECONDS = 5;
 
@@ -54,10 +54,9 @@ export function HotplugNoticeDialog({
       }
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-        <div className="l4a-callout">
-          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <Callout icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />}>
           <span className="md-body-medium">{t('game.notice.p1')}</span>
-        </div>
+        </Callout>
         <p className="md-body-medium" style={{ margin: 0, lineHeight: 1.6 }}>
           {t('game.notice.p2')}
         </p>
