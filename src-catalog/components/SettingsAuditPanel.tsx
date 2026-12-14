@@ -7,6 +7,7 @@ import {
   type AuditLogEntry,
   type CatalogOverviewResponse,
 } from '../api';
+import { formatErrorMessage } from './shared/errorMessage';
 
 export interface SettingsAuditPanelProps {
   overview: CatalogOverviewResponse;
@@ -32,7 +33,7 @@ export function SettingsAuditPanel({
       const list = await getAuditLogs(200);
       setLogs(list);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      onNotify(formatErrorMessage(err), 'error');
     } finally {
       setLoadingLogs(false);
     }
@@ -45,7 +46,7 @@ export function SettingsAuditPanel({
         if (!cancelled) setLogs(list);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(err instanceof Error ? err.message : String(err), 'error');
+        if (!cancelled) onNotify(formatErrorMessage(err), 'error');
       })
       .finally(() => {
         if (!cancelled) setLoadingLogs(false);
@@ -69,7 +70,7 @@ export function SettingsAuditPanel({
       await loadLogs();
       onNotify('管理员密码已更新并同步写入 catalog.toml');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      onNotify(formatErrorMessage(err), 'error');
     } finally {
       setSavingPw(false);
     }

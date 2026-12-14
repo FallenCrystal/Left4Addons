@@ -2,7 +2,8 @@ import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, ReactNode } fr
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, ChevronDown } from 'lucide-react';
-import { overlayStack } from './modalBehavior';
+import { computeFloatingPosition } from './floatingPosition';
+import { useDismissableLayer } from './modalBehavior';
 
 export interface SelectOption<T extends string> {
   value: T;
@@ -52,10 +53,11 @@ export function Select<T extends string>({
 
   useLayoutEffect(() => {
     if (!isOpen || !triggerRef.current || !menuRef.current) return;
-    const triggerRect = triggerRef.current.getBoundingClientRect();
+    let cancelled = false;
+    const triggerEl = triggerRef.current;
     const menuEl = menuRef.current;
+    const triggerRect = triggerEl.getBoundingClientRect();
     const margin = 8;
-    const gap = 4;
     const vw = window.innerWidth || 1024;
     const vh = window.innerHeight || 768;
 
@@ -65,83 +67,51 @@ export function Select<T extends string>({
       Math.min(Math.max(280, Math.ceil(triggerRect.width)), vw - margin * 2),
     );
     const minWidth = Math.min(Math.max(triggerRect.width, minFloor), maxAllowedWidth);
-    menuEl.style.minWidth = '0px';
-    menuEl.style.maxWidth = `${maxAllowedWidth}px`;
-    const naturalWidth = menuEl.offsetWidth;
     menuEl.style.minWidth = `${minWidth}px`;
-    const measuredWidth = Math.min(
-      Math.max(naturalWidth || minWidth, minWidth),
-      maxAllowedWidth,
-    );
+    menuEl.style.maxWidth = `${maxAllowedWidth}px`;
 
-    const preferredLeft = align === 'start' ? triggerRect.left : triggerRect.right - measuredWidth;
-    const left = Math.max(margin, Math.min(vw - measuredWidth - margin, preferredLeft));
+    const preferredPlacement = align === 'start' ? 'bottom-start' : 'bottom-end';
+    const flippedPlacement = align === 'start' ? 'top-start' : 'top-end';
 
-    const maxCap = vh <= 600 ? 232 : 280;
-    const spaceBelow = vh - triggerRect.bottom - margin - gap;
-    const spaceAbove = triggerRect.top - margin - gap;
-    const openAbove = spaceBelow < 140 && spaceAbove > spaceBelow;
-    const chosenSpace = openAbove ? spaceAbove : spaceBelow;
-    const maxHeight = Math.max(96, Math.min(maxCap, Math.floor(chosenSpace)));
-    const renderedHeight = Math.min(menuEl.scrollHeight || maxHeight, maxHeight);
-    const top = openAbove
-      ? Math.max(margin, triggerRect.top - gap - renderedHeight)
-      : Math.max(margin, Math.min(vh - margin - Math.min(renderedHeight, 96), triggerRect.bottom + gap));
-
-    setMenuStyle({
-      left,
-      top,
-      minWidth,
-      maxWidth: maxAllowedWidth,
-      maxHeight,
-      transformOrigin: `${openAbove ? 'bottom' : 'top'} ${align === 'start' ? 'left' : 'right'}`,
+    void computeFloatingPosition({
+      reference: triggerEl,
+      floating: menuEl,
+      placement: preferredPlacement,
+      fallbackPlacements: [flippedPlacement],
+      offsetPx: 4,
+      padding: margin,
+      maxHeightCap: vh <= 600 ? 232 : 280,
+      minHeightFloor: 96,
+    }).then((pos) => {
+      if (cancelled) return;
+      const openAbove = pos.placement.startsWith('top');
+      setMenuStyle({
+        left: pos.x,
+        top: pos.y,
+        minWidth,
+        maxWidth: maxAllowedWidth,
+        maxHeight: pos.maxHeight,
+        transformOrigin: `${openAbove ? 'bottom' : 'top'} ${align === 'start' ? 'left' : 'right'}`,
+      });
     });
+
+    return () => {
+      cancelled = true;
+    };
   }, [isOpen, align, options]);
 
-  useEffect(() => {
-    if (!isOpen) return;
-    const token = Symbol('select');
-    overlayStack.push(token);
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node;
-      if (!rootRef.current?.contains(target) && !menuRef.current?.contains(target)) {
-        setOpen(false);
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Tab') {
-        setOpen(false);
-        return;
-      }
-      if (overlayStack[overlayStack.length - 1] !== token) return;
-      if (e.key === 'Escape') {
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        setOpen(false);
+  useDismissableLayer({
+    open: isOpen,
+    label: 'select',
+    insideRefs: [rootRef, menuRef],
+    scrollContainerRef: menuRef,
+    onDismiss: (reason) => {
+      setOpen(false);
+      if (reason === 'escape') {
         triggerRef.current?.focus();
       }
-    };
-    const onResize = () => setOpen(false);
-    const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
-      setOpen(false);
-    };
-    window.addEventListener('pointerdown', onPointerDown, true);
-    window.addEventListener('keydown', onKeyDown, true);
-    window.addEventListener('resize', onResize);
-    window.addEventListener('scroll', onScroll, true);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDown, true);
-      window.removeEventListener('keydown', onKeyDown, true);
-      window.removeEventListener('resize', onResize);
-      window.removeEventListener('scroll', onScroll, true);
-      const idx = overlayStack.lastIndexOf(token);
-      if (idx >= 0) overlayStack.splice(idx, 1);
-    };
-  }, [isOpen]);
+    },
+  });
 
   const findNextEnabledIndex = (start: number, delta: 1 | -1): number => {
     if (options.length === 0) return -1;

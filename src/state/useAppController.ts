@@ -1,20 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import * as ipc from '../api/ipc';
-import type { AppConfig, DashboardSnapshot, SteamCapabilities, SyncReport } from '../api/ipc';
-import {
-  computeFilterPolicySignature,
-  isLinkedWorkshopTitleRedacted,
-  type FilterLookupSource,
-} from '../utils/contentFilter';
-import { translateBackendMessage } from '../utils/format';
-import type { BatchDialogPayload, NotifyOptions, SnackbarItem } from './controller/types';
+import type { SteamCapabilities, SyncReport } from '../api/ipc';
+import { isLinkedWorkshopTitleRedacted, type FilterLookupSource } from '../utils/contentFilter';
+import type { BatchDialogPayload } from './controller/types';
 import { getClient } from './controller/types';
 import { useAddonActions } from './controller/useAddonActions';
 import { useContentFilter } from './controller/useContentFilter';
 import { useGameInstance } from './controller/useGameInstance';
 import { useLiveDownloads } from './controller/useLiveDownloads';
 import { useOrganizeActions } from './controller/useOrganizeActions';
+import { useSnackbar } from './controller/useSnackbar';
+import { useSnapshotStore } from './controller/useSnapshotStore';
 
 export type {
   BatchDialogPayload,
@@ -24,39 +21,17 @@ export type {
   SnackbarItem,
 } from './controller/types';
 
-function samePolicy(a: AppConfig, b: AppConfig): boolean {
-  return (
-    computeFilterPolicySignature(a.filter) ===
-    computeFilterPolicySignature(b.filter)
-  );
-}
-
 export function useAppController(onOpenReconcile?: () => void) {
   const { t } = useTranslation();
   const isTauri = ipc.isTauriRuntime();
   const client = useMemo(() => getClient(isTauri), [isTauri]);
 
-  const [snapshot, setSnapshot] = useState<DashboardSnapshot | null>(null);
-  const [initError, setInitError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [scanning, setScanning] = useState(false);
   const [syncing, setSyncing] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [syncReport, setSyncReport] = useState<SyncReport | null>(null);
   const [steamCaps, setSteamCaps] = useState<SteamCapabilities | null>(null);
   const [checkingSteamCaps, setCheckingSteamCaps] = useState(false);
   const [batchReport, setBatchReport] = useState<BatchDialogPayload | null>(null);
-  const [snackbar, setSnackbar] = useState<SnackbarItem | null>(null);
 
-  const snackTimerRef = useRef<number | null>(null);
-  const snackIdRef = useRef(0);
-  const latestSnackRef = useRef<{ id: number; message: string } | null>(null);
-  const snapshotSeqRef = useRef(0);
-  const lastCommittedSeqRef = useRef(0);
-  const lastSavedConfigSeqRef = useRef(0);
-  const refreshPromiseRef = useRef<Promise<boolean> | null>(null);
-  const refreshQueuedRef = useRef(false);
-  const snapshotRef = useRef<DashboardSnapshot | null>(null);
   const tRef = useRef(t);
   const onOpenReconcileRef = useRef(onOpenReconcile);
 
@@ -68,141 +43,23 @@ export function useAppController(onOpenReconcile?: () => void) {
     onOpenReconcileRef.current = onOpenReconcile;
   }, [onOpenReconcile]);
 
-  useEffect(() => {
-    return () => {
-      if (snackTimerRef.current !== null) {
-        window.clearTimeout(snackTimerRef.current);
-      }
-    };
-  }, []);
+  const { snackbar, notify, dismissSnackbar, getLatestSnack } = useSnackbar();
 
-  const publishSnapshot = useCallback((next: DashboardSnapshot) => {
-    snapshotRef.current = next;
-    setSnapshot(next);
-    setInitError(null);
-  }, []);
-
-  const commitSnapshot = useCallback(
-    (seq: number, next: DashboardSnapshot): boolean => {
-      if (seq < lastCommittedSeqRef.current) {
-        return false;
-      }
-      lastCommittedSeqRef.current = seq;
-      const current = snapshotRef.current;
-      // A refresh started before a config save can still contain fresh addon data.
-      publishSnapshot(
-        current && seq < lastSavedConfigSeqRef.current
-          ? {
-              ...next,
-              config: current.config,
-              cachedFilterVerdicts: samePolicy(current.config, next.config)
-                ? next.cachedFilterVerdicts
-                : current.cachedFilterVerdicts,
-              filterPolicySignature: samePolicy(current.config, next.config)
-                ? (next.filterPolicySignature ?? current.filterPolicySignature)
-                : current.filterPolicySignature,
-            }
-          : next,
-      );
-      return true;
-    },
-    [publishSnapshot],
-  );
-
-  const nextSnapshotSeq = useCallback(() => {
-    snapshotSeqRef.current += 1;
-    return snapshotSeqRef.current;
-  }, []);
-
-  const commitSavedConfig = useCallback(
-    (config: AppConfig) => {
-      const current = snapshotRef.current;
-      if (!current) return;
-      lastSavedConfigSeqRef.current = nextSnapshotSeq();
-      const policyUnchanged = samePolicy(current.config, config);
-      publishSnapshot({
-        ...current,
-        config,
-        cachedFilterVerdicts: policyUnchanged ? current.cachedFilterVerdicts : [],
-        filterPolicySignature: policyUnchanged
-          ? current.filterPolicySignature
-          : computeFilterPolicySignature(config.filter),
-      });
-    },
-    [nextSnapshotSeq, publishSnapshot],
-  );
-
-  const notify = useCallback((message: string, options?: NotifyOptions): number => {
-    if (snackTimerRef.current !== null) {
-      window.clearTimeout(snackTimerRef.current);
-    }
-    snackIdRef.current += 1;
-    const id = snackIdRef.current;
-    latestSnackRef.current = { id, message };
-    setSnackbar({
-      id,
-      message,
-      tone: options?.tone ?? 'default',
-      actionLabel: options?.actionLabel,
-      onAction: options?.onAction,
-    });
-    snackTimerRef.current = window.setTimeout(() => {
-      setSnackbar(null);
-    }, 4500);
-    return id;
-  }, []);
-
-  const getLatestSnack = useCallback(() => latestSnackRef.current, []);
-
-  const dismissSnackbar = useCallback(() => {
-    if (snackTimerRef.current !== null) {
-      window.clearTimeout(snackTimerRef.current);
-    }
-    setSnackbar(null);
-  }, []);
-
-  const refresh = useCallback(async (): Promise<boolean> => {
-    if (refreshPromiseRef.current) {
-      refreshQueuedRef.current = true;
-      return refreshPromiseRef.current;
-    }
-    const run = (async () => {
-      let ok = true;
-      try {
-        do {
-          refreshQueuedRef.current = false;
-          ok = true;
-          const seq = nextSnapshotSeq();
-          try {
-            const next = await client.getDashboardSnapshot();
-            commitSnapshot(seq, next);
-          } catch (err) {
-            ok = false;
-            notify(
-              translateBackendMessage(
-                err instanceof Error ? err.message : String(err),
-                tRef.current,
-              ),
-              { tone: 'error' },
-            );
-          }
-        } while (refreshQueuedRef.current);
-      } finally {
-        refreshPromiseRef.current = null;
-      }
-      return ok;
-    })();
-    refreshPromiseRef.current = run;
-    return run;
-  }, [client, commitSnapshot, nextSnapshotSeq, notify]);
-
-  const [bootstrapNonce, setBootstrapNonce] = useState(0);
-
-  const bootstrap = useCallback(() => {
-    setLoading(true);
-    setInitError(null);
-    setBootstrapNonce((n) => n + 1);
-  }, []);
+  const {
+    snapshot,
+    snapshotRef,
+    initError,
+    loading,
+    scanning,
+    setScanning,
+    busy,
+    setBusy,
+    bootstrap,
+    refresh,
+    commitSnapshot,
+    commitSavedConfig,
+    nextSnapshotSeq,
+  } = useSnapshotStore({ client, isTauri, tRef, notify });
 
   const refreshSteamCapabilities = useCallback(async () => {
     setCheckingSteamCaps(true);
@@ -219,54 +76,6 @@ export function useAppController(onOpenReconcile?: () => void) {
       setCheckingSteamCaps(false);
     }
   }, [client]);
-
-  useEffect(() => {
-    let active = true;
-    const snapSeq = nextSnapshotSeq();
-
-    void client
-      .getDashboardSnapshot()
-      .then(async (initial) => {
-        if (!active) return;
-        commitSnapshot(snapSeq, initial);
-        setLoading(false);
-
-        if (isTauri) {
-          setScanning(true);
-          const scanSeq = nextSnapshotSeq();
-          try {
-            const scanned = await client.scanWorkspace();
-            if (active) commitSnapshot(scanSeq, scanned);
-          } catch (err) {
-            if (active) {
-              notify(
-                translateBackendMessage(
-                  err instanceof Error ? err.message : String(err),
-                  tRef.current,
-                ),
-                { tone: 'error' },
-              );
-            }
-          } finally {
-            if (active) setScanning(false);
-          }
-        }
-      })
-      .catch((err) => {
-        if (!active) return;
-        const msg = translateBackendMessage(
-          err instanceof Error ? err.message : String(err),
-          tRef.current,
-        );
-        setInitError(msg);
-        setLoading(false);
-        notify(msg, { tone: 'error' });
-      });
-
-    return () => {
-      active = false;
-    };
-  }, [bootstrapNonce, client, commitSnapshot, isTauri, nextSnapshotSeq, notify]);
 
   const contentFilter = useContentFilter({
     client,
@@ -311,14 +120,11 @@ export function useAppController(onOpenReconcile?: () => void) {
       contentFilter.filterConfig,
       contentFilter.filterVerdicts,
       contentFilter.revealedCardIds,
+      snapshotRef,
     ],
   );
 
-  const gameInstance = useGameInstance({
-    client,
-    tRef,
-    notify,
-  });
+  const gameInstance = useGameInstance({ client, tRef, notify });
 
   const refreshGameStatusOnSubscribe = gameInstance.refreshGameStatus;
   const handleCoreEventsSubscribed = useCallback(() => {
@@ -337,6 +143,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     notify,
     refresh,
     isWorkshopTitleRedacted,
+    registerWorkshopItems: contentFilter.registerWorkshopItems,
     onFilterVerdictsUpdated: contentFilter.handleFilterVerdictsUpdated,
     onLocalFilterStatusChanged: contentFilter.handleLocalFilterStatusChanged,
     onGameInstanceStatusChanged: gameInstance.handleGameInstanceStatusChanged,
@@ -344,38 +151,9 @@ export function useAppController(onOpenReconcile?: () => void) {
     onCoreEventsSubscribed: handleCoreEventsSubscribed,
   });
 
-  const { registerWorkshopItems } = contentFilter;
-  useEffect(() => {
-    if (liveDownloadController.missingDependencyPrompts.length === 0) return;
-    const nowIso = new Date().toISOString();
-    const stubs: ipc.WorkshopItemRecord[] = [];
-    const seen = new Set<string>();
-    const pushStub = (wid: string, title?: string) => {
-      const trimmed = title?.trim();
-      if (!trimmed || seen.has(wid)) return;
-      seen.add(wid);
-      stubs.push({
-        workshopId: wid,
-        fileType: 'item',
-        status: 'active',
-        title: trimmed,
-        tags: [],
-        dependencies: [],
-        collectionChildren: [],
-        source: 'catalog_server',
-        fetchedAt: nowIso,
-      });
-    };
-    for (const prompt of liveDownloadController.missingDependencyPrompts) {
-      pushStub(prompt.parentWorkshopId, prompt.parentTitle);
-      for (const dep of prompt.dependencies) {
-        pushStub(dep.workshopId, dep.title);
-      }
-    }
-    if (stubs.length > 0) {
-      registerWorkshopItems(stubs, { onlyIfMissing: true, priority: 'front' });
-    }
-  }, [liveDownloadController.missingDependencyPrompts, registerWorkshopItems]);
+  const handleAfterSaveConfig = useCallback(() => {
+    void refreshGameStatusOnSubscribe({ silent: true });
+  }, [refreshGameStatusOnSubscribe]);
 
   const addonActions = useAddonActions({
     client,
@@ -396,9 +174,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     setSteamCaps,
     setBatchReport,
     onClearFailedFilterEvaluations: contentFilter.retryFailedEvaluations,
-    onAfterSaveConfig: () => {
-      void gameInstance.refreshGameStatus({ silent: true });
-    },
+    onAfterSaveConfig: handleAfterSaveConfig,
   });
 
   const organizeActions = useOrganizeActions({
@@ -427,12 +203,7 @@ export function useAppController(onOpenReconcile?: () => void) {
     syncReport,
     steamCaps,
     checkingSteamCaps,
-    liveDownloads: liveDownloadController.liveDownloads,
-    missingDependencyPrompts: liveDownloadController.missingDependencyPrompts,
-    missingDepsToastOpen: liveDownloadController.missingDepsToastOpen,
-    dismissMissingDepsToast: liveDownloadController.dismissMissingDepsToast,
-    ignoreMissingDependencies: liveDownloadController.ignoreMissingDependencies,
-    downloadMissingDependencies: liveDownloadController.downloadMissingDependencies,
+    ...liveDownloadController,
     batchReport,
     setBatchReport,
     snackbar,
@@ -441,29 +212,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     bootstrap,
     refresh,
     refreshSteamCapabilities,
-    scan: addonActions.scan,
-    sync: addonActions.sync,
-    saveConfig: addonActions.saveConfig,
-    detectGamePath: addonActions.detectGamePath,
-    toggleAddons: addonActions.toggleAddons,
-    moveAddons: addonActions.moveAddons,
-    previewRename: addonActions.previewRename,
-    applyRenames: addonActions.applyRenames,
-    deleteAddons: addonActions.deleteAddons,
-    safeDeleteObsoleteDependency: addonActions.safeDeleteObsoleteDependency,
-    resolveIssue: addonActions.resolveIssue,
-    resolveIssuesBatch: addonActions.resolveIssuesBatch,
-    downloadWorkshopItem: liveDownloadController.downloadWorkshopItem,
-    updateWorkshopItem: liveDownloadController.updateWorkshopItem,
-    cancelDownload: liveDownloadController.cancelDownload,
-    clearTask: liveDownloadController.clearTask,
-    clearFinishedTasks: liveDownloadController.clearFinishedTasks,
+    ...addonActions,
     ...organizeActions,
-    searchWorkshop: addonActions.searchWorkshop,
-    checkWorkshopDependencies: addonActions.checkWorkshopDependencies,
-    getSubscribedWorkshopIds: addonActions.getSubscribedWorkshopIds,
-    openExternalUrl: addonActions.openExternalUrl,
-    openInFileManager: addonActions.openInFileManager,
     filterConfig: contentFilter.filterConfig,
     filterVerdicts: contentFilter.filterVerdicts,
     evaluatedRevisions: contentFilter.evaluatedRevisions,

@@ -1,180 +1,46 @@
 import type { Dispatch, RefObject, SetStateAction } from 'react';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type {
-  AddonId,
   ClientFilterConfig,
   DashboardSnapshot,
   FilterEvaluationTarget,
   FilterExclusionRecord,
   FilterItemVerdict,
-  LocalFilterStatus,
-  UpsertFilterExclusionRequest,
   WorkshopItemRecord,
 } from '../../api/ipc';
 import {
   addonFilterKey,
   buildAddonFilterTarget,
-  buildAddonRevisionHint,
   buildWorkshopFilterTarget,
-  isAutomaticFilterTargetEnabled,
   computeFilterPolicySignature,
   createDefaultFilterConfig,
+  isAutomaticFilterTargetEnabled,
 } from '../../utils/contentFilter';
+import {
+  EMPTY_REVISIONS,
+  EMPTY_STRING_SET,
+  EMPTY_VERDICTS,
+  MAX_EVALUATION_LOG_ENTRIES,
+  applyAcceptedVerdicts,
+  buildAddonRevMap,
+  findStaleAddonKeys,
+  reconcileVerdictStore,
+  removeTargetKeys,
+  type FilterEvalPriority,
+  type FilterEvaluationIssue,
+  type FilterEvaluationLogEntry,
+  type FilterTargetKeys,
+  type VerdictStoreState,
+} from './contentFilterQueue';
 import type { DesktopClient, NotifyFn, TranslateFn } from './types';
+import { useFilterEvaluationQueue } from './useFilterEvaluationQueue';
+import { useFilterServiceActions } from './useFilterServiceActions';
 
-const MAX_CONCURRENT_EVAL_REQUESTS = 4;
-const EVAL_DEBOUNCE_MS = 50;
-const MAX_EVALUATION_LOG_ENTRIES = 100;
-
-export type FilterEvalPriority = 'normal' | 'front' | 'urgent';
-
-export interface PrioritizeFilterTargetsOptions {
-  urgent?: boolean;
-  owner?: string;
-}
-
-interface PriorityScopeEntry {
-  urgent: boolean;
-  keys: string[];
-  order: number;
-}
-
-type FilterEvaluationIssue =
-  | { targetKey: string; status: 'failed'; error?: string }
-  | { targetKey: string; status: 'incomplete' };
-
-export type FilterEvaluationLogEntry = FilterEvaluationIssue & {
-  id: number;
-  at: string;
-};
-
-interface FilterTargetKeys {
-  policySig: string;
-  keys: Set<string>;
-}
-
-function removeTargetKeys(
-  state: FilterTargetKeys,
-  policySig: string,
-  staleKeys: ReadonlySet<string>,
-): FilterTargetKeys {
-  if (state.policySig !== policySig || state.keys.size === 0) return state;
-  const keys = new Set(state.keys);
-  for (const key of staleKeys) keys.delete(key);
-  return keys.size === state.keys.size ? state : { policySig, keys };
-}
-
-function sameNumberArray(a?: readonly number[], b?: readonly number[]): boolean {
-  if (a === b) return true;
-  if (!a || !b || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i += 1) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
-}
-
-function isSameVerdict(a: FilterItemVerdict, b: FilterItemVerdict): boolean {
-  const pa = a.probabilities;
-  const pb = b.probabilities;
-  return (
-    a.targetKey === b.targetKey &&
-    a.revisionHint === b.revisionHint &&
-    a.flagged === b.flagged &&
-    a.decisionSource === b.decisionSource &&
-    a.evaluatedScore === b.evaluatedScore &&
-    a.textSensitive === b.textSensitive &&
-    a.titleSensitive === b.titleSensitive &&
-    a.descriptionSensitive === b.descriptionSensitive &&
-    a.imageSensitive === b.imageSensitive &&
-    (a.complete !== false) === (b.complete !== false) &&
-    a.evaluatedAt === b.evaluatedAt &&
-    sameNumberArray(a.evaluatedImageIndices, b.evaluatedImageIndices) &&
-    sameNumberArray(a.sensitiveImageIndices, b.sensitiveImageIndices) &&
-    pa.prob === pb.prob &&
-    pa.goreProb === pb.goreProb &&
-    pa.nsfwProb === pb.nsfwProb &&
-    pa.corpseProb === pb.corpseProb &&
-    pa.corpsePileProb === pb.corpsePileProb &&
-    pa.corpseReviewFloor === pb.corpseReviewFloor &&
-    pa.fusionProb === pb.fusionProb &&
-    pa.textProb === pb.textProb &&
-    pa.textGoreProb === pb.textGoreProb &&
-    pa.textNsfwProb === pb.textNsfwProb &&
-    pa.titleProb === pb.titleProb &&
-    pa.descriptionProb === pb.descriptionProb &&
-    pa.imageProb === pb.imageProb &&
-    pa.imageGoreProb === pb.imageGoreProb &&
-    pa.imageNsfwProb === pb.imageNsfwProb &&
-    pa.scoringRevision === pb.scoringRevision &&
-    sameNumberArray(pa.perImageProbs, pb.perImageProbs) &&
-    sameNumberArray(pa.corpseImageIndices, pb.corpseImageIndices)
-  );
-}
-
-function prependTargetsToMap(
-  current: Map<string, FilterEvaluationTarget>,
-  promoted: readonly FilterEvaluationTarget[],
-): Map<string, FilterEvaluationTarget> {
-  if (promoted.length === 0) return current;
-  const next = new Map<string, FilterEvaluationTarget>();
-  for (const target of promoted) {
-    next.set(target.targetKey, target);
-  }
-  for (const [key, target] of current) {
-    if (!next.has(key)) {
-      next.set(key, target);
-    }
-  }
-  return next;
-}
-
-function computeActivePriorityOrder(scopes: ReadonlyMap<string, PriorityScopeEntry>): {
-  urgentKeys: string[];
-  urgentSet: Set<string>;
-  frontKeys: string[];
-  frontSet: Set<string>;
-} {
-  const orderedScopes = Array.from(scopes.values()).sort((a, b) => b.order - a.order);
-  const urgentKeys: string[] = [];
-  const urgentSet = new Set<string>();
-  const frontKeys: string[] = [];
-  const frontSet = new Set<string>();
-
-  for (const scope of orderedScopes) {
-    if (!scope.urgent) continue;
-    for (const key of scope.keys) {
-      if (!urgentSet.has(key)) {
-        urgentSet.add(key);
-        urgentKeys.push(key);
-      }
-    }
-  }
-  for (const scope of orderedScopes) {
-    if (scope.urgent) continue;
-    for (const key of scope.keys) {
-      if (!urgentSet.has(key) && !frontSet.has(key)) {
-        frontSet.add(key);
-        frontKeys.push(key);
-      }
-    }
-  }
-  return { urgentKeys, urgentSet, frontKeys, frontSet };
-}
-
-function promoteKeyOrderInMap(
-  current: Map<string, FilterEvaluationTarget>,
-  orderedKeys: readonly string[],
-): Map<string, FilterEvaluationTarget> {
-  if (current.size <= 1 || orderedKeys.length === 0) return current;
-  const promoted: FilterEvaluationTarget[] = [];
-  for (const key of orderedKeys) {
-    const target = current.get(key);
-    if (target) {
-      promoted.push(target);
-    }
-  }
-  return prependTargetsToMap(current, promoted);
-}
+export type {
+  FilterEvalPriority,
+  FilterEvaluationLogEntry,
+  PrioritizeFilterTargetsOptions,
+} from './contentFilterQueue';
 
 export interface UseContentFilterParams {
   client: DesktopClient;
@@ -186,10 +52,6 @@ export interface UseContentFilterParams {
   notify: NotifyFn;
   setBusy: Dispatch<SetStateAction<boolean>>;
 }
-
-const EMPTY_STRING_SET = new Set<string>();
-const EMPTY_VERDICTS: Record<string, FilterItemVerdict> = {};
-const EMPTY_REVISIONS: Record<string, string> = {};
 
 export function useContentFilter({
   client,
@@ -213,28 +75,22 @@ export function useContentFilter({
   const snapshotCacheGeneration = snapshot?.filterCacheGeneration ?? 0;
   const cacheGeneration = Math.max(cacheGenerationFloor, snapshotCacheGeneration);
 
-  const [verdictStore, setVerdictStore] = useState<{
-    policySig: string;
-    cacheGeneration: number;
-    map: Record<string, FilterItemVerdict>;
-    revisions: Record<string, string>;
-  }>(() => ({
+  const [verdictStore, setVerdictStore] = useState<VerdictStoreState>(() => ({
     policySig: policySignature,
     cacheGeneration,
     map: {},
     revisions: {},
   }));
-
-  const [localFilterStatus, setLocalFilterStatus] = useState<LocalFilterStatus | null>(null);
-  const [filterStatusBusy, setFilterStatusBusy] = useState(false);
   const [filterEvaluationLog, setFilterEvaluationLog] = useState<FilterEvaluationLogEntry[]>([]);
   const evaluationLogId = useRef(0);
-  const [revealedStore, setRevealedStore] = useState<FilterTargetKeys>(
-    () => ({ policySig: policySignature, keys: new Set() }),
-  );
-  const [failedStore, setFailedStore] = useState<FilterTargetKeys>(
-    () => ({ policySig: policySignature, keys: new Set() }),
-  );
+  const [revealedStore, setRevealedStore] = useState<FilterTargetKeys>(() => ({
+    policySig: policySignature,
+    keys: new Set(),
+  }));
+  const [failedStore, setFailedStore] = useState<FilterTargetKeys>(() => ({
+    policySig: policySignature,
+    keys: new Set(),
+  }));
   const [evalRetryNonce, setEvalRetryNonce] = useState(0);
 
   const [hydrationTracker, setHydrationTracker] = useState<{
@@ -258,18 +114,8 @@ export function useContentFilter({
     policySignature !== hydrationTracker.policySig ||
     cacheGeneration !== hydrationTracker.cacheGeneration
   ) {
-    const currentRevByKey = new Map<string, string>();
-    if (snapshot) {
-      for (const addon of snapshot.addons) {
-        currentRevByKey.set(addonFilterKey(addon.id), buildAddonRevisionHint(addon));
-      }
-    }
-    const staleAddonKeys = new Set<string>();
-    for (const [key, prevRev] of hydrationTracker.addonRevs) {
-      if (currentRevByKey.get(key) !== prevRev) {
-        staleAddonKeys.add(key);
-      }
-    }
+    const currentRevByKey = buildAddonRevMap(snapshot?.addons);
+    const staleAddonKeys = findStaleAddonKeys(hydrationTracker.addonRevs, currentRevByKey);
 
     setHydrationTracker({
       addons: snapshot?.addons,
@@ -284,62 +130,16 @@ export function useContentFilter({
       setRevealedStore((prev) => removeTargetKeys(prev, policySignature, staleAddonKeys));
     }
 
-    const cached =
-      snapshotCacheGeneration === cacheGeneration
-        ? snapshot?.cachedFilterVerdicts ?? []
-        : [];
-
-    setVerdictStore((prev) => {
-      const samePolicy =
-        prev.policySig === policySignature && prev.cacheGeneration === cacheGeneration;
-      const baseMap = samePolicy ? prev.map : {};
-      const baseRevs = samePolicy ? prev.revisions : {};
-      const nextMap = { ...baseMap };
-      const nextRevs = { ...baseRevs };
-      let changed = !samePolicy;
-
-      if (snapshot) {
-        for (const key of Object.keys(nextMap)) {
-          if (
-            (key.startsWith('addon:') && nextMap[key].revisionHint !== currentRevByKey.get(key))
-          ) {
-            delete nextMap[key];
-            delete nextRevs[key];
-            changed = true;
-          }
-        }
-        for (const key of Object.keys(nextRevs)) {
-          if (!key.startsWith('addon:')) continue;
-          const currentRev = currentRevByKey.get(key);
-          if (currentRev === undefined || nextRevs[key] !== currentRev) {
-            delete nextRevs[key];
-            delete nextMap[key];
-            changed = true;
-          }
-        }
-      }
-
-      for (const v of cached) {
-        if (v.targetKey.startsWith('sandbox:')) continue;
-        if (v.complete === false || v.revisionHint == null) continue;
-        const currentRev = currentRevByKey.get(v.targetKey);
-        if (currentRev === undefined || v.revisionHint !== currentRev) {
-          continue;
-        }
-        if (!nextMap[v.targetKey] || nextMap[v.targetKey].complete === false) {
-          nextMap[v.targetKey] = v;
-          changed = true;
-        }
-        if (nextRevs[v.targetKey] !== v.revisionHint) {
-          nextRevs[v.targetKey] = v.revisionHint;
-          changed = true;
-        }
-      }
-
-      return changed
-        ? { policySig: policySignature, cacheGeneration, map: nextMap, revisions: nextRevs }
-        : prev;
-    });
+    setVerdictStore((prev) =>
+      reconcileVerdictStore(
+        prev,
+        snapshot,
+        currentRevByKey,
+        policySignature,
+        cacheGeneration,
+        snapshotCacheGeneration,
+      ),
+    );
   }
 
   const verdictStoreIsCurrent =
@@ -369,20 +169,9 @@ export function useContentFilter({
   const cacheGenerationRef = useRef(cacheGeneration);
   const currentRevByKeyRef = useRef<Map<string, string>>(new Map());
   const prevEnabledRef = useRef(filterConfig.enabled);
-  const evalEpochRef = useRef(0);
-  const activeBatchCountRef = useRef(0);
-  const priorityTargetsRef = useRef<Map<string, FilterEvaluationTarget>>(new Map());
-  const pendingTargetsRef = useRef<Map<string, FilterEvaluationTarget>>(new Map());
-  const priorityScopesRef = useRef<Map<string, PriorityScopeEntry>>(new Map());
-  const priorityScopeSeqRef = useRef(0);
-  const inFlightSigsRef = useRef<Set<string>>(new Set());
-  const inFlightTargetRevsRef = useRef<Map<string, number>>(new Map());
-  const failedSigsRef = useRef<Set<string>>(new Set());
   const evaluatedRevisionsRef = useRef<Record<string, string>>({});
   const filterVerdictsRef = useRef<Record<string, FilterItemVerdict>>({});
   const workshopRegistryRef = useRef<Map<string, FilterEvaluationTarget>>(new Map());
-  const flushTimerRef = useRef<number | null>(null);
-  const prevServiceStateRef = useRef<string | undefined>(undefined);
 
   const appendEvaluationLog = useCallback((issues: FilterEvaluationIssue[]) => {
     if (issues.length === 0) return;
@@ -391,28 +180,132 @@ export function useContentFilter({
     setFilterEvaluationLog((prev) => [...entries, ...prev].slice(0, MAX_EVALUATION_LOG_ENTRIES));
   }, []);
 
-  const updateFailedTargets = useCallback((
-    sig: string,
-    issues: FilterEvaluationIssue[],
-    completedKeys: string[] = [],
-  ) => {
-    if (issues.length === 0 && completedKeys.length === 0) return;
-    setFailedStore((prev) => {
-      const next = new Set(prev.policySig === sig ? prev.keys : []);
-      let changed = prev.policySig !== sig;
-      for (const key of completedKeys) {
-        if (next.delete(key)) changed = true;
-      }
-      for (const { targetKey } of issues) {
-        if (!next.has(targetKey)) {
-          next.add(targetKey);
-          changed = true;
+  const updateFailedTargets = useCallback(
+    (sig: string, issues: FilterEvaluationIssue[], completedKeys: string[] = []) => {
+      if (issues.length === 0 && completedKeys.length === 0) return;
+      setFailedStore((prev) => {
+        const next = new Set(prev.policySig === sig ? prev.keys : []);
+        let changed = prev.policySig !== sig;
+        for (const key of completedKeys) {
+          if (next.delete(key)) changed = true;
         }
+        for (const { targetKey } of issues) {
+          if (!next.has(targetKey)) {
+            next.add(targetKey);
+            changed = true;
+          }
+        }
+        return changed ? { policySig: sig, keys: next } : prev;
+      });
+      appendEvaluationLog(issues);
+    },
+    [appendEvaluationLog],
+  );
+
+  const targetStillEligible = useCallback(
+    (targetKey: string, revision?: string) => {
+      const latest = snapshotRef?.current ?? latestSnapshotRef.current;
+      if (
+        !isAutomaticFilterTargetEnabled(targetKey, latest?.config.filter ?? filterConfigRef.current)
+      ) {
+        return false;
       }
-      return changed ? { policySig: sig, keys: next } : prev;
-    });
-    appendEvaluationLog(issues);
-  }, [appendEvaluationLog]);
+      if (targetKey.startsWith('addon:')) {
+        return (
+          revision !== undefined &&
+          currentRevByKeyRef.current.get(targetKey) === revision &&
+          !latest?.filterExclusions.some(
+            (entry) => entry.fingerprintValid && addonFilterKey(entry.addonId) === targetKey,
+          )
+        );
+      }
+      const registered = workshopRegistryRef.current.get(targetKey);
+      return !registered || registered.revisionHint === revision;
+    },
+    [snapshotRef],
+  );
+
+  const mergeVerdicts = useCallback(
+    (incoming: FilterItemVerdict[]) => {
+      const accepted = applyAcceptedVerdicts(
+        incoming,
+        filterVerdictsRef.current,
+        evaluatedRevisionsRef.current,
+        targetStillEligible,
+      );
+      if (accepted.length === 0) return;
+
+      const sig = policySigRef.current;
+      const generation = cacheGenerationRef.current;
+      setVerdictStore((prev) => {
+        if (policySigRef.current !== sig || cacheGenerationRef.current !== generation) return prev;
+        const samePolicy = prev.policySig === sig && prev.cacheGeneration === generation;
+        const map = { ...(samePolicy ? prev.map : {}) };
+        const revisions = { ...(samePolicy ? prev.revisions : {}) };
+        for (const verdict of accepted) {
+          map[verdict.targetKey] = verdict;
+          if (verdict.complete !== false && verdict.revisionHint != null) {
+            revisions[verdict.targetKey] = verdict.revisionHint;
+          } else {
+            delete revisions[verdict.targetKey];
+          }
+        }
+        return { policySig: sig, cacheGeneration: generation, map, revisions };
+      });
+    },
+    [targetStillEligible],
+  );
+
+  const isCurrentEvaluation = useCallback((targetKey: string, revision: string) => {
+    const verdict = filterVerdictsRef.current[targetKey];
+    return Boolean(
+      evaluatedRevisionsRef.current[targetKey] === revision && verdict && verdict.complete !== false,
+    );
+  }, []);
+
+  const {
+    enqueueTargets,
+    prioritizeFilterTargets,
+    resetQueueState,
+    clearFailedSigs,
+    deleteFailedSig,
+    deleteFailedSigsForTargetKeys,
+    removeQueuedTargetIfRev,
+  } = useFilterEvaluationQueue({
+    client,
+    snapshotRef,
+    latestSnapshotRef,
+    policySigRef,
+    filterConfigRef,
+    cacheGenerationRef,
+    workshopRegistryRef,
+    targetStillEligible,
+    isCurrentEvaluation,
+    mergeVerdicts,
+    updateFailedTargets,
+  });
+
+  const clearEvaluationState = useCallback(
+    (sig: string, options?: { clearVerdictStore?: boolean; bumpRetry?: boolean }) => {
+      resetQueueState();
+      evaluatedRevisionsRef.current = {};
+      filterVerdictsRef.current = {};
+      if (options?.clearVerdictStore) {
+        setVerdictStore({
+          policySig: sig,
+          cacheGeneration: cacheGenerationRef.current,
+          map: {},
+          revisions: {},
+        });
+      }
+      setRevealedStore({ policySig: sig, keys: new Set() });
+      setFailedStore({ policySig: sig, keys: new Set() });
+      if (options?.bumpRetry) {
+        setEvalRetryNonce((n) => n + 1);
+      }
+    },
+    [resetQueueState],
+  );
 
   useLayoutEffect(() => {
     latestSnapshotRef.current = snapshot;
@@ -420,559 +313,51 @@ export function useContentFilter({
   }, [snapshot, filterConfig]);
 
   useLayoutEffect(() => {
-    const prevMap = currentRevByKeyRef.current;
-    const map = new Map<string, string>();
-    for (const addon of snapshot?.addons ?? []) {
-      map.set(addonFilterKey(addon.id), buildAddonRevisionHint(addon));
-    }
-    const staleKeys = new Set<string>();
-    for (const [key, prevRev] of prevMap) {
-      if (map.get(key) !== prevRev) {
-        staleKeys.add(key);
-      }
-    }
-    if (staleKeys.size > 0) {
-      for (const sigEntry of Array.from(failedSigsRef.current)) {
-        const parts = sigEntry.split('::');
-        if (parts.length >= 2 && staleKeys.has(parts[1])) {
-          failedSigsRef.current.delete(sigEntry);
-        }
-      }
-    }
+    const map = buildAddonRevMap(snapshot?.addons);
+    deleteFailedSigsForTargetKeys(findStaleAddonKeys(currentRevByKeyRef.current, map));
     currentRevByKeyRef.current = map;
-  }, [snapshot?.addons]);
+  }, [deleteFailedSigsForTargetKeys, snapshot?.addons]);
 
   useEffect(() => {
     if (policySigRef.current !== policySignature || cacheGenerationRef.current !== cacheGeneration) {
       policySigRef.current = policySignature;
       cacheGenerationRef.current = cacheGeneration;
-      evalEpochRef.current += 1;
-      activeBatchCountRef.current = 0;
-      priorityTargetsRef.current.clear();
-      pendingTargetsRef.current.clear();
-      inFlightSigsRef.current.clear();
-      inFlightTargetRevsRef.current.clear();
-      failedSigsRef.current.clear();
-      evaluatedRevisionsRef.current = {};
-      filterVerdictsRef.current = {};
-      setFailedStore({ policySig: policySignature, keys: new Set() });
-      setRevealedStore({ policySig: policySignature, keys: new Set() });
+      clearEvaluationState(policySignature);
     }
-  }, [policySignature, cacheGeneration]);
+  }, [cacheGeneration, clearEvaluationState, policySignature]);
 
   useEffect(() => {
     evaluatedRevisionsRef.current = { ...evaluatedRevisions };
     filterVerdictsRef.current = { ...filterVerdicts };
   }, [evaluatedRevisions, filterVerdicts]);
 
+  const retryFailedEvaluations = useCallback(() => {
+    clearFailedSigs();
+    setFailedStore({ policySig: policySigRef.current, keys: new Set() });
+    setEvalRetryNonce((n) => n + 1);
+  }, [clearFailedSigs]);
+
   useEffect(() => {
     const wasEnabled = prevEnabledRef.current;
     prevEnabledRef.current = filterConfig.enabled;
     if (filterConfig.enabled && !wasEnabled) {
-      failedSigsRef.current.clear();
-      setFailedStore({ policySig: policySigRef.current, keys: new Set() });
-      setEvalRetryNonce((n) => n + 1);
+      retryFailedEvaluations();
     }
-  }, [filterConfig.enabled]);
-
-  useEffect(() => {
-    const inFlightSigs = inFlightSigsRef.current;
-    const inFlightTargetRevs = inFlightTargetRevsRef.current;
-    return () => {
-      evalEpochRef.current += 1;
-      activeBatchCountRef.current = 0;
-      inFlightSigs.clear();
-      inFlightTargetRevs.clear();
-      if (flushTimerRef.current !== null) {
-        window.clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
-      }
-    };
-  }, []);
-
-  const retryFailedEvaluations = useCallback(() => {
-    failedSigsRef.current.clear();
-    setFailedStore({ policySig: policySigRef.current, keys: new Set() });
-    setEvalRetryNonce((n) => n + 1);
-  }, []);
-
-  const targetStillEligible = useCallback((targetKey: string, revision?: string) => {
-    const latest = snapshotRef?.current ?? latestSnapshotRef.current;
-    if (!isAutomaticFilterTargetEnabled(targetKey, latest?.config.filter ?? filterConfigRef.current)) {
-      return false;
-    }
-    if (targetKey.startsWith('addon:')) {
-      return revision !== undefined && currentRevByKeyRef.current.get(targetKey) === revision &&
-        !latest?.filterExclusions.some((entry) =>
-          entry.fingerprintValid && addonFilterKey(entry.addonId) === targetKey,
-        );
-    }
-    const registered = workshopRegistryRef.current.get(targetKey);
-    return !registered || registered.revisionHint === revision;
-  }, [snapshotRef]);
-
-  const mergeVerdicts = useCallback((incoming: FilterItemVerdict[]) => {
-    const relevant = incoming.filter((verdict) =>
-      !verdict.targetKey.startsWith('sandbox:') &&
-      targetStillEligible(verdict.targetKey, verdict.revisionHint) &&
-      (verdict.complete !== false || verdict.flagged),
-    );
-    if (relevant.length === 0) return;
-
-    const sig = policySigRef.current;
-    const generation = cacheGenerationRef.current;
-    const accepted: FilterItemVerdict[] = [];
-    for (const verdict of relevant) {
-      const existing = filterVerdictsRef.current[verdict.targetKey];
-      const complete = verdict.complete !== false;
-      if (existing && existing.revisionHint === verdict.revisionHint) {
-        const existingComplete = existing.complete !== false;
-        if (existingComplete && !complete) continue;
-        if (
-          existingComplete === complete &&
-          Date.parse(existing.evaluatedAt) > Date.parse(verdict.evaluatedAt)
-        ) continue;
-        if (
-          isSameVerdict(existing, verdict) &&
-          (!complete ||
-            verdict.revisionHint == null ||
-            evaluatedRevisionsRef.current[verdict.targetKey] === verdict.revisionHint)
-        ) continue;
-      }
-      filterVerdictsRef.current[verdict.targetKey] = verdict;
-      accepted.push(verdict);
-      if (complete && verdict.revisionHint != null) {
-        evaluatedRevisionsRef.current[verdict.targetKey] = verdict.revisionHint;
-      } else {
-        delete evaluatedRevisionsRef.current[verdict.targetKey];
-      }
-    }
-
-    if (accepted.length === 0) return;
-
-    setVerdictStore((prev) => {
-      if (policySigRef.current !== sig || cacheGenerationRef.current !== generation) return prev;
-      const samePolicy = prev.policySig === sig && prev.cacheGeneration === generation;
-      const map = { ...(samePolicy ? prev.map : {}) };
-      const revisions = { ...(samePolicy ? prev.revisions : {}) };
-      for (const verdict of accepted) {
-        const { targetKey } = verdict;
-        map[targetKey] = verdict;
-        if (verdict.complete !== false && verdict.revisionHint != null) {
-          revisions[targetKey] = verdict.revisionHint;
-        } else {
-          delete revisions[targetKey];
-        }
-      }
-      return { policySig: sig, cacheGeneration: generation, map, revisions };
-    });
-  }, [targetStillEligible]);
-
-  const isCurrentEvaluation = useCallback((targetKey: string, revision: string) => {
-    const verdict = filterVerdictsRef.current[targetKey];
-    return evaluatedRevisionsRef.current[targetKey] === revision &&
-      verdict && verdict.complete !== false;
-  }, []);
-
-  const isTargetInFlight = useCallback((sigNow: string, targetKey: string, rev: string) => {
-    return (
-      inFlightSigsRef.current.has(`${sigNow}::${targetKey}::${rev}`) ||
-      (inFlightTargetRevsRef.current.get(`${targetKey}::${rev}`) ?? 0) > 0
-    );
-  }, []);
-
-  const flushEvaluationQueue = useCallback(() => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-
-    const takeNextTarget = (sigNow: string): FilterEvaluationTarget | null => {
-      for (const queue of [priorityTargetsRef.current, pendingTargetsRef.current]) {
-        for (const [key, target] of queue) {
-          queue.delete(key);
-          const rev = target.revisionHint ?? '';
-          const itemSig = `${sigNow}::${target.targetKey}::${rev}`;
-          if (!targetStillEligible(key, target.revisionHint) || isCurrentEvaluation(key, rev)) {
-            continue;
-          }
-          if (isTargetInFlight(sigNow, target.targetKey, rev) || failedSigsRef.current.has(itemSig)) {
-            continue;
-          }
-          return target;
-        }
-      }
-      return null;
-    };
-
-    const pump = () => {
-      while (
-        activeBatchCountRef.current < MAX_CONCURRENT_EVAL_REQUESTS &&
-        (priorityTargetsRef.current.size > 0 || pendingTargetsRef.current.size > 0)
-      ) {
-        const dispatchSig = policySigRef.current;
-        const target = takeNextTarget(dispatchSig);
-        if (!target) {
-          break;
-        }
-
-        const chunk = [target];
-        const epoch = evalEpochRef.current;
-        const reqRev = target.revisionHint ?? '';
-        const targetSig = `${dispatchSig}::${target.targetKey}::${reqRev}`;
-        const targetRevKey = `${target.targetKey}::${reqRev}`;
-        inFlightSigsRef.current.add(targetSig);
-        inFlightTargetRevsRef.current.set(
-          targetRevKey,
-          (inFlightTargetRevsRef.current.get(targetRevKey) ?? 0) + 1,
-        );
-        activeBatchCountRef.current += 1;
-        let requeueUnderCurrentPolicy = false;
-
-        void client
-          .evaluateFilterItems(chunk, true)
-          .then((response) => {
-            if (
-              evalEpochRef.current !== epoch ||
-              (response.cacheGeneration ?? 0) !== cacheGenerationRef.current
-            ) {
-              return;
-            }
-            if (dispatchSig !== policySigRef.current) {
-              requeueUnderCurrentPolicy = true;
-              return;
-            }
-            if (
-              response.policySignature &&
-              response.policySignature !== policySigRef.current
-            ) {
-              return;
-            }
-            const sig = policySigRef.current;
-
-            const verdicts: FilterItemVerdict[] = [];
-            const clearedKeys: string[] = [];
-            const issues: FilterEvaluationIssue[] = [];
-
-            for (const item of response.items) {
-              if (item.targetKey !== target.targetKey || !targetStillEligible(item.targetKey, reqRev)) {
-                continue;
-              }
-              const itemSig = `${sig}::${item.targetKey}::${reqRev}`;
-              const dispatchItemSig = `${dispatchSig}::${item.targetKey}::${reqRev}`;
-
-              if (
-                item.status === 'completed' &&
-                item.complete !== false &&
-                item.verdict.complete !== false
-              ) {
-                verdicts.push(item.verdict);
-                failedSigsRef.current.delete(itemSig);
-                failedSigsRef.current.delete(dispatchItemSig);
-                clearedKeys.push(item.targetKey);
-                continue;
-              }
-
-              // Never let a late failure/incomplete result overwrite an already-completed card.
-              if (isCurrentEvaluation(item.targetKey, reqRev)) {
-                continue;
-              }
-
-              failedSigsRef.current.add(itemSig);
-              if (item.status === 'failed') {
-                issues.push({ targetKey: item.targetKey, status: 'failed', error: item.error });
-              } else {
-                issues.push({ targetKey: item.targetKey, status: 'incomplete' });
-                if (item.verdict.flagged) {
-                  verdicts.push({ ...item.verdict, complete: false });
-                }
-              }
-            }
-
-            updateFailedTargets(sig, issues, clearedKeys);
-            mergeVerdicts(verdicts);
-          })
-          .catch((err) => {
-            if (evalEpochRef.current !== epoch) return;
-            if (dispatchSig !== policySigRef.current) {
-              requeueUnderCurrentPolicy = true;
-              return;
-            }
-            const sig = policySigRef.current;
-            const error = err instanceof Error ? err.message : String(err);
-            if (!targetStillEligible(target.targetKey, target.revisionHint) || isCurrentEvaluation(target.targetKey, reqRev)) {
-              return;
-            }
-            failedSigsRef.current.add(`${sig}::${target.targetKey}::${reqRev}`);
-            updateFailedTargets(sig, [{ targetKey: target.targetKey, status: 'failed', error }]);
-          })
-          .finally(() => {
-            if (evalEpochRef.current === epoch) {
-              inFlightSigsRef.current.delete(targetSig);
-              const nextCount = (inFlightTargetRevsRef.current.get(targetRevKey) ?? 1) - 1;
-              if (nextCount <= 0) {
-                inFlightTargetRevsRef.current.delete(targetRevKey);
-              } else {
-                inFlightTargetRevsRef.current.set(targetRevKey, nextCount);
-              }
-              activeBatchCountRef.current = Math.max(0, activeBatchCountRef.current - 1);
-              if (
-                requeueUnderCurrentPolicy &&
-                targetStillEligible(target.targetKey, target.revisionHint) &&
-                !isCurrentEvaluation(target.targetKey, reqRev) &&
-                !isTargetInFlight(policySigRef.current, target.targetKey, reqRev) &&
-                !failedSigsRef.current.has(`${policySigRef.current}::${target.targetKey}::${reqRev}`)
-              ) {
-                const { urgentKeys, urgentSet, frontKeys, frontSet } = computeActivePriorityOrder(
-                  priorityScopesRef.current,
-                );
-                if (urgentSet.has(target.targetKey)) {
-                  priorityTargetsRef.current.set(target.targetKey, target);
-                  priorityTargetsRef.current = promoteKeyOrderInMap(
-                    priorityTargetsRef.current,
-                    urgentKeys,
-                  );
-                } else if (frontSet.has(target.targetKey)) {
-                  pendingTargetsRef.current.set(target.targetKey, target);
-                  pendingTargetsRef.current = promoteKeyOrderInMap(
-                    pendingTargetsRef.current,
-                    frontKeys,
-                  );
-                } else {
-                  pendingTargetsRef.current.set(target.targetKey, target);
-                }
-              }
-              pump();
-            }
-          });
-      }
-
-      if (
-        priorityTargetsRef.current.size === 0 &&
-        pendingTargetsRef.current.size === 0 &&
-        flushTimerRef.current !== null
-      ) {
-        window.clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
-      }
-    };
-
-    pump();
-  }, [
-    client, isCurrentEvaluation, isTargetInFlight, mergeVerdicts,
-    targetStillEligible, updateFailedTargets,
-  ]);
-
-  const scheduleQueueFlushIfIdle = useCallback(() => {
-    if (
-      flushTimerRef.current === null &&
-      activeBatchCountRef.current < MAX_CONCURRENT_EVAL_REQUESTS &&
-      (priorityTargetsRef.current.size > 0 || pendingTargetsRef.current.size > 0)
-    ) {
-      flushTimerRef.current = window.setTimeout(flushEvaluationQueue, EVAL_DEBOUNCE_MS);
-    }
-  }, [flushEvaluationQueue]);
-
-  const enqueueTargets = useCallback(
-    (targets: FilterEvaluationTarget[], options?: { priority?: FilterEvalPriority }) => {
-      if (targets.length === 0) return;
-      const priority = options?.priority ?? 'normal';
-      const { urgentKeys, urgentSet, frontKeys, frontSet } = computeActivePriorityOrder(
-        priorityScopesRef.current,
-      );
-      const sig = policySigRef.current;
-      const explicitUrgent: FilterEvaluationTarget[] = [];
-      const explicitFront: FilterEvaluationTarget[] = [];
-      let addedUrgentScope = false;
-      let addedFrontScope = false;
-      let added = false;
-
-      for (const target of targets) {
-        const rev = target.revisionHint ?? '';
-        const itemSig = `${sig}::${target.targetKey}::${rev}`;
-        if (isCurrentEvaluation(target.targetKey, rev)) {
-          continue;
-        }
-        if (isTargetInFlight(sig, target.targetKey, rev) || failedSigsRef.current.has(itemSig)) {
-          continue;
-        }
-        added = true;
-        if (priority === 'urgent') {
-          pendingTargetsRef.current.delete(target.targetKey);
-          explicitUrgent.push(target);
-        } else if (urgentSet.has(target.targetKey)) {
-          pendingTargetsRef.current.delete(target.targetKey);
-          priorityTargetsRef.current.set(target.targetKey, target);
-          addedUrgentScope = true;
-        } else if (priorityTargetsRef.current.has(target.targetKey)) {
-          priorityTargetsRef.current.set(target.targetKey, target);
-        } else if (priority === 'front') {
-          explicitFront.push(target);
-        } else if (frontSet.has(target.targetKey)) {
-          pendingTargetsRef.current.set(target.targetKey, target);
-          addedFrontScope = true;
-        } else {
-          pendingTargetsRef.current.set(target.targetKey, target);
-        }
-      }
-
-      if (explicitUrgent.length > 0) {
-        priorityTargetsRef.current = prependTargetsToMap(priorityTargetsRef.current, explicitUrgent);
-      } else if (addedUrgentScope) {
-        priorityTargetsRef.current = promoteKeyOrderInMap(priorityTargetsRef.current, urgentKeys);
-      }
-
-      if (explicitFront.length > 0) {
-        pendingTargetsRef.current = prependTargetsToMap(pendingTargetsRef.current, explicitFront);
-      } else if (addedFrontScope) {
-        pendingTargetsRef.current = promoteKeyOrderInMap(pendingTargetsRef.current, frontKeys);
-      }
-
-      if (added) {
-        scheduleQueueFlushIfIdle();
-      }
-    },
-    [isCurrentEvaluation, isTargetInFlight, scheduleQueueFlushIfIdle],
-  );
-
-  const prioritizeFilterTargets = useCallback(
-    (targetKeys: string[], options?: PrioritizeFilterTargetsOptions) => {
-      const urgent = options?.urgent ?? false;
-      const owner = options?.owner ?? (urgent ? '__default_urgent__' : '__default_front__');
-      const dedupedKeys: string[] = [];
-      const seenInput = new Set<string>();
-      for (const key of targetKeys) {
-        if (!seenInput.has(key)) {
-          seenInput.add(key);
-          dedupedKeys.push(key);
-        }
-      }
-
-      const prevEntry = priorityScopesRef.current.get(owner);
-      const removedFromUrgent = new Set<string>();
-      if (prevEntry?.urgent) {
-        for (const oldKey of prevEntry.keys) {
-          if (!urgent || !seenInput.has(oldKey)) {
-            removedFromUrgent.add(oldKey);
-          }
-        }
-      }
-
-      if (dedupedKeys.length === 0) {
-        priorityScopesRef.current.delete(owner);
-      } else {
-        priorityScopeSeqRef.current += 1;
-        priorityScopesRef.current.set(owner, {
-          urgent,
-          keys: dedupedKeys,
-          order: priorityScopeSeqRef.current,
-        });
-      }
-
-      const { urgentKeys, urgentSet, frontKeys } = computeActivePriorityOrder(
-        priorityScopesRef.current,
-      );
-
-      // Demote still-queued targets belonging only to a closed/updated urgent scope.
-      if (removedFromUrgent.size > 0) {
-        for (const key of removedFromUrgent) {
-          if (!urgentSet.has(key)) {
-            const demoted = priorityTargetsRef.current.get(key);
-            if (demoted) {
-              priorityTargetsRef.current.delete(key);
-              pendingTargetsRef.current.set(key, demoted);
-            }
-          }
-        }
-      }
-
-      // Resolve any urgent target not yet queued (e.g. when child sheet effects run before parent enqueue).
-      if (urgent && dedupedKeys.length > 0) {
-        const sig = policySigRef.current;
-        const liveSnapshot = snapshotRef?.current ?? latestSnapshotRef.current;
-        const liveAddons = liveSnapshot?.addons;
-        const liveFilterCfg = liveSnapshot?.config.filter ?? filterConfigRef.current;
-
-        for (const key of dedupedKeys) {
-          if (priorityTargetsRef.current.has(key) || pendingTargetsRef.current.has(key)) {
-            continue;
-          }
-          if (key.startsWith('addon:') && liveAddons) {
-            const addonId = key.slice('addon:'.length);
-            const matched = liveAddons.find((addon) => addon.id === addonId);
-            const excluded = liveSnapshot?.filterExclusions.some(
-              (entry) => entry.fingerprintValid && entry.addonId === addonId,
-            );
-            if (matched && !excluded && isAutomaticFilterTargetEnabled(key, liveFilterCfg)) {
-              const candidate = buildAddonFilterTarget(matched);
-              const rev = candidate.revisionHint ?? '';
-              const itemSig = `${sig}::${candidate.targetKey}::${rev}`;
-              if (
-                !isCurrentEvaluation(candidate.targetKey, rev) &&
-                !isTargetInFlight(sig, candidate.targetKey, rev) &&
-                !failedSigsRef.current.has(itemSig)
-              ) {
-                priorityTargetsRef.current.set(key, candidate);
-              }
-            }
-          } else {
-            const registered = workshopRegistryRef.current.get(key);
-            if (registered) {
-              const rev = registered.revisionHint ?? '';
-              const itemSig = `${sig}::${registered.targetKey}::${rev}`;
-              if (
-                targetStillEligible(registered.targetKey, registered.revisionHint) &&
-                !isCurrentEvaluation(registered.targetKey, rev) &&
-                !isTargetInFlight(sig, registered.targetKey, rev) &&
-                !failedSigsRef.current.has(itemSig)
-              ) {
-                priorityTargetsRef.current.set(key, registered);
-              }
-            }
-          }
-        }
-      }
-
-      // Move any queued urgent targets from pendingTargetsRef into priorityTargetsRef, then enforce urgent order.
-      for (const key of urgentKeys) {
-        const pendingTarget = pendingTargetsRef.current.get(key);
-        if (pendingTarget) {
-          pendingTargetsRef.current.delete(key);
-          if (!priorityTargetsRef.current.has(key)) {
-            priorityTargetsRef.current.set(key, pendingTarget);
-          }
-        }
-      }
-      priorityTargetsRef.current = promoteKeyOrderInMap(priorityTargetsRef.current, urgentKeys);
-
-      // Reorder front targets to the front of pendingTargetsRef (never demoting urgent items).
-      pendingTargetsRef.current = promoteKeyOrderInMap(pendingTargetsRef.current, frontKeys);
-
-      scheduleQueueFlushIfIdle();
-    },
-    [
-      isCurrentEvaluation, isTargetInFlight, scheduleQueueFlushIfIdle, snapshotRef,
-      targetStillEligible,
-    ],
-  );
+  }, [filterConfig.enabled, retryFailedEvaluations]);
 
   // Automatic Library evaluation (skipping addons with a valid fingerprint exclusion)
   useEffect(() => {
-    if (!filterConfig.enabled || !filterConfig.applyToLibrary || !snapshot) {
-      return;
-    }
+    if (!filterConfig.enabled || !filterConfig.applyToLibrary || !snapshot) return;
     const targets: FilterEvaluationTarget[] = [];
     for (const addon of snapshot.addons) {
-      const excl = exclusionsByAddonId.get(addon.id);
-      if (excl?.fingerprintValid) {
-        continue;
+      if (!exclusionsByAddonId.get(addon.id)?.fingerprintValid) {
+        targets.push(buildAddonFilterTarget(addon));
       }
-      targets.push(buildAddonFilterTarget(addon));
     }
     enqueueTargets(targets);
   }, [
-    enqueueTargets,
     cacheGeneration,
+    enqueueTargets,
     evalRetryNonce,
     exclusionsByAddonId,
     filterConfig.applyToLibrary,
@@ -983,13 +368,11 @@ export function useContentFilter({
 
   // Re-evaluate registered Workshop items when filter settings or policy change
   useEffect(() => {
-    if (!filterConfig.enabled || !filterConfig.applyToWorkshop) {
-      return;
-    }
+    if (!filterConfig.enabled || !filterConfig.applyToWorkshop) return;
     enqueueTargets(Array.from(workshopRegistryRef.current.values()));
   }, [
-    enqueueTargets,
     cacheGeneration,
+    enqueueTargets,
     evalRetryNonce,
     filterConfig.applyToWorkshop,
     filterConfig.enabled,
@@ -1014,7 +397,7 @@ export function useContentFilter({
           if (onlyIfMissing) continue;
           if (previous.revisionHint !== target.revisionHint) {
             staleKeys.add(target.targetKey);
-            failedSigsRef.current.delete(`${sig}::${target.targetKey}::${previous.revisionHint ?? ''}`);
+            deleteFailedSig(sig, target.targetKey, previous.revisionHint ?? '');
           }
         }
         workshopRegistryRef.current.set(target.targetKey, target);
@@ -1034,50 +417,43 @@ export function useContentFilter({
         enqueueTargets(targets, { priority: options?.priority });
       }
     },
-    [enqueueTargets, filterConfig.applyToWorkshop, filterConfig.enabled],
+    [deleteFailedSig, enqueueTargets, filterConfig.applyToWorkshop, filterConfig.enabled],
   );
 
   const handleFilterVerdictsUpdated = useCallback(
     (verdicts: FilterItemVerdict[], eventPolicySignature?: string, generation = 0) => {
-      if (eventPolicySignature === policySigRef.current && generation === cacheGenerationRef.current) {
-        const completedKeys: string[] = [];
-        for (const verdict of verdicts) {
-          if (
-            verdict.targetKey.startsWith('sandbox:') ||
-            verdict.complete === false ||
-            !targetStillEligible(verdict.targetKey, verdict.revisionHint)
-          ) {
-            continue;
-          }
-          const rev = verdict.revisionHint ?? '';
-          failedSigsRef.current.delete(`${eventPolicySignature}::${verdict.targetKey}::${rev}`);
-          for (const queue of [priorityTargetsRef.current, pendingTargetsRef.current]) {
-            const queued = queue.get(verdict.targetKey);
-            if (queued && (queued.revisionHint ?? '') === rev) {
-              queue.delete(verdict.targetKey);
-            }
-          }
-          completedKeys.push(verdict.targetKey);
-        }
-        if (completedKeys.length > 0) {
-          updateFailedTargets(eventPolicySignature, [], completedKeys);
-        }
-        mergeVerdicts(verdicts);
+      if (
+        eventPolicySignature !== policySigRef.current ||
+        generation !== cacheGenerationRef.current
+      ) {
+        return;
       }
-    },
-    [mergeVerdicts, targetStillEligible, updateFailedTargets],
-  );
-
-  const handleLocalFilterStatusChanged = useCallback(
-    (status: LocalFilterStatus) => {
-      const prev = prevServiceStateRef.current;
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      if (status.serviceState === 'running' && prev !== 'running') {
-        retryFailedEvaluations();
+      const completedKeys: string[] = [];
+      for (const verdict of verdicts) {
+        if (
+          verdict.targetKey.startsWith('sandbox:') ||
+          verdict.complete === false ||
+          !targetStillEligible(verdict.targetKey, verdict.revisionHint)
+        ) {
+          continue;
+        }
+        const rev = verdict.revisionHint ?? '';
+        deleteFailedSig(eventPolicySignature, verdict.targetKey, rev);
+        removeQueuedTargetIfRev(verdict.targetKey, rev);
+        completedKeys.push(verdict.targetKey);
       }
+      if (completedKeys.length > 0) {
+        updateFailedTargets(eventPolicySignature, [], completedKeys);
+      }
+      mergeVerdicts(verdicts);
     },
-    [retryFailedEvaluations],
+    [
+      deleteFailedSig,
+      mergeVerdicts,
+      removeQueuedTargetIfRev,
+      targetStillEligible,
+      updateFailedTargets,
+    ],
   );
 
   const revealCard = useCallback((cardKey: string) => {
@@ -1091,189 +467,34 @@ export function useContentFilter({
     });
   }, []);
 
-  const resetLocalVerdicts = useCallback((generation?: number) => {
-    if (generation != null) {
-      cacheGenerationRef.current = Math.max(cacheGenerationRef.current, generation);
-      setCacheGenerationFloor((floor) => Math.max(floor, generation));
-    }
-    evalEpochRef.current += 1;
-    activeBatchCountRef.current = 0;
-    priorityTargetsRef.current.clear();
-    pendingTargetsRef.current.clear();
-    inFlightSigsRef.current.clear();
-    inFlightTargetRevsRef.current.clear();
-    failedSigsRef.current.clear();
-    evaluatedRevisionsRef.current = {};
-    filterVerdictsRef.current = {};
-    setVerdictStore({
-      policySig: policySigRef.current,
-      cacheGeneration: cacheGenerationRef.current,
-      map: {},
-      revisions: {},
-    });
-    setRevealedStore({ policySig: policySigRef.current, keys: new Set() });
-    setFailedStore({ policySig: policySigRef.current, keys: new Set() });
-    setEvalRetryNonce((n) => n + 1);
-  }, []);
-
-  const refreshLocalFilterStatus = useCallback(async () => {
-    try {
-      const status = await client.getLocalFilterStatus();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    }
-  }, [client, notify]);
-
-  const testLocalFilterCommand = useCallback(
-    async (command: string, workingDir?: string | null) => {
-      setFilterStatusBusy(true);
-      try {
-        const status = await client.testLocalFilterCommand(command, workingDir);
-        if (status.serviceState === 'running') {
-          prevServiceStateRef.current = status.serviceState;
-          setLocalFilterStatus(status);
-        }
-        const modelSummary =
-          [status.modelName, status.modelVersion, status.visionProvider]
-            .filter(Boolean)
-            .join(' · ') || 'OK';
-        notify(tRef.current('filter.toastPingSuccess', { model: modelSummary }));
-        return status;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return null;
-      } finally {
-        setFilterStatusBusy(false);
+  const resetLocalVerdicts = useCallback(
+    (generation?: number) => {
+      if (generation != null) {
+        cacheGenerationRef.current = Math.max(cacheGenerationRef.current, generation);
+        setCacheGenerationFloor((floor) => Math.max(floor, generation));
       }
+      clearEvaluationState(policySigRef.current, { clearVerdictStore: true, bumpRetry: true });
     },
-    [client, notify, tRef],
+    [clearEvaluationState],
   );
 
-  const startLocalFilterService = useCallback(async () => {
-    setFilterStatusBusy(true);
-    try {
-      const status = await client.startLocalFilterService();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      retryFailedEvaluations();
-      notify(tRef.current('filter.toastServiceStarted'));
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setFilterStatusBusy(false);
-    }
-  }, [client, notify, retryFailedEvaluations, tRef]);
-
-  const stopLocalFilterService = useCallback(async () => {
-    setFilterStatusBusy(true);
-    try {
-      const status = await client.stopLocalFilterService();
-      prevServiceStateRef.current = status.serviceState;
-      setLocalFilterStatus(status);
-      notify(tRef.current('filter.toastServiceStopped'));
-      return status;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setFilterStatusBusy(false);
-    }
-  }, [client, notify, tRef]);
-
-  const clearFilterCache = useCallback(async () => {
-    setBusy(true);
-    try {
-      const { count, cacheGeneration: generation } = await client.clearFilterCache();
-      resetLocalVerdicts(generation);
-      notify(tRef.current('filter.toastCacheCleared', { count }));
-      return count;
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-      return null;
-    } finally {
-      setBusy(false);
-    }
-  }, [client, notify, resetLocalVerdicts, setBusy, tRef]);
-
-  const evaluateSandboxTarget = useCallback(
-    async (target: FilterEvaluationTarget): Promise<FilterItemVerdict | null> => {
-      try {
-        const response = await client.evaluateFilterItems([{ ...target, bypassCache: true }]);
-        const first = response.items[0];
-        if (!first) return null;
-        if (first.status === 'failed') {
-          appendEvaluationLog([{ targetKey: target.targetKey, status: 'failed', error: first.error }]);
-          notify(first.error, { tone: 'error' });
-          return null;
-        }
-        if (first.complete === false || first.verdict.complete === false) {
-          appendEvaluationLog([{ targetKey: target.targetKey, status: 'incomplete' }]);
-          notify(tRef.current('filter.evalIncompleteDetail'), { tone: 'error' });
-          return null;
-        }
-        return first.verdict;
-      } catch (err) {
-        const error = err instanceof Error ? err.message : String(err);
-        appendEvaluationLog([{ targetKey: target.targetKey, status: 'failed', error }]);
-        notify(error, { tone: 'error' });
-        return null;
-      }
-    },
-    [appendEvaluationLog, client, notify, tRef],
-  );
-
-  const upsertFilterExclusion = useCallback(
-    async (request: UpsertFilterExclusionRequest): Promise<boolean> => {
-      setBusy(true);
-      const seq = nextSnapshotSeq();
-      try {
-        const next = await client.upsertFilterExclusion(request);
-        commitSnapshot(seq, next);
-        notify(tRef.current('filter.toastExclusionSaved'));
-        return true;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, commitSnapshot, nextSnapshotSeq, notify, setBusy, tRef],
-  );
-
-  const deleteFilterExclusion = useCallback(
-    async (addonId: AddonId): Promise<boolean> => {
-      setBusy(true);
-      const seq = nextSnapshotSeq();
-      try {
-        const next = await client.deleteFilterExclusion(addonId);
-        commitSnapshot(seq, next);
-        retryFailedEvaluations();
-        notify(tRef.current('filter.toastExclusionRemoved'));
-        return true;
-      } catch (err) {
-        notify(err instanceof Error ? err.message : String(err), { tone: 'error' });
-        return false;
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, commitSnapshot, nextSnapshotSeq, notify, retryFailedEvaluations, setBusy, tRef],
-  );
+  const serviceActions = useFilterServiceActions({
+    client,
+    tRef,
+    commitSnapshot,
+    nextSnapshotSeq,
+    notify,
+    setBusy,
+    appendEvaluationLog,
+    retryFailedEvaluations,
+    resetLocalVerdicts,
+  });
 
   return {
     filterConfig,
     filterVerdicts,
     evaluatedRevisions,
     exclusionsByAddonId,
-    localFilterStatus,
-    filterStatusBusy,
     filterEvaluationLog,
     revealedCardIds,
     failedTargetKeys,
@@ -1282,14 +503,6 @@ export function useContentFilter({
     prioritizeFilterTargets,
     registerWorkshopItems,
     handleFilterVerdictsUpdated,
-    handleLocalFilterStatusChanged,
-    refreshLocalFilterStatus,
-    testLocalFilterCommand,
-    startLocalFilterService,
-    stopLocalFilterService,
-    clearFilterCache,
-    evaluateSandboxTarget,
-    upsertFilterExclusion,
-    deleteFilterExclusion,
+    ...serviceActions,
   };
 }

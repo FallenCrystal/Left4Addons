@@ -9,6 +9,13 @@
 @import './styles/controls.css';
 @import './styles/inputs-progress.css';
 @import './styles/cards-lists.css';
+@import './styles/addon-cover.css';
+@import './styles/content-filter.css';
 @import './styles/overlays.css';
-@import './styles/views.css';
+@import './styles/settings.css';
+@import './styles/detail-sheet.css';
+@import './styles/organize.css';
+@import './styles/load-priority.css';
+@import './styles/reconcile.css';
+@import './styles/responsive.css';
 @import './styles/popups.css';

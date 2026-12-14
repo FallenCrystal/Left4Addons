@@ -8,6 +8,8 @@ import {
   type SearchResponse,
   type WorkshopItemStatus,
 } from '../api';
+import { formatErrorMessage } from './shared/errorMessage';
+import { itemStatusTone } from './shared/statusTone';
 
 export interface WorkshopCachePanelProps {
   onInspectItem: (workshopId: string) => void;
@@ -40,7 +42,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
         });
         setData(res);
       } catch (err) {
-        onNotify(err instanceof Error ? err.message : String(err), 'error');
+        onNotify(formatErrorMessage(err), 'error');
       } finally {
         setLoading(false);
       }
@@ -62,7 +64,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
         if (!cancelled) setData(res);
       })
       .catch((err) => {
-        if (!cancelled) onNotify(err instanceof Error ? err.message : String(err), 'error');
+        if (!cancelled) onNotify(formatErrorMessage(err), 'error');
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -89,7 +91,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
       await loadPage(page);
       onNotify(`已从 Steam CM 强制刷新 #${workshopId}`);
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : String(err), 'error');
+      onNotify(formatErrorMessage(err), 'error');
     } finally {
       setRefreshingId(null);
     }
@@ -199,12 +201,7 @@ export function WorkshopCachePanel({ onInspectItem, onNotify }: WorkshopCachePan
               </tr>
             ) : (
               data.items.map((item) => {
-                const statusTone =
-                  item.status === 'active'
-                    ? 'success'
-                    : item.status === 'removed'
-                      ? 'danger'
-                      : 'warning';
+                const statusTone = itemStatusTone(item.status);
                 return (
                   <tr
                     key={item.workshopId}

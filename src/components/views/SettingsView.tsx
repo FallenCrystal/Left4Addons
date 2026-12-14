@@ -1,24 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  AlertCircle,
-  ArrowDown,
-  ArrowUp,
-  Check,
   Cpu,
   Download,
   Filter,
-  FolderOpen,
   FolderSearch,
   Gamepad2,
   Palette,
-  RefreshCw,
   Shield,
   TextCursorInput,
 } from 'lucide-react';
 import {
   createDefaultGameInstanceStatus,
-  MIN_MAX_FILENAME_LENGTH,
   type AddonId,
   type AddonSummary,
   type AppConfig,
@@ -26,7 +19,6 @@ import {
   type FilterExclusionRecord,
   type FilterItemVerdict,
   type GameInstanceStatus,
-  type GameUpdateDummyPolicy,
   type HotplugSyncReport,
   type LaunchGameRequest,
   type LocalFilterStatus,
@@ -34,31 +26,18 @@ import {
   type UpsertFilterExclusionRequest,
 } from '../../api/ipc';
 import type { FilterEvaluationLogEntry } from '../../state/controller/useContentFilter';
-import {
-  isValidMaxFilenameLength,
-  isWindowsHost,
-  normalizeRenameRules,
-} from '../../utils/format';
-import { THEME_SEEDS, type ThemeMode, type ThemePreference } from '../../utils/theme';
-import { ContentTagChips } from '../m3/ContentTagChips';
-import {
-  Button,
-  IconButton,
-  SegmentedButton,
-  Switch,
-  TextField,
-} from '../m3/primitives';
+import { isWindowsHost, normalizeRenameRules } from '../../utils/format';
+import type { ThemePreference } from '../../utils/theme';
+import { AppearanceSettingsSection } from './settings/AppearanceSettingsSection';
+import { BypassSettingsSection } from './settings/BypassSettingsSection';
+import { DownloadsSettingsSection } from './settings/DownloadsSettingsSection';
 import { FilterSettingsSection } from './settings/FilterSettingsSection';
 import { GameHookSettingsSection } from './settings/GameHookSettingsSection';
+import { PathsSettingsSection } from './settings/PathsSettingsSection';
 import { RenameSettingsSection } from './settings/RenameSettingsSection';
-
-const WEAPON_NAMING_PREVIEW_TAGS = [
-  'weapon:pump_shotgun',
-  'weapon:chrome_shotgun',
-  'weapon:auto_shotgun',
-  'weapon:combat_shotgun',
-  'weapon:smg_silenced',
-] as const;
+import { FloatingSaveBar } from './settings/SettingPrimitives';
+import { SourcesSettingsSection } from './settings/SourcesSettingsSection';
+import { useSettingsDraft } from './settings/useSettingsDraft';
 
 export type SettingsSection =
   | 'paths'
@@ -125,14 +104,6 @@ const NOOP_ASYNC_NULL = async () => null;
 const NOOP_ASYNC_FALSE = async () => false;
 const NOOP_VOID = () => {};
 
-function normalizeFilterConfigForDirtyCheck(f: AppConfig['filter']): AppConfig['filter'] {
-  const { localWorkingDir, ...rest } = f;
-  return {
-    ...rest,
-    localWorkingDir: localWorkingDir ?? null,
-  };
-}
-
 export function SettingsView({
   config,
   hostOs,
@@ -177,10 +148,6 @@ export function SettingsView({
   onRegisterFlushGameDraft,
 }: SettingsViewProps) {
   const { t } = useTranslation();
-  const [draft, setDraft] = useState<AppConfig | null>(null);
-  const [detecting, setDetecting] = useState(false);
-
-  const effective = draft ?? config;
 
   useEffect(() => {
     if (section === 'sources' && !steamCaps && !checkingSteamCaps) {
@@ -194,6 +161,32 @@ export function SettingsView({
     }
   }, [section, onRefreshGameStatus]);
 
+  const {
+    effective,
+    dirty,
+    gameDirty,
+    filterDirty,
+    pathsChanged,
+    saveBarMounted,
+    lastPathsChanged,
+    maxFilenameLengthError,
+    updateDraft,
+    discardDraft,
+    handleSave,
+    flushGameDraft,
+    setHotplugEnabled,
+    saveFilterDraftFirst,
+  } = useSettingsDraft({
+    config,
+    hostOs,
+    busy,
+    filterStatusBusy,
+    gameBusy,
+    onSaveConfig,
+    onNotify,
+    onRegisterFlushGameDraft,
+  });
+
   const sections: { id: SettingsSection; label: string; icon: typeof FolderSearch }[] = [
     { id: 'paths', label: t('settings.sections.paths'), icon: FolderSearch },
     { id: 'game', label: t('settings.sections.game'), icon: Gamepad2 },
@@ -206,213 +199,6 @@ export function SettingsView({
   ];
 
   const isWindows = isWindowsHost(hostOs);
-
-  const configsEqual = useCallback(
-    (a: AppConfig, b: AppConfig): boolean => {
-      const normalize = (cfg: AppConfig): AppConfig => {
-        const {
-          gameExePath,
-          catalogServerUrl,
-          filter,
-          renameRules,
-          useIdiomaticWeaponNames,
-          ...rest
-        } = cfg;
-        return {
-          ...rest,
-          gameExePath: gameExePath ?? null,
-          catalogServerUrl: catalogServerUrl ?? null,
-          renameRules: normalizeRenameRules(renameRules, hostOs),
-          useIdiomaticWeaponNames: useIdiomaticWeaponNames ?? true,
-          filter: normalizeFilterConfigForDirtyCheck(filter),
-        };
-      };
-      return JSON.stringify(normalize(a)) === JSON.stringify(normalize(b));
-    },
-    [hostOs],
-  );
-
-  const updateDraft = (updater: (curr: AppConfig) => AppConfig) => {
-    setDraft((prev) => updater(prev ?? config));
-  };
-
-  const dirty = draft !== null && !configsEqual(draft, config);
-  const pathsChanged =
-    effective.loadingDir !== config.loadingDir || effective.workshopDir !== config.workshopDir;
-
-  const [saveBarMounted, setSaveBarMounted] = useState(dirty);
-  const [lastPathsChanged, setLastPathsChanged] = useState(pathsChanged);
-
-  if (dirty && !saveBarMounted) {
-    setSaveBarMounted(true);
-  }
-  if (dirty && pathsChanged !== lastPathsChanged) {
-    setLastPathsChanged(pathsChanged);
-  }
-
-  useEffect(() => {
-    if (dirty || !saveBarMounted) return;
-    const timer = window.setTimeout(() => {
-      setSaveBarMounted(false);
-    }, 180);
-    return () => window.clearTimeout(timer);
-  }, [dirty, saveBarMounted]);
-
-  const maxFilenameLengthError = !isValidMaxFilenameLength(
-    effective.renameRules.maxFilenameLength,
-  );
-
-  const handleSave = useCallback(async () => {
-    if (!dirty || busy || filterStatusBusy) return;
-    if (maxFilenameLengthError) {
-      onNotify(
-        t('settings.maxFilenameLengthTooSmall', { min: MIN_MAX_FILENAME_LENGTH }),
-        'error',
-      );
-      return;
-    }
-    const savedDraft = draft;
-    const payload: AppConfig = {
-      ...effective,
-      renameRules: normalizeRenameRules(effective.renameRules, hostOs),
-    };
-    const ok = await onSaveConfig(payload, pathsChanged);
-    if (ok) {
-      setDraft((curr) => (curr === savedDraft ? null : curr));
-    }
-  }, [
-    busy,
-    dirty,
-    draft,
-    effective,
-    filterStatusBusy,
-    hostOs,
-    maxFilenameLengthError,
-    onNotify,
-    onSaveConfig,
-    pathsChanged,
-    t,
-  ]);
-
-  const handleSaveRef = useRef(handleSave);
-  const pendingShortcutSaveRef = useRef(false);
-
-  useEffect(() => {
-    handleSaveRef.current = handleSave;
-    if (pendingShortcutSaveRef.current) {
-      pendingShortcutSaveRef.current = false;
-      void handleSave();
-    }
-  }, [handleSave]);
-
-  useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
-        e.preventDefault();
-        const active = document.activeElement;
-        if (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) {
-          pendingShortcutSaveRef.current = true;
-          active.blur();
-          window.setTimeout(() => {
-            if (pendingShortcutSaveRef.current) {
-              pendingShortcutSaveRef.current = false;
-              void handleSaveRef.current();
-            }
-          }, 0);
-        } else {
-          void handleSaveRef.current();
-        }
-      }
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, []);
-
-  const flushGameDraft = useCallback(async (): Promise<AppConfig | null> => {
-    if (!draft) return config;
-    const nextConfig: AppConfig = {
-      ...config,
-      enableHotplug: draft.enableHotplug,
-      enableLiveHotplug: draft.enableLiveHotplug,
-      inheritSteamLaunchArgs: draft.inheritSteamLaunchArgs,
-      gameExePath: draft.gameExePath ?? null,
-      gameLaunchArgs: draft.gameLaunchArgs,
-    };
-    if (configsEqual(nextConfig, config)) {
-      return config;
-    }
-    if (busy || filterStatusBusy || gameBusy) return null;
-    const saved = await onSaveConfig(nextConfig, false);
-    if (saved) {
-      setDraft((curr) => {
-        if (!curr) return null;
-        const merged: AppConfig = {
-          ...curr,
-          enableHotplug: saved.enableHotplug,
-          enableLiveHotplug: saved.enableLiveHotplug,
-          inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
-          gameExePath: saved.gameExePath,
-          gameLaunchArgs: saved.gameLaunchArgs,
-        };
-        return configsEqual(merged, saved) ? null : merged;
-      });
-    }
-    return saved;
-  }, [
-    busy,
-    config,
-    configsEqual,
-    draft,
-    filterStatusBusy,
-    gameBusy,
-    onSaveConfig,
-  ]);
-
-  const flushGameDraftRef = useRef(flushGameDraft);
-  useEffect(() => {
-    flushGameDraftRef.current = flushGameDraft;
-  }, [flushGameDraft]);
-
-  useEffect(() => {
-    onRegisterFlushGameDraft?.(async () => {
-      const saved = await flushGameDraftRef.current();
-      return saved !== null;
-    });
-    return () => onRegisterFlushGameDraft?.(null);
-  }, [onRegisterFlushGameDraft]);
-
-  const handleDetect = async () => {
-    setDetecting(true);
-    try {
-      const detected = await onDetectPath();
-      if (detected) {
-        const sep = detected.includes('\\') ? '\\' : '/';
-        const normalized = detected.replace(/[\\/]+$/, '');
-        updateDraft((prev) => ({
-          ...prev,
-          loadingDir: normalized,
-          workshopDir: `${normalized}${sep}workshop`,
-        }));
-        onNotify(t('settings.detected'));
-      } else {
-        onNotify(t('settings.notDetected'), 'error');
-      }
-    } finally {
-      setDetecting(false);
-    }
-  };
-
-  const moveProvider = (idx: number, delta: -1 | 1) => {
-    const nextIdx = idx + delta;
-    if (nextIdx < 0 || nextIdx >= effective.sourceOrder.length) return;
-    updateDraft((prev) => {
-      const list = [...prev.sourceOrder];
-      const [item] = list.splice(idx, 1);
-      list.splice(nextIdx, 0, item);
-      return { ...prev, sourceOrder: list };
-    });
-  };
-
   const effectiveRenameRules = normalizeRenameRules(effective.renameRules, hostOs);
 
   return (
@@ -442,98 +228,26 @@ export function SettingsView({
 
         <div className="l4a-settings-pane">
           {section === 'paths' && (
-            <section className="l4a-section-card">
-              <TextField
-                label={t('settings.loadingDir')}
-                value={effective.loadingDir}
-                onChange={(e) => updateDraft((d) => ({ ...d, loadingDir: e.target.value }))}
-                trailing={
-                  <div className="l4a-row-wrap" style={{ gap: 4, flexWrap: 'nowrap' }}>
-                    {config.loadingDir && (
-                      <IconButton
-                        size="sm"
-                        label={t('common.openFolder')}
-                        onClick={() => onOpenInFileManager(config.loadingDir)}
-                      >
-                        <FolderOpen size={15} />
-                      </IconButton>
-                    )}
-                    <Button
-                      variant="tonal"
-                      size="sm"
-                      disabled={detecting}
-                      onClick={() => void handleDetect()}
-                    >
-                      {t('settings.autoDetect')}
-                    </Button>
-                  </div>
-                }
-              />
-              <TextField
-                label={t('settings.workshopDir')}
-                value={effective.workshopDir}
-                onChange={(e) => updateDraft((d) => ({ ...d, workshopDir: e.target.value }))}
-                trailing={
-                  config.workshopDir ? (
-                    <IconButton
-                      size="sm"
-                      label={t('common.openFolder')}
-                      onClick={() => onOpenInFileManager(config.workshopDir)}
-                    >
-                      <FolderOpen size={15} />
-                    </IconButton>
-                  ) : undefined
-                }
-              />
-            </section>
+            <PathsSettingsSection
+              config={config}
+              effectiveConfig={effective}
+              onUpdateDraft={updateDraft}
+              onDetectPath={onDetectPath}
+              onOpenInFileManager={onOpenInFileManager}
+              onNotify={onNotify}
+            />
           )}
 
           {section === 'game' && (
             <GameHookSettingsSection
               effectiveConfig={effective}
-              dirty={
-                draft !== null &&
-                (draft.enableHotplug !== config.enableHotplug ||
-                  draft.enableLiveHotplug !== config.enableLiveHotplug ||
-                  draft.inheritSteamLaunchArgs !== config.inheritSteamLaunchArgs ||
-                  (draft.gameExePath ?? null) !== (config.gameExePath ?? null) ||
-                  draft.gameLaunchArgs !== config.gameLaunchArgs)
-              }
+              dirty={gameDirty}
               busy={busy || filterStatusBusy}
               gameStatus={gameStatus}
               gameBusy={gameBusy}
               lastHotplugReport={lastHotplugReport}
               onUpdateConfig={updateDraft}
-              onSetHotplugEnabled={async (enabled) => {
-                if (busy || filterStatusBusy || gameBusy) return false;
-                const saved = await onSaveConfig(
-                  {
-                    ...config,
-                    enableHotplug: enabled,
-                    enableLiveHotplug: effective.enableLiveHotplug,
-                    inheritSteamLaunchArgs: effective.inheritSteamLaunchArgs,
-                    gameExePath: effective.gameExePath ?? null,
-                    gameLaunchArgs: effective.gameLaunchArgs,
-                  },
-                  false,
-                );
-                if (!saved) {
-                  return false;
-                }
-                setDraft((curr) => {
-                  if (!curr) return null;
-                  const merged: AppConfig = {
-                    ...curr,
-                    enableHotplug: saved.enableHotplug,
-                    enableLiveHotplug: saved.enableLiveHotplug,
-                    inheritSteamLaunchArgs: saved.inheritSteamLaunchArgs,
-                    gameExePath: saved.gameExePath,
-                    gameLaunchArgs: saved.gameLaunchArgs,
-                  };
-                  return configsEqual(merged, saved) ? null : merged;
-                });
-                return true;
-              }}
+              onSetHotplugEnabled={setHotplugEnabled}
               onSaveDraftFirst={flushGameDraft}
               onRefreshGameStatus={onRefreshGameStatus}
               onLaunchGame={onLaunchGame}
@@ -544,274 +258,27 @@ export function SettingsView({
           )}
 
           {section === 'bypass' && (
-            <section className="l4a-section-card">
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.enableDummyBypass')}</span>
-                <Switch
-                  checked={effective.enableDummyBypass}
-                  label={t('settings.enableDummyBypass')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      enableDummyBypass: v,
-                      gameUpdateDummyPolicy: !v ? 'ask' : d.gameUpdateDummyPolicy,
-                    }))
-                  }
-                />
-              </div>
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.autoAdoptNew')}</span>
-                <Switch
-                  checked={effective.autoAdoptNewWorkshopDownloads}
-                  disabled={!effective.enableDummyBypass}
-                  label={t('settings.autoAdoptNew')}
-                  onChange={(v) =>
-                    updateDraft((d) => ({ ...d, autoAdoptNewWorkshopDownloads: v }))
-                  }
-                />
-              </div>
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-                <span className="md-title-small">{t('settings.updatePolicy')}</span>
-                <SegmentedButton<GameUpdateDummyPolicy>
-                  ariaLabel={t('settings.updatePolicy')}
-                  value={effective.gameUpdateDummyPolicy}
-                  onChange={(v) => updateDraft((d) => ({ ...d, gameUpdateDummyPolicy: v }))}
-                  options={[
-                    { value: 'ask', label: t('settings.policy.ask') },
-                    {
-                      value: 'auto_adopt_keep_customizations',
-                      label: t('settings.policy.auto_adopt_keep_customizations'),
-                      disabled: !effective.enableDummyBypass,
-                    },
-                    {
-                      value: 'auto_keep_local_regenerate_dummy',
-                      label: t('settings.policy.auto_keep_local_regenerate_dummy'),
-                      disabled: !effective.enableDummyBypass,
-                    },
-                  ]}
-                />
-              </div>
-            </section>
+            <BypassSettingsSection effectiveConfig={effective} onUpdateDraft={updateDraft} />
           )}
 
           {section === 'downloads' && (
-            <section className="l4a-section-card">
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.concurrency')}</span>
-                <div className="l4a-row-wrap">
-                  <Button
-                    variant="outlined"
-                    size="sm"
-                    disabled={effective.downloadConcurrency <= 1}
-                    onClick={() =>
-                      updateDraft((d) => ({
-                        ...d,
-                        downloadConcurrency: Math.max(1, d.downloadConcurrency - 1),
-                      }))
-                    }
-                  >
-                    −
-                  </Button>
-                  <span className="md-title-medium md-mono" style={{ minWidth: 28, textAlign: 'center' }}>
-                    {effective.downloadConcurrency}
-                  </span>
-                  <Button
-                    variant="outlined"
-                    size="sm"
-                    disabled={effective.downloadConcurrency >= 8}
-                    onClick={() =>
-                      updateDraft((d) => ({
-                        ...d,
-                        downloadConcurrency: Math.min(8, d.downloadConcurrency + 1),
-                      }))
-                    }
-                  >
-                    +
-                  </Button>
-                </div>
-              </div>
-              <div className="l4a-divider" />
-              <div className="l4a-setting-row">
-                <span className="md-title-small">{t('settings.retries')}</span>
-                <div className="l4a-row-wrap">
-                  <Button
-                    variant="outlined"
-                    size="sm"
-                    disabled={effective.maxDownloadRetries <= 0}
-                    onClick={() =>
-                      updateDraft((d) => ({
-                        ...d,
-                        maxDownloadRetries: Math.max(0, d.maxDownloadRetries - 1),
-                      }))
-                    }
-                  >
-                    −
-                  </Button>
-                  <span className="md-title-medium md-mono" style={{ minWidth: 28, textAlign: 'center' }}>
-                    {effective.maxDownloadRetries}
-                  </span>
-                  <Button
-                    variant="outlined"
-                    size="sm"
-                    disabled={effective.maxDownloadRetries >= 10}
-                    onClick={() =>
-                      updateDraft((d) => ({
-                        ...d,
-                        maxDownloadRetries: Math.min(10, d.maxDownloadRetries + 1),
-                      }))
-                    }
-                  >
-                    +
-                  </Button>
-                </div>
-              </div>
-            </section>
+            <DownloadsSettingsSection effectiveConfig={effective} onUpdateDraft={updateDraft} />
           )}
 
           {section === 'sources' && (
-            <>
-              <section className="l4a-section-card">
-                <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-                  {t('settings.sourceOrder')}
-                </span>
-                <div className="l4a-list">
-                  {effective.sourceOrder.map((src, idx) => (
-                    <div
-                      key={src}
-                      className="l4a-list-row"
-                      style={{ minHeight: 50, cursor: 'default' }}
-                    >
-                      <span className="md-pill md-mono" data-tone="secondary">
-                        {idx + 1}
-                      </span>
-                      <span className="md-title-small" style={{ flex: 1 }}>
-                        {t(`settings.provider.${src}`, { defaultValue: src })}
-                      </span>
-                      <IconButton
-                        size="sm"
-                        label={t('common.moveUp')}
-                        disabled={idx === 0}
-                        onClick={() => moveProvider(idx, -1)}
-                      >
-                        <ArrowUp size={15} />
-                      </IconButton>
-                      <IconButton
-                        size="sm"
-                        label={t('common.moveDown')}
-                        disabled={idx === effective.sourceOrder.length - 1}
-                        onClick={() => moveProvider(idx, 1)}
-                      >
-                        <ArrowDown size={15} />
-                      </IconButton>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="l4a-section-card">
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.httpsOnly')}</span>
-                  <Switch
-                    checked={effective.httpsOnly}
-                    label={t('settings.httpsOnly')}
-                    onChange={(v) => updateDraft((d) => ({ ...d, httpsOnly: v }))}
-                  />
-                </div>
-                <TextField
-                  label={t('settings.catalogUrl')}
-                  placeholder={effective.httpsOnly ? 'https://catalog.example.com' : 'http://127.0.0.1:8787'}
-                  value={effective.catalogServerUrl ?? ''}
-                  onChange={(e) =>
-                    updateDraft((d) => ({
-                      ...d,
-                      catalogServerUrl: e.target.value || null,
-                    }))
-                  }
-                />
-              </section>
-
-              <section className="l4a-section-card">
-                <div className="l4a-setting-row">
-                  <div className="l4a-row-wrap">
-                    <span className="md-title-small">{t('settings.sdkStatus')}</span>
-                    <span
-                      className="md-pill"
-                      data-tone={
-                        checkingSteamCaps
-                          ? 'tertiary'
-                          : steamCaps?.bridgeInitialized
-                            ? 'primary'
-                            : 'surface'
-                      }
-                    >
-                      {checkingSteamCaps
-                        ? t('settings.sdkChecking')
-                        : steamCaps?.bridgeInitialized
-                          ? t('settings.sdkReady')
-                          : t('settings.sdkUnavailable')}
-                    </span>
-                    {steamCaps?.bridgeVersion && (
-                      <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-                        v{steamCaps.bridgeVersion}
-                      </span>
-                    )}
-                    {steamCaps?.currentUserSteamId && (
-                      <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
-                        {steamCaps.currentUserSteamId}
-                      </span>
-                    )}
-                  </div>
-                  <Button
-                    variant="tonal"
-                    size="sm"
-                    disabled={checkingSteamCaps}
-                    icon={<RefreshCw size={13} className={checkingSteamCaps ? 'md-spin' : undefined} />}
-                    onClick={onRefreshSteamCaps}
-                  >
-                    {t('settings.refreshSdk')}
-                  </Button>
-                </div>
-                {steamCaps?.lastError && !steamCaps.bridgeInitialized && (
-                  <div className="l4a-path-chip">
-                    <AlertCircle size={14} style={{ color: 'var(--md-sys-color-error)', flexShrink: 0 }} />
-                    <span className="md-body-small selectable">{steamCaps.lastError}</span>
-                  </div>
-                )}
-                <div className="l4a-divider" />
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.disableSdk')}</span>
-                  <Switch
-                    checked={effective.disableSteamworksSdk}
-                    label={t('settings.disableSdk')}
-                    onChange={(v) => updateDraft((d) => ({ ...d, disableSteamworksSdk: v }))}
-                  />
-                </div>
-                <div className="l4a-divider" />
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.forceSdkDownload')}</span>
-                  <Switch
-                    checked={effective.forceSteamworksSdkDownload}
-                    disabled={effective.disableSteamworksSdk}
-                    label={t('settings.forceSdkDownload')}
-                    onChange={(v) =>
-                      updateDraft((d) => ({ ...d, forceSteamworksSdkDownload: v }))
-                    }
-                  />
-                </div>
-              </section>
-            </>
+            <SourcesSettingsSection
+              effectiveConfig={effective}
+              steamCaps={steamCaps}
+              checkingSteamCaps={checkingSteamCaps}
+              onUpdateDraft={updateDraft}
+              onRefreshSteamCaps={onRefreshSteamCaps}
+            />
           )}
 
           {section === 'filter' && (
             <FilterSettingsSection
               effectiveConfig={effective}
-              dirty={
-                draft !== null &&
-                JSON.stringify(normalizeFilterConfigForDirtyCheck(draft.filter)) !==
-                  JSON.stringify(normalizeFilterConfigForDirtyCheck(config.filter))
-              }
+              dirty={filterDirty}
               busy={busy}
               filterStatusBusy={filterStatusBusy}
               localStatus={localFilterStatus}
@@ -822,32 +289,7 @@ export function SettingsView({
               onUpdateFilter={(updater) =>
                 updateDraft((d) => ({ ...d, filter: updater(d.filter) }))
               }
-              onSaveDraftFirst={async () => {
-                if (busy || filterStatusBusy) return null;
-                if (!draft) return config;
-                if (
-                  JSON.stringify(normalizeFilterConfigForDirtyCheck(draft.filter)) ===
-                  JSON.stringify(normalizeFilterConfigForDirtyCheck(config.filter))
-                ) {
-                  return config;
-                }
-                const savedFilterDraft = draft.filter;
-                const saved = await onSaveConfig(
-                  { ...config, filter: savedFilterDraft },
-                  false,
-                );
-                if (saved) {
-                  setDraft((curr) => {
-                    if (!curr) return null;
-                    const merged: AppConfig = {
-                      ...curr,
-                      filter: curr.filter === savedFilterDraft ? saved.filter : curr.filter,
-                    };
-                    return configsEqual(merged, saved) ? null : merged;
-                  });
-                }
-                return saved;
-              }}
+              onSaveDraftFirst={saveFilterDraftFirst}
               onRefreshLocalStatus={onRefreshLocalFilterStatus}
               onTestLocalCommand={onTestLocalFilterCommand}
               onOpenExternalUrl={onOpenExternalUrl}
@@ -875,142 +317,31 @@ export function SettingsView({
           )}
 
           {section === 'appearance' && (
-            <>
-              <section className="l4a-section-card">
-                <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-                  <span className="md-title-small">{t('settings.themeMode')}</span>
-                  <SegmentedButton<ThemeMode>
-                    ariaLabel={t('settings.themeMode')}
-                    value={themePref.mode}
-                    onChange={(mode) => onChangeTheme({ ...themePref, mode })}
-                    options={[
-                      { value: 'system', label: t('settings.theme.system') },
-                      { value: 'light', label: t('settings.theme.light') },
-                      { value: 'dark', label: t('settings.theme.dark') },
-                    ]}
-                  />
-                </div>
-                <div className="l4a-divider" />
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.seedColor')}</span>
-                  <div className="l4a-color-swatches">
-                    {THEME_SEEDS.map((s) => (
-                      <button
-                        key={s.id}
-                        type="button"
-                        className="l4a-swatch"
-                        style={{ backgroundColor: s.swatch }}
-                        data-selected={themePref.seed === s.id ? 'true' : 'false'}
-                        aria-label={s.id}
-                        onClick={() => onChangeTheme({ ...themePref, seed: s.id })}
-                      >
-                        {themePref.seed === s.id && <Check size={15} strokeWidth={2.8} />}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-                <div className="l4a-divider" />
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.language')}</span>
-                  <SegmentedButton<'zh' | 'en'>
-                    ariaLabel={t('settings.language')}
-                    value={language}
-                    onChange={onChangeLanguage}
-                    options={[
-                      { value: 'zh', label: '中文' },
-                      { value: 'en', label: 'English' },
-                    ]}
-                  />
-                </div>
-              </section>
-
-              <section className="l4a-section-card">
-                <div className="l4a-setting-row" style={{ flexWrap: 'wrap' }}>
-                  <span className="md-title-small">{t('settings.addonNamePreference')}</span>
-                  <SegmentedButton<'workshop_title' | 'addon_title' | 'file_name'>
-                    ariaLabel={t('settings.addonNamePreference')}
-                    value={effective.addonNamePreference ?? 'workshop_title'}
-                    onChange={(v) => updateDraft((d) => ({ ...d, addonNamePreference: v }))}
-                    options={[
-                      { value: 'workshop_title', label: t('settings.namePref.workshop_title') },
-                      { value: 'addon_title', label: t('settings.namePref.addon_title') },
-                      { value: 'file_name', label: t('settings.namePref.file_name') },
-                    ]}
-                  />
-                </div>
-                <div className="l4a-divider" />
-                <div className="l4a-setting-row">
-                  <span className="md-title-small">{t('settings.collapseCampaignBundles')}</span>
-                  <Switch
-                    checked={effective.collapseCampaignBundles ?? true}
-                    label={t('settings.collapseCampaignBundles')}
-                    onChange={(v) =>
-                      updateDraft((d) => ({ ...d, collapseCampaignBundles: v }))
-                    }
-                  />
-                </div>
-                <div className="l4a-divider" />
-                <div className="l4a-setting-stack">
-                  <div className="l4a-setting-row l4a-setting-row-top">
-                    <div className="l4a-setting-row-copy">
-                      <span className="md-title-small">
-                        {t('settings.useIdiomaticWeaponNames')}
-                      </span>
-                      <span className="md-body-small l4a-setting-hint">
-                        {t('settings.useIdiomaticWeaponNamesHint')}
-                      </span>
-                    </div>
-                    <Switch
-                      checked={effective.useIdiomaticWeaponNames ?? true}
-                      label={t('settings.useIdiomaticWeaponNames')}
-                      onChange={(v) =>
-                        updateDraft((d) => ({ ...d, useIdiomaticWeaponNames: v }))
-                      }
-                    />
-                  </div>
-                  <ContentTagChips
-                    tags={WEAPON_NAMING_PREVIEW_TAGS}
-                    useIdiomaticWeaponNames={effective.useIdiomaticWeaponNames ?? true}
-                    forceLocale="zh"
-                    className="l4a-setting-preview-tags"
-                  />
-                </div>
-              </section>
-            </>
+            <AppearanceSettingsSection
+              effectiveConfig={effective}
+              themePref={themePref}
+              language={language}
+              onUpdateDraft={updateDraft}
+              onChangeTheme={onChangeTheme}
+              onChangeLanguage={onChangeLanguage}
+            />
           )}
         </div>
       </div>
 
-      {saveBarMounted && (
-        <div
-          className="l4a-settings-save-bar"
-          role="region"
-          aria-label={t('settings.unsavedChanges')}
-          data-state={dirty ? 'open' : 'closing'}
-        >
-          <span className="l4a-settings-save-dot" aria-hidden="true" />
-          <span className="md-label-large">{t('settings.unsavedChanges')}</span>
-          <div className="l4a-spacer" />
-          <Button
-            variant="text"
-            size="sm"
-            disabled={busy || filterStatusBusy || !dirty}
-            onClick={() => setDraft(null)}
-          >
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="filled"
-            size="sm"
-            disabled={busy || filterStatusBusy || !dirty || maxFilenameLengthError}
-            onClick={() => void handleSave()}
-          >
-            {(dirty ? pathsChanged : lastPathsChanged)
-              ? t('settings.saveAndScan')
-              : t('common.save')}
-          </Button>
-        </div>
-      )}
+      <FloatingSaveBar
+        mounted={saveBarMounted}
+        dirty={dirty}
+        disabled={busy || filterStatusBusy}
+        saveDisabled={maxFilenameLengthError}
+        saveLabel={
+          (dirty ? pathsChanged : lastPathsChanged)
+            ? t('settings.saveAndScan')
+            : t('common.save')
+        }
+        onDiscard={discardDraft}
+        onSave={() => void handleSave()}
+      />
     </div>
   );
 }
