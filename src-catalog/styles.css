@@ -1,4 +1,12 @@
-@import './styles/tokens.css';
-@import './styles/layout.css';
-@import './styles/primitives.css';
-@import './styles/overlays.css';
+@import '../src/styles/tokens.css';
+@import '../src/styles/base.css';
+@import '../src/styles/controls.css';
+@import '../src/styles/inputs-progress.css';
+@import '../src/styles/cards-lists.css';
+@import '../src/styles/addon-cover.css';
+@import '../src/styles/overlays.css';
+@import '../src/styles/settings.css';
+@import '../src/styles/detail-sheet.css';
+@import '../src/styles/reconcile.css';
+@import '../src/styles/popups.css';
+@import './styles/catalog.css';

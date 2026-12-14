@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
-import { ExternalLink, RefreshCw, Unlock, X } from 'lucide-react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import { ExternalLink, RefreshCw, Unlock } from 'lucide-react';
 import {
+  buildWorkshopUrl,
   clearItemOverride,
   formatErrorMessage,
   getAdminItemDetail,
@@ -9,11 +10,12 @@ import {
   type AdminItemDetailResponse,
   type AdminItemOverrideRequest,
 } from '../api';
+import { Button, LoadingIndicator, SideSheet } from '../../src/components/m3/primitives';
+import { useCopyToClipboard } from '../../src/shared/useCopyToClipboard';
 import { ItemMetadataSection } from './inspector/ItemMetadataSection';
 import { ItemOverrideForm } from './inspector/ItemOverrideForm';
 import { ItemRevisionsTable } from './inspector/ItemRevisionsTable';
 import { itemStatusTone } from './shared/statusTone';
-import { useCopyToClipboard } from './shared/useCopyToClipboard';
 
 export interface ItemInspectorDrawerProps {
   workshopId: string | null;
@@ -33,12 +35,22 @@ export function ItemInspectorDrawer({
   const [detail, setDetail] = useState<AdminItemDetailResponse | null>(null);
   const [draftGeneration, setDraftGeneration] = useState(0);
   const [busy, setBusy] = useState(false);
-  const { copiedKey, copyText } = useCopyToClipboard(onNotify);
+  const { copiedKey, copyText } = useCopyToClipboard(onNotify, {
+    successMessage: '已复制到剪贴板',
+    errorMessage: '复制失败，请手动选中文本复制',
+  });
 
   const loadDraft = useCallback((res: AdminItemDetailResponse) => {
     setDetail(res);
     setDraftGeneration((g) => g + 1);
   }, []);
+
+  const onCloseRef = useRef(onClose);
+  const onNotifyRef = useRef(onNotify);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+    onNotifyRef.current = onNotify;
+  }, [onClose, onNotify]);
 
   useEffect(() => {
     if (!workshopId) return;
@@ -50,21 +62,22 @@ export function ItemInspectorDrawer({
       })
       .catch((err) => {
         if (!cancelled) {
-          onNotify(formatErrorMessage(err), 'error');
-          onClose();
+          onNotifyRef.current(formatErrorMessage(err), 'error');
+          onCloseRef.current();
         }
       });
 
     return () => {
       cancelled = true;
     };
-  }, [loadDraft, onClose, onNotify, workshopId]);
+  }, [loadDraft, workshopId]);
 
-  if (!workshopId) return null;
-  const activeDetail = detail?.item.workshopId === workshopId ? detail : null;
-  const loading = activeDetail === null;
+  const activeDetail = workshopId && detail?.item.workshopId === workshopId ? detail : null;
+  const loading = Boolean(workshopId) && activeDetail === null;
+  const item = activeDetail?.item;
 
   const handleForceRefresh = async () => {
+    if (!workshopId) return;
     setBusy(true);
     try {
       const next = await refreshAdminItem(workshopId);
@@ -79,6 +92,7 @@ export function ItemInspectorDrawer({
   };
 
   const handleApplyOverride = async (payload: AdminItemOverrideRequest) => {
+    if (!workshopId) return;
     setBusy(true);
     try {
       await overrideCatalogItem(workshopId, payload);
@@ -94,6 +108,7 @@ export function ItemInspectorDrawer({
   };
 
   const handleClearOverride = async () => {
+    if (!workshopId) return;
     setBusy(true);
     try {
       const next = await clearItemOverride(workshopId);
@@ -107,107 +122,107 @@ export function ItemInspectorDrawer({
     }
   };
 
-  const item = activeDetail?.item;
-
   return (
-    <div className="cat-drawer-backdrop" onClick={onClose}>
-      <aside
-        className="cat-drawer"
-        aria-label="工坊条目详情检视器"
-        onClick={(e) => e.stopPropagation()}
-      >
-        <header className="cat-drawer-header">
-          <div>
-            <div className="cat-row" style={{ gap: 6, marginBottom: 4 }}>
-              <span className="cat-mono" style={{ color: 'var(--cat-text-muted)' }}>
-                #{workshopId}
+    <SideSheet
+      open={Boolean(workshopId)}
+      onClose={onClose}
+      closeLabel="关闭"
+      className="cat-inspector-sheet"
+      title={loading ? '正在读取详情…' : (item?.title ?? `Workshop #${workshopId ?? ''}`)}
+      headerTrailing={
+        workshopId ? (
+          <a
+            className="md-btn"
+            data-variant="outlined"
+            data-size="sm"
+            href={buildWorkshopUrl(workshopId)}
+            target="_blank"
+            rel="noreferrer"
+          >
+            <ExternalLink size={13} />
+            <span>Steam 页面</span>
+          </a>
+        ) : undefined
+      }
+    >
+      <div className="md-sheet-body cat-stack" style={{ gap: 16 }}>
+        {workshopId && (
+          <div className="l4a-row-wrap" style={{ gap: 8 }}>
+            <span className="md-body-small md-mono cat-muted">#{workshopId}</span>
+            {item && (
+              <span className="md-pill" data-tone={itemStatusTone(item.status)}>
+                {item.status}
               </span>
-              {item && (
-                <span className="cat-badge" data-tone={itemStatusTone(item.status)}>
-                  {item.status}
-                </span>
-              )}
-              {activeDetail?.isAdminOverride && (
-                <span className="cat-badge" data-tone="warning">
-                  管理员覆写锁定
-                </span>
+            )}
+            {activeDetail?.isAdminOverride && (
+              <span className="md-pill" data-tone="tertiary">
+                管理员覆写锁定
+              </span>
+            )}
+          </div>
+        )}
+
+        {loading && (
+          <div className="l4a-loading-center">
+            <LoadingIndicator label="正在读取详情…" />
+          </div>
+        )}
+
+        {item && activeDetail && (
+          <>
+            <div className="l4a-row-wrap">
+              <Button
+                variant="outlined"
+                size="sm"
+                disabled={busy || activeDetail.isAdminOverride}
+                title={
+                  activeDetail.isAdminOverride
+                    ? '请先解除管理员覆写锁定后再强制重刷'
+                    : '立即向 Steam CM 请求最新元数据与直链'
+                }
+                icon={<RefreshCw size={13} className={busy ? 'md-spin' : undefined} />}
+                onClick={() => void handleForceRefresh()}
+              >
+                从 Steam CM 强制重刷
+              </Button>
+              {activeDetail.isAdminOverride && (
+                <Button
+                  variant="tonal"
+                  tone="error"
+                  size="sm"
+                  disabled={busy}
+                  icon={<Unlock size={13} />}
+                  onClick={() => void handleClearOverride()}
+                >
+                  解除覆写锁定
+                </Button>
               )}
             </div>
-            <h3 style={{ margin: 0, fontSize: 17 }}>
-              {loading ? '正在读取详情…' : (item?.title ?? `Workshop #${workshopId}`)}
-            </h3>
-          </div>
-          <div className="cat-row">
-            <a
-              className="cat-btn cat-btn-sm"
-              href={`https://steamcommunity.com/sharedfiles/filedetails/?id=${encodeURIComponent(workshopId)}`}
-              target="_blank"
-              rel="noreferrer"
-            >
-              <ExternalLink size={13} />
-              <span>Steam 页面</span>
-            </a>
-            <button type="button" className="cat-btn cat-btn-sm" onClick={onClose}>
-              <X size={15} />
-            </button>
-          </div>
-        </header>
 
-        <div className="cat-drawer-body">
-          {item && activeDetail && (
-            <>
-              <div className="cat-row">
-                <button
-                  type="button"
-                  className="cat-btn cat-btn-sm"
-                  disabled={busy || activeDetail.isAdminOverride}
-                  title={
-                    activeDetail.isAdminOverride
-                      ? '请先解除管理员覆写锁定后再强制重刷'
-                      : '立即向 Steam CM 请求最新元数据与直链'
-                  }
-                  onClick={() => void handleForceRefresh()}
-                >
-                  <RefreshCw size={13} className={busy ? 'cat-spin' : undefined} />
-                  <span>从 Steam CM 强制重刷</span>
-                </button>
-                {activeDetail.isAdminOverride && (
-                  <button
-                    type="button"
-                    className="cat-btn cat-btn-sm cat-btn-danger"
-                    disabled={busy}
-                    onClick={() => void handleClearOverride()}
-                  >
-                    <Unlock size={13} />
-                    <span>解除覆写锁定</span>
-                  </button>
-                )}
-              </div>
+            <ItemMetadataSection
+              detail={activeDetail}
+              copiedFileUrl={copiedKey === 'file-url'}
+              onCopyFileUrl={(url) =>
+                void copyText(url, {
+                  key: 'file-url',
+                  successMessage: '下载直链已复制',
+                  errorMessage: '复制失败',
+                })
+              }
+              onSelectWorkshopId={onSelectWorkshopId}
+            />
 
-              <ItemMetadataSection
-                detail={activeDetail}
-                copiedFileUrl={copiedKey === 'file-url'}
-                onCopyFileUrl={(url) =>
-                  void copyText('file-url', url, '下载直链', {
-                    successMessage: '下载直链已复制',
-                    errorMessage: '复制失败',
-                  })
-                }
-                onSelectWorkshopId={onSelectWorkshopId}
-              />
+            <ItemOverrideForm
+              key={`${item.workshopId}-${draftGeneration}`}
+              item={item}
+              busy={busy}
+              onSubmit={handleApplyOverride}
+            />
 
-              <ItemOverrideForm
-                key={`${item.workshopId}-${draftGeneration}`}
-                item={item}
-                busy={busy}
-                onSubmit={handleApplyOverride}
-              />
-
-              <ItemRevisionsTable revisions={activeDetail.revisions} />
-            </>
-          )}
-        </div>
-      </aside>
-    </div>
+            <ItemRevisionsTable revisions={activeDetail.revisions} />
+          </>
+        )}
+      </div>
+    </SideSheet>
   );
 }

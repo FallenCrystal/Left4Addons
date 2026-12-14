@@ -17,6 +17,7 @@ export interface SelectProps<T extends string> {
   value: T;
   options: SelectOption<T>[];
   onChange: (next: T) => void;
+  label?: string;
   ariaLabel?: string;
   icon?: ReactNode;
   variant?: 'outlined' | 'filter';
@@ -24,12 +25,14 @@ export interface SelectProps<T extends string> {
   align?: 'start' | 'end';
   disabled?: boolean;
   className?: string;
+  id?: string;
 }
 
 export function Select<T extends string>({
   value,
   options,
   onChange,
+  label,
   ariaLabel,
   icon,
   variant = 'outlined',
@@ -37,6 +40,7 @@ export function Select<T extends string>({
   align = 'end',
   disabled = false,
   className = '',
+  id,
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
   if (disabled && open) {
@@ -49,7 +53,10 @@ export function Select<T extends string>({
   const rootRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+  const labelRef = useRef<HTMLLabelElement>(null);
   const listboxId = useId();
+  const triggerId = id ?? `${listboxId}-trigger`;
+  const effectiveAriaLabel = ariaLabel ?? label;
 
   useLayoutEffect(() => {
     if (!isOpen || !triggerRef.current || !menuRef.current) return;
@@ -103,7 +110,7 @@ export function Select<T extends string>({
   useDismissableLayer({
     open: isOpen,
     label: 'select',
-    insideRefs: [rootRef, menuRef],
+    insideRefs: [rootRef, menuRef, labelRef],
     scrollContainerRef: menuRef,
     onDismiss: (reason) => {
       setOpen(false);
@@ -176,7 +183,7 @@ export function Select<T extends string>({
       ref={menuRef}
       id={listboxId}
       role="listbox"
-      aria-label={ariaLabel}
+      aria-label={effectiveAriaLabel}
       className="md-select-menu"
       style={menuStyle}
       onMouseDown={(e) => {
@@ -222,7 +229,7 @@ export function Select<T extends string>({
     </div>
   ) : null;
 
-  return (
+  const selectNode = (
     <div
       ref={rootRef}
       className={`md-select ${className}`.trim()}
@@ -233,6 +240,7 @@ export function Select<T extends string>({
     >
       <button
         ref={triggerRef}
+        id={label || id ? triggerId : undefined}
         type="button"
         role="combobox"
         aria-label={ariaLabel}
@@ -269,4 +277,17 @@ export function Select<T extends string>({
       {menuNode && typeof document !== 'undefined' ? createPortal(menuNode, document.body) : menuNode}
     </div>
   );
+
+  if (label) {
+    return (
+      <div className="md-field">
+        <label ref={labelRef} className="md-field-label" htmlFor={triggerId}>
+          {label}
+        </label>
+        {selectNode}
+      </div>
+    );
+  }
+
+  return selectNode;
 }

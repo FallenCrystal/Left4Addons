@@ -3,11 +3,13 @@ import { FileText, KeyRound, RefreshCw, Server } from 'lucide-react';
 import {
   changeAdminPassword,
   formatErrorMessage,
-  formatIsoTime,
+  formatTimestamp,
   getAuditLogs,
   type AuditLogEntry,
   type CatalogOverviewResponse,
 } from '../api';
+import { Button, KvGrid, TextField } from '../../src/components/m3/primitives';
+import { CatalogPageHeader } from './shared/CatalogPageHeader';
 
 export interface SettingsAuditPanelProps {
   overview: CatalogOverviewResponse;
@@ -72,93 +74,92 @@ export function SettingsAuditPanel({
 
   return (
     <>
-      <div className="cat-page-header">
-        <div>
-          <h2 className="cat-page-title">系统配置与安全审计日志</h2>
-          <p className="cat-page-desc">
-            管理 <code className="cat-mono">catalog.toml</code> 持久化配置、修改控制台管理员密码并审阅关键运维事件。
-          </p>
-        </div>
-        <button type="button" className="cat-btn" onClick={reloadLogs}>
-          <RefreshCw size={14} className={loadingLogs ? 'cat-spin' : undefined} />
-          <span>刷新日志</span>
-        </button>
-      </div>
+      <CatalogPageHeader
+        title="管理员账号、配置与审计日志"
+        description={
+          <>
+            管理 <code className="md-mono">catalog.toml</code> 持久化配置、修改控制台管理员密码并审阅关键运维事件。
+          </>
+        }
+        actions={
+          <Button
+            variant="tonal"
+            icon={<RefreshCw size={14} className={loadingLogs ? 'md-spin' : undefined} />}
+            onClick={reloadLogs}
+          >
+            刷新日志
+          </Button>
+        }
+      />
 
       <div className="cat-grid-2">
-        <section className="cat-card">
-          <h3 className="cat-card-title">
+        <section className="l4a-section-card">
+          <h3 className="md-title-medium l4a-row-wrap">
             <Server size={16} />
             <span>实例运行路径</span>
           </h3>
-          <div className="cat-kv-list" style={{ gridTemplateColumns: '1fr' }}>
-            <div className="cat-kv">
-              <span className="cat-kv-k">监听地址 (server.bind)</span>
-              <span className="cat-kv-v cat-mono">{overview.bindAddr}</span>
-            </div>
-            <div className="cat-kv">
-              <span className="cat-kv-k">配置文件路径 (--config)</span>
-              <span className="cat-kv-v cat-mono">{overview.configPath ?? '(内存测试模式)'}</span>
-            </div>
-            <div className="cat-kv">
-              <span className="cat-kv-k">SQLite 数据库路径 (server.db_path)</span>
-              <span className="cat-kv-v cat-mono">{overview.dbPath}</span>
-            </div>
-          </div>
+          <KvGrid
+            style={{ gridTemplateColumns: '1fr' }}
+            items={[
+              { key: 'bind', label: '监听地址 (server.bind)', value: overview.bindAddr, mono: true },
+              {
+                key: 'config',
+                label: '配置文件路径 (--config)',
+                value: overview.configPath ?? '(内存测试模式)',
+                mono: true,
+              },
+              {
+                key: 'db',
+                label: 'SQLite 数据库路径 (server.db_path)',
+                value: overview.dbPath,
+                mono: true,
+              },
+            ]}
+          />
         </section>
 
-        <section className="cat-card">
-          <h3 className="cat-card-title">
+        <section className="l4a-section-card">
+          <h3 className="md-title-medium l4a-row-wrap">
             <KeyRound size={16} />
             <span>修改控制台管理员密码</span>
           </h3>
-          <form
-            onSubmit={(e) => void handlePasswordSubmit(e)}
-            style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
-          >
-            <div className="cat-field">
-              <label className="cat-label">当前密码</label>
-              <input
-                type="password"
-                className="cat-input"
-                autoComplete="current-password"
-                value={currentPassword}
-                onChange={(e) => setCurrentPassword(e.target.value)}
-                required
-              />
+          <form onSubmit={(e) => void handlePasswordSubmit(e)} className="cat-stack">
+            <TextField
+              label="当前密码"
+              type="password"
+              autoComplete="current-password"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              required
+            />
+            <TextField
+              label="新密码 (至少 8 位，保存至 catalog.toml)"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              required
+            />
+            <div>
+              <Button
+                type="submit"
+                variant="filled"
+                icon={<KeyRound size={14} />}
+                disabled={savingPw || !currentPassword || newPassword.length < 8}
+              >
+                {savingPw ? '正在更新…' : '更新密码'}
+              </Button>
             </div>
-            <div className="cat-field">
-              <label className="cat-label">新密码 (至少 8 位，保存至 catalog.toml)</label>
-              <input
-                type="password"
-                className="cat-input"
-                autoComplete="new-password"
-                minLength={8}
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                required
-              />
-            </div>
-            <button
-              type="submit"
-              className="cat-btn cat-btn-primary"
-              style={{ alignSelf: 'flex-start' }}
-              disabled={savingPw || !currentPassword || newPassword.length < 8}
-            >
-              <KeyRound size={14} />
-              <span>{savingPw ? '正在更新…' : '更新密码'}</span>
-            </button>
           </form>
         </section>
       </div>
 
-      <section className="cat-card">
-        <div className="cat-card-header">
-          <h3 className="cat-card-title">
-            <FileText size={16} />
-            <span>审计事件记录 ({logs.length})</span>
-          </h3>
-        </div>
+      <section className="l4a-section-card">
+        <h3 className="md-title-medium l4a-row-wrap">
+          <FileText size={16} />
+          <span>审计事件记录 ({logs.length})</span>
+        </h3>
         <div className="cat-table-wrap">
           <table className="cat-table">
             <thead>
@@ -173,10 +174,7 @@ export function SettingsAuditPanel({
             <tbody>
               {logs.length === 0 ? (
                 <tr>
-                  <td
-                    colSpan={5}
-                    style={{ textAlign: 'center', padding: 28, color: 'var(--cat-text-muted)' }}
-                  >
+                  <td colSpan={5} className="cat-table-empty">
                     暂无审计事件
                   </td>
                 </tr>
@@ -185,31 +183,25 @@ export function SettingsAuditPanel({
                   const wid = entry.workshopId;
                   return (
                     <tr key={entry.id}>
-                      <td style={{ fontSize: 12, whiteSpace: 'nowrap' }}>
-                        {formatIsoTime(entry.createdAt)}
+                      <td className="md-body-small" style={{ whiteSpace: 'nowrap' }}>
+                        {formatTimestamp(entry.createdAt)}
                       </td>
-                      <td className="cat-mono" style={{ fontSize: 12.5 }}>
-                        {entry.actor}
-                      </td>
+                      <td className="md-mono md-body-small">{entry.actor}</td>
                       <td>
-                        <span className="cat-badge" data-tone="info">
+                        <span className="md-pill" data-tone="secondary">
                           {entry.action}
                         </span>
                       </td>
-                      <td className="cat-mono">
+                      <td className="md-mono">
                         {wid ? (
-                          <button
-                            type="button"
-                            className="cat-btn cat-btn-sm cat-mono"
-                            onClick={() => onInspectItem(wid)}
-                          >
+                          <Button variant="outlined" size="sm" onClick={() => onInspectItem(wid)}>
                             #{wid}
-                          </button>
+                          </Button>
                         ) : (
                           '—'
                         )}
                       </td>
-                      <td style={{ fontSize: 12.5 }}>{entry.reason}</td>
+                      <td className="md-body-small">{entry.reason}</td>
                     </tr>
                   );
                 })

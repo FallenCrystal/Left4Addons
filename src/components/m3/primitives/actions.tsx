@@ -1,6 +1,6 @@
 import type { ButtonHTMLAttributes, ReactNode } from 'react';
-import { useTranslation } from 'react-i18next';
 import { Check, X } from 'lucide-react';
+import { usePrimitiveLabel } from './labels';
 
 export interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'filled' | 'tonal' | 'outlined' | 'text' | 'elevated';
@@ -93,7 +93,7 @@ export function FilterChip({
   removeLabel,
   disabled = false,
 }: FilterChipProps) {
-  const { t } = useTranslation();
+  const removePrefix = usePrimitiveLabel('common.remove');
 
   if (onRemove) {
     return (
@@ -116,7 +116,7 @@ export function FilterChip({
           type="button"
           className="md-chip-remove"
           disabled={disabled}
-          aria-label={removeLabel ?? `${t('common.remove')} ${label}`}
+          aria-label={removeLabel ?? `${removePrefix} ${label}`}
           onClick={onRemove}
         >
           <X size={13} />

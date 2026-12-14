@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChevronLeft, ChevronRight, ExternalLink, RefreshCw, Settings, Store } from 'lucide-react';
+import { ExternalLink, RefreshCw, Settings, Store } from 'lucide-react';
 import type {
   AddonSummary,
   DependencyCheckResult,
@@ -12,7 +12,7 @@ import type {
 } from '../../api/ipc';
 import type { LiveDownloadState } from '../../state/useAppController';
 import { useWorkshopDependencyCheck } from '../m3/useWorkshopDependencyCheck';
-import { Button, EmptyState, IconButton, LoadingIndicator } from '../m3/primitives';
+import { Button, EmptyState, LoadingIndicator, PaginationBar } from '../m3/primitives';
 import { MissingSubscriptionsDialog } from './workshop/MissingSubscriptionsDialog';
 import { WorkshopCard } from './workshop/WorkshopCard';
 import { WorkshopDetailSheet } from './workshop/WorkshopDetailSheet';
@@ -250,32 +250,15 @@ export function WorkshopView({
             )}
 
             {search.response && (search.totalPages > 1 || search.searchParams.page > 1) && (
-              <div
-                className="l4a-row-wrap"
-                style={{ justifyContent: 'center', marginTop: 20, gap: 12 }}
-              >
-                <IconButton
-                  variant="outlined"
-                  label={t('common.previous')}
-                  disabled={search.loading || search.searchParams.page <= 1}
-                  onClick={() => search.setPage(Math.max(1, search.searchParams.page - 1))}
-                >
-                  <ChevronLeft size={18} />
-                </IconButton>
-                <span className="md-label-large">
-                  {t('workshop.page', { page: search.displayPage, total: search.totalPages })}
-                </span>
-                <IconButton
-                  variant="outlined"
-                  label={t('common.next')}
-                  disabled={search.loading || search.searchParams.page >= search.totalPages}
-                  onClick={() =>
-                    search.setPage(Math.min(search.totalPages, search.searchParams.page + 1))
-                  }
-                >
-                  <ChevronRight size={18} />
-                </IconButton>
-              </div>
+              <PaginationBar
+                page={search.searchParams.page}
+                totalPages={search.totalPages}
+                label={t('workshop.page', { page: search.displayPage, total: search.totalPages })}
+                disabled={search.loading}
+                prevLabel={t('common.previous')}
+                nextLabel={t('common.next')}
+                onPageChange={search.setPage}
+              />
             )}
           </>
         )}

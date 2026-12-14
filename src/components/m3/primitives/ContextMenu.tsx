@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { useTranslation } from 'react-i18next';
 import { computeFloatingPosition, createPointVirtualElement } from './floatingPosition';
+import { usePrimitiveLabel } from './labels';
 import { overlayStack, useDismissableLayer } from './modalBehavior';
 
 export interface ContextMenuItem {
@@ -50,7 +50,7 @@ function normalizeEntries(entries: ContextMenuEntry[]): ContextMenuEntry[] {
 }
 
 export function ContextMenu({ menu, onClose }: ContextMenuProps) {
-  const { t } = useTranslation();
+  const menuLabel = usePrimitiveLabel('organize.contextMenuLabel', menu?.header || undefined);
   const menuRef = useRef<HTMLDivElement>(null);
   const onCloseRef = useRef(onClose);
   const closedBySelectRef = useRef(false);
@@ -158,7 +158,7 @@ export function ContextMenu({ menu, onClose }: ContextMenuProps) {
       ref={menuRef}
       tabIndex={-1}
       role="menu"
-      aria-label={menu.header || t('organize.contextMenuLabel')}
+      aria-label={menuLabel}
       className="md-context-menu"
       style={{
         left: `${coords.left}px`,

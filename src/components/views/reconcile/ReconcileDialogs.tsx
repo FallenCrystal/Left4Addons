@@ -7,7 +7,7 @@ import type {
   ReconcileIssue,
   ReconcileIssueKind,
 } from '../../../api/ipc';
-import { Button, Dialog } from '../../m3/primitives';
+import { Button, Callout, Dialog } from '../../m3/primitives';
 import { ReconcileKindPill } from './ReconcileIssueRow';
 
 const ALL_ISSUE_KINDS: ReconcileIssueKind[] = [
@@ -124,18 +124,15 @@ export function ReconcileConfirmDialog({
               )}
             </div>
           )}
-          <div
-            className="l4a-callout"
-            data-tone={
-              pendingConfirm.action === 'keep_workshop_delete_loading' ? 'error' : 'info'
-            }
+          <Callout
+            tone={pendingConfirm.action === 'keep_workshop_delete_loading' ? 'error' : 'info'}
+            icon={<Info size={15} style={{ flexShrink: 0, marginTop: 2 }} />}
           >
-            <Info size={15} style={{ flexShrink: 0, marginTop: 2 }} />
             <div className="md-body-small">
               <strong>{t('reconcile.consequence')}：</strong>
               {t(`reconcile.actionHelp.${pendingConfirm.action}`)}
             </div>
-          </div>
+          </Callout>
         </>
       )}
     </Dialog>

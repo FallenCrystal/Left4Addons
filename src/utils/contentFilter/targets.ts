@@ -5,7 +5,10 @@ import type {
   FilterScoreTarget,
   WorkshopItemRecord,
 } from '../../api/ipc';
+import { collectWorkshopImageUrls } from '../../shared/format';
 import { stripVpkExtension } from '../format';
+
+export { collectWorkshopImageUrls };
 
 const UTF8_ENCODER = new TextEncoder();
 const FNV_PRIME = 0x100000001b3n;
@@ -95,17 +98,6 @@ export function collectAddonImageSources(addon: AddonSummary): string[] {
     pushUnique(urls, m.imagePath);
   }
   pushUnique(urls, addon.localCoverImage);
-  return urls;
-}
-
-export function collectWorkshopImageUrls(item: WorkshopItemRecord): string[] {
-  const urls: string[] = [];
-  pushUnique(urls, item.previewUrl);
-  for (const preview of item.previews ?? []) {
-    if (preview.previewType === 0 && preview.url) {
-      pushUnique(urls, preview.url);
-    }
-  }
   return urls;
 }
 

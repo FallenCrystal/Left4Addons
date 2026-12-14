@@ -1,5 +1,6 @@
 import { RotateCcw, SlidersHorizontal } from 'lucide-react';
 import type { CatalogMcpConfigDto, CatalogMcpStatus } from '../../api';
+import { Button, TextAreaField } from '../../../src/components/m3/primitives';
 
 interface DefaultableTextareaProps {
   id: string;
@@ -11,7 +12,7 @@ interface DefaultableTextareaProps {
   placeholder: string;
   maxLength: number;
   minHeight: number;
-  containerClassName: string;
+  boxed?: boolean;
   onChange: (value: string) => void;
   onFillDefault: (defaultValue: string) => void;
   onReset: () => void;
@@ -27,56 +28,48 @@ function DefaultableTextarea({
   placeholder,
   maxLength,
   minHeight,
-  containerClassName,
+  boxed = false,
   onChange,
   onFillDefault,
   onReset,
 }: DefaultableTextareaProps) {
   const isCustom = Boolean(value.trim());
 
-  return (
-    <div className={containerClassName}>
-      <div className="cat-row" style={{ justifyContent: 'space-between' }}>
-        <div className="cat-row" style={{ gap: 8 }}>
-          <label className="cat-label" htmlFor={id}>
-            {label}
-          </label>
-          <span className="cat-badge" data-tone={isCustom ? 'info' : undefined}>
+  const content = (
+    <TextAreaField
+      id={id}
+      label={label}
+      labelTrailing={
+        <div className="l4a-row-wrap" style={{ gap: 6 }}>
+          <span className="md-pill" data-tone={isCustom ? 'secondary' : 'surface'}>
             {isCustom ? '已自定义' : defaultBadgeLabel}
           </span>
-        </div>
-        <div className="cat-row" style={{ gap: 6 }}>
           {defaultValue && (
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              onClick={() => onFillDefault(defaultValue)}
-            >
+            <Button variant="outlined" size="sm" onClick={() => onFillDefault(defaultValue)}>
               {fillButtonLabel}
-            </button>
+            </Button>
           )}
           {isCustom && (
-            <button type="button" className="cat-btn cat-btn-sm" onClick={onReset}>
-              <RotateCcw size={12} />
-              <span>恢复默认</span>
-            </button>
+            <Button variant="outlined" size="sm" icon={<RotateCcw size={12} />} onClick={onReset}>
+              恢复默认
+            </Button>
           )}
         </div>
-      </div>
-      <textarea
-        id={id}
-        className="cat-textarea"
-        style={{ minHeight }}
-        maxLength={maxLength}
-        placeholder={placeholder}
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-      />
-      <span style={{ fontSize: 11.5, color: 'var(--cat-text-dim)' }} className="cat-mono">
-        {value.length} / {maxLength}
-      </span>
-    </div>
+      }
+      hint={
+        <span className="md-mono">
+          {value.length} / {maxLength}
+        </span>
+      }
+      style={{ minHeight }}
+      maxLength={maxLength}
+      placeholder={placeholder}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    />
   );
+
+  return boxed ? <div className="l4a-filter-box">{content}</div> : content;
 }
 
 export interface McpToolSpecCardProps {
@@ -120,16 +113,15 @@ export function McpToolSpecCard({
     }));
 
   return (
-    <section className="cat-card">
-      <div className="cat-card-header">
-        <div>
-          <h3 className="cat-card-title">
-            <SlidersHorizontal size={16} />
-            <span>AI 引导与 ToolSpec 自定义</span>
-          </h3>
-          <div style={{ fontSize: 12, color: 'var(--cat-text-muted)', marginTop: 2 }}>
-            自定义 MCP 全局使用指引（<code className="cat-mono">instructions</code>）与工具描述，指导 AI 推荐模组时先构思具体关键词/合集再核验，避开老图分包刷屏与工坊烂标签。留空自动使用内置默认文案；保存后立即热生效（部分客户端需新建对话或刷新连接器）。
-          </div>
+    <section className="l4a-section-card">
+      <div>
+        <h3 className="md-title-medium l4a-row-wrap">
+          <SlidersHorizontal size={16} />
+          <span>AI 引导与 ToolSpec 自定义</span>
+        </h3>
+        <div className="md-body-small cat-muted" style={{ marginTop: 4 }}>
+          自定义 MCP 全局使用指引（<code className="md-mono">instructions</code>
+          ）与工具描述，指导 AI 推荐模组时先构思具体关键词/合集再核验，避开老图分包刷屏与工坊烂标签。留空自动使用内置默认文案；保存后立即热生效（部分客户端需新建对话或刷新连接器）。
         </div>
       </div>
 
@@ -143,13 +135,12 @@ export function McpToolSpecCard({
         placeholder="留空使用内置 L4D2 最佳实践指引（禁止空搜照搬热门榜第 1 页、合并多卷分包、警惕乱打标签等）。也可点击「填入默认模板以微调」后补充你的个人偏好。"
         maxLength={4000}
         minHeight={132}
-        containerClassName="cat-field"
         onChange={(instructions) => onUpdateDraft((curr) => ({ ...curr, instructions }))}
         onFillDefault={(instructions) => onUpdateDraft((curr) => ({ ...curr, instructions }))}
         onReset={() => onUpdateDraft((curr) => ({ ...curr, instructions: undefined }))}
       />
 
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+      <div className="cat-stack">
         {toolSpecs.map((item) => (
           <DefaultableTextarea
             key={item.key}
@@ -162,7 +153,7 @@ export function McpToolSpecCard({
             placeholder={item.defaultText || '留空使用内置默认工具描述'}
             maxLength={2000}
             minHeight={74}
-            containerClassName="cat-subcard"
+            boxed
             onChange={(value) => setToolDescription(item.key, value)}
             onFillDefault={(defaultText) => setToolDescription(item.key, defaultText)}
             onReset={() => setToolDescription(item.key, undefined)}

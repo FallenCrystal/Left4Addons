@@ -1,9 +1,9 @@
 import type { ReactNode } from 'react';
 import { useEffect, useState, useSyncExternalStore } from 'react';
-import { useTranslation } from 'react-i18next';
 import { M3LoadingIndicator } from '@alerix/m3-loading-indicator/react';
 import { X } from 'lucide-react';
 import { IconButton } from './actions';
+import { usePrimitiveLabel } from './labels';
 
 const LOADING_SIZE_PX = { sm: 18, md: 28, lg: 48 } as const;
 // Match the pre-refactor SVG viewBox ratio (~38/48 = 0.79) and contained 12.5% padding (0.75 * 0.79 ~= 0.60).
@@ -152,11 +152,13 @@ export interface SnackbarData {
 export function Snackbar({
   item,
   onClose,
+  dismissLabel,
 }: {
   item: SnackbarData | null;
   onClose: () => void;
+  dismissLabel?: string;
 }) {
-  const { t } = useTranslation();
+  const resolvedDismissLabel = usePrimitiveLabel('common.dismiss', dismissLabel);
   const [displayed, setDisplayed] = useState<SnackbarData | null>(item);
 
   if (item && item.id !== displayed?.id) {
@@ -200,7 +202,7 @@ export function Snackbar({
         </button>
       )}
       <IconButton
-        label={t('common.dismiss')}
+        label={resolvedDismissLabel}
         size="sm"
         onClick={onClose}
         style={{ color: 'inherit' }}
@@ -224,14 +226,16 @@ export function PersistentToast({
   message,
   actions,
   onClose,
+  closeLabel,
 }: {
   open: boolean;
   icon?: ReactNode;
   message: string;
   actions?: PersistentToastAction[];
   onClose: () => void;
+  closeLabel?: string;
 }) {
-  const { t } = useTranslation();
+  const resolvedCloseLabel = usePrimitiveLabel('common.close', closeLabel);
   if (!open) return null;
 
   return (
@@ -261,7 +265,7 @@ export function PersistentToast({
         </div>
       )}
       <IconButton
-        label={t('common.close')}
+        label={resolvedCloseLabel}
         size="sm"
         onClick={onClose}
         style={{ color: 'inherit' }}

@@ -147,15 +147,13 @@ export function FolderDialog({
           onKeyDown={submitOnEnter(canSubmit, handleSave)}
           autoFocus
         />
-        <div className="md-field">
-          <span className="md-field-label">{t('organize.parentFolder')}</span>
-          <Select<string>
-            ariaLabel={t('organize.parentFolder')}
-            value={effectiveParentId}
-            onChange={handleParentChange}
-            options={parentOptions}
-          />
-        </div>
+        <Select<string>
+          label={t('organize.parentFolder')}
+          ariaLabel={t('organize.parentFolder')}
+          value={effectiveParentId}
+          onChange={handleParentChange}
+          options={parentOptions}
+        />
       </div>
 
       <div className="md-field">

@@ -1,7 +1,12 @@
 import type { AddonBatchReport } from '../api/ipc';
-import { formatBytes, formatErrorMessage } from '../shared/format';
+import {
+  buildWorkshopUrl,
+  formatBytes,
+  formatErrorMessage,
+  formatTimestamp,
+} from '../shared/format';
 
-export { formatBytes, formatErrorMessage };
+export { buildWorkshopUrl, formatBytes, formatErrorMessage, formatTimestamp };
 export {
   formatAddonDisplayName,
   formatBundleMemberLabel,
@@ -34,21 +39,6 @@ export function formatCompactNumber(value?: number): string {
   if (value >= 1_000_000) return `${(value / 1_000_000).toFixed(1)}M`;
   if (value >= 1_000) return `${(value / 1_000).toFixed(1)}K`;
   return String(value);
-}
-
-export function formatTimestamp(value?: number | string | null): string {
-  if (value === undefined || value === null || value === '') return '—';
-  const date =
-    typeof value === 'number'
-      ? new Date(value > 1e12 ? value : value * 1000)
-      : new Date(value);
-  if (Number.isNaN(date.getTime())) return '—';
-  const y = date.getFullYear();
-  const m = String(date.getMonth() + 1).padStart(2, '0');
-  const d = String(date.getDate()).padStart(2, '0');
-  const hh = String(date.getHours()).padStart(2, '0');
-  const mm = String(date.getMinutes()).padStart(2, '0');
-  return `${y}-${m}-${d} ${hh}:${mm}`;
 }
 
 function normalizePositiveU64(digits: string): string | null {
@@ -147,10 +137,6 @@ export function summarizeBatchReport(report: AddonBatchReport): BatchSummaryCoun
     notAttempted,
     hasIssue: failed > 0 || Boolean(report.refreshError),
   };
-}
-
-export function buildWorkshopUrl(workshopId: string): string {
-  return `https://steamcommunity.com/sharedfiles/filedetails/?id=${workshopId}`;
 }
 
 export function buildSteamProtocolUrl(workshopId: string): string {

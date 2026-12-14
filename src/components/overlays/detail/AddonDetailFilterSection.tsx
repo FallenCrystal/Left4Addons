@@ -10,7 +10,7 @@ import type {
 import type { ContentFilterContextValue } from '../../../state/ContentFilterContext';
 import type { resolveLibraryAddonDetailFilter } from '../../../utils/contentFilter';
 import { FlaggedVerdictCallout } from '../../m3/ContentFilterIndicators';
-import { Button, Select, Switch } from '../../m3/primitives';
+import { Button, Callout, Select, Switch } from '../../m3/primitives';
 
 const EXCLUSION_LEVELS: ExclusionDisplayLevel[] = [
   'normal',
@@ -97,8 +97,10 @@ export function AddonDetailFilterSection({
       )}
 
       {exclusion && !exclusion.fingerprintValid && (
-        <div className="l4a-callout" data-tone="error">
-          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />
+        <Callout
+          tone="error"
+          icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />}
+        >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
             <span className="md-label-large">{t('filter.fingerprintInvalidBanner')}</span>
             <span className="md-body-small md-mono">
@@ -126,7 +128,7 @@ export function AddonDetailFilterSection({
               </Button>
             </div>
           </div>
-        </div>
+        </Callout>
       )}
 
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>

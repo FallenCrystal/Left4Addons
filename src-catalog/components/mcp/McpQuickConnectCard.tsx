@@ -1,7 +1,8 @@
 import { useState } from 'react';
 import { Check, Copy, Plug } from 'lucide-react';
 import type { CatalogMcpConfigDto } from '../../api';
-import { useCopyToClipboard } from '../shared/useCopyToClipboard';
+import { Button, SegmentedButton } from '../../../src/components/m3/primitives';
+import { useCopyToClipboard } from '../../../src/shared/useCopyToClipboard';
 import { buildMcpClientJson, buildProxySnippet, deriveEndpoint } from './mcpConfigUtils';
 
 type GuideTab = 'connect' | 'proxy';
@@ -18,92 +19,97 @@ export function McpQuickConnectCard({
   onNotify,
 }: McpQuickConnectCardProps) {
   const [guideTab, setGuideTab] = useState<GuideTab>('connect');
-  const { copiedKey, copyText } = useCopyToClipboard(onNotify);
+  const { copiedKey, copyText } = useCopyToClipboard(onNotify, {
+    errorMessage: '复制失败，请手动选中文本复制',
+  });
 
   const endpointUrl = deriveEndpoint(config, statusEndpoint);
   const clientJson = buildMcpClientJson(endpointUrl);
   const proxySnippet = buildProxySnippet(endpointUrl);
 
   return (
-    <section className="cat-card">
-      <div className="cat-card-header">
-        <h3 className="cat-card-title">
+    <section className="l4a-section-card">
+      <div className="l4a-row-wrap cat-between">
+        <h3 className="md-title-medium l4a-row-wrap">
           <Plug size={16} />
           <span>快速接入指南</span>
         </h3>
-        <div className="cat-tabs" role="tablist" aria-label="客户端接入方式">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={guideTab === 'connect'}
-            className="cat-tab"
-            data-active={guideTab === 'connect' ? 'true' : 'false'}
-            onClick={() => setGuideTab('connect')}
-          >
-            客户端接入
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={guideTab === 'proxy'}
-            className="cat-tab"
-            data-active={guideTab === 'proxy' ? 'true' : 'false'}
-            onClick={() => setGuideTab('proxy')}
-          >
-            反代配置参考
-          </button>
-        </div>
+        <SegmentedButton<GuideTab>
+          ariaLabel="客户端接入方式"
+          value={guideTab}
+          options={[
+            { value: 'connect', label: '客户端接入' },
+            { value: 'proxy', label: '反代配置参考' },
+          ]}
+          onChange={setGuideTab}
+        />
       </div>
 
-      <div className="cat-row" style={{ justifyContent: 'space-between' }}>
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
-          <span className="cat-label">MCP 端点地址（填入客户端的 Server URL）</span>
-          <code className="cat-mono" style={{ fontSize: 13.5 }}>
-            {endpointUrl}
-          </code>
+      <div className="l4a-row-wrap cat-between">
+        <div className="cat-stack-sm" style={{ gap: 2 }}>
+          <span className="md-label-small cat-muted">
+            MCP 端点地址（填入客户端的 Server URL）
+          </span>
+          <code className="md-mono md-body-medium selectable">{endpointUrl}</code>
         </div>
-        <button
-          type="button"
-          className="cat-btn cat-btn-sm"
-          onClick={() => void copyText('endpoint', endpointUrl, 'MCP 端点地址')}
+        <Button
+          variant="outlined"
+          size="sm"
+          icon={copiedKey === 'endpoint' ? <Check size={13} /> : <Copy size={13} />}
+          onClick={() =>
+            void copyText(endpointUrl, {
+              key: 'endpoint',
+              successMessage: 'MCP 端点地址已复制到剪贴板',
+            })
+          }
         >
-          {copiedKey === 'endpoint' ? <Check size={13} /> : <Copy size={13} />}
-          <span>复制端点地址</span>
-        </button>
+          复制端点地址
+        </Button>
       </div>
 
       {guideTab === 'connect' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <div style={{ fontSize: 12.5, color: 'var(--cat-text-muted)' }}>
-            Gemini / Claude / Cursor / VS Code 等客户端仅需填入上述 <code className="cat-mono">/mcp</code>{' '}
+        <div className="cat-stack">
+          <div className="md-body-small cat-muted">
+            Gemini / Claude / Cursor / VS Code 等客户端仅需填入上述{' '}
+            <code className="md-mono">/mcp</code>{' '}
             地址即可连接，无需填写 Token 或密钥；若客户端触发 OAuth 发现流程，服务端会自动动态响应并直接重定向完成授权，不弹出授权确认页。
           </div>
-          <pre className="cat-code-block cat-mono">{clientJson}</pre>
-          <div className="cat-row">
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              onClick={() => void copyText('client-json', clientJson, 'MCP JSON 配置')}
+          <pre className="cat-code-block md-mono selectable">{clientJson}</pre>
+          <div className="l4a-row-wrap">
+            <Button
+              variant="outlined"
+              size="sm"
+              icon={copiedKey === 'client-json' ? <Check size={13} /> : <Copy size={13} />}
+              onClick={() =>
+                void copyText(clientJson, {
+                  key: 'client-json',
+                  successMessage: 'MCP JSON 配置已复制到剪贴板',
+                })
+              }
             >
-              {copiedKey === 'client-json' ? <Check size={13} /> : <Copy size={13} />}
-              <span>复制 JSON</span>
-            </button>
+              复制 JSON
+            </Button>
           </div>
         </div>
       )}
 
       {guideTab === 'proxy' && (
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <pre className="cat-code-block cat-mono">{proxySnippet}</pre>
-          <div className="cat-row">
-            <button
-              type="button"
-              className="cat-btn cat-btn-sm"
-              onClick={() => void copyText('proxy-snippet', proxySnippet, '反代配置参考')}
+        <div className="cat-stack">
+          <pre className="cat-code-block md-mono selectable">{proxySnippet}</pre>
+          <div className="l4a-row-wrap">
+            <Button
+              variant="outlined"
+              size="sm"
+              icon={copiedKey === 'proxy-snippet' ? <Check size={13} /> : <Copy size={13} />}
+              onClick={() =>
+                void copyText(proxySnippet, {
+                  key: 'proxy-snippet',
+                  successMessage: '反代配置参考已复制到剪贴板',
+                })
+              }
             >
-              {copiedKey === 'proxy-snippet' ? <Check size={13} /> : <Copy size={13} />}
-              <span>复制反代示例</span>
-            </button>
+              复制反代示例
+            </Button>
           </div>
         </div>
       )}

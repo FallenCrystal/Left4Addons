@@ -14,6 +14,7 @@ import type { AddonNamePreference, AddonSummary, BundleRecord } from '../../../a
 import { formatBytes } from '../../../utils/format';
 import {
   Button,
+  Callout,
   EmptyState,
   FilterChip,
   IconButton,
@@ -252,8 +253,10 @@ export function FolderExplorerPane({
       )}
 
       {hasSingleConflict && currentNode && (
-        <div className="l4a-callout" data-tone="error">
-          <AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />
+        <Callout
+          tone="error"
+          icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />}
+        >
           <span className="md-body-small" style={{ flex: 1 }}>
             {t('organize.singleConflictBanner', { count: currentNode.activeLogicalUnits })}
           </span>
@@ -265,7 +268,7 @@ export function FolderExplorerPane({
           >
             {t('organize.singleKeepOne')}
           </Button>
-        </div>
+        </Callout>
       )}
 
       <div className="l4a-organize-subtoolbar">
