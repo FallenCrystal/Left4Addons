@@ -2942,3 +2942,188 @@ async fn auto_rename_enforces_l4d2_128_byte_path_limit_and_host_os_snapshot() {
     assert_eq!(report.items[0].outcome, AddonOperationOutcome::Applied);
     assert!(target_path.is_file());
 }
+
+fn write_test_vpk(path: impl AsRef<std::path::Path>, entries: &[(&str, &[u8])]) {
+    use l4a_vpk::{write_vpk, VpkFileToWrite};
+
+    let files: Vec<VpkFileToWrite> = entries
+        .iter()
+        .map(|(rel, content)| {
+            let (dir, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+            let (filename, ext) = file.rsplit_once('.').expect("entry extension");
+            VpkFileToWrite {
+                ext: ext.into(),
+                path: dir.into(),
+                filename: filename.into(),
+                content: content.to_vec(),
+            }
+        })
+        .collect();
+    write_vpk(path, &files).unwrap();
+}
+
+#[test]
+fn scan_detects_vpk_content_tags_and_persists_idiomatic_weapon_setting() {
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    let workshop = loading.join("workshop");
+    std::fs::create_dir_all(&workshop).unwrap();
+
+    write_test_vpk(
+        loading.join("rochelle_voice_and_model.vpk"),
+        &[
+            (
+                "addoninfo.txt",
+                b"\"AddonInfo\" { \"addontitle\" \"Rochelle Anime\" }",
+            ),
+            ("models/survivors/survivor_producer.mdl", b"IDST"),
+            ("sound/player/survivor/voice/producer/hello.wav", b"RIFF"),
+        ],
+    );
+    write_test_vpk(
+        loading.join("weapons_pack.vpk"),
+        &[
+            ("models/v_models/v_pumpshotgun.mdl", b"IDST"),
+            ("models/v_models/v_silenced_smg.mdl", b"IDST"),
+        ],
+    );
+
+    let cfg = AppConfig {
+        loading_dir: loading.to_string_lossy().into_owned(),
+        workshop_dir: workshop.to_string_lossy().into_owned(),
+        ..Default::default()
+    };
+    assert!(cfg.use_idiomatic_weapon_names);
+
+    let engine = make_engine(
+        dir.path(),
+        cfg.clone(),
+        Arc::new(MockSteamBridge::new(false)),
+    );
+    engine.save_config(cfg).unwrap();
+
+    let snap1 = engine.scan().unwrap();
+    let rochelle = snap1
+        .addons
+        .iter()
+        .find(|a| a.title == "Rochelle Anime")
+        .unwrap();
+    assert_eq!(
+        rochelle.content_tags,
+        vec!["survivor:rochelle", "content:model", "content:sound"]
+    );
+    assert!(rochelle.categories.contains(&"Survivor".to_string()));
+    assert!(rochelle.categories.contains(&"Audio".to_string()));
+
+    let weapons = snap1
+        .addons
+        .iter()
+        .find(|a| a.current_file_name.as_deref() == Some("weapons_pack.vpk"))
+        .unwrap();
+    assert_eq!(
+        weapons.content_tags,
+        vec![
+            "weapon:pump_shotgun",
+            "weapon:smg_silenced",
+            "content:model"
+        ]
+    );
+    assert!(weapons.categories.contains(&"Weapon".to_string()));
+
+    // Unchanged rescan must preserve content_tags from SQLite.
+    let snap2 = engine.scan().unwrap();
+    let rochelle2 = snap2
+        .addons
+        .iter()
+        .find(|a| a.title == "Rochelle Anime")
+        .unwrap();
+    assert_eq!(rochelle2.content_tags, rochelle.content_tags);
+
+    let mut updated_cfg = snap2.config;
+    updated_cfg.use_idiomatic_weapon_names = false;
+    assert!(
+        !engine
+            .save_config(updated_cfg)
+            .unwrap()
+            .use_idiomatic_weapon_names
+    );
+    assert!(!engine.snapshot().unwrap().config.use_idiomatic_weapon_names);
+}
+
+#[test]
+fn campaign_part2_asset_packs_with_vgui_fonts_or_dialogue_stay_eligible_for_auto_bundle() {
+    let dir = tempdir().unwrap();
+    let loading = dir.path().join("addons");
+    let workshop = loading.join("workshop");
+    std::fs::create_dir_all(&workshop).unwrap();
+
+    write_test_vpk(
+        loading.join("chernobyl_part1.vpk"),
+        &[
+            (
+                "addoninfo.txt",
+                br#""AddonInfo" { "addontitle" "Chernobyl Part 1" "addonauthor" "ChernobylTeam" "addonContent_Campaign" "1" }"#,
+            ),
+            ("maps/l4d2_chernobyl_01.bsp", b"VBSP"),
+            ("maps/l4d2_chernobyl_02.bsp", b"VBSP"),
+        ],
+    );
+    // Part 2 includes custom non-props model + non-`poster_*` VGUI + font, and Part 3 includes
+    // level props/skybox + campaign survivor voice dialogue without explicit addonContent_Survivor.
+    write_test_vpk(
+        loading.join("chernobyl_part2.vpk"),
+        &[
+            (
+                "addoninfo.txt",
+                br#""AddonInfo" { "addontitle" "Chernobyl Part 2" "addonauthor" "ChernobylTeam" }"#,
+            ),
+            ("models/chernobyl/helicopter.mdl", b"IDST"),
+            ("materials/vgui/chernobyl_logo.vtf", b"VTF\0"),
+            ("resource/chernobyl_font.ttf", b"TTF\0"),
+        ],
+    );
+    write_test_vpk(
+        loading.join("chernobyl_part3.vpk"),
+        &[
+            (
+                "addoninfo.txt",
+                br#""AddonInfo" { "addontitle" "Chernobyl Part 3" "addonauthor" "ChernobylTeam" }"#,
+            ),
+            ("models/props_chernobyl/reactor.mdl", b"IDST"),
+            ("materials/skybox/chernobyl_bk.vtf", b"VTF\0"),
+            (
+                "sound/player/survivor/voice/nick/chernobyl_intro.wav",
+                b"RIFF",
+            ),
+        ],
+    );
+
+    let cfg = AppConfig {
+        loading_dir: loading.to_string_lossy().into_owned(),
+        workshop_dir: workshop.to_string_lossy().into_owned(),
+        ..AppConfig::default()
+    };
+    let engine = make_engine(
+        dir.path(),
+        cfg.clone(),
+        Arc::new(MockSteamBridge::new(false)),
+    );
+    engine.save_config(cfg).unwrap();
+    let snap = engine.scan().unwrap();
+
+    let part2 = snap
+        .addons
+        .iter()
+        .find(|a| a.title == "Chernobyl Part 2")
+        .unwrap();
+    assert!(
+        !part2.categories.contains(&"UI".to_string()),
+        "Part 2 campaign asset pack must not be misclassified as UI: {:?}",
+        part2.categories
+    );
+    assert!(
+        snap.bundles.iter().any(|b| b.member_addon_ids.len() == 3),
+        "Chernobyl Part 1/2/3 should remain grouped into a single campaign bundle: {:?}",
+        snap.bundles
+    );
+}

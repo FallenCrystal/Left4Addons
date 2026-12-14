@@ -127,11 +127,57 @@ pub fn derive_categories_from_info(addon_info: &BTreeMap<String, String>) -> Vec
     cats
 }
 
+fn push_categories_from_content_tags(content_tags: &[String], mut push: impl FnMut(&str)) {
+    let has_world_or_entity = content_tags.iter().any(|tag| {
+        tag.starts_with("survivor:")
+            || tag.starts_with("infected:")
+            || tag.starts_with("weapon:")
+            || tag.starts_with("item:")
+            || matches!(
+                tag.as_str(),
+                "content:campaign"
+                    | "content:map"
+                    | "content:prop"
+                    | "content:model"
+                    | "content:texture"
+                    | "content:skybox"
+            )
+    });
+    let has_audio = content_tags
+        .iter()
+        .any(|t| matches!(t.as_str(), "content:sound" | "content:music"));
+    for tag in content_tags {
+        if tag.starts_with("survivor:") {
+            push("Survivor");
+        } else if tag.starts_with("infected:") {
+            push("Infected");
+        } else if tag.starts_with("weapon:") {
+            push("Weapon");
+        } else {
+            match tag.as_str() {
+                "content:campaign" => push("Campaign"),
+                "content:map" => push("Map"),
+                "content:sound" | "content:music" => push("Audio"),
+                "content:vscript" | "content:script" | "content:mutation" => push("Script"),
+                "content:ui" if !has_world_or_entity => push("UI"),
+                "content:font" | "content:video" if !has_world_or_entity && !has_audio => {
+                    push("UI")
+                }
+                "content:texture" | "content:decal" | "content:skybox" | "content:flashlight" => {
+                    push("Skin")
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
 pub fn merge_categories(
     existing: &[String],
     addon_info: &BTreeMap<String, String>,
     maps: &[MapEntry],
     workshop_tags: &[String],
+    content_tags: &[String],
 ) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut push_unique = |cat: &str| {
@@ -154,6 +200,7 @@ pub fn merge_categories(
         }
         push_unique("Map");
     }
+    push_categories_from_content_tags(content_tags, &mut push_unique);
     for raw_tag in workshop_tags {
         let lower = raw_tag.trim().to_ascii_lowercase();
         match lower.as_str() {

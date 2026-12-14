@@ -1,3 +1,4 @@
+use crate::content::detect_vpk_content_tags;
 use crate::kv::{flatten_kv_strings, parse_key_values};
 use crate::reader::{parse_vpk, read_vpk_entry_from_path, VpkEntry};
 use l4a_protocol::MapEntry;
@@ -26,6 +27,8 @@ pub struct AddonMetadata {
     pub files_count: usize,
     pub content_hash: String,
     pub maps: Vec<MapEntry>,
+    #[serde(default)]
+    pub content_tags: Vec<String>,
     pub error: Option<String>,
 }
 
@@ -109,6 +112,10 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
                 addoninfo_content = String::from_utf8_lossy(&bytes).into_owned();
             }
         }
+    }
+
+    if !crate::dummy::is_dummy_addon_info(&result.addon_info) {
+        result.content_tags = detect_vpk_content_tags(archive.entries.keys().map(String::as_str));
     }
 
     result.content_hash = compute_content_fingerprint(&archive.entries, &addoninfo_content);

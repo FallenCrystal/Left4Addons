@@ -66,7 +66,26 @@ impl BundleCandidate {
             .iter()
             .any(|c| matches!(c.as_str(), "Survivor" | "Weapon" | "Infected" | "UI"));
         let exclusively_non_campaign = !has_campaign_signal && has_non_campaign_major;
+        let has_level_asset_tag = addon.content_tags.iter().any(|t| {
+            matches!(
+                t.as_str(),
+                "content:prop" | "content:skybox" | "content:color_correction"
+            )
+        });
+        let has_explicit_survivor_or_ui =
+            crate::db::repo::derive_categories_from_info(&addon.addon_info)
+                .iter()
+                .any(|c| matches!(c.as_str(), "Survivor" | "UI"))
+                || snap.is_some_and(|s| {
+                    s.tags.iter().any(|t| {
+                        matches!(
+                            t.trim().to_ascii_lowercase().as_str(),
+                            "survivor" | "survivors" | "ui" | "hud"
+                        )
+                    })
+                });
         let is_pure_survivor_or_ui = !has_campaign_signal
+            && (has_explicit_survivor_or_ui || !has_level_asset_tag)
             && addon
                 .categories
                 .iter()

@@ -283,6 +283,19 @@ class PreviewEngine {
       fileSize: meta.fileSize ?? existing?.fileSize ?? 0,
       filesCount: existing?.filesCount ?? 1,
       categories: existing?.categories?.length ? existing.categories : meta.tags,
+      contentTags:
+        existing?.contentTags ??
+        meta.tags
+          .map((tag) => {
+            const lower = tag.toLowerCase();
+            if (lower.includes('campaign')) return 'content:campaign';
+            if (lower.includes('map')) return 'content:map';
+            if (lower.includes('ui') || lower.includes('hud')) return 'content:ui';
+            if (lower.includes('sound') || lower.includes('audio')) return 'content:sound';
+            if (lower.includes('script')) return 'content:vscript';
+            return 'content:model';
+          })
+          .filter((v, idx, arr) => arr.indexOf(v) === idx),
       maps: existing?.maps ?? [],
       dependencies: meta.dependencies,
       hasDummyBypass: this.state.config.enableDummyBypass,

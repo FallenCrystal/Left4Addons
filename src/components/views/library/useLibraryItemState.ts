@@ -10,26 +10,35 @@ import {
   formatRedactedAddonLabel,
   getFilteredAddonFallbackCover,
   resolveLibraryAddonCardFilter,
+  shouldRedactAddonContentTags,
 } from '../../../utils/contentFilter';
 import { formatAddonDisplayName } from '../../../utils/format';
 import type { LiveDownloadState } from '../../../state/useAppController';
 import { resolveBundleCardState } from '../organize/helpers';
 import type { FolderBadgeInfo } from '../organize/treeHelpers';
-import { isRemoteUnavailable, summarizeBundle, type LibraryDisplayItem } from './helpers';
+import {
+  isRemoteUnavailable,
+  resolveFilteredBundleContentTags,
+  summarizeBundle,
+  type LibraryDisplayItem,
+} from './helpers';
 
 export type LibraryFolderBadgeInfo = FolderBadgeInfo;
 
 export interface LibraryItemsViewProps {
   displayItems: LibraryDisplayItem[];
   namePreference: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   validSelectedIds: Set<string>;
   batchMode: boolean;
   liveDownloads: Record<string, LiveDownloadState>;
   busy: boolean;
   forceShowHiddenCards?: boolean;
+  activeContentTag?: string;
   getFolderBadge?: (entry: LibraryDisplayItem) => LibraryFolderBadgeInfo | null;
   onOpenFolder?: (folderId: string) => void;
   getPriorityRank?: (entry: LibraryDisplayItem) => number | null;
+  onSelectContentTag?: (tag: string) => void;
   onToggleSelect: (id: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -74,6 +83,12 @@ export function useLibraryBundleItemState({
   const authorText = coverPres.redactAuthor
     ? t('filter.redactedAuthor')
     : coverPres.author || t('common.unknown');
+  const contentTags = resolveFilteredBundleContentTags(
+    visibleMembers,
+    coverPres,
+    filterCtx,
+    forceShowHiddenCards,
+  );
 
   return {
     summary,
@@ -87,6 +102,7 @@ export function useLibraryBundleItemState({
     bundleDisplayName: displayName,
     visibleMapsCount,
     authorText,
+    contentTags,
     revealAll,
   };
 }
@@ -114,6 +130,7 @@ export function useLibraryAddonItemState({
     ? t('filter.redactedAuthor')
     : addon.author || t('common.unknown');
   const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
+  const contentTags = shouldRedactAddonContentTags(cardFilter) ? undefined : addon.contentTags;
 
   return {
     filterCtx,
@@ -124,6 +141,7 @@ export function useLibraryAddonItemState({
     displayName,
     authorText,
     description,
+    contentTags,
     installed: addon.installState === 'installed',
     remoteUnavailable: isRemoteUnavailable(addon),
     reveal: () => filterCtx.revealCard(cardKey),

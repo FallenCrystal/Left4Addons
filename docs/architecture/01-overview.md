@@ -22,7 +22,7 @@
 flowchart TD
     Proto["l4a-protocol (纯类型与 ID 契约)"]
     Logging["l4a-logging (日志滚动与网络/进程审计)"]
-    Vpk["l4a-vpk (VPK 读写 / KV 解析 / Dummy v2)"]
+    Vpk["l4a-vpk (VPK 读写 / KV 解析 / 内容标签识别 / Dummy v2)"]
     Bridge["l4a-steam-bridge (独立 Steamworks cdylib)"]
     Hook["l4a-game-hook (游戏内热插拔 DLL)"]
     Core["l4a-core (本地引擎 / mirror / steam / workshop / filter / SQLite)"]

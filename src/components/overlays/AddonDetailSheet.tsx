@@ -22,6 +22,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Store,
+  Tag,
   Trash2,
 } from 'lucide-react';
 import type {
@@ -47,6 +48,7 @@ import {
   resolveBundleCoverPresentation,
   resolveLibraryAddonCardFilter,
   resolveLibraryAddonDetailFilter,
+  shouldRedactAddonContentTags,
   workshopFilterKey,
 } from '../../utils/contentFilter';
 import {
@@ -58,6 +60,7 @@ import {
   resolveAddonMetadataTitle,
 } from '../../utils/format';
 import { AddonCover } from '../m3/AddonCover';
+import { ContentTagChips } from '../m3/ContentTagChips';
 import { FilterFailureBadge } from '../m3/ContentFilterIndicators';
 import { WorkshopDependenciesSection } from '../m3/WorkshopDependenciesSection';
 import { useWorkshopDependencyCheck } from '../m3/useWorkshopDependencyCheck';
@@ -88,6 +91,7 @@ export interface AddonDetailSheetProps {
   addons?: AddonSummary[];
   liveDownloads?: Record<string, LiveDownloadState>;
   namePreference?: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   bundles: BundleRecord[];
   folders: AddonFolder[];
   folderBadge?: FolderBadgeInfo | null;
@@ -105,6 +109,7 @@ export interface AddonDetailSheetProps {
     options?: { silent?: boolean },
   ) => Promise<DependencyCheckResult | null>;
   onSelectAddon?: (addon: AddonSummary) => void;
+  onSelectContentTag?: (tag: string) => void;
   onMoveToFolder: (addon: AddonSummary) => void;
   onRemoveFromFolder: (addonId: string) => void;
   onSaveLoadOrder?: (addonIds: string[]) => Promise<boolean>;
@@ -135,6 +140,7 @@ export function AddonDetailSheet({
   addons = [],
   liveDownloads = {},
   namePreference = 'workshop_title',
+  useIdiomaticWeaponNames = true,
   bundles,
   folders,
   folderBadge,
@@ -149,6 +155,7 @@ export function AddonDetailSheet({
   onUpdate,
   onCheckDependencies,
   onSelectAddon,
+  onSelectContentTag,
   onMoveToFolder,
   onRemoveFromFolder,
   onSaveLoadOrder,
@@ -681,13 +688,46 @@ export function AddonDetailSheet({
               )}
             </div>
 
+            {!detailFilter.redactText && addon.contentTags && addon.contentTags.length > 0 && (
+              <div className="l4a-detail-tags-section">
+                <span className="l4a-detail-tags-label">
+                  <Tag size={12} />
+                  {t('detail.detectedContent')}
+                </span>
+                <ContentTagChips
+                  tags={addon.contentTags}
+                  useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+                  interactive={
+                    Boolean(onSelectContentTag) &&
+                    !shouldRedactAddonContentTags(resolveLibraryAddonCardFilter(addon, filterCtx), {
+                      includeHidden: true,
+                    })
+                  }
+                  selectionMode="action"
+                  onSelectTag={
+                    onSelectContentTag
+                      ? (tag) => {
+                          onClose();
+                          onSelectContentTag(tag);
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+            )}
+
             {addon.categories.length > 0 && (
-              <div className="md-chip-row">
-                {addon.categories.map((cat) => (
-                  <span key={cat} className="md-pill" data-tone="secondary">
-                    {t(`categories.${cat}`, { defaultValue: cat })}
-                  </span>
-                ))}
+              <div className="l4a-detail-tags-section">
+                {addon.contentTags && addon.contentTags.length > 0 && !detailFilter.redactText && (
+                  <span className="l4a-detail-tags-label">{t('detail.categoriesLabel')}</span>
+                )}
+                <div className="md-chip-row">
+                  {addon.categories.map((cat) => (
+                    <span key={cat} className="md-pill" data-tone="secondary">
+                      {t(`categories.${cat}`, { defaultValue: cat })}
+                    </span>
+                  ))}
+                </div>
               </div>
             )}
 

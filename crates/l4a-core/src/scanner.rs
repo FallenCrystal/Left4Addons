@@ -260,7 +260,13 @@ pub(crate) fn scan_and_commit<T>(
                 .get(&next.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            next.categories = merge_categories(stored_cats, &next.addon_info, &next.maps, &[]);
+            next.categories = merge_categories(
+                stored_cats,
+                &next.addon_info,
+                &next.maps,
+                &[],
+                &next.content_tags,
+            );
             if next
                 .local_cover_image
                 .as_deref()
@@ -570,7 +576,7 @@ fn build_addon_summary(
         .get("addonversion")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
-    let categories = merge_categories(&[], &meta.addon_info, &meta.maps, &[]);
+    let categories = merge_categories(&[], &meta.addon_info, &meta.maps, &[], &meta.content_tags);
     let local_cover = meta
         .image_path
         .or_else(|| {
@@ -609,6 +615,7 @@ fn build_addon_summary(
         cover_image: remote_cover.or_else(|| local_cover.clone()),
         local_cover_image: local_cover,
         categories,
+        content_tags: meta.content_tags,
         maps: meta.maps,
         dependencies: prev.map(|p| p.dependencies.clone()).unwrap_or_default(),
         has_dummy_bypass: false,

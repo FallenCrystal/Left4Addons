@@ -4523,4 +4523,228 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       screen.queryByText('Hotplug connected. Reload addons now to apply the new load order?'),
     ).toBeNull();
   });
+
+  it('displays VPK content tags, filters by tag/search alias, and toggles idiomatic Chinese weapon names in Settings', async () => {
+    setAppLanguage('zh');
+    render(<App />);
+
+    const workspace = within(screen.getByRole('main'));
+    expect(await workspace.findByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+
+    // Survivors & Special Infected remain English in Chinese UI, while content types localize
+    expect(workspace.getByRole('button', { name: '按标签筛选：Rochelle' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：Tank' })).toBeTruthy();
+    expect(
+      workspace.getAllByRole('button', { name: '按标签筛选：声音包' }).length,
+    ).toBeGreaterThan(0);
+
+    // Chinese weapon tags use idiomatic nicknames by default (木喷, 微冲)
+    const pumpChip = workspace.getByRole('button', { name: '按标签筛选：木喷' });
+    expect(pumpChip).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：微冲' })).toBeTruthy();
+
+    // Clicking a content tag chip filters the Library list to matching addons
+    fireEvent.click(pumpChip);
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+    // Clicking the active chip again clears the tag filter
+    fireEvent.click(workspace.getByRole('button', { name: '按标签筛选：木喷' }));
+    expect(workspace.getByText('Local Custom Soundboard')).toBeTruthy();
+
+    // Searching by idiomatic nickname or literal translation both match
+    const searchInput = workspace.getByPlaceholderText('名称、作者、ID、地图 ID、文件名');
+    fireEvent.change(searchInput, { target: { value: '微冲' } });
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+    fireEvent.change(searchInput, { target: { value: '' } });
+
+    // Opening AddonDetailSheet displays all detected VPK content tags and allows jump-filtering
+    fireEvent.click(workspace.getByRole('button', { name: 'Tactical M4A1 SOPMOD' }));
+    const sheet = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    expect(within(sheet).getByText('包内检测内容')).toBeTruthy();
+    expect(within(sheet).getByRole('button', { name: '按标签筛选：木喷' })).toBeTruthy();
+    expect(within(sheet).getByRole('button', { name: '按标签筛选：微冲' })).toBeTruthy();
+    expect(within(sheet).getByRole('button', { name: '按标签筛选：模型' })).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Toggle Idiomatic Chinese Weapon Names OFF in Settings -> Appearance
+    const rail = within(screen.getByRole('navigation', { name: '主导航' }));
+    fireEvent.click(rail.getByRole('button', { name: '设置' }));
+    fireEvent.click(await workspace.findByRole('button', { name: '外观与语言' }));
+
+    // Live preview shows idiomatic names before toggling
+    expect(workspace.getByText('木喷')).toBeTruthy();
+    expect(workspace.getByText('铁喷')).toBeTruthy();
+    expect(workspace.getByText('一代连喷')).toBeTruthy();
+    expect(workspace.getByText('二代连喷')).toBeTruthy();
+    expect(workspace.getByText('微冲')).toBeTruthy();
+
+    const idiomaticSwitch = workspace.getByRole('switch', { name: '武器标签使用地道简称' });
+    fireEvent.click(idiomaticSwitch);
+
+    // Live preview updates immediately to literal Chinese names
+    expect(workspace.getByText('泵式霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('铬式霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('自动霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('多功能霰弹枪')).toBeTruthy();
+    expect(workspace.getByText('消音冲锋枪')).toBeTruthy();
+
+    fireEvent.click(await screen.findByRole('button', { name: '保存' }));
+    await waitFor(() => expect(screen.queryByRole('button', { name: '保存' })).toBeNull());
+
+    // Return to Library and verify weapon tags switched to literal names while Rochelle stays English
+    fireEvent.click(rail.getByRole('button', { name: '组件库' }));
+    expect(await workspace.findByRole('button', { name: '按标签筛选：泵式霰弹枪' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：消音冲锋枪' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：Rochelle' })).toBeTruthy();
+
+    // Switch to List View and ensure tags also render cleanly there
+    fireEvent.click(workspace.getByRole('button', { name: '列表' }));
+    expect(workspace.getByRole('button', { name: '按标签筛选：泵式霰弹枪' })).toBeTruthy();
+    expect(workspace.getByRole('button', { name: '按标签筛选：Rochelle' })).toBeTruthy();
+
+    // Clicking a tag from AddonDetailSheet, clicking Library in NavRail, clearing filter,
+    // and clicking a tag from AddonDetailSheet a second time must work (no nonce collision).
+    fireEvent.click(workspace.getByRole('button', { name: /Tactical M4A1 SOPMOD/ }));
+    const sheet2 = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    fireEvent.click(within(sheet2).getByRole('button', { name: '按标签筛选：泵式霰弹枪' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Tactical M4A1 SOPMOD' })).toBeNull());
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+
+    fireEvent.click(rail.getByRole('button', { name: '组件库' }));
+    fireEvent.click(workspace.getByRole('button', { name: '按标签筛选：泵式霰弹枪' }));
+    expect(workspace.getByText('Local Custom Soundboard')).toBeTruthy();
+
+    fireEvent.click(workspace.getByRole('button', { name: /Tactical M4A1 SOPMOD/ }));
+    const sheet3 = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    fireEvent.click(within(sheet3).getByRole('button', { name: '按标签筛选：消音冲锋枪' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: 'Tactical M4A1 SOPMOD' })).toBeNull());
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+  });
+
+  it('redacts contentTags on hidden cards and keeps revealed hidden card tags searchable and filterable', async () => {
+    setTauriMode(true);
+    const snapshot = await previewEngine.getDashboardSnapshot();
+    const target = snapshot.addons.find((a) => a.title === 'Tactical M4A1 SOPMOD')!;
+    snapshot.config.filter = {
+      ...snapshot.config.filter,
+      enabled: true,
+      applyToLibrary: true,
+      flaggedAction: 'hide_card',
+      subdivideModalities: true,
+    };
+    const policySignature = computeFilterPolicySignature(snapshot.config.filter);
+    snapshot.filterPolicySignature = policySignature;
+    const evaluatedAt = new Date().toISOString();
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'evaluate_filter_items') {
+        const targets = (args?.targets as FilterEvaluationTarget[]) ?? [];
+        return {
+          policySignature,
+          cacheGeneration: 0,
+          items: targets.map(({ targetKey, revisionHint }) => {
+            const flagged = targetKey === `addon:${target.id}`;
+            const score = flagged ? 0.94 : 0.01;
+            return {
+              targetKey,
+              status: 'completed' as const,
+              complete: true,
+              verdict: {
+                targetKey,
+                revisionHint,
+                flagged,
+                decisionSource: flagged ? ('model_direct_flag' as const) : ('model_safe' as const),
+                evaluatedScore: score,
+                probabilities: { prob: score, goreProb: 0.01, nsfwProb: flagged ? 0.94 : 0.005 },
+                textSensitive: false,
+                titleSensitive: false,
+                descriptionSensitive: false,
+                imageSensitive: flagged,
+                sensitiveImageIndices: flagged ? [0] : [],
+                evaluatedImageIndices: flagged ? [0] : [],
+                complete: true,
+                evaluatedAt,
+              },
+            };
+          }),
+        };
+      }
+      if (cmd === 'get_game_instance_status') return createDefaultGameInstanceStatus();
+      return structuredClone(snapshot);
+    });
+
+    render(<App />);
+    const workspace = within(screen.getByRole('main'));
+    expect(await workspace.findByText('Local Custom Soundboard')).toBeTruthy();
+
+    await waitFor(() => expect(workspace.queryByText('Tactical M4A1 SOPMOD')).toBeNull());
+    fireEvent.click(workspace.getByRole('combobox', { name: 'Content' }));
+    const listbox = await screen.findByRole('listbox');
+    expect(within(listbox).queryByText('Pump Shotgun')).toBeNull();
+    expect(within(listbox).queryByText('Silenced SMG')).toBeNull();
+    expect(within(listbox).getByText('Rochelle')).toBeTruthy();
+    fireEvent.keyDown(window, { key: 'Escape' });
+
+    // Searching by the hidden addon's tag alias must NOT match it or leak via filteredOutCount
+    const searchInput = workspace.getByPlaceholderText('Title, author, ID, map ID, filename');
+    fireEvent.change(searchInput, { target: { value: '木喷' } });
+    expect(workspace.queryByText('Tactical M4A1 SOPMOD')).toBeNull();
+    expect(workspace.queryByText(/filtered/i)).toBeNull();
+    fireEvent.change(searchInput, { target: { value: '' } });
+
+    // Show filtered cards and reveal the blurred card: its tags become searchable and clickable without hiding it
+    fireEvent.click(await workspace.findByRole('button', { name: /1 filtered/i }));
+    fireEvent.click(await workspace.findByRole('button', { name: /click to show text/i }));
+    expect(await workspace.findByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+
+    fireEvent.change(searchInput, { target: { value: '木喷' } });
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    fireEvent.change(searchInput, { target: { value: '' } });
+
+    fireEvent.click(workspace.getByRole('button', { name: 'Filter by tag: Pump Shotgun' }));
+    expect(workspace.getByText('Tactical M4A1 SOPMOD')).toBeTruthy();
+    expect(workspace.queryByText('Local Custom Soundboard')).toBeNull();
+
+    // Detail sheet renders tags read-only when the addon is hidden in default Library browse
+    fireEvent.click(workspace.getByRole('button', { name: 'Tactical M4A1 SOPMOD' }));
+    const detailSheet = await screen.findByRole('dialog', { name: 'Tactical M4A1 SOPMOD' });
+    expect(within(detailSheet).getByText('Pump Shotgun')).toBeTruthy();
+    expect(
+      within(detailSheet).queryByRole('button', { name: 'Filter by tag: Pump Shotgun' }),
+    ).toBeNull();
+  });
+
+  it('clears stale content tag filter when navigating to Organize via folder badge and opening another bundle in Library', async () => {
+    setAppLanguage('en');
+    render(<App />);
+
+    const workspace = within(screen.getByRole('main'));
+    expect(await workspace.findByText('Local Custom Soundboard')).toBeTruthy();
+    expect(workspace.getByText('Chernobyl: Chapter One')).toBeTruthy();
+
+    // Open Local Custom Soundboard detail sheet and trigger content tag filter (`survivor:rochelle`).
+    fireEvent.click(workspace.getByRole('button', { name: 'Local Custom Soundboard' }));
+    const detailSheet = await screen.findByRole('dialog', { name: 'Local Custom Soundboard' });
+    fireEvent.click(within(detailSheet).getByRole('button', { name: 'Filter by tag: Rochelle' }));
+
+    await waitFor(() => expect(workspace.queryByText('Chernobyl: Chapter One')).toBeNull());
+    expect(workspace.getByText('Local Custom Soundboard')).toBeTruthy();
+
+    // Leave Library via the card's folder badge (non-NavRail navigation to Organize).
+    fireEvent.click(workspace.getByRole('button', { name: /Audio & Atmosphere/i }));
+
+    // Open Bundles view in Organize and click "Open in Library" on Chernobyl: Chapter One.
+    fireEvent.click(await workspace.findByRole('button', { name: /^Bundles/i }));
+    const openInLibraryBtns = await workspace.findAllByRole('button', { name: 'Open in Library' });
+    fireEvent.click(openInLibraryBtns[0]);
+
+    // Stale Rochelle tag request must be cleared so Chernobyl bundle parts render instead of empty.
+    expect(await workspace.findByText('Chernobyl Assets Pack')).toBeTruthy();
+    const titles = Array.from(document.querySelectorAll('.l4a-addon-title')).map(
+      (el) => el.textContent,
+    );
+    expect(titles).toContain('Chernobyl: Chapter One');
+  });
 });

@@ -15,6 +15,7 @@ import type {
   BundleCoverPresentation,
   resolveLibraryAddonCardFilter,
 } from '../../../utils/contentFilter';
+import { ContentTagChips } from '../../m3/ContentTagChips';
 import { FilterFailureBadge, FilterStatusPills } from '../../m3/ContentFilterIndicators';
 import { Button, IconButton, Switch } from '../../m3/primitives';
 import {
@@ -22,6 +23,43 @@ import {
   resolveLibraryMetadataTitle,
   type BundleSummaryInfo,
 } from './helpers';
+
+export function PriorityRankPill({ rank }: { rank: number | null }) {
+  if (rank === null) return null;
+  return (
+    <span className="md-pill md-mono" data-tone={rank === 1 ? 'primary' : 'secondary'}>
+      #{rank}
+    </span>
+  );
+}
+
+export function LibraryCardContentTags({
+  tags,
+  useIdiomaticWeaponNames = true,
+  activeTag,
+  onSelectTag,
+  onOverflowClick,
+}: {
+  tags?: readonly string[];
+  useIdiomaticWeaponNames?: boolean;
+  activeTag?: string;
+  onSelectTag?: (tag: string) => void;
+  onOverflowClick: () => void;
+}) {
+  if (!tags || tags.length === 0) return null;
+  return (
+    <ContentTagChips
+      tags={tags}
+      useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+      maxVisible={3}
+      compact
+      interactive={Boolean(onSelectTag)}
+      activeTag={activeTag}
+      onSelectTag={onSelectTag}
+      onOverflowClick={onOverflowClick}
+    />
+  );
+}
 
 export function BundlePartialStatusPill({
   visibleSummary,

@@ -20,6 +20,7 @@ export interface BundleDetailSheetProps {
   bundle: BundleRecord | null;
   addonsById: Map<string, AddonSummary>;
   namePreference: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   liveDownloads: Record<string, LiveDownloadState>;
   busy: boolean;
   bundleTab: 'members' | 'maps';
@@ -27,6 +28,7 @@ export interface BundleDetailSheetProps {
   folderBadge?: FolderBadgeInfo | null;
   onMoveToFolder?: (addonIds: string[]) => void;
   onRemoveFromFolder?: (addonIds: string[]) => void;
+  onSelectContentTag?: (tag: string) => void;
   onBundleTabChange: (tab: 'members' | 'maps') => void;
   onClose: () => void;
   onSelectAddon: (addon: AddonSummary) => void;
@@ -44,13 +46,15 @@ export function BundleDetailSheet({
   bundle,
   addonsById,
   namePreference,
+  useIdiomaticWeaponNames = true,
   liveDownloads,
   busy,
   bundleTab,
-  forceShowHiddenCards,
+  forceShowHiddenCards = false,
   folderBadge,
   onMoveToFolder,
   onRemoveFromFolder,
+  onSelectContentTag,
   onBundleTabChange,
   onClose,
   onSelectAddon,
@@ -70,6 +74,7 @@ export function BundleDetailSheet({
       bundle={bundle}
       addonsById={addonsById}
       namePreference={namePreference}
+      useIdiomaticWeaponNames={useIdiomaticWeaponNames}
       busy={busy}
       activeTab={bundleTab}
       onTabChange={onBundleTabChange}
@@ -81,6 +86,7 @@ export function BundleDetailSheet({
       closeOnSelectAddon
       onMoveToFolder={onMoveToFolder}
       onRemoveFromFolder={onRemoveFromFolder}
+      onSelectContentTag={onSelectContentTag}
       onClose={onClose}
       onSelectAddon={onSelectAddon}
       onToggleSingle={onToggleSingle}

@@ -13,6 +13,8 @@ import {
   BundlePartialStatusPill,
   BundleStatusPills,
   BundleTrailingControls,
+  LibraryCardContentTags,
+  PriorityRankPill,
 } from './LibraryItemShared';
 import {
   useLibraryAddonItemState,
@@ -40,12 +42,15 @@ function BundleGridCard({
 }) {
   const { bundle, allMembers, allKnownMembers, visibleMembers } = entry;
   const {
+    useIdiomaticWeaponNames = true,
     validSelectedIds,
     batchMode,
     showBatchBar,
     busy,
     forceShowHiddenCards = false,
+    activeContentTag,
     onOpenFolder,
+    onSelectContentTag,
     onToggleSelectMany,
     onInspectBundle,
     onBatchToggle,
@@ -64,6 +69,7 @@ function BundleGridCard({
     bundleDisplayName,
     visibleMapsCount,
     authorText,
+    contentTags,
     revealAll,
   } = useLibraryBundleItemState({
     bundle,
@@ -128,14 +134,7 @@ function BundleGridCard({
               />
             </div>
             <div className="l4a-status-pills">
-              {priorityRank !== null && (
-                <span
-                  className="md-pill md-mono"
-                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
-                >
-                  #{priorityRank}
-                </span>
-              )}
+              <PriorityRankPill rank={priorityRank} />
               <BundleStatusPills
                 coverPres={coverPres}
                 partsCount={allMembers.length}
@@ -181,6 +180,14 @@ function BundleGridCard({
               />
             </div>
           )}
+
+          <LibraryCardContentTags
+            tags={contentTags}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+            activeTag={activeContentTag}
+            onSelectTag={onSelectContentTag}
+            onOverflowClick={() => onInspectBundle(bundle.id)}
+          />
 
           <div className="l4a-addon-card-footer">
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
@@ -232,13 +239,16 @@ function AddonGridCard({
 }) {
   const {
     namePreference,
+    useIdiomaticWeaponNames = true,
     validSelectedIds,
     batchMode,
     showBatchBar,
     liveDownloads,
     busy,
     forceShowHiddenCards = false,
+    activeContentTag,
     onOpenFolder,
+    onSelectContentTag,
     onToggleSelect,
     onSelectAddon,
     onToggleSingle,
@@ -255,6 +265,7 @@ function AddonGridCard({
     displayName,
     authorText,
     description,
+    contentTags,
     installed,
     reveal,
   } = useLibraryAddonItemState({ addon, namePreference, forceShowHiddenCards });
@@ -313,14 +324,7 @@ function AddonGridCard({
               />
             </div>
             <div className="l4a-status-pills">
-              {priorityRank !== null && (
-                <span
-                  className="md-pill md-mono"
-                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
-                >
-                  #{priorityRank}
-                </span>
-              )}
+              <PriorityRankPill rank={priorityRank} />
               <AddonStatusPills
                 addon={addon}
                 cardFilter={cardFilter}
@@ -374,6 +378,14 @@ function AddonGridCard({
               />
             </div>
           )}
+
+          <LibraryCardContentTags
+            tags={contentTags}
+            useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+            activeTag={activeContentTag}
+            onSelectTag={onSelectContentTag}
+            onOverflowClick={() => onSelectAddon(addon)}
+          />
 
           {cardFilter.isBlurCardRevealed && (
             <div className="l4a-revealed-desc">

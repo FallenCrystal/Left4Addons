@@ -69,6 +69,10 @@ export function App() {
     themePref.mode === 'system' ? systemScheme : themePref.mode;
 
   const [externalFilter, setExternalFilter] = useState<ExternalAddonFilter | null>(null);
+  const [libraryContentTagReq, setLibraryContentTagReq] = useState<{
+    tag: string;
+    nonce: number;
+  } | null>(null);
   const [detailAddonId, setDetailAddonId] = useState<string | null>(null);
   const [tasksOpen, setTasksOpen] = useState(false);
   const [tasksTab, setTasksTab] = useState<'queue' | 'sync'>('queue');
@@ -97,7 +101,10 @@ export function App() {
   } | null>(null);
   const [externalUrl, setExternalUrl] = useState<string | null>(null);
 
-  const openReconcile = useCallback(() => setDestination('reconcile'), []);
+  const openReconcile = useCallback(() => {
+    setLibraryContentTagReq(null);
+    setDestination('reconcile');
+  }, []);
   const ctrl = useAppController(openReconcile);
   const flushGameDraftRef = useRef<(() => Promise<boolean>) | null>(null);
   const registerFlushGameDraft = useCallback((fn: (() => Promise<boolean>) | null) => {
@@ -297,21 +304,35 @@ export function App() {
   }, [ctrl.liveDownloads, ctrl.snapshot, uniqueMissingDeps.length]);
 
   const openFilterSettings = useCallback(() => {
+    setLibraryContentTagReq(null);
     setSettingsSection('filter');
     setDestination('settings');
   }, []);
 
   const openGameSettings = useCallback(() => {
+    setLibraryContentTagReq(null);
     setSettingsSection('game');
     setDestination('settings');
   }, []);
 
   const openLoadPriority = useCallback(() => {
+    setLibraryContentTagReq(null);
     setOrganizeSelectionReq((prev) => ({
       selection: { kind: 'priority' },
       nonce: prev.nonce + 1,
     }));
     setDestination('organize');
+  }, []);
+
+  const libraryContentTagNonceRef = useRef(0);
+  const handleFilterByContentTag = useCallback((tag: string) => {
+    setExternalFilter(null);
+    libraryContentTagNonceRef.current += 1;
+    setLibraryContentTagReq({
+      tag,
+      nonce: libraryContentTagNonceRef.current,
+    });
+    setDestination('library');
   }, []);
 
   const handleSaveLoadOrder = useCallback(
@@ -418,6 +439,7 @@ export function App() {
           setOrganizeSelectionReq((prev) =>
             prev.selection.kind === 'all' ? prev : { selection: { kind: 'all' }, nonce: prev.nonce },
           );
+          setLibraryContentTagReq(null);
           setDestination(next);
         }}
         onScan={() => void ctrl.scan()}
@@ -470,6 +492,8 @@ export function App() {
             folders={ctrl.snapshot.folders}
             loadPriority={ctrl.snapshot.loadPriority}
             namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
+            useIdiomaticWeaponNames={ctrl.snapshot.config.useIdiomaticWeaponNames ?? true}
+            requestedContentTag={libraryContentTagReq}
             collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
             onToggleCollapseBundles={(next) => {
               if (!ctrl.snapshot) return;
@@ -499,6 +523,7 @@ export function App() {
             onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
             onOpenInFileManager={handleOpenInFileManager}
             onOpenFolderInOrganize={(folderId) => {
+              setLibraryContentTagReq(null);
               setOrganizeSelectionReq((prev) => ({
                 selection: { kind: 'folder', id: folderId },
                 nonce: prev.nonce + 1,
@@ -513,6 +538,7 @@ export function App() {
           <OrganizeView
             addons={ctrl.snapshot.addons}
             namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
+            useIdiomaticWeaponNames={ctrl.snapshot.config.useIdiomaticWeaponNames ?? true}
             collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
             onToggleCollapseBundles={(next) => {
               if (!ctrl.snapshot) return;
@@ -565,8 +591,10 @@ export function App() {
             onBulkToggle={handleBatchToggle}
             onToggleSingle={handleToggleSingle}
             onSelectAddon={(addon) => setDetailAddonId(addon.id)}
+            onSelectContentTag={handleFilterByContentTag}
             onOpenInFileManager={handleOpenInFileManager}
             onOpenFilterInLibrary={(filter) => {
+              setLibraryContentTagReq(null);
               setExternalFilter(filter);
               setDestination('library');
             }}
@@ -666,6 +694,7 @@ export function App() {
         addons={addons}
         liveDownloads={ctrl.liveDownloads}
         namePreference={ctrl.snapshot?.config.addonNamePreference ?? 'workshop_title'}
+        useIdiomaticWeaponNames={ctrl.snapshot?.config.useIdiomaticWeaponNames ?? true}
         bundles={bundles}
         folders={folders}
         folderBadge={activeDetailFolderBadge}
@@ -680,6 +709,7 @@ export function App() {
         onUpdate={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
         onCheckDependencies={ctrl.checkWorkshopDependencies}
         onSelectAddon={(addon) => setDetailAddonId(addon.id)}
+        onSelectContentTag={handleFilterByContentTag}
         onMoveToFolder={(addon) => setMoveToFolderIds([addon.id])}
         onRemoveFromFolder={(addonId) => void ctrl.moveAddonsToFolder([addonId], null)}
         onSaveLoadOrder={handleSaveLoadOrder}

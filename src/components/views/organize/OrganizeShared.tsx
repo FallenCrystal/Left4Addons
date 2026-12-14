@@ -14,6 +14,7 @@ import {
   Link2,
   Map as MapIcon,
   MoreVertical,
+  Tag,
 } from 'lucide-react';
 import type { AddonNamePreference, AddonSummary, BundleRecord, FolderMode } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
@@ -29,6 +30,7 @@ import {
 } from '../../../utils/contentFilter';
 import { formatAddonDisplayName, formatBundleMemberLabel, formatBytes } from '../../../utils/format';
 import { AddonCover } from '../../m3/AddonCover';
+import { ContentTagChips } from '../../m3/ContentTagChips';
 import { FilterCardOverlay, FilterStatusPills } from '../../m3/ContentFilterIndicators';
 import {
   Button,
@@ -41,6 +43,7 @@ import {
 } from '../../m3/primitives';
 import {
   isRemoteUnavailable,
+  resolveFilteredBundleContentTags,
   resolveLibraryMetadataTitle,
   summarizeBundle,
   type BundleSummaryInfo,
@@ -614,6 +617,7 @@ export interface BundleSheetRenderContext {
   bundle: BundleRecord;
   sheetTitle: string;
   summary: BundleSummaryInfo;
+  allMembers: AddonSummary[];
   visibleMembers: AddonSummary[];
   hiddenMemberCount: number;
   loadingIds: string[];
@@ -624,6 +628,7 @@ export function BundleSheetBase({
   bundle,
   addonsById,
   namePreference,
+  useIdiomaticWeaponNames = true,
   busy,
   activeTab,
   onTabChange,
@@ -635,6 +640,7 @@ export function BundleSheetBase({
   closeOnSelectAddon = false,
   onMoveToFolder,
   onRemoveFromFolder,
+  onSelectContentTag,
   onClose,
   onSelectAddon,
   onToggleSingle,
@@ -648,6 +654,7 @@ export function BundleSheetBase({
   bundle: BundleRecord | null;
   addonsById: ReadonlyMap<string, AddonSummary>;
   namePreference: AddonNamePreference;
+  useIdiomaticWeaponNames?: boolean;
   busy: boolean;
   activeTab: 'members' | 'maps';
   onTabChange: (tab: 'members' | 'maps') => void;
@@ -659,6 +666,7 @@ export function BundleSheetBase({
   closeOnSelectAddon?: boolean;
   onMoveToFolder?: (addonIds: string[]) => void;
   onRemoveFromFolder?: (addonIds: string[]) => void;
+  onSelectContentTag?: (tag: string) => void;
   onClose: () => void;
   onSelectAddon: (addon: AddonSummary) => void;
   onToggleSingle: (addon: AddonSummary, enabled: boolean) => void;
@@ -689,11 +697,20 @@ export function BundleSheetBase({
 
   const hiddenMemberCount = allMembers.length - visibleMembers.length;
   const summary = bundle ? summarizeBundle(visibleMembers) : null;
-  const sheetTitle = bundle
+  const bundleCardState = bundle
     ? resolveBundleCardState(bundle, visibleMembers, allMembers, filterCtx, t, {
         forceShowHiddenCards,
-      }).displayName
-    : '';
+      })
+    : null;
+  const sheetTitle = bundleCardState?.displayName ?? '';
+  const bundleContentTags = bundleCardState
+    ? resolveFilteredBundleContentTags(
+        visibleMembers,
+        bundleCardState.coverPres,
+        filterCtx,
+        forceShowHiddenCards,
+      )
+    : [];
   const filteredMaps = bundle
     ? buildFilteredBundleMaps(bundle, visibleMembers, allMembers, filterCtx)
     : [];
@@ -706,6 +723,7 @@ export function BundleSheetBase({
           bundle,
           sheetTitle,
           summary,
+          allMembers,
           visibleMembers,
           hiddenMemberCount,
           loadingIds: summary.loading.map((m) => m.id),
@@ -753,6 +771,29 @@ export function BundleSheetBase({
             {effectiveTab === 'members' ? (
               <>
                 {renderSummaryRow(renderCtx)}
+
+                {bundleContentTags.length > 0 && (
+                  <div className="l4a-detail-tags-section">
+                    <span className="l4a-detail-tags-label">
+                      <Tag size={12} />
+                      {t('detail.detectedContent')}
+                    </span>
+                    <ContentTagChips
+                      tags={bundleContentTags}
+                      useIdiomaticWeaponNames={useIdiomaticWeaponNames}
+                      interactive={Boolean(onSelectContentTag)}
+                      selectionMode="action"
+                      onSelectTag={
+                        onSelectContentTag
+                          ? (tag) => {
+                              onClose();
+                              onSelectContentTag(tag);
+                            }
+                          : undefined
+                      }
+                    />
+                  </div>
+                )}
 
                 {onMoveToFolder && (
                   <SheetFolderSection

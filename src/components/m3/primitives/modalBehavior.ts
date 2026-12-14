@@ -5,6 +5,7 @@ export const FOCUSABLE_SELECTOR =
   'button:not([disabled]):not([tabindex="-1"]), [href]:not([tabindex="-1"]), input:not([disabled]):not([tabindex="-1"]), select:not([disabled]):not([tabindex="-1"]), textarea:not([disabled]):not([tabindex="-1"]), [tabindex]:not([tabindex="-1"])';
 
 export const overlayStack: symbol[] = [];
+const modalStack: symbol[] = [];
 
 export function useModalBehavior(
   open: boolean,
@@ -20,6 +21,7 @@ export function useModalBehavior(
     if (!open) return;
     const token = Symbol('overlay');
     overlayStack.push(token);
+    modalStack.push(token);
 
     const previouslyFocused =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -35,9 +37,8 @@ export function useModalBehavior(
     });
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (overlayStack[overlayStack.length - 1] !== token) return;
-
       if (e.key === 'Escape') {
+        if (overlayStack[overlayStack.length - 1] !== token) return;
         e.preventDefault();
         e.stopPropagation();
         onCloseRef.current();
@@ -45,6 +46,7 @@ export function useModalBehavior(
       }
 
       if (e.key === 'Tab') {
+        if (modalStack[modalStack.length - 1] !== token) return;
         const container = containerRef.current;
         if (!container) return;
         const focusables = Array.from(
@@ -76,8 +78,10 @@ export function useModalBehavior(
     return () => {
       window.cancelAnimationFrame(frame);
       window.removeEventListener('keydown', onKeyDown, true);
-      const idx = overlayStack.lastIndexOf(token);
-      if (idx >= 0) overlayStack.splice(idx, 1);
+      const overlayIdx = overlayStack.lastIndexOf(token);
+      if (overlayIdx >= 0) overlayStack.splice(overlayIdx, 1);
+      const modalIdx = modalStack.lastIndexOf(token);
+      if (modalIdx >= 0) modalStack.splice(modalIdx, 1);
       if (previouslyFocused && previouslyFocused.isConnected) {
         previouslyFocused.focus();
       }
