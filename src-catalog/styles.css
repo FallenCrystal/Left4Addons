@@ -598,15 +598,6 @@ body,
   gap: 12px;
 }
 
-.cat-checkbox-row {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 13px;
-  color: var(--cat-text);
-  cursor: pointer;
-}
-
 /* Tabs */
 .cat-tabs {
   display: inline-flex;
