@@ -25,6 +25,7 @@ erDiagram
     addons ||--o| org_folder_addons : "placed_in"
     loadout_profiles ||--o{ profile_addons : "enables"
     addons ||--o{ profile_addons : "included_in"
+    addons ||--o| addon_load_order : "ordered_by"
 ```
 
 ## 3. 配置文件分离原则

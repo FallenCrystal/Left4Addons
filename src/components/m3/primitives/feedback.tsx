@@ -326,6 +326,7 @@ export function Snackbar({
 export interface PersistentToastAction {
   label: string;
   variant?: 'primary' | 'subtle';
+  disabled?: boolean;
   onClick: () => void;
 }
 
@@ -363,6 +364,7 @@ export function PersistentToast({
               type="button"
               className="md-snackbar-action"
               data-variant={action.variant ?? 'primary'}
+              disabled={action.disabled}
               onClick={action.onClick}
             >
               {action.label}

@@ -1001,6 +1001,71 @@ mod tests {
     }
 
     #[test]
+    fn in_game_unmount_plus_desired_reorder_reapplies_on_transition() {
+        let mut backend = MockEngineBackend::new_main_menu();
+        backend.is_connected = true;
+        backend.is_in_game = true;
+        backend.server_vanilla_mode = true;
+        backend.level_name = "maps/c1m1_hotel.bsp".to_string();
+        backend.level_name_short = "c1m1_hotel".to_string();
+
+        let first_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\first_skin.vpk"
+                .to_string();
+        let second_vpk =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\second_skin.vpk"
+                .to_string();
+        let stale_override =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\addons\stale_override.vpk"
+                .to_string();
+        let pak01 =
+            r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string();
+
+        backend.add_disk_file(&first_vpk);
+        backend.add_disk_file(&second_vpk);
+        backend.add_disk_file(&stale_override);
+        backend.mounted_vpks = vec![
+            stale_override.clone(),
+            first_vpk.clone(),
+            second_vpk.clone(),
+            pak01.clone(),
+        ];
+
+        let mut machine = HookStateMachine::new(backend, true);
+
+        // On a restricted server, unmounting stale_override enters the `has_vpk_mutations` branch
+        // with empty `effective_mounts` while updating `desired_enabled_addon_vpks` to [second, first].
+        let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: vec![stale_override],
+            mount_vpks: vec![],
+            desired_enabled_addon_vpks: vec![second_vpk.clone(), first_vpk.clone()],
+            hints: HotplugReloadHints::default(),
+            options: HotplugApplyOptions::default(),
+        });
+
+        // Transitioning directly to an unrestricted co-op chapter must reconcile head order to [second, first].
+        {
+            let b = machine.backend_mut();
+            b.server_vanilla_mode = false;
+            b.level_name = "maps/c1m2_streets.bsp".to_string();
+            b.level_name_short = "c1m2_streets".to_string();
+            b.mounted_vpks = vec![first_vpk.clone(), second_vpk.clone(), pak01.clone()];
+        }
+
+        machine.tick_reconcile();
+        assert_eq!(machine.backend().mounted_vpks.len(), 3);
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[0],
+            &second_vpk
+        ));
+        assert!(vpk_paths_equivalent(
+            &machine.backend().mounted_vpks[1],
+            &first_vpk
+        ));
+        assert_eq!(machine.backend().mounted_vpks[2], pak01);
+    }
+
+    #[test]
     fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu_and_heals_next_map(
     ) {
         let backend = MockEngineBackend::new_main_menu();

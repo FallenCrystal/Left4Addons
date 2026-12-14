@@ -222,6 +222,8 @@ pub fn run() {
             commands::save_profile,
             commands::delete_profile,
             commands::apply_profile,
+            commands::set_addon_load_order,
+            commands::reset_addon_load_order,
             commands::search_by_map_code,
             commands::get_local_filter_status,
             commands::test_local_filter_command,

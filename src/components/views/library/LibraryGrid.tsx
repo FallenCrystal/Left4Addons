@@ -31,10 +31,12 @@ function BundleGridCard({
   entry,
   ctx,
   folderBadge,
+  priorityRank = null,
 }: {
   entry: Extract<LibraryDisplayItem, { kind: 'bundle' }>;
   ctx: LibraryGridProps;
   folderBadge: LibraryFolderBadgeInfo | null;
+  priorityRank?: number | null;
 }) {
   const { bundle, allMembers, allKnownMembers, visibleMembers } = entry;
   const {
@@ -126,6 +128,14 @@ function BundleGridCard({
               />
             </div>
             <div className="l4a-status-pills">
+              {priorityRank !== null && (
+                <span
+                  className="md-pill md-mono"
+                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
+                >
+                  #{priorityRank}
+                </span>
+              )}
               <BundleStatusPills
                 coverPres={coverPres}
                 partsCount={allMembers.length}
@@ -213,10 +223,12 @@ function AddonGridCard({
   addon,
   ctx,
   folderBadge,
+  priorityRank = null,
 }: {
   addon: AddonSummary;
   ctx: LibraryGridProps;
   folderBadge: LibraryFolderBadgeInfo | null;
+  priorityRank?: number | null;
 }) {
   const {
     namePreference,
@@ -301,6 +313,14 @@ function AddonGridCard({
               />
             </div>
             <div className="l4a-status-pills">
+              {priorityRank !== null && (
+                <span
+                  className="md-pill md-mono"
+                  data-tone={priorityRank === 1 ? 'primary' : 'secondary'}
+                >
+                  #{priorityRank}
+                </span>
+              )}
               <AddonStatusPills
                 addon={addon}
                 cardFilter={cardFilter}
@@ -410,17 +430,19 @@ function AddonGridCard({
 }
 
 export function LibraryGrid(props: LibraryGridProps) {
-  const { displayItems, getFolderBadge } = props;
+  const { displayItems, getFolderBadge, getPriorityRank } = props;
   return (
     <div className="l4a-grid">
       {displayItems.map((entry) => {
         const folderBadge = getFolderBadge?.(entry) ?? null;
+        const priorityRank = getPriorityRank?.(entry) ?? null;
         return entry.kind === 'bundle' ? (
           <BundleGridCard
             key={`bundle:${entry.bundle.id}`}
             entry={entry}
             ctx={props}
             folderBadge={folderBadge}
+            priorityRank={priorityRank}
           />
         ) : (
           <AddonGridCard
@@ -428,6 +450,7 @@ export function LibraryGrid(props: LibraryGridProps) {
             addon={entry.addon}
             ctx={props}
             folderBadge={folderBadge}
+            priorityRank={priorityRank}
           />
         );
       })}

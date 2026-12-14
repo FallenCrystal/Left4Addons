@@ -420,6 +420,7 @@ impl LocalDb {
                 "user_group_addons",
                 "profile_addons",
                 "filter_exclusions",
+                "addon_load_order",
             ] {
                 tx.execute(
                     &format!("DELETE FROM {table} WHERE addon_id = ?1"),

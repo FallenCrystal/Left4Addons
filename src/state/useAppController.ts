@@ -412,6 +412,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     refresh,
     setBusy,
     setBatchReport,
+    onLoadOrderSavedWhileUnhooked: gameInstance.markPendingHotplugOrderReload,
+    onLoadOrderAppliedLive: gameInstance.clearPendingHotplugOrderReload,
   });
 
   return {
@@ -486,6 +488,8 @@ export function useAppController(onOpenReconcile?: () => void) {
     gameStatus: gameInstance.gameStatus,
     gameBusy: gameInstance.gameBusy,
     lastHotplugReport: gameInstance.lastHotplugReport,
+    hotplugReloadToastOpen: gameInstance.hotplugReloadToastOpen,
+    dismissHotplugReloadToast: gameInstance.dismissHotplugReloadToast,
     refreshGameStatus: gameInstance.refreshGameStatus,
     launchGame: gameInstance.launchGame,
     attachGameHook: gameInstance.attachGameHook,

@@ -29,6 +29,7 @@ export interface LibraryItemsViewProps {
   forceShowHiddenCards?: boolean;
   getFolderBadge?: (entry: LibraryDisplayItem) => LibraryFolderBadgeInfo | null;
   onOpenFolder?: (folderId: string) => void;
+  getPriorityRank?: (entry: LibraryDisplayItem) => number | null;
   onToggleSelect: (id: string) => void;
   onToggleSelectMany: (ids: string[]) => void;
   onSelectAddon: (addon: AddonSummary) => void;

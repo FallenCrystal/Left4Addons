@@ -1435,6 +1435,65 @@ impl AddonListFile {
         self.reconcile_vpks(on_disk_relative_vpks, &[]);
     }
 
+    /// Reorders existing `.vpk` entries by priority (`prioritized_relative_vpks[0]` = highest priority,
+    /// mounted at `m_VPKFiles[0]` to override entries below it) while preserving:
+    /// - each entry's existing `"0"` / `"1"` checkbox state and original casing;
+    /// - any unprioritized real `.vpk` entries in their relative order after prioritized VPKs;
+    /// - non-`.vpk` unpacked addon directory entries in their relative order after real VPKs;
+    /// - Dummy placeholder `.vpk` entries (`dummy_relative_vpks`) at the bottom.
+    pub fn reorder_by_priority(
+        &mut self,
+        prioritized_relative_vpks: &[String],
+        dummy_relative_vpks: &[String],
+    ) {
+        if prioritized_relative_vpks.is_empty() && dummy_relative_vpks.is_empty() {
+            return;
+        }
+        let mut priority_rank: HashMap<String, usize> =
+            HashMap::with_capacity(prioritized_relative_vpks.len());
+        for (idx, raw) in prioritized_relative_vpks.iter().enumerate() {
+            let norm = normalize_addonlist_key(raw).to_lowercase();
+            if !norm.is_empty() {
+                priority_rank.entry(norm).or_insert(idx);
+            }
+        }
+        let dummy_set: HashSet<String> = dummy_relative_vpks
+            .iter()
+            .map(|raw| normalize_addonlist_key(raw).to_lowercase())
+            .filter(|k| !k.is_empty())
+            .collect();
+
+        let mut prioritized: Vec<(usize, String, bool)> = Vec::new();
+        let mut other_vpks: Vec<(String, bool)> = Vec::new();
+        let mut unpacked_dirs: Vec<(String, bool)> = Vec::new();
+        let mut dummy_vpks: Vec<(String, bool)> = Vec::new();
+
+        for (key, enabled) in std::mem::take(&mut self.entries) {
+            let folded = normalize_addonlist_key(&key).to_lowercase();
+            if !folded.ends_with(".vpk") {
+                unpacked_dirs.push((key, enabled));
+            } else if dummy_set.contains(&folded) {
+                dummy_vpks.push((key, enabled));
+            } else if let Some(&rank) = priority_rank.get(&folded) {
+                prioritized.push((rank, key, enabled));
+            } else {
+                other_vpks.push((key, enabled));
+            }
+        }
+
+        prioritized.sort_by_key(|(rank, _, _)| *rank);
+
+        let total = prioritized.len() + other_vpks.len() + unpacked_dirs.len() + dummy_vpks.len();
+        let mut reordered = Vec::with_capacity(total);
+        for (_, key, enabled) in prioritized {
+            reordered.push((key, enabled));
+        }
+        reordered.extend(other_vpks);
+        reordered.extend(unpacked_dirs);
+        reordered.extend(dummy_vpks);
+        self.entries = reordered;
+    }
+
     pub fn sync_file(path: &Path, on_disk_relative_vpks: &[String]) -> io::Result<()> {
         Self::sync_file_selective(path, on_disk_relative_vpks, &[])
     }
@@ -2434,5 +2493,54 @@ mod tests {
             &all_enabled,
             "c1m1_hotel"
         ));
+    }
+
+    #[test]
+    fn reorder_by_priority_preserves_flags_casing_unpacked_dirs_and_sinks_dummies() {
+        let mut list = AddonListFile {
+            entries: vec![
+                ("workshop\\111.vpk".into(), true), // dummy
+                ("LowSkin.vpk".into(), true),
+                ("unpacked_dev_mod".into(), true),
+                ("workshop\\999.vpk".into(), false), // unchecked in-game
+                ("extra_unmanaged.vpk".into(), true),
+                ("HighSkin.vpk".into(), true),
+            ],
+        };
+
+        list.reorder_by_priority(
+            &[
+                "highskin.vpk".into(),
+                "workshop/999.vpk".into(),
+                "lowskin.vpk".into(),
+            ],
+            &["workshop\\111.vpk".into()],
+        );
+
+        assert_eq!(
+            list.entries,
+            vec![
+                ("HighSkin.vpk".into(), true),
+                ("workshop\\999.vpk".into(), false),
+                ("LowSkin.vpk".into(), true),
+                ("extra_unmanaged.vpk".into(), true),
+                ("unpacked_dev_mod".into(), true),
+                ("workshop\\111.vpk".into(), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn reorder_by_priority_noop_when_empty() {
+        let orig = vec![
+            ("b.vpk".into(), true),
+            ("a.vpk".into(), false),
+            ("dir_mod".into(), true),
+        ];
+        let mut list = AddonListFile {
+            entries: orig.clone(),
+        };
+        list.reorder_by_priority(&[], &[]);
+        assert_eq!(list.entries, orig);
     }
 }

@@ -108,6 +108,7 @@ export function LibraryToolbar({
           onChange={onSortChange}
           options={[
             { value: 'title', label: t('sort.title') },
+            { value: 'priority', label: t('sort.priority') },
             { value: 'size', label: t('sort.size') },
             { value: 'enabled', label: t('sort.enabled') },
             { value: 'disabled', label: t('sort.disabled') },

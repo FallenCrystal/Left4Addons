@@ -33,9 +33,6 @@ L4A (Left4Addons) 是另一个求生之路模组/组件管理器, 集成了 Stea
 > 其它模组管理器如 [FireAxe](https://github.com/ktxiaok/FireAxe), [LytVPK](https://github.com/LaoYutang/lytvpk) 同样也很棒. 但是和 L4A 一起使用时, L4A 的部分功能开启可能会扰乱这些管理器的行为.  
 > [不会推出公共/加速下载服务](docs/Q&A.md#为什么没有公共服务器), 或与组件无关的功能 (如安装DLL插件).   
 
-> [!IMPORTANT]
-> 截至目前, L4A 暂不支持模组加载优先级排序选项. 如果您恰好需要该功能, 请打开一个问题, 之后再回来看看!
-
 <details>
 <summary>查看由 Gemini 4 Neon 剪裁渲染的实机图片</summary>
 <img src="preview/promo-hero.png" alt="Left4Addons — 为《求生之路 2》而生的现代模组管理器：多卷聚合、建图代码、深浅双色主题" width="100%" />
