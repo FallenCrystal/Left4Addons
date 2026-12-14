@@ -101,15 +101,16 @@ impl ServerRepo {
                             let wid_i64 = workshop_id_to_i64(wid)?;
                             let before = prev.count_bucket();
                             let after = tx
-                                .prepare_cached(
+                                .prepare_cached(concat!(
                                     "UPDATE workshop_items
                                      SET is_listed = 0,
                                          visibility_verified_at = ?2,
                                          visibility_verified_epoch = NULL,
                                          steam_version = COALESCE(?3, steam_version)
                                      WHERE workshop_id = ?1 AND is_admin_override = 0
-                                     RETURNING status, file_type, is_admin_override, catalog_indexed, is_listed",
-                                )?
+                                     RETURNING ",
+                                    item_bucket_columns!(),
+                                ))?
                                 .query_row(
                                     params![wid_i64, observed_at.to_rfc3339(), item.time_updated],
                                     |r| ItemCountBucket::from_row(r, 0),
@@ -126,7 +127,9 @@ impl ServerRepo {
                                     kind: RestrictionKind::UnlistedSearchOnly,
                                     observed_at,
                                     steam_version: item.time_updated.or_else(|| {
-                                        freshness.latest_negative.and_then(|prev| prev.steam_version)
+                                        freshness
+                                            .latest_negative
+                                            .and_then(|prev| prev.steam_version)
                                     }),
                                 }),
                             );

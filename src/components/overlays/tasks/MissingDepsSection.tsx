@@ -8,11 +8,7 @@ import { Button, Checkbox, IconButton } from '../../m3/primitives';
 export interface MissingDepsSectionProps {
   missingDependencyPrompts: MissingDependencyPrompt[];
   allMissingDeps: WorkshopDependency[];
-  resolveSafeWidTitle: (
-    wid: string,
-    rawFallback?: string | null,
-    addonId?: string,
-  ) => string | undefined;
+  resolveSafeWidTitle: (wid: string, rawFallback?: string | null, addonId?: string) => string | undefined;
   safeTitleHint: (wid: string, rawHint?: string | null) => string | undefined;
   onDownloadItem: (workshopId: string, title?: string) => void;
   onDownloadMissingDependencies?: (items: { workshopId: string; title?: string }[]) => void;
@@ -31,35 +27,16 @@ export function MissingDepsSection({
   const { t } = useTranslation();
   const [unselectedDepKeys, setUnselectedDepKeys] = useState<Set<string>>(() => new Set());
 
-  const activePromptDepKeys = useMemo(() => {
-    const keys = new Set<string>();
-    for (const prompt of missingDependencyPrompts) {
-      for (const dep of prompt.dependencies) {
-        keys.add(`${prompt.parentWorkshopId}:${dep.workshopId}`);
-      }
-    }
-    return keys;
-  }, [missingDependencyPrompts]);
+  const activePromptDepKeys = useMemo(
+    () =>
+      new Set(
+        missingDependencyPrompts.flatMap((p) => p.dependencies.map((d) => `${p.parentWorkshopId}:${d.workshopId}`)),
+      ),
+    [missingDependencyPrompts],
+  );
 
-  if (unselectedDepKeys.size > 0) {
-    let hasStaleKey = false;
-    for (const key of unselectedDepKeys) {
-      if (!activePromptDepKeys.has(key)) {
-        hasStaleKey = true;
-        break;
-      }
-    }
-    if (hasStaleKey) {
-      setUnselectedDepKeys((prev) => {
-        const next = new Set<string>();
-        for (const key of prev) {
-          if (activePromptDepKeys.has(key)) {
-            next.add(key);
-          }
-        }
-        return next;
-      });
-    }
+  if ([...unselectedDepKeys].some((key) => !activePromptDepKeys.has(key))) {
+    setUnselectedDepKeys((prev) => new Set([...prev].filter((key) => activePromptDepKeys.has(key))));
   }
 
   if (missingDependencyPrompts.length === 0) return null;
@@ -67,16 +44,10 @@ export function MissingDepsSection({
   const toggleDepSelection = (parentWid: string, depWid: string, checked: boolean) => {
     const key = `${parentWid}:${depWid}`;
     setUnselectedDepKeys((prev) => {
-      if (checked) {
-        if (!prev.has(key)) return prev;
-        const next = new Set(prev);
-        next.delete(key);
-        return next;
-      }
-      if (prev.has(key)) return prev;
       const next = new Set(prev);
-      next.add(key);
-      return next;
+      if (checked) next.delete(key);
+      else next.add(key);
+      return next.size === prev.size ? prev : next;
     });
   };
 
@@ -86,13 +57,8 @@ export function MissingDepsSection({
       title: safeTitleHint(dep.workshopId, dep.title),
     }));
     if (targets.length === 0) return;
-    if (onDownloadMissingDependencies) {
-      onDownloadMissingDependencies(targets);
-    } else {
-      for (const target of targets) {
-        onDownloadItem(target.workshopId, target.title);
-      }
-    }
+    if (onDownloadMissingDependencies) onDownloadMissingDependencies(targets);
+    else targets.forEach((target) => onDownloadItem(target.workshopId, target.title));
   };
 
   return (
@@ -116,11 +82,7 @@ export function MissingDepsSection({
             >
               {t('tasks.downloadAll', { count: allMissingDeps.length })}
             </Button>
-            <Button
-              variant="text"
-              size="sm"
-              onClick={() => onIgnoreMissingDependencies?.()}
-            >
+            <Button variant="text" size="sm" onClick={() => onIgnoreMissingDependencies?.()}>
               {t('tasks.ignoreAll')}
             </Button>
           </div>
@@ -129,8 +91,7 @@ export function MissingDepsSection({
 
       {missingDependencyPrompts.map((prompt) => {
         const parentLabel =
-          resolveSafeWidTitle(prompt.parentWorkshopId, prompt.parentTitle) ??
-          `#${prompt.parentWorkshopId}`;
+          resolveSafeWidTitle(prompt.parentWorkshopId, prompt.parentTitle) ?? `#${prompt.parentWorkshopId}`;
         const selectedDeps = prompt.dependencies.filter(
           (dep) => !unselectedDepKeys.has(`${prompt.parentWorkshopId}:${dep.workshopId}`),
         );
@@ -142,10 +103,7 @@ export function MissingDepsSection({
                   {t('tasks.missingDepsFor', { title: parentLabel })}
                 </span>
                 {parentLabel !== `#${prompt.parentWorkshopId}` && (
-                  <span
-                    className="md-body-small md-mono"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
+                  <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                     #{prompt.parentWorkshopId}
                   </span>
                 )}
@@ -169,60 +127,37 @@ export function MissingDepsSection({
                 >
                   {t('tasks.downloadAll', { count: prompt.dependencies.length })}
                 </Button>
-                <Button
-                  variant="text"
-                  size="sm"
-                  onClick={() => onIgnoreMissingDependencies?.(prompt.parentWorkshopId)}
-                >
+                <Button variant="text" size="sm" onClick={() => onIgnoreMissingDependencies?.(prompt.parentWorkshopId)}>
                   {t('tasks.ignoreAll')}
                 </Button>
               </div>
             </div>
 
             {prompt.dependencies.map((dep) => {
-              const isChecked = !unselectedDepKeys.has(
-                `${prompt.parentWorkshopId}:${dep.workshopId}`,
-              );
-              const depLabel =
-                resolveSafeWidTitle(dep.workshopId, dep.title) ?? `#${dep.workshopId}`;
+              const isChecked = !unselectedDepKeys.has(`${prompt.parentWorkshopId}:${dep.workshopId}`);
+              const depLabel = resolveSafeWidTitle(dep.workshopId, dep.title) ?? `#${dep.workshopId}`;
               return (
-                <div
-                  key={dep.workshopId}
-                  className="l4a-list-row"
-                  style={{ minHeight: 50, cursor: 'default' }}
-                >
+                <div key={dep.workshopId} className="l4a-list-row" style={{ minHeight: 50, cursor: 'default' }}>
                   <Checkbox
                     checked={isChecked}
-                    onChange={(next) =>
-                      toggleDepSelection(prompt.parentWorkshopId, dep.workshopId, next)
-                    }
+                    onChange={(next) => toggleDepSelection(prompt.parentWorkshopId, dep.workshopId, next)}
                     label={depLabel}
                   />
                   <div className="l4a-list-main">
                     <span className="md-title-small l4a-truncate">{depLabel}</span>
-                    <span
-                      className="md-body-small md-mono"
-                      style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                    >
+                    <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                       #{dep.workshopId}
                     </span>
                   </div>
                   <div className="l4a-list-trailing">
-                    <Button
-                      variant="tonal"
-                      size="sm"
-                      icon={<Download size={13} />}
-                      onClick={() => triggerMissingDepsDownload([dep])}
-                    >
+                    <Button variant="tonal" size="sm" icon={<Download size={13} />} onClick={() => triggerMissingDepsDownload([dep])}>
                       {t('common.download')}
                     </Button>
                     {onIgnoreMissingDependencies && (
                       <IconButton
                         size="sm"
                         label={t('tasks.ignoreSingle')}
-                        onClick={() =>
-                          onIgnoreMissingDependencies(prompt.parentWorkshopId, dep.workshopId)
-                        }
+                        onClick={() => onIgnoreMissingDependencies(prompt.parentWorkshopId, dep.workshopId)}
                       >
                         <X size={15} />
                       </IconButton>

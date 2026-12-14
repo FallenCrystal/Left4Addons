@@ -233,23 +233,15 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
                     combined_for_tex.push(*cand);
                 }
             }
-            let mut matched_any_tex_cluster = false;
-            for mut combined in partition_by_author_and_release(combined_for_tex, false) {
-                combined.retain(|c| !committer.assigned.contains(&c.addon.id));
-                let tex_count = combined
-                    .iter()
-                    .filter(|c| tex_ids.contains(&c.addon.id))
-                    .count();
-                if tex_count >= 2
-                    && combined.len() >= 3
-                    && group_authors_consistent(&combined)
-                    && is_valid_campaign_group(&combined)
-                    && identical_title_group_corroborated(&combined)
-                    && committer.commit_campaign_parts(combined, "ident_tex", &tex_root_key)?
-                {
-                    matched_any_tex_cluster = true;
-                }
-            }
+            let matched_any_tex_cluster = committer.commit_identical_clusters(
+                combined_for_tex,
+                "ident_tex",
+                &tex_root_key,
+                |c| {
+                    let tex_count = c.iter().filter(|m| tex_ids.contains(&m.addon.id)).count();
+                    tex_count >= 2 && c.len() >= 3 && group_authors_consistent(c)
+                },
+            )?;
             if matched_any_tex_cluster {
                 consumed_keys.insert(key.clone());
             }
@@ -268,18 +260,9 @@ pub fn rebuild_auto_bundles(db: &LocalDb) -> Result<Vec<BundleRecord>, CoreError
             }
 
             // 按兼容作者与显式发布版本切分子簇（防止不同作者或独立发布版混入同一包）
-            for mut cluster in partition_by_author_and_release(active, false) {
-                cluster.retain(|c| !committer.assigned.contains(&c.addon.id));
-                if cluster.len() < 2
-                    || (has_conflicting_versions(&cluster)
-                        && !has_complementary_map_split(&cluster))
-                    || !is_valid_campaign_group(&cluster)
-                    || !identical_title_group_corroborated(&cluster)
-                {
-                    continue;
-                }
-                committer.commit_campaign_parts(cluster, "ident", &title_key)?;
-            }
+            committer.commit_identical_clusters(active, "ident", &title_key, |c| {
+                c.len() >= 2 && (!has_conflicting_versions(c) || has_complementary_map_split(c))
+            })?;
         }
     }
 
@@ -411,6 +394,27 @@ impl AutoBundleCommitCtx<'_> {
         Ok(saved)
     }
 
+    fn commit_identical_clusters(
+        &mut self,
+        candidates: Vec<&BundleCandidate>,
+        prefix: &str,
+        root_key: &str,
+        extra_ok: impl Fn(&[&BundleCandidate]) -> bool,
+    ) -> Result<bool, CoreError> {
+        let mut any = false;
+        for mut cluster in partition_by_author_and_release(candidates, false) {
+            cluster.retain(|c| !self.assigned.contains(&c.addon.id));
+            if extra_ok(&cluster)
+                && is_valid_campaign_group(&cluster)
+                && identical_title_group_corroborated(&cluster)
+                && self.commit_campaign_parts(cluster, prefix, root_key)?
+            {
+                any = true;
+            }
+        }
+        Ok(any)
+    }
+
     fn commit_campaign_parts(
         &mut self,
         members: Vec<&BundleCandidate>,
@@ -452,14 +456,10 @@ fn allocate_auto_bundle_id(
     if reserved.insert(fallback.clone()) {
         return fallback;
     }
-    let mut counter = 2u32;
-    loop {
-        let candidate = BundleId(format!("{base_id}_{suffix}_{counter}"));
-        if reserved.insert(candidate.clone()) {
-            return candidate;
-        }
-        counter += 1;
-    }
+    (2u32..)
+        .map(|n| BundleId(format!("{base_id}_{suffix}_{n}")))
+        .find(|cand| reserved.insert(cand.clone()))
+        .unwrap()
 }
 
 pub fn create_manual_bundle(
@@ -499,26 +499,14 @@ fn assemble_bundle(
 ) -> BundleRecord {
     let mut aggregated_maps: Vec<MapEntry> = Vec::new();
     let mut seen_codes: HashSet<String> = HashSet::new();
-    let mut cover_image: Option<String> = None;
-
     // 优先使用含地图主包的封面，其次回退至任意分包封面
-    for prefer_with_maps in [true, false] {
-        if cover_image.is_some() {
-            break;
-        }
-        for aid in &member_addon_ids {
-            let Some(addon) = addon_map.get(aid) else {
-                continue;
-            };
-            if prefer_with_maps && addon.maps.is_empty() {
-                continue;
-            }
-            if addon.cover_image.is_some() {
-                cover_image = addon.cover_image.clone();
-                break;
-            }
-        }
-    }
+    let cover_image = [true, false].into_iter().find_map(|prefer_with_maps| {
+        member_addon_ids
+            .iter()
+            .filter_map(|aid| addon_map.get(aid))
+            .filter(|a| !prefer_with_maps || !a.maps.is_empty())
+            .find_map(|a| a.cover_image.clone())
+    });
 
     for aid in &member_addon_ids {
         let Some(addon) = addon_map.get(aid) else {

@@ -26,14 +26,7 @@ import type { SelectionSetController } from './dialogHelpers';
 type PickerFilterMode = 'all' | 'unorganized' | 'selected' | 'manual';
 
 type PickerEntry =
-  | {
-      kind: 'addon';
-      key: string;
-      addonIds: string[];
-      addon: AddonSummary;
-      folderId: string | null;
-      folderPath?: string;
-    }
+  | { kind: 'addon'; key: string; addonIds: string[]; addon: AddonSummary; folderId: string | null; folderPath?: string }
   | {
       kind: 'bundle';
       key: string;
@@ -87,35 +80,29 @@ export function AddonPicker({
     const claimed = new Set<string>();
     const out: PickerEntry[] = [];
 
-    if (bundles && bundles.length > 0) {
-      for (const bundle of bundles) {
-        const installed = getInstalledBundleMembers(bundle, visibleAddonsById).filter(
-          (a) => !claimed.has(a.id),
-        );
-        const shouldCollapse =
-          installed.length >= 2 &&
-          (Boolean(folderIdByAddonId) ||
-            bundle.kind === 'manual' ||
-            canCollapseCampaignBundle(installed));
-        if (!shouldCollapse) continue;
-        for (const m of installed) claimed.add(m.id);
-        const allKnownMembers = bundle.memberAddonIds
-          .map((id) => fullAddonsById.get(id))
-          .filter((a): a is AddonSummary => Boolean(a));
-        const resolvedFid = folderIdByAddonId
-          ? resolveBundleFolderId(bundle, fullAddonsById, folderIdByAddonId)
-          : null;
-        out.push({
-          kind: 'bundle',
-          key: `bundle:${bundle.id}`,
-          addonIds: installed.map((m) => m.id),
-          bundle,
-          members: installed,
-          allKnownMembers: allKnownMembers.length > 0 ? allKnownMembers : installed,
-          folderId: resolvedFid,
-          folderPath: resolvedFid ? folderPathByFolderId?.get(resolvedFid) : undefined,
-        });
+    for (const bundle of bundles ?? []) {
+      const installed = getInstalledBundleMembers(bundle, visibleAddonsById).filter((a) => !claimed.has(a.id));
+      if (
+        installed.length < 2 ||
+        (!folderIdByAddonId && bundle.kind !== 'manual' && !canCollapseCampaignBundle(installed))
+      ) {
+        continue;
       }
+      installed.forEach((m) => claimed.add(m.id));
+      const allKnownMembers = bundle.memberAddonIds
+        .map((id) => fullAddonsById.get(id))
+        .filter((a): a is AddonSummary => Boolean(a));
+      const fid = folderIdByAddonId ? resolveBundleFolderId(bundle, fullAddonsById, folderIdByAddonId) : null;
+      out.push({
+        kind: 'bundle',
+        key: `bundle:${bundle.id}`,
+        addonIds: installed.map((m) => m.id),
+        bundle,
+        members: installed,
+        allKnownMembers: allKnownMembers.length > 0 ? allKnownMembers : installed,
+        folderId: fid,
+        folderPath: fid ? folderPathByFolderId?.get(fid) : undefined,
+      });
     }
 
     for (const addon of nonHiddenAddons) {
@@ -132,50 +119,25 @@ export function AddonPicker({
     }
 
     if (currentFolderId) {
-      const priority = (entry: PickerEntry): number => {
-        if (entry.folderId === currentFolderId) return 0;
-        if (!entry.folderId) return 1;
-        return 2;
-      };
+      const priority = (e: PickerEntry) => (e.folderId === currentFolderId ? 0 : !e.folderId ? 1 : 2);
       out.sort((a, b) => priority(a) - priority(b));
     }
-
     return out;
-  }, [
-    nonHiddenAddons,
-    fullAddonsById,
-    bundles,
-    folderIdByAddonId,
-    folderPathByFolderId,
-    currentFolderId,
-  ]);
+  }, [nonHiddenAddons, fullAddonsById, bundles, folderIdByAddonId, folderPathByFolderId, currentFolderId]);
 
-  const unorganizedCount = useMemo(
-    () => entries.filter((e) => !e.folderId).length,
-    [entries],
+  const unorganizedCount = useMemo(() => entries.filter((e) => !e.folderId).length, [entries]);
+  const selectedLogicalCount = useMemo(
+    () =>
+      entries.filter((e) => e.addonIds.some((id) => selected.has(id))).length +
+      (missingIds?.filter((id) => selected.has(id)).length ?? 0),
+    [entries, missingIds, selected],
   );
 
-  const selectedLogicalCount = useMemo(() => {
-    let count = 0;
-    for (const entry of entries) {
-      if (entry.addonIds.some((id) => selected.has(id))) count += 1;
-    }
-    if (missingIds) {
-      for (const id of missingIds) {
-        if (selected.has(id)) count += 1;
-      }
-    }
-    return count;
-  }, [entries, missingIds, selected]);
-
-  const selectedFilterSet = mode === 'selected' ? selected : null;
   const visible = useMemo(() => {
     const q = filter.trim();
     const qLower = q.toLowerCase();
     return entries.filter((entry) => {
-      if (selectedFilterSet && !entry.addonIds.some((id) => selectedFilterSet.has(id))) {
-        return false;
-      }
+      if (mode === 'selected' && !entry.addonIds.some((id) => selected.has(id))) return false;
       if (mode === 'unorganized' && entry.folderId !== null) return false;
       if (mode === 'manual') {
         const hasLoading =
@@ -191,35 +153,21 @@ export function AddonPicker({
           bundleCoverImage: entry.bundle.coverImage,
           bundleName: entry.bundle.name,
         });
-        if (
-          !coverPres.redactTitle &&
-          !coverPres.blurWholeCard &&
-          entry.bundle.name.toLowerCase().includes(qLower)
-        ) {
+        if (!coverPres.redactTitle && !coverPres.blurWholeCard && entry.bundle.name.toLowerCase().includes(qLower)) {
           return true;
         }
-        return entry.members.some((m) =>
-          matchesAddonSearch(m, q, getAddonSearchRedaction(m, filterCtx)),
-        );
+        return entry.members.some((m) => matchesAddonSearch(m, q, getAddonSearchRedaction(m, filterCtx)));
       }
       return matchesAddonSearch(entry.addon, q, getAddonSearchRedaction(entry.addon, filterCtx));
     });
-  }, [entries, filter, mode, selectedFilterSet, filterCtx]);
+  }, [entries, filter, mode, selected, filterCtx]);
 
   const hasMixedDirs = useMemo(
-    () =>
-      nonHiddenAddons.some((a) => a.primaryDir === 'loading') &&
-      nonHiddenAddons.some((a) => a.primaryDir === 'workshop'),
+    () => nonHiddenAddons.some((a) => a.primaryDir === 'loading') && nonHiddenAddons.some((a) => a.primaryDir === 'workshop'),
     [nonHiddenAddons],
   );
 
-  const handleToggleEntry = (ids: string[]) => {
-    if (ids.length === 1) {
-      toggleId(ids[0]);
-    } else {
-      toggleManyIds(ids);
-    }
-  };
+  const handleToggleEntry = (ids: string[]) => (ids.length === 1 ? toggleId(ids[0]) : toggleManyIds(ids));
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -227,11 +175,7 @@ export function AddonPicker({
         <span className="md-field-label">{t('organize.pickAddons')}</span>
         <div className="l4a-row-wrap" style={{ gap: 4 }}>
           {allowSelectAll && visible.length > 0 && (
-            <Button
-              variant="text"
-              size="sm"
-              onClick={() => selectMany(visible.flatMap((entry) => entry.addonIds))}
-            >
+            <Button variant="text" size="sm" onClick={() => selectMany(visible.flatMap((e) => e.addonIds))}>
               {t('organize.pickerSelectVisible')}
             </Button>
           )}
@@ -239,9 +183,7 @@ export function AddonPicker({
             <Button
               variant="text"
               size="sm"
-              onClick={() =>
-                clearIds([...nonHiddenAddons.map((a) => a.id), ...(missingIds ?? [])])
-              }
+              onClick={() => clearIds([...nonHiddenAddons.map((a) => a.id), ...(missingIds ?? [])])}
             >
               {t('organize.pickerClear')}
             </Button>
@@ -259,12 +201,7 @@ export function AddonPicker({
       />
 
       <div className="md-chip-row">
-        <FilterChip
-          label={t('organize.pickerAll')}
-          count={entries.length}
-          selected={mode === 'all'}
-          onClick={() => setMode('all')}
-        />
+        <FilterChip label={t('organize.pickerAll')} count={entries.length} selected={mode === 'all'} onClick={() => setMode('all')} />
         {folderIdByAddonId && (
           <FilterChip
             label={t('organize.pickerUnorganized')}
@@ -291,12 +228,7 @@ export function AddonPicker({
         {missingIds?.map((id) => {
           const checked = selected.has(id);
           return (
-            <div
-              key={id}
-              className="l4a-picker-row"
-              data-selected={checked ? 'true' : 'false'}
-              onClick={() => toggleId(id)}
-            >
+            <div key={id} className="l4a-picker-row" data-selected={checked ? 'true' : 'false'} onClick={() => toggleId(id)}>
               <Checkbox checked={checked} label={id} onChange={() => toggleId(id)} />
               <span className="md-body-medium md-mono l4a-truncate" style={{ flex: 1 }}>
                 {id}
@@ -308,20 +240,12 @@ export function AddonPicker({
           );
         })}
         {visible.length === 0 ? (
-          <div
-            style={{
-              padding: 24,
-              textAlign: 'center',
-              color: 'var(--md-sys-color-on-surface-variant)',
-            }}
-          >
+          <div style={{ padding: 24, textAlign: 'center', color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('common.noResults')}
           </div>
         ) : (
           visible.map((entry) => {
-            const isInOtherFolder = Boolean(
-              entry.folderId && entry.folderId !== currentFolderId && entry.folderPath,
-            );
+            const isInOtherFolder = Boolean(entry.folderId && entry.folderId !== currentFolderId && entry.folderPath);
             const row = (() => {
               if (entry.kind === 'bundle') {
                 const summary = summarizeBundle(entry.members);
@@ -336,15 +260,15 @@ export function AddonPicker({
                     coverPres.redactTitle || coverPres.blurWholeCard
                       ? formatRedactedAddonLabel(summary.firstWorkshopId, t, coverPres.failureDisplay)
                       : entry.bundle.name,
-                  authorText: coverPres.redactAuthor
-                    ? t('filter.redactedAuthor')
-                    : coverPres.author || t('common.unknown'),
+                  authorText: coverPres.redactAuthor ? t('filter.redactedAuthor') : coverPres.author || t('common.unknown'),
                   sizeBytes: summary.totalSize,
-                  coverSrc: coverPres.src,
-                  coverFallback: coverPres.fallbackSrc,
-                  coverCategory: 'Campaign',
-                  coverMode: coverPres.coverMode,
-                  coverEval: coverPres.coverEvaluation,
+                  cover: {
+                    src: coverPres.src,
+                    fallbackSrc: coverPres.fallbackSrc,
+                    category: 'Campaign',
+                    filterMode: coverPres.coverMode,
+                    evaluation: coverPres.coverEvaluation,
+                  },
                   badgeState: coverPres,
                   partsCount: entry.members.length as number | null,
                   trailingLabel: summary.primaryDir
@@ -355,12 +279,6 @@ export function AddonPicker({
               const { addon } = entry;
               const cardFilter = resolveLibraryAddonCardFilter(addon, filterCtx);
               const searchRedaction = getAddonSearchRedaction(addon, filterCtx);
-              const trailingLabel =
-                addon.installState !== 'installed'
-                  ? t(addon.installState === 'missing_file' ? 'library.missingFile' : 'library.uninstalledKnown')
-                  : addon.primaryDir
-                    ? t(addon.primaryDir === 'loading' ? 'library.loadingDir' : 'library.workshopDir')
-                    : null;
               return {
                 checked: selected.has(addon.id),
                 displayName: formatFilteredAddonTitle(addon, namePreference, filterCtx, t),
@@ -369,14 +287,21 @@ export function AddonPicker({
                     ? t('filter.redactedAuthor')
                     : addon.author || t('common.unknown'),
                 sizeBytes: addon.fileSize,
-                coverSrc: addon.coverImage,
-                coverFallback: getFilteredAddonFallbackCover(addon, filterCtx),
-                coverCategory: addon.categories[0],
-                coverMode: cardFilter.coverMode,
-                coverEval: cardFilter,
+                cover: {
+                  src: addon.coverImage,
+                  fallbackSrc: getFilteredAddonFallbackCover(addon, filterCtx),
+                  category: addon.categories[0],
+                  filterMode: cardFilter.coverMode,
+                  evaluation: cardFilter,
+                },
                 badgeState: cardFilter,
                 partsCount: null,
-                trailingLabel,
+                trailingLabel:
+                  addon.installState !== 'installed'
+                    ? t(addon.installState === 'missing_file' ? 'library.missingFile' : 'library.uninstalledKnown')
+                    : addon.primaryDir
+                      ? t(addon.primaryDir === 'loading' ? 'library.loadingDir' : 'library.workshopDir')
+                      : null,
               };
             })();
 
@@ -387,21 +312,9 @@ export function AddonPicker({
                 data-selected={row.checked ? 'true' : 'false'}
                 onClick={() => handleToggleEntry(entry.addonIds)}
               >
-                <Checkbox
-                  checked={row.checked}
-                  label={row.displayName}
-                  onChange={() => handleToggleEntry(entry.addonIds)}
-                />
+                <Checkbox checked={row.checked} label={row.displayName} onChange={() => handleToggleEntry(entry.addonIds)} />
                 <div className="l4a-picker-thumb">
-                  <AddonCover
-                    compact
-                    src={row.coverSrc}
-                    fallbackSrc={row.coverFallback}
-                    title={row.displayName}
-                    category={row.coverCategory}
-                    filterMode={row.coverMode}
-                    evaluation={row.coverEval}
-                  />
+                  <AddonCover compact {...row.cover} title={row.displayName} />
                 </div>
                 <div className="l4a-list-main">
                   {row.partsCount !== null ? (

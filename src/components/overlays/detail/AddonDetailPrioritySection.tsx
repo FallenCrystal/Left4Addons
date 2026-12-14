@@ -39,23 +39,15 @@ export function AddonDetailPrioritySection({
   const { t } = useTranslation();
 
   const hiddenAddonIds = useMemo(() => {
-    const hidden = new Set<string>();
-    if (!filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) {
-      return hidden;
-    }
-    for (const a of addons) {
-      if (a.id !== addon.id && resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard) {
-        hidden.add(a.id);
-      }
-    }
-    return hidden;
+    if (!filterCtx.filterConfig.enabled || !filterCtx.filterConfig.applyToLibrary) return new Set<string>();
+    return new Set(
+      addons
+        .filter((a) => a.id !== addon.id && resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard)
+        .map((a) => a.id),
+    );
   }, [addons, addon.id, filterCtx]);
 
-  const effectiveLoadOrder = useMemo(
-    () => resolveEffectiveLoadOrder(addons, loadPriority),
-    [addons, loadPriority],
-  );
-
+  const effectiveLoadOrder = useMemo(() => resolveEffectiveLoadOrder(addons, loadPriority), [addons, loadPriority]);
   const priorityRankMaps = useMemo(
     () => buildPriorityRankMaps(effectiveLoadOrder, addonsById, hiddenAddonIds),
     [effectiveLoadOrder, addonsById, hiddenAddonIds],
@@ -66,19 +58,17 @@ export function AddonDetailPrioritySection({
     : priorityRankMaps.allRankById.get(addon.id);
   const scopeTotal = addon.enabled ? priorityRankMaps.enabledCount : priorityRankMaps.totalCount;
 
-  const scope = addon.enabled ? 'enabled' : 'all';
   const scopeRows = onSaveLoadOrder
     ? buildPriorityDisplayRows({
         orderedAddonIds: effectiveLoadOrder,
         addonsById,
         bundles: [],
         collapseBundles: false,
-        scope,
+        scope: addon.enabled ? 'enabled' : 'all',
         hiddenAddonIds,
       })
     : [];
   const rowIdx = scopeRows.findIndex((r) => r.memberIds.includes(addon.id));
-  const showReorderButtons = onSaveLoadOrder && rowIdx >= 0 && scopeRows.length >= 2;
   const isFirst = rowIdx === 0;
   const isLast = rowIdx === scopeRows.length - 1;
 
@@ -86,17 +76,11 @@ export function AddonDetailPrioritySection({
     <div className="l4a-detail-priority-section">
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
         <div className="l4a-row-wrap" style={{ gap: 6 }}>
-          <span
-            className="md-label-medium"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
+          <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('priority.detailTitle')}
           </span>
           {activeRank && (
-            <span
-              className="md-pill md-mono"
-              data-tone={addon.enabled && activeRank === 1 ? 'primary' : 'secondary'}
-            >
+            <span className="md-pill md-mono" data-tone={addon.enabled && activeRank === 1 ? 'primary' : 'secondary'}>
               #{activeRank} / {scopeTotal}
             </span>
           )}
@@ -121,16 +105,14 @@ export function AddonDetailPrioritySection({
         )}
       </div>
 
-      {showReorderButtons && (
+      {onSaveLoadOrder && rowIdx >= 0 && scopeRows.length >= 2 && (
         <div className="l4a-row-wrap" style={{ gap: 6 }}>
           <Button
             variant="tonal"
             size="sm"
             disabled={busy || isFirst}
             icon={<ArrowUpToLine size={13} />}
-            onClick={() => {
-              void onSaveLoadOrder(boostAddonIdsToTop(effectiveLoadOrder, [addon.id]));
-            }}
+            onClick={() => void onSaveLoadOrder(boostAddonIdsToTop(effectiveLoadOrder, [addon.id]))}
           >
             {t('priority.moveTop')}
           </Button>
@@ -139,11 +121,7 @@ export function AddonDetailPrioritySection({
             size="sm"
             disabled={busy || isFirst}
             icon={<ArrowUp size={13} />}
-            onClick={() => {
-              void onSaveLoadOrder(
-                reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx - 1),
-              );
-            }}
+            onClick={() => void onSaveLoadOrder(reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx - 1))}
           >
             {t('priority.moveUp')}
           </Button>
@@ -152,11 +130,7 @@ export function AddonDetailPrioritySection({
             size="sm"
             disabled={busy || isLast}
             icon={<ArrowDown size={13} />}
-            onClick={() => {
-              void onSaveLoadOrder(
-                reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx + 1),
-              );
-            }}
+            onClick={() => void onSaveLoadOrder(reorderPriorityRow(effectiveLoadOrder, scopeRows, rowIdx, rowIdx + 1))}
           >
             {t('priority.moveDown')}
           </Button>

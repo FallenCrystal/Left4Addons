@@ -5,17 +5,14 @@ import type { AddonNamePreference, AddonSummary } from '../../api/ipc';
 import { useContentFilterContext } from '../../state/ContentFilterContext';
 import { formatFilteredAddonTitle } from '../../utils/contentFilter';
 import { Button, Dialog, Switch } from '../m3/primitives';
+import { DialogFooter } from './organize/dialogPrimitives';
 
 export interface DeleteDialogProps {
   addons: AddonSummary[];
   namePreference?: AddonNamePreference;
   busy: boolean;
   onClose: () => void;
-  onConfirm: (
-    addonIds: string[],
-    deleteDiskFile: boolean,
-    purgeKnownRecord: boolean,
-  ) => Promise<void>;
+  onConfirm: (addonIds: string[], deleteDiskFile: boolean, purgeKnownRecord: boolean) => Promise<void>;
 }
 
 export function DeleteDialog({
@@ -35,6 +32,7 @@ export function DeleteDialog({
 
   const workshopAddons = addons.filter((a) => Boolean(a.workshopId));
   const localAddons = addons.filter((a) => !a.workshopId);
+  const confirmDisabled = busy || (!deleteDisk && !purgeRecord);
 
   return (
     <Dialog
@@ -43,41 +41,25 @@ export function DeleteDialog({
       icon={<Trash2 size={20} style={{ color: 'var(--md-sys-color-error)' }} />}
       onClose={onClose}
       actions={
-        <>
-          <Button variant="text" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          {workshopAddons.length > 0 && localAddons.length > 0 && (
-            <Button
-              variant="outlined"
-              tone="error"
-              disabled={busy || (!deleteDisk && !purgeRecord)}
-              onClick={() =>
-                void onConfirm(
-                  workshopAddons.map((a) => a.id),
-                  deleteDisk,
-                  purgeRecord,
-                )
-              }
-            >
-              {t('dialogs.deleteWorkshopOnly')} ({workshopAddons.length})
-            </Button>
-          )}
-          <Button
-            variant="filled"
-            tone="error"
-            disabled={busy || (!deleteDisk && !purgeRecord)}
-            onClick={() =>
-              void onConfirm(
-                addons.map((a) => a.id),
-                deleteDisk,
-                purgeRecord,
-              )
-            }
-          >
-            {t('dialogs.deleteAll')} ({addons.length})
-          </Button>
-        </>
+        <DialogFooter
+          confirmLabel={`${t('dialogs.deleteAll')} (${addons.length})`}
+          confirmTone="error"
+          confirmDisabled={confirmDisabled}
+          extraActions={
+            workshopAddons.length > 0 && localAddons.length > 0 ? (
+              <Button
+                variant="outlined"
+                tone="error"
+                disabled={confirmDisabled}
+                onClick={() => void onConfirm(workshopAddons.map((a) => a.id), deleteDisk, purgeRecord)}
+              >
+                {t('dialogs.deleteWorkshopOnly')} ({workshopAddons.length})
+              </Button>
+            ) : undefined
+          }
+          onCancel={onClose}
+          onConfirm={() => void onConfirm(addons.map((a) => a.id), deleteDisk, purgeRecord)}
+        />
       }
     >
       <div className="md-chip-row">

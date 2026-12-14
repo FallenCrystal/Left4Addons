@@ -31,45 +31,40 @@ export function useWorkspaceNavigation() {
     setDestination('reconcile');
   }, []);
 
-  const openFilterSettings = useCallback(() => {
+  const openSettingsSection = useCallback((section: SettingsSection, clearContentTag = true) => {
+    if (clearContentTag) setLibraryContentTagReq(null);
+    setSettingsSection(section);
+    setDestination('settings');
+  }, []);
+
+  const openFilterSettings = useCallback(
+    () => openSettingsSection('filter'),
+    [openSettingsSection],
+  );
+  const openGameSettings = useCallback(() => openSettingsSection('game'), [openSettingsSection]);
+  const openBypassSettings = useCallback(
+    () => openSettingsSection('bypass', false),
+    [openSettingsSection],
+  );
+  const openSourcesSettings = useCallback(
+    () => openSettingsSection('sources', false),
+    [openSettingsSection],
+  );
+
+  const openOrganizeSelection = useCallback((selection: OrganizeSelection) => {
     setLibraryContentTagReq(null);
-    setSettingsSection('filter');
-    setDestination('settings');
-  }, []);
-
-  const openGameSettings = useCallback(() => {
-    setLibraryContentTagReq(null);
-    setSettingsSection('game');
-    setDestination('settings');
-  }, []);
-
-  const openBypassSettings = useCallback(() => {
-    setSettingsSection('bypass');
-    setDestination('settings');
-  }, []);
-
-  const openSourcesSettings = useCallback(() => {
-    setSettingsSection('sources');
-    setDestination('settings');
-  }, []);
-
-  const openLoadPriority = useCallback(() => {
-    setLibraryContentTagReq(null);
-    setOrganizeSelectionReq((prev) => ({
-      selection: { kind: 'priority' },
-      nonce: prev.nonce + 1,
-    }));
+    setOrganizeSelectionReq((prev) => ({ selection, nonce: prev.nonce + 1 }));
     setDestination('organize');
   }, []);
 
-  const openFolderInOrganize = useCallback((folderId: string) => {
-    setLibraryContentTagReq(null);
-    setOrganizeSelectionReq((prev) => ({
-      selection: { kind: 'folder', id: folderId },
-      nonce: prev.nonce + 1,
-    }));
-    setDestination('organize');
-  }, []);
+  const openLoadPriority = useCallback(
+    () => openOrganizeSelection({ kind: 'priority' }),
+    [openOrganizeSelection],
+  );
+  const openFolderInOrganize = useCallback(
+    (folderId: string) => openOrganizeSelection({ kind: 'folder', id: folderId }),
+    [openOrganizeSelection],
+  );
 
   const openFilterInLibrary = useCallback((filter: ExternalAddonFilter) => {
     setLibraryContentTagReq(null);
@@ -84,10 +79,7 @@ export function useWorkspaceNavigation() {
   const filterByContentTag = useCallback((tag: string) => {
     setExternalFilter(null);
     libraryContentTagNonceRef.current += 1;
-    setLibraryContentTagReq({
-      tag,
-      nonce: libraryContentTagNonceRef.current,
-    });
+    setLibraryContentTagReq({ tag, nonce: libraryContentTagNonceRef.current });
     setDestination('library');
   }, []);
 

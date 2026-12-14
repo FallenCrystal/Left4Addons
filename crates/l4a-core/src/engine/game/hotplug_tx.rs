@@ -35,6 +35,21 @@ pub(in crate::engine) struct VpkMutationTarget {
     pub report_addon_conflicts: bool,
 }
 
+impl VpkMutationTarget {
+    pub(super) fn for_addons(
+        addon_ids: Vec<AddonId>,
+        include_workshop_dummies: bool,
+        report_addon_conflicts: bool,
+    ) -> Self {
+        Self {
+            addon_ids,
+            include_workshop_dummies,
+            report_addon_conflicts,
+            ..Self::default()
+        }
+    }
+}
+
 #[derive(Default)]
 struct VpkUnmountTargets {
     paths: Vec<String>,
@@ -211,6 +226,27 @@ fn collect_enabled_path_targets<'a>(
     (candidates, touched_addons)
 }
 
+fn filter_enabled_paths(paths: Vec<String>) -> Vec<String> {
+    paths
+        .into_iter()
+        .filter(|path| is_enabled_vpk_path(Path::new(path)))
+        .collect()
+}
+
+fn emit_hotplug_warning(
+    events: &dyn crate::engine::EventSink,
+    phase: l4a_protocol::GameSessionPhase,
+    warning: &str,
+) {
+    events.emit(CoreEvent::AddonHotplugApplied {
+        report: HotplugSyncReport {
+            phase,
+            warnings: vec![warning.into()],
+            ..Default::default()
+        },
+    });
+}
+
 fn pause_on_invalid_addonlist(
     cfg: &AppConfig,
     pending: &mut DeferredHotplug,
@@ -222,13 +258,7 @@ fn pause_on_invalid_addonlist(
             pending.paused_invalid_addonlist = Some((addonlist_path, len, mtime));
         }
     }
-    events.emit(CoreEvent::AddonHotplugApplied {
-        report: HotplugSyncReport {
-            phase,
-            warnings: vec![ADDONLIST_SYNC_FAILED.into()],
-            ..Default::default()
-        },
-    });
+    emit_hotplug_warning(events, phase, ADDONLIST_SYNC_FAILED);
 }
 
 impl L4aEngine {
@@ -322,21 +352,9 @@ impl L4aEngine {
             let result = self
                 .collect_ordered_vpk_inventory(&cfg, &[])
                 .and_then(|inv| {
-                    let paths: Vec<_> = inv
-                        .enabled_disk
-                        .into_iter()
-                        .filter(|path| is_enabled_vpk_path(Path::new(path)))
-                        .collect();
-                    let real: Vec<_> = inv
-                        .enabled_real
-                        .into_iter()
-                        .filter(|path| is_enabled_vpk_path(Path::new(path)))
-                        .collect();
-                    let dummies: Vec<_> = inv
-                        .enabled_dummies
-                        .into_iter()
-                        .filter(|path| is_enabled_vpk_path(Path::new(path)))
-                        .collect();
+                    let paths = filter_enabled_paths(inv.enabled_disk);
+                    let real = filter_enabled_paths(inv.enabled_real);
+                    let dummies = filter_enabled_paths(inv.enabled_dummies);
                     let priority_order = (!inv.saved_load_order.is_empty())
                         .then_some((real.as_slice(), dummies.as_slice()));
                     let mut desired = Vec::new();
@@ -464,13 +482,11 @@ impl L4aEngine {
     }
 
     pub(super) fn emit_hotplug_queued(&self, snapshot: &HookRuntimeSnapshot) {
-        self.events.emit(CoreEvent::AddonHotplugApplied {
-            report: HotplugSyncReport {
-                phase: snapshot.session_phase(),
-                warnings: vec![HOTPLUG_SYNC_QUEUED.into()],
-                ..Default::default()
-            },
-        });
+        emit_hotplug_warning(
+            self.events.as_ref(),
+            snapshot.session_phase(),
+            HOTPLUG_SYNC_QUEUED,
+        );
     }
 
     pub(super) fn handle_hotplug_apply_error(
@@ -644,28 +660,26 @@ impl L4aEngine {
             if let Some(addon) = addons.get(id) {
                 let mut addon_paths = Vec::new();
                 let mut addon_candidates = Vec::new();
-                if let Ok(path) = addon_path(cfg, addon) {
-                    let path_str = path.to_string_lossy().into_owned();
-                    addon_paths.push(path_str.clone());
-                    if is_enabled_vpk_path(path) {
-                        addon_candidates.push(path_str);
+                let mut push_target = |p: &Path| {
+                    let s = p.to_string_lossy().into_owned();
+                    push_unique_path(&mut addon_paths, s.clone());
+                    if is_enabled_vpk_path(p) {
+                        push_unique_path(&mut addon_candidates, s);
                     }
-                }
-                if let Some(ref cp) = addon.current_path {
-                    push_unique_path(&mut addon_paths, cp.clone());
+                };
+                if let Ok(path) = addon_path(cfg, addon) {
+                    push_target(path);
                 }
                 if target.include_workshop_dummies {
                     if let Some(wid) = addon
                         .workshop_id
                         .filter(|_| !cfg.workshop_dir.trim().is_empty())
                     {
-                        let ws_path = Path::new(&cfg.workshop_dir).join(format!("{wid}.vpk"));
-                        let ws_str = ws_path.to_string_lossy().into_owned();
-                        push_unique_path(&mut addon_paths, ws_str.clone());
-                        if is_enabled_vpk_path(&ws_path) {
-                            push_unique_path(&mut addon_candidates, ws_str);
-                        }
+                        push_target(&Path::new(&cfg.workshop_dir).join(format!("{wid}.vpk")));
                     }
+                }
+                if let Some(ref cp) = addon.current_path {
+                    push_unique_path(&mut addon_paths, cp.clone());
                 }
                 let checked = build_checked_targets(addon_candidates, &[(addon, addon_paths)]);
                 if target.report_addon_conflicts {
@@ -908,15 +922,13 @@ impl L4aEngine {
                     );
                     self.rollback_vpk_hotplug(cfg, &prepared);
                 }
-                self.events.emit(CoreEvent::AddonHotplugApplied {
-                    report: HotplugSyncReport {
-                        phase: fallback_snap
-                            .map(|snap| snap.session_phase())
-                            .unwrap_or_default(),
-                        warnings: vec![ADDONLIST_SYNC_FAILED.into()],
-                        ..Default::default()
-                    },
-                });
+                emit_hotplug_warning(
+                    self.events.as_ref(),
+                    fallback_snap
+                        .map(|snap| snap.session_phase())
+                        .unwrap_or_default(),
+                    ADDONLIST_SYNC_FAILED,
+                );
                 return;
             }
         }
@@ -929,12 +941,11 @@ impl L4aEngine {
                     None,
                 );
             }
-            self.events.emit(CoreEvent::AddonHotplugApplied {
-                report: HotplugSyncReport {
-                    warnings: vec!["game.errors.hookNotReady".into()],
-                    ..Default::default()
-                },
-            });
+            emit_hotplug_warning(
+                self.events.as_ref(),
+                Default::default(),
+                "game.errors.hookNotReady",
+            );
             return;
         }
 

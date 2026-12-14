@@ -1,6 +1,4 @@
 use super::*;
-use crate::steam::MockSteamBridge;
-use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
 use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
@@ -87,31 +85,11 @@ async fn filter_preview_image_blocks_cross_origin_ssrf_redirects_and_path_escape
     let dir = tempdir().unwrap();
     let loading = dir.path().join("addons");
     fs::create_dir_all(&loading).unwrap();
-    let mirror = Arc::new(MirrorRouter::from_rules(vec![serde_json::from_value(
-        serde_json::json!({
-            "rules": "mirror.cdn.test",
-            "target": mirror_addr.to_string(),
-        }),
-    )
-    .unwrap()]));
-    mirror.set_no_proxy_for_testing(true);
-    let engine = L4aEngine::with_dependencies(
-        AppPaths::from_runtime_dir(dir.path().join("runtime")),
-        Arc::new(LocalDb::open_in_memory().unwrap()),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: false,
-            ..Default::default()
-        },
-        mirror,
-        Arc::new(MockSteamBridge::new(false)),
-        Arc::new(WorkshopResolver::new(
-            Vec::new(),
-            SourceRoutingPolicy::default(),
-        )),
-        Arc::new(NullEventSink),
-    )
-    .unwrap();
+    let mirror = make_test_mirror(serde_json::json!([{
+        "rules": "mirror.cdn.test",
+        "target": mirror_addr.to_string(),
+    }]));
+    let engine = make_test_engine(dir.path().join("runtime"), &loading, false, mirror);
 
     // 1. Cross-origin redirect to an unmirrored private address MUST be rejected before connecting.
     let ssrf_err = crate::filter::evaluator::load_single_image(

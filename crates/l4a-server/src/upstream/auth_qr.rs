@@ -1,4 +1,4 @@
-use super::auth::{ActiveFlowHandle, AuthenticatedSession};
+use super::auth::{new_flow_status, ActiveFlowHandle, AuthenticatedSession};
 use super::cm_client::{SteamCmClient, SteamCmInner};
 use super::AUTH_FLOW_TIMEOUT;
 use chrono::Utc;
@@ -40,16 +40,15 @@ impl SteamCmInner {
             .map_err(|e| anyhow::anyhow!("创建 QR 认证会话失败: {e}"))?;
         anon_conn.set_timeout(Duration::from_secs(20));
 
+        let device_name = "Left4Addons Catalog Server".to_string();
+        let platform =
+            EnumOrUnknown::new(EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient);
         let qr_req = CAuthentication_BeginAuthSessionViaQR_Request {
-            device_friendly_name: Some("Left4Addons Catalog Server".to_string()),
-            platform_type: Some(EnumOrUnknown::new(
-                EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient,
-            )),
+            device_friendly_name: Some(device_name.clone()),
+            platform_type: Some(platform),
             device_details: MessageField::some(CAuthentication_DeviceDetails {
-                device_friendly_name: Some("Left4Addons Catalog Server".to_string()),
-                platform_type: Some(EnumOrUnknown::new(
-                    EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient,
-                )),
+                device_friendly_name: Some(device_name),
+                platform_type: Some(platform),
                 os_type: Some(1),
                 ..Default::default()
             }),
@@ -148,17 +147,12 @@ impl SteamCmInner {
 
 impl SteamCmClient {
     pub(super) async fn start_qr_auth_impl(&self) -> anyhow::Result<SteamAuthFlowStatus> {
-        let initial_status = SteamAuthFlowStatus {
-            flow_id: format!("qr_{}", uuid::Uuid::new_v4().simple()),
-            kind: SteamAuthFlowKind::Qr,
-            state: SteamAuthFlowState::Authenticating,
-            challenge_url: None,
-            qr_svg: None,
-            code_prompt: None,
-            account_name: None,
-            error: None,
-            updated_at: Utc::now(),
-        };
+        let initial_status = new_flow_status(
+            "qr",
+            SteamAuthFlowKind::Qr,
+            SteamAuthFlowState::Authenticating,
+            None,
+        );
         let (ready, started) = oneshot::channel();
         {
             let mut slot = self.inner.auth_flow.lock().await;

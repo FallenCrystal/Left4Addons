@@ -4,10 +4,10 @@ use super::load_order::compute_reordered_vpks;
 use super::{ADDONLIST_SYNC_FAILED, HOOK_TIMEOUT, HOTPLUG_SYNC_QUEUED};
 use crate::engine::L4aEngine;
 use crate::error::CoreError;
-use crate::game::DiscoveredGameProcess;
+use crate::game::mock::MockGameHookBridge;
+use crate::game::{DiscoveredGameProcess, GameHookBridge};
 use l4a_protocol::{
-    AppConfig, CoreEvent, GameInstanceState, GameInstanceStatus, HookRuntimeSnapshot,
-    HotplugApplyOptions, HotplugMapState, HotplugReloadHints, HotplugSyncReport,
+    AppConfig, CoreEvent, GameInstanceState, GameInstanceStatus, HotplugReloadHints,
 };
 use l4a_vpk::AddonListFile;
 use std::collections::VecDeque;
@@ -62,126 +62,10 @@ impl crate::EventSink for TestEvents {
     }
 }
 
-struct FailingApplyBridge {
-    snapshot: Mutex<HookRuntimeSnapshot>,
-    apply_results: Mutex<VecDeque<Result<(), CoreError>>>,
-    apply_calls: Mutex<usize>,
-}
-
-impl FailingApplyBridge {
-    fn new(pid: u32, mod_dir: &Path) -> Self {
-        Self {
-            snapshot: Mutex::new(HookRuntimeSnapshot {
-                pid,
-                protocol_version: l4a_protocol::HOOK_PROTOCOL_VERSION,
-                insecure_verified: true,
-                mod_dir: mod_dir.to_string_lossy().into_owned(),
-                mounted_vpks: vec![mod_dir.join("pak01_dir.vpk").to_string_lossy().into_owned()],
-                ..Default::default()
-            }),
-            apply_results: Mutex::new(VecDeque::new()),
-            apply_calls: Mutex::new(0),
-        }
-    }
-
-    fn push_apply_result(&self, res: Result<(), CoreError>) {
-        self.apply_results.lock().unwrap().push_back(res);
-    }
-
-    fn take_apply_calls(&self) -> usize {
-        std::mem::replace(&mut *self.apply_calls.lock().unwrap(), 0)
-    }
-}
-
-impl crate::game::GameHookBridge for FailingApplyBridge {
-    fn is_hook_dll_staged(&self) -> bool {
-        true
-    }
-
-    fn probe_process(&self) -> DiscoveredGameProcess {
-        let snap = self.snapshot.lock().unwrap();
-        let exe = Path::new(&snap.mod_dir)
-            .parent()
-            .map(|root| root.join("left4dead2.exe").to_string_lossy().into_owned());
-        DiscoveredGameProcess::InsecureInstance {
-            pid: snap.pid,
-            exe_path: exe,
-            engine_ready: true,
-        }
-    }
-
-    fn ensure_attached(&self, _pid: u32) -> Result<HookRuntimeSnapshot, CoreError> {
-        Ok(self.snapshot.lock().unwrap().clone())
-    }
-
-    fn query_attached(&self, pid: u32) -> Option<HookRuntimeSnapshot> {
-        let snap = self.snapshot.lock().unwrap();
-        (snap.pid == pid).then(|| snap.clone())
-    }
-
-    fn hook_is_present(&self, pid: u32) -> bool {
-        self.snapshot.lock().unwrap().pid == pid
-    }
-
-    fn unmount_vpks(
-        &self,
-        _pid: u32,
-        _paths: &[String],
-        _expected_map: &HotplugMapState,
-    ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
-        Ok((Vec::new(), self.snapshot.lock().unwrap().clone()))
-    }
-
-    fn apply_hotplug(
-        &self,
-        _pid: u32,
-        _unmount_vpks: &[String],
-        mount_vpks: &[String],
-        _desired_enabled_addon_vpks: &[String],
-        _hints: &HotplugReloadHints,
-        _options: &HotplugApplyOptions,
-    ) -> Result<(HotplugSyncReport, HookRuntimeSnapshot), CoreError> {
-        *self.apply_calls.lock().unwrap() += 1;
-        if let Some(Err(err)) = self.apply_results.lock().unwrap().pop_front() {
-            return Err(err);
-        }
-        let mut snap = self.snapshot.lock().unwrap();
-        for m in mount_vpks {
-            if !snap.mounted_vpks.iter().any(|p| p == m) {
-                snap.mounted_vpks.insert(0, m.clone());
-            }
-        }
-        let report = HotplugSyncReport {
-            applied: true,
-            phase: snap.session_phase(),
-            mounted_vpks: mount_vpks.to_vec(),
-            ..Default::default()
-        };
-        Ok((report, snap.clone()))
-    }
-
-    fn detach_hook(&self, _pid: u32) -> Result<(), CoreError> {
-        Ok(())
-    }
-
-    fn spawn_game(
-        &self,
-        _exe_path: &Path,
-        _game_root: &Path,
-        _args: &[String],
-    ) -> Result<u32, CoreError> {
-        Err(CoreError::Unsupported("not implemented".into()))
-    }
-
-    fn launch_via_steam(&self, _steam_exe: &Path, _extra_args: &[String]) -> Result<(), CoreError> {
-        Err(CoreError::Unsupported("not implemented".into()))
-    }
-}
-
 fn make_unit_engine(
     root: &Path,
     cfg: AppConfig,
-    hook: Arc<dyn crate::game::GameHookBridge>,
+    hook: Arc<dyn GameHookBridge>,
     events: Arc<TestEvents>,
 ) -> L4aEngine {
     let paths = crate::AppPaths::from_runtime_dir(root.join("runtime"));
@@ -200,28 +84,44 @@ fn make_unit_engine(
     .unwrap()
 }
 
-#[test]
-fn c2_transient_apply_failure_queues_deferred_sync_and_recovers_on_retry() {
+struct HotplugTestEnv {
+    _dir: tempfile::TempDir,
+    mod_dir: std::path::PathBuf,
+    vpk_path: std::path::PathBuf,
+    cfg: AppConfig,
+    bridge: Arc<MockGameHookBridge>,
+    events: Arc<TestEvents>,
+    engine: L4aEngine,
+}
+
+fn setup_hotplug_test_env(
+    pid: u32,
+    vpk_rel: &str,
+    addon_title: &str,
+    addonlist_bytes: &[u8],
+) -> HotplugTestEnv {
     let dir = tempfile::tempdir().unwrap();
     let game_root = dir.path().join("Left 4 Dead 2");
     let mod_dir = game_root.join("left4dead2");
     let addons = mod_dir.join("addons");
     let workshop = addons.join("workshop");
     std::fs::create_dir_all(&workshop).unwrap();
-    std::fs::write(game_root.join("left4dead2.exe"), b"MZ").unwrap();
-    std::fs::write(mod_dir.join("pak01_dir.vpk"), b"PAK01").unwrap();
-    std::fs::write(mod_dir.join("addonlist.txt"), "\"AddonList\"\n{\n}\n").unwrap();
+    let exe_path = game_root.join("left4dead2.exe");
+    let pak01_path = mod_dir.join("pak01_dir.vpk");
+    std::fs::write(&exe_path, b"MZ").unwrap();
+    std::fs::write(&pak01_path, b"PAK01").unwrap();
+    std::fs::write(mod_dir.join("addonlist.txt"), addonlist_bytes).unwrap();
+    let vpk_path = addons.join(vpk_rel);
     l4a_vpk::write_vpk(
-        addons.join("skin.vpk.disabled"),
+        &vpk_path,
         &[l4a_vpk::VpkFileToWrite {
             ext: "txt".into(),
             path: "".into(),
             filename: "addoninfo".into(),
-            content: br#""AddonInfo" { "addontitle" "Deferred Skin" }"#.to_vec(),
+            content: format!(r#""AddonInfo" {{ "addontitle" "{addon_title}" }}"#).into_bytes(),
         }],
     )
     .unwrap();
-
     let cfg = AppConfig {
         loading_dir: addons.to_string_lossy().into_owned(),
         workshop_dir: workshop.to_string_lossy().into_owned(),
@@ -229,13 +129,49 @@ fn c2_transient_apply_failure_queues_deferred_sync_and_recovers_on_retry() {
         enable_live_hotplug: true,
         ..Default::default()
     };
-    let pid = 4242;
-    let bridge = Arc::new(FailingApplyBridge::new(pid, &mod_dir));
-    bridge.push_apply_result(Err(CoreError::Conflict(HOOK_TIMEOUT.into())));
+    let bridge = Arc::new(MockGameHookBridge::new());
+    bridge.set_process(DiscoveredGameProcess::InsecureInstance {
+        pid,
+        exe_path: Some(exe_path.to_string_lossy().into_owned()),
+        engine_ready: true,
+    });
+    bridge.set_mod_dir(mod_dir.to_string_lossy().into_owned());
+    bridge.mount_tail_and_lock_vpks(&[pak01_path.to_string_lossy().into_owned()]);
+    bridge.ensure_attached(pid).unwrap();
     let events = Arc::new(TestEvents::default());
-    let engine = make_unit_engine(dir.path(), cfg, bridge.clone(), events.clone());
+    let engine = make_unit_engine(dir.path(), cfg.clone(), bridge.clone(), events.clone());
+    HotplugTestEnv {
+        _dir: dir,
+        mod_dir,
+        vpk_path,
+        cfg,
+        bridge,
+        events,
+        engine,
+    }
+}
 
-    let snap = engine.scan().unwrap();
+fn hook_ready_status(pid: u32) -> GameInstanceStatus {
+    GameInstanceStatus {
+        state: GameInstanceState::HookReady,
+        pid: Some(pid),
+        ..Default::default()
+    }
+}
+
+#[test]
+fn c2_transient_apply_failure_queues_deferred_sync_and_recovers_on_retry() {
+    let pid = 4242;
+    let env = setup_hotplug_test_env(
+        pid,
+        "skin.vpk.disabled",
+        "Deferred Skin",
+        b"\"AddonList\"\n{\n}\n",
+    );
+    env.bridge
+        .push_apply_error(CoreError::Conflict(HOOK_TIMEOUT.into()));
+
+    let snap = env.engine.scan().unwrap();
     let skin_id = snap
         .addons
         .iter()
@@ -244,67 +180,32 @@ fn c2_transient_apply_failure_queues_deferred_sync_and_recovers_on_retry() {
         .id
         .clone();
 
-    engine
+    env.engine
         .toggle_addons(std::slice::from_ref(&skin_id), true, false)
         .unwrap();
-    assert!(engine.deferred_hotplug.lock().unwrap().is_some());
-    assert!(events.drain().iter().any(|ev| matches!(
+    assert!(env.engine.deferred_hotplug.lock().unwrap().is_some());
+    assert!(env.events.drain().iter().any(|ev| matches!(
         ev,
         CoreEvent::AddonHotplugApplied { report }
             if report.warnings.iter().any(|w| w == HOTPLUG_SYNC_QUEUED)
     )));
 
-    let ready_status = GameInstanceStatus {
-        state: GameInstanceState::HookReady,
-        pid: Some(pid),
-        ..Default::default()
-    };
-    engine.retry_deferred_hotplug(&ready_status);
-    assert!(engine.deferred_hotplug.lock().unwrap().is_none());
-    assert!(bridge.take_apply_calls() >= 2);
+    env.engine.retry_deferred_hotplug(&hook_ready_status(pid));
+    assert!(env.engine.deferred_hotplug.lock().unwrap().is_none());
+    assert!(env.bridge.take_apply_call_count() >= 2);
 }
 
 #[test]
 fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_restore() {
-    let dir = tempfile::tempdir().unwrap();
-    let game_root = dir.path().join("Left 4 Dead 2");
-    let mod_dir = game_root.join("left4dead2");
-    let addons = mod_dir.join("addons");
-    let workshop = addons.join("workshop");
-    std::fs::create_dir_all(&workshop).unwrap();
-    std::fs::write(game_root.join("left4dead2.exe"), b"MZ").unwrap();
-    std::fs::write(mod_dir.join("pak01_dir.vpk"), b"PAK01").unwrap();
-    let addonlist_path = mod_dir.join("addonlist.txt");
-    std::fs::write(&addonlist_path, b"\xff\xfe").unwrap();
-
-    let skin_path = addons.join("skin.vpk");
-    l4a_vpk::write_vpk(
-        &skin_path,
-        &[l4a_vpk::VpkFileToWrite {
-            ext: "txt".into(),
-            path: "".into(),
-            filename: "addoninfo".into(),
-            content: br#""AddonInfo" { "addontitle" "Recoverable Skin" }"#.to_vec(),
-        }],
-    )
-    .unwrap();
-
-    let cfg = AppConfig {
-        loading_dir: addons.to_string_lossy().into_owned(),
-        workshop_dir: workshop.to_string_lossy().into_owned(),
-        enable_hotplug: true,
-        enable_live_hotplug: true,
-        ..Default::default()
-    };
     let pid = 5151;
-    let bridge = Arc::new(FailingApplyBridge::new(pid, &mod_dir));
-    let events = Arc::new(TestEvents::default());
-    let engine = make_unit_engine(dir.path(), cfg.clone(), bridge.clone(), events.clone());
+    let env = setup_hotplug_test_env(pid, "skin.vpk", "Recoverable Skin", b"\xff\xfe");
+    let addonlist_path = env.mod_dir.join("addonlist.txt");
+    let skin_str = env.vpk_path.to_string_lossy().into_owned();
+    let ready_status = hook_ready_status(pid);
 
-    let skin_str = skin_path.to_string_lossy().into_owned();
     // Part A: `sync_hints` hitting non-UTF8 `addonlist.txt` pauses on `(len, mtime)` with 0 apply calls.
-    engine.defer_hotplug(
-        &cfg,
+    env.engine.defer_hotplug(
+        &env.cfg,
         Some(DeferredLiveHotplug::sync(
             pid,
             HotplugReloadHints {
@@ -315,24 +216,18 @@ fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_
         None,
     );
 
-    let ready_status = GameInstanceStatus {
-        state: GameInstanceState::HookReady,
-        pid: Some(pid),
-        ..Default::default()
-    };
-
     // 1st retry hits non-UTF8 `addonlist.txt`: pauses on `(len, mtime)` and emits 1 warning.
-    engine.retry_deferred_hotplug(&ready_status);
-    assert_eq!(bridge.take_apply_calls(), 0);
-    assert!(events.drain().iter().any(|ev| matches!(
+    env.engine.retry_deferred_hotplug(&ready_status);
+    assert_eq!(env.bridge.take_apply_call_count(), 0);
+    assert!(env.events.drain().iter().any(|ev| matches!(
         ev,
         CoreEvent::AddonHotplugApplied { report }
             if report.warnings.iter().any(|w| w == ADDONLIST_SYNC_FAILED)
     )));
 
     // 2nd immediate retry sees unchanged invalid `addonlist.txt` and short-circuits cleanly.
-    engine.retry_deferred_hotplug(&ready_status);
-    assert!(events.drain().is_empty());
+    env.engine.retry_deferred_hotplug(&ready_status);
+    assert!(env.events.drain().is_empty());
 
     // Fix `addonlist.txt` with valid UTF-8 -> queued sync unpauses and converges.
     std::fs::write(
@@ -340,9 +235,9 @@ fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_
         "\"AddonList\"\n{\n\t\"skin.vpk\" \"1\"\n}\n",
     )
     .unwrap();
-    engine.retry_deferred_hotplug(&ready_status);
-    assert_eq!(bridge.take_apply_calls(), 1);
-    assert!(engine.deferred_hotplug.lock().unwrap().is_none());
+    env.engine.retry_deferred_hotplug(&ready_status);
+    assert_eq!(env.bridge.take_apply_call_count(), 1);
+    assert!(env.engine.deferred_hotplug.lock().unwrap().is_none());
 
     // Part B: transient `TimedOut` failure on `restore_vpks` retains `VpkRestore` with backoff.
     let mut restores = VecDeque::new();
@@ -352,8 +247,8 @@ fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_
         previous_desired: vec![skin_str.clone()],
         previous_enabled: vec![skin_str],
     });
-    engine.defer_hotplug(
-        &cfg,
+    env.engine.defer_hotplug(
+        &env.cfg,
         Some(DeferredLiveHotplug {
             pid,
             sync_hints: None,
@@ -361,14 +256,14 @@ fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_
         }),
         None,
     );
-    bridge.push_apply_result(Err(CoreError::Io(io::Error::new(
+    env.bridge.push_apply_error(CoreError::Io(io::Error::new(
         io::ErrorKind::TimedOut,
         "pipe timeout",
-    ))));
-    engine.retry_deferred_hotplug(&ready_status);
-    assert_eq!(bridge.take_apply_calls(), 1);
+    )));
+    env.engine.retry_deferred_hotplug(&ready_status);
+    assert_eq!(env.bridge.take_apply_call_count(), 1);
     {
-        let guard = engine.deferred_hotplug.lock().unwrap();
+        let guard = env.engine.deferred_hotplug.lock().unwrap();
         let pending = guard
             .as_ref()
             .expect("restore must remain queued on TimedOut");
@@ -378,16 +273,16 @@ fn c3_non_utf8_addonlist_pauses_retry_until_changed_and_transient_error_retains_
     }
 
     // Clear backoff deadline and confirm restore converges on the subsequent retry.
-    engine
+    env.engine
         .deferred_hotplug
         .lock()
         .unwrap()
         .as_mut()
         .unwrap()
         .next_retry_at = None;
-    engine.retry_deferred_hotplug(&ready_status);
-    assert_eq!(bridge.take_apply_calls(), 1);
-    assert!(engine.deferred_hotplug.lock().unwrap().is_none());
+    env.engine.retry_deferred_hotplug(&ready_status);
+    assert_eq!(env.bridge.take_apply_call_count(), 1);
+    assert!(env.engine.deferred_hotplug.lock().unwrap().is_none());
 }
 
 #[test]

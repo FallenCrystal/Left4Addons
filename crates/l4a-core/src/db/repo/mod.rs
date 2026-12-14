@@ -27,6 +27,22 @@ use std::hash::Hash;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
+pub(super) fn query_all<T, C, P>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+) -> Result<C, CoreError>
+where
+    C: FromIterator<T>,
+    P: Params,
+{
+    Ok(conn
+        .prepare_cached(sql)?
+        .query_map(params, map_row)?
+        .collect::<rusqlite::Result<C>>()?)
+}
+
 pub(super) fn group_rows_by_parent<K, V, P>(
     conn: &Connection,
     sql: &str,
@@ -44,6 +60,26 @@ where
         map.entry(key).or_default().push(value);
     }
     Ok(map)
+}
+
+pub(super) fn to_json_array<T: serde::Serialize + ?Sized>(val: &T) -> String {
+    serde_json::to_string(val).unwrap_or_else(|_| "[]".into())
+}
+
+pub(super) fn to_json_obj<T: serde::Serialize + ?Sized>(val: &T) -> String {
+    serde_json::to_string(val).unwrap_or_else(|_| "{}".into())
+}
+
+pub(super) fn exec_require_found(
+    conn: &Connection,
+    sql: &str,
+    params: impl Params,
+    msg: impl FnOnce() -> String,
+) -> Result<(), CoreError> {
+    if conn.execute(sql, params)? == 0 {
+        return Err(CoreError::NotFound(msg()));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]

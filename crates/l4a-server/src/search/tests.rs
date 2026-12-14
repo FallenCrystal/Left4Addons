@@ -10,24 +10,20 @@ fn compact_and_camel_case_matching_finds_daybreak_and_earlydays() {
     for query_str in ["DayBreak", "daybreak", "Day Break", "day_break", "daybre"] {
         let q = parse_query(query_str).unwrap();
         let rank = score_primary_candidate(&q, 2750097524, "Day Break v2", Some("Hoangzp"));
-        assert!(rank.is_some(), "expected {query_str} to match Day Break v2");
         assert!(
-            rank.unwrap().tier <= 1,
+            rank.is_some_and(|r| r.tier <= 1),
             "expected top tier for {query_str}, got {rank:?}"
         );
     }
 
-    // Must NOT match mid-word boundary like "Friday Breaking"
     let q = parse_query("daybreak").unwrap();
     assert!(score_primary_candidate(&q, 1, "Friday Breaking", None).is_none());
 
-    // EarlyDays matches ALL parts via title without relying on description
     let q = parse_query("EarlyDays").unwrap();
     for part in 1..=6 {
         let title = format!("Early Days PART {part}/6");
-        let rank = score_primary_candidate(&q, 100 + part, &title, Some("perfect_buddy"));
         assert_eq!(
-            rank,
+            score_primary_candidate(&q, 100 + part, &title, Some("perfect_buddy")),
             Some(MatchRank {
                 tier: 1,
                 sub_rank: 1
@@ -56,11 +52,12 @@ fn chinese_pinyin_matches_guangzhou_and_yichang_without_english_false_positives(
         "zengcheng",
     ] {
         let q = parse_query(q_str).unwrap();
-        let rank = score_primary_candidate(&q, 2396847377, gz_title, Some("长远的梦"));
-        assert!(rank.is_some(), "expected {q_str} to match {gz_title}");
+        assert!(
+            score_primary_candidate(&q, 2396847377, gz_title, Some("长远的梦")).is_some(),
+            "expected {q_str} to match {gz_title}"
+        );
     }
 
-    // 宜昌市V5.01 has no English in title but matches via pinyin
     let yc_q = parse_query("yichang").unwrap();
     assert_eq!(
         score_primary_candidate(&yc_q, 2802325803, "宜昌市V5.01", Some("JohNny.R")),
@@ -70,7 +67,6 @@ fn chinese_pinyin_matches_guangzhou_and_yichang_without_english_false_positives(
         })
     );
 
-    // Polyphone city names & ü -> v spelling
     for (q_str, title) in [
         ("chongqing", "重庆洪崖洞"),
         ("xiamen", "厦门鼓浪屿"),
@@ -91,7 +87,6 @@ fn chinese_pinyin_matches_guangzhou_and_yichang_without_english_false_positives(
         assert!(score_primary_candidate(&q, 1, title, None).is_some());
     }
 
-    // Single-syllable English words must NOT match single Chinese characters via pinyin
     for (q_str, title) in [("man", "满血复活"), ("gun", "铁棍武器"), ("die", "蝴蝶刀")] {
         let q = parse_query(q_str).unwrap();
         assert!(
@@ -104,21 +99,30 @@ fn chinese_pinyin_matches_guangzhou_and_yichang_without_english_false_positives(
 #[test]
 fn literal_underscore_suffix_rejects_non_matching_word() {
     let q = parse_query("mission_").unwrap();
-    assert!(score_primary_candidate(&q, 9001, "MISSION_", None).is_some());
-    assert!(score_primary_candidate(&q, 9002, "mission_ Zulu", None).is_some());
-    assert!(score_primary_candidate(&q, 9004, "An earlier Mission_ text", None).is_some());
-    assert!(score_primary_candidate(&q, 9007, "MissionX", None).is_none());
+    for (id, title, expected) in [
+        (9001, "MISSION_", true),
+        (9002, "mission_ Zulu", true),
+        (9004, "An earlier Mission_ text", true),
+        (9007, "MissionX", false),
+    ] {
+        assert_eq!(
+            score_primary_candidate(&q, id, title, None).is_some(),
+            expected,
+            "{title}"
+        );
+    }
 }
 
 #[test]
 fn bbcode_stripping_removes_urls_and_img_tags_while_keeping_anchor_text() {
     let raw = "[img]https://imgur.com/earlydays.png[/img] [b]Check[/b] [url=https://steamcommunity.com/sharedfiles/filedetails/?id=123]Early Days[/url] https://example.com/daybreak";
     let cleaned = strip_bbcode_and_urls(raw);
-    assert!(!cleaned.contains("imgur"));
-    assert!(!cleaned.contains("steamcommunity"));
-    assert!(!cleaned.contains("example.com"));
-    assert!(cleaned.contains("Check"));
-    assert!(cleaned.contains("Early Days"));
+    assert!(
+        !cleaned.contains("imgur")
+            && !cleaned.contains("steamcommunity")
+            && !cleaned.contains("example.com")
+    );
+    assert!(cleaned.contains("Check") && cleaned.contains("Early Days"));
 }
 
 #[test]
@@ -142,30 +146,32 @@ fn steam_workshop_url_extracts_exact_id() {
         assert!(score_primary_candidate(&q, 1, "foo", None).is_none());
     }
 
-    // Non-Workshop Steam URLs must not extract a Workshop ID
-    let group_q = parse_query("https://steamcommunity.com/groups/example?id=2396847377").unwrap();
-    assert_eq!(group_q.exact_workshop_id, None);
+    assert_eq!(
+        parse_query("https://steamcommunity.com/groups/example?id=2396847377")
+            .unwrap()
+            .exact_workshop_id,
+        None
+    );
 }
 
 #[test]
 fn can_match_pinyin_precomputation_matches_query_shapes() {
-    for non_pinyin in ["广州", "ab", "12345", "mission_", "a b", "!!!"] {
-        let q = parse_query(non_pinyin).unwrap();
-        assert!(
-            !q.can_match_pinyin,
-            "expected can_match_pinyin=false for {non_pinyin:?}"
-        );
-    }
-    for pinyin_capable in [
-        "guangzhou",
-        "guang zhou",
-        "guangzhou 8.06",
-        "广州 zengcheng",
+    for (input, expected) in [
+        ("广州", false),
+        ("ab", false),
+        ("12345", false),
+        ("mission_", false),
+        ("a b", false),
+        ("!!!", false),
+        ("guangzhou", true),
+        ("guang zhou", true),
+        ("guangzhou 8.06", true),
+        ("广州 zengcheng", true),
     ] {
-        let q = parse_query(pinyin_capable).unwrap();
-        assert!(
-            q.can_match_pinyin,
-            "expected can_match_pinyin=true for {pinyin_capable:?}"
+        assert_eq!(
+            parse_query(input).unwrap().can_match_pinyin,
+            expected,
+            "{input:?}"
         );
     }
 }
@@ -179,15 +185,11 @@ fn preserves_all_terms_past_sixteen_for_final_scoring() {
     let parsed = parse_query(&full_query).unwrap();
     assert_eq!(parsed.terms.len(), 20);
 
-    let first_16 = words[..16].join(" ");
-    let all_20 = words.join(" ");
-
+    let (first_16, all_20) = (words[..16].join(" "), words.join(" "));
     assert!(score_primary_candidate(&parsed, 1001, &first_16, None).is_none());
     assert!(score_primary_candidate(&parsed, 1002, &all_20, None).is_some());
-
     assert!(score_title_only_candidate(&parsed, &first_16).is_none());
     assert!(score_title_only_candidate(&parsed, &all_20).is_some());
-
     assert!(score_desc_candidate(&parsed, &first_16).is_none());
     assert!(score_desc_candidate(&parsed, &all_20).is_some());
 }

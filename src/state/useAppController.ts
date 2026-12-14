@@ -11,7 +11,7 @@ import { useContentFilter } from './controller/useContentFilter';
 import { useGameInstance } from './controller/useGameInstance';
 import { useLiveDownloads } from './controller/useLiveDownloads';
 import { useOrganizeActions } from './controller/useOrganizeActions';
-import { useSnackbar } from './controller/useSnackbar';
+import { useSnackbar } from '../shared/useSnackbar';
 import { useSnapshotStore } from './controller/useSnapshotStore';
 
 export type {

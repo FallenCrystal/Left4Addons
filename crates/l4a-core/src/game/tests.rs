@@ -46,25 +46,37 @@ fn user_extra_tokens_deduplicate_flags_and_format_map_command() {
     assert_eq!(args, vec!["-novid", "+map", "c1m1_hotel", "versus"]);
 }
 
-#[test]
-fn refresh_during_inflight_mutation_preserves_main_menu_phase() {
-    let installation = tempfile::tempdir().unwrap();
-    let executable = installation.path().join("left4dead2.exe");
-    std::fs::write(&executable, b"fake game executable").unwrap();
-    let exe_path = executable.to_string_lossy().into_owned();
+fn setup_insecure_manager(
+    pid: u32,
+) -> (
+    tempfile::TempDir,
+    Arc<mock::MockGameHookBridge>,
+    GameInstanceManager,
+    AppConfig,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let exe = dir.path().join("left4dead2.exe");
+    std::fs::write(&exe, b"fake").unwrap();
+    let exe_str = exe.to_string_lossy().into_owned();
     let hook = Arc::new(mock::MockGameHookBridge::new());
     hook.set_process(DiscoveredGameProcess::InsecureInstance {
-        pid: 5501,
-        exe_path: Some(exe_path.clone()),
+        pid,
+        exe_path: Some(exe_str.clone()),
         engine_ready: true,
     });
-    let manager = GameInstanceManager::new(hook, Arc::new(crate::engine::NullEventSink));
+    let manager = GameInstanceManager::new(hook.clone(), Arc::new(crate::engine::NullEventSink));
     let cfg = AppConfig {
         enable_hotplug: true,
         enable_live_hotplug: true,
-        game_exe_path: Some(exe_path),
+        game_exe_path: Some(exe_str),
         ..Default::default()
     };
+    (dir, hook, manager, cfg)
+}
+
+#[test]
+fn refresh_during_inflight_mutation_preserves_main_menu_phase() {
+    let (_dir, _hook, manager, cfg) = setup_insecure_manager(5501);
 
     let initial = manager.refresh_status(&cfg);
     assert_eq!(initial.state, GameInstanceState::HookReady);
@@ -82,23 +94,7 @@ fn refresh_during_inflight_mutation_preserves_main_menu_phase() {
 
 #[test]
 fn unexpected_hook_drop_and_failed_detach_do_not_hide_hook_state() {
-    let dir = tempfile::tempdir().unwrap();
-    let exe = dir.path().join("left4dead2.exe");
-    std::fs::write(&exe, b"fake").unwrap();
-    let exe_str = exe.to_string_lossy().into_owned();
-    let hook = Arc::new(mock::MockGameHookBridge::new());
-    hook.set_process(DiscoveredGameProcess::InsecureInstance {
-        pid: 6601,
-        exe_path: Some(exe_str.clone()),
-        engine_ready: true,
-    });
-    let manager = GameInstanceManager::new(hook.clone(), Arc::new(crate::engine::NullEventSink));
-    let cfg = AppConfig {
-        enable_hotplug: true,
-        enable_live_hotplug: true,
-        game_exe_path: Some(exe_str),
-        ..Default::default()
-    };
+    let (_dir, hook, manager, cfg) = setup_insecure_manager(6601);
 
     let attached = manager.refresh_status(&cfg);
     assert_eq!(attached.state, GameInstanceState::HookReady);

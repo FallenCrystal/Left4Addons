@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type {
   AddonFolder,
@@ -9,16 +9,12 @@ import type {
 } from '../../../api/ipc';
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import {
-  addonFilterKey,
-  resolveAddonVerdict,
   resolveLibraryAddonCardFilter,
   shouldRedactAddonContentTags,
 } from '../../../utils/contentFilter';
 import { formatContentTag } from '../../../utils/contentTags';
-import {
-  buildPriorityRankMaps,
-  resolveEffectiveLoadOrder,
-} from '../organize/priorityHelpers';
+import { usePrioritizeFilterKeys } from '../organize/helpers';
+import { buildPriorityRankMaps, resolveEffectiveLoadOrder } from '../organize/priorityHelpers';
 import { buildFolderTree, getFolderBadgeFromTree } from '../organize/treeHelpers';
 import {
   buildLibraryDisplayItems,
@@ -32,7 +28,7 @@ import {
   type LibraryScope,
   type LibrarySort,
 } from './helpers';
-import type { LibraryFolderBadgeInfo } from './LibraryGrid';
+import type { LibraryFolderBadgeInfo } from './useLibraryItemState';
 
 export interface UseLibraryViewStateParams {
   addons: AddonSummary[];
@@ -73,6 +69,7 @@ export function useLibraryViewState({
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [inspectedBundleId, setInspectedBundleId] = useState<string | null>(null);
   const [bundleTab, setBundleTab] = useState<'members' | 'maps'>('members');
+  const [showingFilteredCards, setShowingFilteredCards] = useState(false);
 
   if (requestedContentTag && requestedContentTag.nonce !== trackedContentTagNonce) {
     setTrackedContentTagNonce(requestedContentTag.nonce);
@@ -83,29 +80,12 @@ export function useLibraryViewState({
   }
 
   const trimmedQuery = query.trim();
-
-  const addonsById = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
-    for (const a of addons) map.set(a.id, a);
-    return map;
-  }, [addons]);
-
+  const addonsById = useMemo(() => new Map(addons.map((a) => [a.id, a])), [addons]);
   const counts = useMemo(() => computeLibraryCounts(addons), [addons]);
   const availableCategories = useMemo(() => computeAvailableCategories(addons), [addons]);
-
-  const effectiveScope = useMemo<LibraryScope>(() => {
-    if (scope === 'loading' && counts.loading === 0) return 'all';
-    if (scope === 'workshop' && counts.workshop === 0) return 'all';
-    if (scope === 'disabled' && counts.disabled === 0) return 'all';
-    if (scope === 'updates' && counts.updates === 0) return 'all';
-    if (scope === 'removed' && counts.removed === 0) return 'all';
-    return scope;
-  }, [scope, counts]);
-
-  const effectiveCategory = useMemo(() => {
-    if (category === 'All') return 'All';
-    return availableCategories.some(([cat]) => cat === category) ? category : 'All';
-  }, [category, availableCategories]);
+  const effectiveScope: LibraryScope = scope === 'all' || counts[scope] > 0 ? scope : 'all';
+  const effectiveCategory =
+    category === 'All' || availableCategories.some(([cat]) => cat === category) ? category : 'All';
 
   const categoryOptions = useMemo(
     () => [
@@ -123,25 +103,18 @@ export function useLibraryViewState({
 
   const hasCollapsibleBundles = useMemo(
     () =>
-      bundles.some((bundle) =>
-        canCollapseCampaignBundle(getInstalledBundleMembers(bundle, addonsById)),
-      ),
+      bundles.some((b) => canCollapseCampaignBundle(getInstalledBundleMembers(b, addonsById))),
     [bundles, addonsById],
   );
 
   const filterCtx = useContentFilterContext();
-  const { filterConfig, prioritizeFilterTargets } = filterCtx;
-  const [showingFilteredCards, setShowingFilteredCards] = useState(false);
+  const { filterConfig } = filterCtx;
 
   const hiddenAddonIds = useMemo(() => {
     const hidden = new Set<string>();
-    if (!filterConfig.enabled || !filterConfig.applyToLibrary) {
-      return hidden;
-    }
+    if (!filterConfig.enabled || !filterConfig.applyToLibrary) return hidden;
     for (const addon of addons) {
-      if (resolveLibraryAddonCardFilter(addon, filterCtx).hiddenCard) {
-        hidden.add(addon.id);
-      }
+      if (resolveLibraryAddonCardFilter(addon, filterCtx).hiddenCard) hidden.add(addon.id);
     }
     return hidden;
   }, [addons, filterConfig.applyToLibrary, filterConfig.enabled, filterCtx]);
@@ -163,11 +136,10 @@ export function useLibraryViewState({
     () => computeAvailableContentTags(addons, redactedTagAddonIds),
     [addons, redactedTagAddonIds],
   );
-
-  const effectiveContentTag = useMemo(() => {
-    if (contentTag === 'All') return 'All';
-    return availableContentTags.some(([tag]) => tag === contentTag) ? contentTag : 'All';
-  }, [contentTag, availableContentTags]);
+  const effectiveContentTag =
+    contentTag === 'All' || availableContentTags.some(([tag]) => tag === contentTag)
+      ? contentTag
+      : 'All';
 
   const contentTagOptions = useMemo(() => {
     const visibleAllCount = showingFilteredCards
@@ -202,21 +174,18 @@ export function useLibraryViewState({
   const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
   if (trackedFilterResetKey !== filterResetKey) {
     setTrackedFilterResetKey(filterResetKey);
-    if (showingFilteredCards) {
-      setShowingFilteredCards(false);
-    }
+    if (showingFilteredCards) setShowingFilteredCards(false);
   }
 
-  const priorityRankMaps = useMemo(
+  const activePriorityRankById = useMemo(
     () =>
       buildPriorityRankMaps(
         resolveEffectiveLoadOrder(addons, loadPriority),
         addonsById,
         showingFilteredCards ? undefined : hiddenAddonIds,
-      ),
+      ).allRankById,
     [addons, loadPriority, addonsById, showingFilteredCards, hiddenAddonIds],
   );
-  const activePriorityRankById = priorityRankMaps.allRankById;
 
   const { displayItems, visibleAddons, filteredOutCount } = useMemo(
     () =>
@@ -258,47 +227,12 @@ export function useLibraryViewState({
     ],
   );
 
-  const prioritizedVisibleKeysSig = useMemo(() => {
-    const keys: string[] = [];
-    const seen = new Set<string>();
-    const limit = 24;
-    const pushIfPending = (addon: AddonSummary) => {
-      if (keys.length >= limit) return;
-      if (filterCtx.exclusionsByAddonId.get(addon.id)?.fingerprintValid) return;
-      const verdict = resolveAddonVerdict(addon, filterCtx);
-      if (verdict === null || (verdict !== undefined && verdict.complete !== false)) return;
-      const key = addonFilterKey(addon.id);
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    };
-    for (const item of displayItems) {
-      if (keys.length >= limit) break;
-      if (item.kind === 'addon') {
-        pushIfPending(item.addon);
-      } else {
-        for (const member of item.visibleMembers) {
-          if (keys.length >= limit) break;
-          pushIfPending(member);
-        }
-      }
-    }
-    return keys.join('\0');
-  }, [displayItems, filterCtx]);
-
-  useEffect(() => {
-    prioritizeFilterTargets(
-      prioritizedVisibleKeysSig ? prioritizedVisibleKeysSig.split('\0') : [],
-      { owner: 'library-visible' },
-    );
-  }, [prioritizedVisibleKeysSig, prioritizeFilterTargets]);
-
-  useEffect(() => {
-    return () => {
-      prioritizeFilterTargets([], { owner: 'library-visible' });
-    };
-  }, [prioritizeFilterTargets]);
+  const prioritizedVisibleAddons = useMemo(
+    () =>
+      displayItems.flatMap((item) => (item.kind === 'addon' ? [item.addon] : item.visibleMembers)),
+    [displayItems],
+  );
+  usePrioritizeFilterKeys(prioritizedVisibleAddons, 'library-visible');
 
   const existingIds = useMemo(() => new Set(addons.map((a) => a.id)), [addons]);
   const validSelectedIds = useMemo(() => {
@@ -312,12 +246,15 @@ export function useLibraryViewState({
   const visibleSelectedAddons = useMemo(() => {
     const out: AddonSummary[] = [];
     const seen = new Set<string>();
+    const addIfSelected = (addon: AddonSummary) => {
+      if (validSelectedIds.has(addon.id) && !seen.has(addon.id)) {
+        seen.add(addon.id);
+        out.push(addon);
+      }
+    };
     for (const item of displayItems) {
       if (item.kind === 'addon') {
-        if (validSelectedIds.has(item.addon.id) && !seen.has(item.addon.id)) {
-          seen.add(item.addon.id);
-          out.push(item.addon);
-        }
+        addIfSelected(item.addon);
       } else {
         const eligible =
           item.matchedMembers.length > 0
@@ -326,12 +263,7 @@ export function useLibraryViewState({
                 item.visibleMembers.every((m) => validSelectedIds.has(m.id))
               ? item.visibleMembers
               : [];
-        for (const m of eligible) {
-          if (validSelectedIds.has(m.id) && !seen.has(m.id)) {
-            seen.add(m.id);
-            out.push(m);
-          }
-        }
+        eligible.forEach(addIfSelected);
       }
     }
     return out;
@@ -341,31 +273,18 @@ export function useLibraryViewState({
     () => visibleSelectedAddons.map((a) => a.id),
     [visibleSelectedAddons],
   );
-  const hiddenSelectedCount = validSelectedIds.size - visibleSelectedAddons.length;
   const showBatchBar = batchMode || validSelectedIds.size > 0;
 
-  const toggleSelect = (id: string) => {
-    setSelectedIds((prev) => {
-      const next = new Set<string>();
-      for (const existing of prev) {
-        if (existingIds.has(existing)) next.add(existing);
-      }
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const toggleSelectMany = (ids: string[]) => {
+  const updateSelection = (ids: string[], mode: 'single' | 'many') => {
     if (ids.length === 0) return;
     setSelectedIds((prev) => {
       const next = new Set<string>();
       for (const existing of prev) {
         if (existingIds.has(existing)) next.add(existing);
       }
-      const allSelected = ids.every((id) => next.has(id));
+      const remove = mode === 'single' ? next.has(ids[0]) : ids.every((id) => next.has(id));
       for (const id of ids) {
-        if (allSelected) next.delete(id);
+        if (remove) next.delete(id);
         else if (existingIds.has(id)) next.add(id);
       }
       return next;
@@ -375,19 +294,6 @@ export function useLibraryViewState({
   const clearSelection = () => {
     setSelectedIds(new Set());
     setBatchMode(false);
-  };
-
-  const keepOnlyVisibleSelection = () => {
-    setSelectedIds(new Set(visibleSelectedIds));
-  };
-
-  const selectAllVisible = () => {
-    setSelectedIds(new Set(visibleAddons.map((a) => a.id)));
-  };
-
-  const handleInspectBundle = (bundleId: string) => {
-    setBundleTab('members');
-    setInspectedBundleId(bundleId);
   };
 
   const inspectedBundle = useMemo(
@@ -411,32 +317,14 @@ export function useLibraryViewState({
     [inspectedBundle, folderTree],
   );
 
-  const handleSelectContentTag = (tag: string) => {
-    setContentTag((prev) => (prev === tag ? 'All' : tag));
-  };
-
-  const handleApplyContentTag = (tag: string) => {
-    if (externalFilter) onClearExternalFilter();
-    setScope('all');
-    setCategory('All');
-    setQuery('');
-    setContentTag(tag);
-  };
-
   const getPriorityRank =
     sortBy === 'priority'
       ? (entry: LibraryDisplayItem): number | null => {
-          if (entry.kind === 'addon') {
-            return activePriorityRankById.get(entry.addon.id) ?? null;
-          }
-          let best: number | null = null;
-          for (const m of entry.allMembers) {
-            const rank = activePriorityRankById.get(m.id);
-            if (rank !== undefined && (best === null || rank < best)) {
-              best = rank;
-            }
-          }
-          return best;
+          if (entry.kind === 'addon') return activePriorityRankById.get(entry.addon.id) ?? null;
+          const ranks = entry.allMembers
+            .map((m) => activePriorityRankById.get(m.id))
+            .filter((r): r is number => r !== undefined);
+          return ranks.length > 0 ? Math.min(...ranks) : null;
         }
       : undefined;
 
@@ -460,10 +348,7 @@ export function useLibraryViewState({
     toggleLayout: () => setLayout((l) => (l === 'grid' ? 'list' : 'grid')),
     batchMode,
     showBatchBar,
-    toggleBatch: () => {
-      if (showBatchBar) clearSelection();
-      else setBatchMode(true);
-    },
+    toggleBatch: () => (showBatchBar ? clearSelection() : setBatchMode(true)),
     hasCollapsibleBundles,
     showingFilteredCards,
     toggleShowFilteredCards: () => setShowingFilteredCards((v) => !v),
@@ -473,21 +358,30 @@ export function useLibraryViewState({
     validSelectedIds,
     visibleSelectedAddons,
     visibleSelectedIds,
-    hiddenSelectedCount,
-    toggleSelect,
-    toggleSelectMany,
+    hiddenSelectedCount: validSelectedIds.size - visibleSelectedAddons.length,
+    toggleSelect: (id: string) => updateSelection([id], 'single'),
+    toggleSelectMany: (ids: string[]) => updateSelection(ids, 'many'),
     clearSelection,
-    keepOnlyVisibleSelection,
-    selectAllVisible,
+    keepOnlyVisibleSelection: () => setSelectedIds(new Set(visibleSelectedIds)),
+    selectAllVisible: () => setSelectedIds(new Set(visibleAddons.map((a) => a.id))),
     inspectedBundle,
     bundleTab,
     setBundleTab,
-    handleInspectBundle,
+    handleInspectBundle: (bundleId: string) => {
+      setBundleTab('members');
+      setInspectedBundleId(bundleId);
+    },
     closeInspectedBundle: () => setInspectedBundleId(null),
     getFolderBadge,
     inspectedBundleFolderBadge,
     getPriorityRank,
-    handleSelectContentTag,
-    handleApplyContentTag,
+    handleSelectContentTag: (tag: string) => setContentTag((prev) => (prev === tag ? 'All' : tag)),
+    handleApplyContentTag: (tag: string) => {
+      if (externalFilter) onClearExternalFilter();
+      setScope('all');
+      setCategory('All');
+      setQuery('');
+      setContentTag(tag);
+    },
   };
 }

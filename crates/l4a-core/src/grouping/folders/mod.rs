@@ -62,15 +62,39 @@ pub(crate) fn plan_toggle_folder(
     plan_toggle_folder_with_ctx(&FolderContext::load(db)?, folder_id, enabled, rng_seed)
 }
 
+fn plan_select_and_finish(
+    ctx: &FolderContext,
+    scope: &FolderId,
+    rng_seed: Option<u64>,
+    opts: SubtreeSelectOpts<'_>,
+    skipped_workshop_only: Vec<AddonId>,
+) -> FolderTogglePlan {
+    let mut active_enable_folders = HashSet::new();
+    let mut remember_updates = Vec::new();
+    let selected = ctx.select_enable_targets_for_subtree(
+        scope,
+        rng_seed,
+        opts,
+        &mut active_enable_folders,
+        &mut remember_updates,
+    );
+    ctx.finish_enable_plan(
+        scope,
+        selected,
+        remember_updates,
+        skipped_workshop_only,
+        &active_enable_folders,
+        true,
+    )
+}
+
 fn plan_toggle_folder_with_ctx(
     ctx: &FolderContext,
     folder_id: &FolderId,
     enabled: bool,
     rng_seed: Option<u64>,
 ) -> Result<FolderTogglePlan, CoreError> {
-    if !ctx.folders_by_id.contains_key(folder_id) {
-        return Err(CoreError::NotFound(format!("文件夹不存在: {folder_id}")));
-    }
+    ctx.require_folder(folder_id)?;
     let scope = ctx
         .outer_lockstep(folder_id)
         .unwrap_or_else(|| folder_id.clone());
@@ -80,25 +104,15 @@ fn plan_toggle_folder_with_ctx(
 
     let mut pinned = HashMap::new();
     ctx.pin_single_ancestors(folder_id, &scope, &mut pinned);
-    let mut active_enable_folders = HashSet::new();
-    let mut remember_updates = Vec::new();
-    let selected = ctx.select_enable_targets_for_subtree(
+    Ok(plan_select_and_finish(
+        ctx,
         &scope,
         rng_seed,
         SubtreeSelectOpts {
             pinned: (!pinned.is_empty()).then_some(&pinned),
             ..Default::default()
         },
-        &mut active_enable_folders,
-        &mut remember_updates,
-    );
-    Ok(ctx.finish_enable_plan(
-        &scope,
-        selected,
-        remember_updates,
         Vec::new(),
-        &active_enable_folders,
-        true,
     ))
 }
 
@@ -109,9 +123,7 @@ pub(crate) fn plan_toggle_addons_in_folder(
     enabled: bool,
 ) -> Result<FolderTogglePlan, CoreError> {
     let ctx = FolderContext::load(db)?;
-    let Some(folder) = ctx.folders_by_id.get(folder_id) else {
-        return Err(CoreError::NotFound(format!("文件夹不存在: {folder_id}")));
-    };
+    let folder = ctx.require_folder(folder_id)?;
 
     let outer_lockstep = ctx.outer_lockstep(folder_id);
     if !enabled && (folder.mode == FolderMode::Lockstep || outer_lockstep.is_some()) {
@@ -191,9 +203,8 @@ pub(crate) fn plan_toggle_addons_in_folder(
             .is_some_and(|f| f.mode == FolderMode::Normal))
     .then_some((leaf_id, &target_set));
 
-    let mut active_enable_folders = HashSet::new();
-    let mut remember_updates = Vec::new();
-    let selected = ctx.select_enable_targets_for_subtree(
+    Ok(plan_select_and_finish(
+        &ctx,
         scope,
         None,
         SubtreeSelectOpts {
@@ -201,16 +212,7 @@ pub(crate) fn plan_toggle_addons_in_folder(
             normal_leaf_targets,
             ..Default::default()
         },
-        &mut active_enable_folders,
-        &mut remember_updates,
-    );
-    Ok(ctx.finish_enable_plan(
-        scope,
-        selected,
-        remember_updates,
         skipped_workshop_only,
-        &active_enable_folders,
-        true,
     ))
 }
 
@@ -220,9 +222,7 @@ pub(crate) fn plan_roll_random_folder(
     rng_seed: Option<u64>,
 ) -> Result<FolderTogglePlan, CoreError> {
     let ctx = FolderContext::load(db)?;
-    let Some(folder) = ctx.folders_by_id.get(folder_id) else {
-        return Err(CoreError::NotFound(format!("文件夹不存在: {folder_id}")));
-    };
+    let folder = ctx.require_folder(folder_id)?;
     if matches!(folder.mode, FolderMode::Normal | FolderMode::Lockstep) {
         return Err(CoreError::InvalidInput(format!(
             "仅单选或随机单选文件夹支持随机抽取: {folder_id}"
@@ -231,12 +231,10 @@ pub(crate) fn plan_roll_random_folder(
 
     let entries = ctx.logical_entries(folder_id);
     if entries.is_empty() {
-        let skipped = ctx
-            .subtree_ids_in_dir(folder_id, AddonDirType::Workshop)
-            .into_iter()
-            .filter(|id| ctx.is_enabled(id))
-            .collect();
-        return Ok(FolderTogglePlan::skipped_only(folder_id, skipped));
+        return Ok(FolderTogglePlan::skipped_only(
+            folder_id,
+            ctx.enabled_subtree_ids_in_dir(folder_id, AddonDirType::Workshop),
+        ));
     }
 
     let scope = ctx
@@ -247,9 +245,8 @@ pub(crate) fn plan_roll_random_folder(
     ctx.pin_single_ancestors(folder_id, &scope, &mut pinned);
     let reroll_set: HashSet<FolderId> = ctx.subtree_folder_ids(folder_id).into_iter().collect();
 
-    let mut active_enable_folders = HashSet::new();
-    let mut remember_updates = Vec::new();
-    let selected = ctx.select_enable_targets_for_subtree(
+    Ok(plan_select_and_finish(
+        &ctx,
         &scope,
         rng_seed,
         SubtreeSelectOpts {
@@ -257,16 +254,7 @@ pub(crate) fn plan_roll_random_folder(
             pinned: Some(&pinned),
             ..Default::default()
         },
-        &mut active_enable_folders,
-        &mut remember_updates,
-    );
-    Ok(ctx.finish_enable_plan(
-        &scope,
-        selected,
-        remember_updates,
         Vec::new(),
-        &active_enable_folders,
-        true,
     ))
 }
 

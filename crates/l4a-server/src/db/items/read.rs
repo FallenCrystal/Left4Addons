@@ -1,4 +1,4 @@
-use crate::db::codec::RowExt;
+use crate::db::codec::{collect_rows, in_placeholders, RowExt};
 use crate::db::{OverlayItemMeta, ServerRepo, StoredItemMeta};
 use chrono::DateTime;
 use l4a_protocol::{
@@ -65,6 +65,32 @@ fn dedup_i64_ids(ids: &[WorkshopId]) -> Vec<i64> {
         .collect()
 }
 
+fn map_dep_row(r: &Row<'_>, offset: usize) -> rusqlite::Result<WorkshopDependency> {
+    Ok(WorkshopDependency {
+        workshop_id: r.get_wid(offset)?,
+        title: r.get(offset + 1)?,
+        required: r.get_bool(offset + 2)?,
+    })
+}
+
+fn query_in_chunks<T>(
+    conn: &Connection,
+    ids: &[i64],
+    make_sql: impl Fn(&str) -> String,
+    mut map_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    mut on_row: impl FnMut(T),
+) -> anyhow::Result<()> {
+    for chunk in ids.chunks(500) {
+        let sql = make_sql(&in_placeholders(chunk.len()));
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), &mut map_row)?;
+        for row in rows {
+            on_row(row?);
+        }
+    }
+    Ok(())
+}
+
 impl ServerRepo {
     pub fn get_item(&self, workshop_id: WorkshopId) -> anyhow::Result<Option<StoredItemMeta>> {
         self.with_read_snapshot(|snapshot| Self::get_item_with_conn(snapshot, workshop_id))
@@ -86,13 +112,12 @@ impl ServerRepo {
         };
         let sql = format!("SELECT {ITEM_META_COLUMNS} FROM workshop_items WHERE workshop_id = ?1");
         let mut stmt = conn.prepare_cached(&sql)?;
-        let row = stmt
+        let Some(mut meta) = stmt
             .query_row(params![wid_i64], |r| {
                 stored_item_meta_from_row(workshop_id, r, 0)
             })
-            .optional()?;
-
-        let Some(mut meta) = row else {
+            .optional()?
+        else {
             return Ok(None);
         };
         meta.record.dependencies = Self::load_active_deps(conn, workshop_id)?;
@@ -110,60 +135,44 @@ impl ServerRepo {
 
         let mut out = HashMap::with_capacity(unique_i64.len());
         let mut found_i64 = Vec::with_capacity(unique_i64.len());
-        for chunk in unique_i64.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT workshop_id, {ITEM_META_COLUMNS}
-                 FROM workshop_items
-                 WHERE workshop_id IN ({placeholders})"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+        query_in_chunks(
+            conn,
+            &unique_i64,
+            |ph| {
+                format!("SELECT workshop_id, {ITEM_META_COLUMNS} FROM workshop_items WHERE workshop_id IN ({ph})")
+            },
+            |r| {
                 let raw_id: i64 = r.get(0)?;
                 let wid = r.get_wid(0)?;
                 Ok((raw_id, wid, stored_item_meta_from_row(wid, r, 1)?))
-            })?;
-            for row in rows {
-                let (raw_id, wid, meta) = row?;
+            },
+            |(raw_id, wid, meta)| {
                 found_i64.push(raw_id);
                 out.insert(wid, meta);
-            }
-        }
+            },
+        )?;
 
-        if found_i64.is_empty() {
-            return Ok(out);
-        }
-
-        for chunk in found_i64.chunks(500) {
-            let placeholders = vec!["?"; chunk.len()].join(", ");
-            let sql = format!(
-                "SELECT edge.parent_workshop_id,
-                        edge.dep_workshop_id,
-                        CASE WHEN dep.status = 'private_or_unavailable' THEN NULL ELSE edge.dep_title END,
-                        edge.required
-                 FROM workshop_item_dependencies edge
-                 LEFT JOIN workshop_items dep ON dep.workshop_id = edge.dep_workshop_id
-                 WHERE edge.parent_workshop_id IN ({placeholders}) AND edge.status = 'active'
-                 ORDER BY edge.parent_workshop_id ASC, edge.dep_workshop_id ASC"
-            );
-            let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
-                Ok((
-                    r.get_wid(0)?,
-                    WorkshopDependency {
-                        workshop_id: r.get_wid(1)?,
-                        title: r.get(2)?,
-                        required: r.get_bool(3)?,
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (parent_wid, dep) = row?;
+        query_in_chunks(
+            conn,
+            &found_i64,
+            |ph| {
+                format!(
+                    "SELECT edge.parent_workshop_id, edge.dep_workshop_id,
+                            CASE WHEN dep.status = 'private_or_unavailable' THEN NULL ELSE edge.dep_title END,
+                            edge.required
+                     FROM workshop_item_dependencies edge
+                     LEFT JOIN workshop_items dep ON dep.workshop_id = edge.dep_workshop_id
+                     WHERE edge.parent_workshop_id IN ({ph}) AND edge.status = 'active'
+                     ORDER BY edge.parent_workshop_id ASC, edge.dep_workshop_id ASC"
+                )
+            },
+            |r| Ok((r.get_wid(0)?, map_dep_row(r, 1)?)),
+            |(parent_wid, dep)| {
                 if let Some(meta) = out.get_mut(&parent_wid) {
                     meta.record.dependencies.push(dep);
                 }
-            }
-        }
+            },
+        )?;
 
         Ok(out)
     }
@@ -184,18 +193,8 @@ impl ServerRepo {
              WHERE edge.parent_workshop_id = ?1 AND edge.status = 'active'
              ORDER BY edge.dep_workshop_id ASC",
         )?;
-        let rows = stmt.query_map(params![parent_i64], |r| {
-            Ok(WorkshopDependency {
-                workshop_id: r.get_wid(0)?,
-                title: r.get(1)?,
-                required: r.get_bool(2)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for dep in rows {
-            out.push(dep?);
-        }
-        Ok(out)
+        let rows = stmt.query_map(params![parent_i64], |r| map_dep_row(r, 0))?;
+        collect_rows(rows)
     }
 
     pub fn get_batch(
@@ -204,8 +203,7 @@ impl ServerRepo {
     ) -> anyhow::Result<(Vec<StoredItemMeta>, Vec<WorkshopId>)> {
         self.with_read_snapshot(|snapshot| {
             let map = Self::get_items_with_conn(snapshot, ids)?;
-            let mut found = Vec::new();
-            let mut missing = Vec::new();
+            let (mut found, mut missing) = (Vec::new(), Vec::new());
             for id in ids {
                 match map.get(id) {
                     Some(meta) => found.push(meta.clone()),
@@ -229,17 +227,19 @@ impl ServerRepo {
         self.with_read_snapshot(|snapshot| {
             let mut out = HashMap::with_capacity(unique_i64.len());
             let mut override_ids = Vec::new();
-            for chunk in unique_i64.chunks(500) {
-                let placeholders = vec!["?"; chunk.len()].join(", ");
-                let sql = format!(
-                    "SELECT workshop_id, status, is_admin_override,
-                            COALESCE(visibility_verified_at, last_verified_at),
-                            steam_version, catalog_indexed, is_listed, creator_name
-                     FROM workshop_items
-                     WHERE workshop_id IN ({placeholders})"
-                );
-                let mut stmt = snapshot.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(chunk.iter().copied()), |r| {
+            query_in_chunks(
+                snapshot,
+                &unique_i64,
+                |ph| {
+                    format!(
+                        "SELECT workshop_id, status, is_admin_override,
+                                COALESCE(visibility_verified_at, last_verified_at),
+                                steam_version, catalog_indexed, is_listed, creator_name
+                         FROM workshop_items
+                         WHERE workshop_id IN ({ph})"
+                    )
+                },
+                |r| {
                     Ok((
                         r.get_wid(0)?,
                         OverlayItemMeta {
@@ -253,15 +253,14 @@ impl ServerRepo {
                             override_record: None,
                         },
                     ))
-                })?;
-                for row in rows {
-                    let (wid, meta) = row?;
+                },
+                |(wid, meta)| {
                     if meta.is_admin_override {
                         override_ids.push(wid);
                     }
                     out.insert(wid, meta);
-                }
-            }
+                },
+            )?;
             if !override_ids.is_empty() {
                 let mut overrides = Self::get_items_with_conn(snapshot, &override_ids)?;
                 for wid in override_ids {
@@ -361,10 +360,6 @@ impl ServerRepo {
                 recorded_at: r.get_rfc3339(6)?,
             })
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        collect_rows(rows)
     }
 }

@@ -107,29 +107,31 @@ impl DynamicSteamBridge {
     pub fn set_enabled(&self, enabled: bool) {
         self.state.set_enabled(enabled);
     }
+
+    async fn call_bridge(
+        &self,
+        method: &'static str,
+        payload: Value,
+    ) -> Result<Value, BridgeError> {
+        let state = self.state.clone();
+        tokio::task::spawn_blocking(move || state.call_sync(method, payload))
+            .await
+            .map_err(|e| BridgeError::CallFailed(e.to_string()))?
+    }
 }
 
 #[async_trait]
 impl SteamBridge for DynamicSteamBridge {
     async fn capabilities(&self) -> SteamCapabilities {
         let state = self.state.clone();
-        match tokio::task::spawn_blocking(move || state.ensure_loaded().map(|(_, c)| c)).await {
-            Ok(Ok(caps)) => caps,
-            Ok(Err(err)) => SteamCapabilities {
-                bridge_available: false,
-                bridge_initialized: false,
-                bridge_version: None,
-                current_user_steam_id: None,
-                last_error: Some(err.to_string()),
-            },
-            Err(err) => SteamCapabilities {
-                bridge_available: false,
-                bridge_initialized: false,
-                bridge_version: None,
-                current_user_steam_id: None,
-                last_error: Some(err.to_string()),
-            },
-        }
+        let res = tokio::task::spawn_blocking(move || state.ensure_loaded().map(|(_, c)| c))
+            .await
+            .map_err(|e| e.to_string())
+            .and_then(|inner| inner.map_err(|e| e.to_string()));
+        res.unwrap_or_else(|err| SteamCapabilities {
+            last_error: Some(err),
+            ..Default::default()
+        })
     }
 
     async fn fetch_items(
@@ -140,12 +142,9 @@ impl SteamBridge for DynamicSteamBridge {
             return Ok(Vec::new());
         }
         let id_strings: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
-        let state = self.state.clone();
-        let val = tokio::task::spawn_blocking(move || {
-            state.call_sync("get_details", json!({ "ids": id_strings }))
-        })
-        .await
-        .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
+        let val = self
+            .call_bridge("get_details", json!({ "ids": id_strings }))
+            .await?;
 
         let arr = val.as_array().cloned().unwrap_or_default();
         let now = Utc::now();
@@ -177,13 +176,12 @@ impl SteamBridge for DynamicSteamBridge {
         &self,
         collection_id: WorkshopId,
     ) -> Result<WorkshopCollectionRecord, BridgeError> {
-        let cid_str = collection_id.to_string();
-        let state = self.state.clone();
-        let val = tokio::task::spawn_blocking(move || {
-            state.call_sync("query_collection", json!({ "workshopId": cid_str }))
-        })
-        .await
-        .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
+        let val = self
+            .call_bridge(
+                "query_collection",
+                json!({ "workshopId": collection_id.to_string() }),
+            )
+            .await?;
 
         if val.get("collection").is_some_and(sdk_value_is_foreign_app) {
             return Ok(WorkshopCollectionRecord {
@@ -239,11 +237,7 @@ impl SteamBridge for DynamicSteamBridge {
     }
 
     async fn subscribed_items(&self) -> Result<Vec<SubscribedItemInfo>, BridgeError> {
-        let state = self.state.clone();
-        let val =
-            tokio::task::spawn_blocking(move || state.call_sync("get_subscribed_items", json!({})))
-                .await
-                .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
+        let val = self.call_bridge("get_subscribed_items", json!({})).await?;
 
         let arr = val
             .get("items")
@@ -283,13 +277,9 @@ impl SteamBridge for DynamicSteamBridge {
     }
 
     async fn request_download(&self, id: WorkshopId) -> Result<(), BridgeError> {
-        let wid_str = id.to_string();
-        let state = self.state.clone();
-        let val = tokio::task::spawn_blocking(move || {
-            state.call_sync("request_download", json!({ "workshopId": wid_str }))
-        })
-        .await
-        .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
+        let val = self
+            .call_bridge("request_download", json!({ "workshopId": id.to_string() }))
+            .await?;
 
         if val
             .get("accepted")
@@ -308,13 +298,12 @@ impl SteamBridge for DynamicSteamBridge {
     }
 
     async fn download_status(&self, id: WorkshopId) -> Result<BridgeDownloadStatus, BridgeError> {
-        let wid_str = id.to_string();
-        let state = self.state.clone();
-        let val = tokio::task::spawn_blocking(move || {
-            state.call_sync("get_download_status", json!({ "workshopId": wid_str }))
-        })
-        .await
-        .map_err(|e| BridgeError::CallFailed(e.to_string()))??;
+        let val = self
+            .call_bridge(
+                "get_download_status",
+                json!({ "workshopId": id.to_string() }),
+            )
+            .await?;
         serde_json::from_value(val).map_err(|e| BridgeError::Serialization(e.to_string()))
     }
 

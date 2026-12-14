@@ -2,37 +2,31 @@ use crate::ids::WorkshopId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum WorkshopItemStatus {
-    Active,
-    Removed,
-    PrivateOrUnavailable,
-    #[default]
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum WorkshopFileType {
-    #[default]
-    Item,
-    Collection,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum MetadataSource {
-    #[serde(alias = "user_contribution", alias = "web_scraper")]
-    CatalogServer,
-    SteamKit,
-    SteamworksSdk,
-    SteamWebApi,
-    LocalVpk,
-    AdminOverride,
+crate::snake_enum! {
+    #[derive(Hash, Default)]
+    pub enum WorkshopItemStatus {
+        Active,
+        Removed,
+        PrivateOrUnavailable,
+        #[default]
+        Unknown,
+    }
+    #[derive(Hash, Default)]
+    pub enum WorkshopFileType {
+        #[default]
+        Item,
+        Collection,
+    }
+    #[derive(Hash)]
+    pub enum MetadataSource {
+        #[serde(alias = "user_contribution", alias = "web_scraper")]
+        CatalogServer,
+        SteamKit,
+        SteamworksSdk,
+        SteamWebApi,
+        LocalVpk,
+        AdminOverride,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -158,13 +152,13 @@ impl WorkshopFetchOutcome {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum SearchSource {
-    #[default]
-    Steam,
-    Catalog,
+crate::snake_enum! {
+    #[derive(Hash, Default)]
+    pub enum SearchSource {
+        #[default]
+        Steam,
+        Catalog,
+    }
 }
 
 impl SearchSource {

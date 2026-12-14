@@ -26,6 +26,7 @@ import {
   buildWorkshopRevisionHint,
   collectAddonImageSources,
   hasFilterableAddonContent,
+  hasFilterableWorkshopContent,
   workshopFilterKey,
 } from './targets';
 
@@ -82,12 +83,20 @@ export function resolveAddonVerdict(
   addon: AddonSummary,
   filterCtx: Pick<FilterLookupSource, 'verdicts' | 'evaluatedRevisions'>,
 ): FilterItemVerdict | null | undefined {
-  return resolveLookupVerdict(
-    addonFilterKey(addon.id),
-    filterCtx,
-    buildAddonRevisionHint(addon),
-    true,
-  );
+  return resolveLookupVerdict(addonFilterKey(addon.id), filterCtx, buildAddonRevisionHint(addon), true);
+}
+
+function buildLibraryAddonFilterInput(addon: AddonSummary, filterCtx: FilterLookupSource) {
+  const key = addonFilterKey(addon.id);
+  return {
+    config: filterCtx.filterConfig,
+    scope: 'library' as const,
+    verdict: resolveAddonVerdict(addon, filterCtx),
+    exclusion: filterCtx.exclusionsByAddonId.get(addon.id),
+    revealed: filterCtx.revealedCardIds?.has(key) ?? false,
+    hasTargetFailed: filterCtx.failedTargetKeys?.has(key),
+    hasContent: hasFilterableAddonContent(addon),
+  };
 }
 
 export function resolveLibraryAddonCardFilter(
@@ -95,16 +104,9 @@ export function resolveLibraryAddonCardFilter(
   filterCtx: FilterLookupSource,
   options?: { forceShowHiddenCards?: boolean },
 ): CardFilterState {
-  const key = addonFilterKey(addon.id);
   return resolveCardFilterState({
-    config: filterCtx.filterConfig,
-    scope: 'library',
-    verdict: resolveAddonVerdict(addon, filterCtx),
-    exclusion: filterCtx.exclusionsByAddonId.get(addon.id),
-    revealed: filterCtx.revealedCardIds?.has(key) ?? false,
+    ...buildLibraryAddonFilterInput(addon, filterCtx),
     forceShowHiddenCards: options?.forceShowHiddenCards ?? false,
-    hasTargetFailed: filterCtx.failedTargetKeys?.has(key),
-    hasContent: hasFilterableAddonContent(addon),
   });
 }
 
@@ -112,17 +114,42 @@ export function resolveLibraryAddonDetailFilter(
   addon: AddonSummary,
   filterCtx: FilterLookupSource,
 ): DetailFilterState {
-  const key = addonFilterKey(addon.id);
-  const imageSources = collectAddonImageSources(addon);
   return resolveDetailFilterState({
+    ...buildLibraryAddonFilterInput(addon, filterCtx),
+    totalImages: collectAddonImageSources(addon).length,
+  });
+}
+
+function resolveWorkshopScopeCardFilter(
+  workshopId: string,
+  filterCtx: FilterLookupSource,
+  options: {
+    verdict: FilterItemVerdict | null | undefined;
+    hasContent: boolean;
+    forceShowHiddenCards?: boolean;
+  },
+): CardFilterState {
+  const key = workshopFilterKey(workshopId);
+  return resolveCardFilterState({
     config: filterCtx.filterConfig,
-    scope: 'library',
-    verdict: resolveAddonVerdict(addon, filterCtx),
-    exclusion: filterCtx.exclusionsByAddonId.get(addon.id),
+    scope: 'workshop',
+    verdict: options.verdict,
     revealed: filterCtx.revealedCardIds?.has(key) ?? false,
-    totalImages: imageSources.length,
+    forceShowHiddenCards: options.forceShowHiddenCards,
     hasTargetFailed: filterCtx.failedTargetKeys?.has(key),
-    hasContent: hasFilterableAddonContent(addon),
+    hasContent: options.hasContent,
+  });
+}
+
+export function resolveWorkshopCardFilter(
+  item: WorkshopItemRecord,
+  filterCtx: FilterLookupSource,
+  options?: { forceShowHiddenCards?: boolean },
+): CardFilterState {
+  return resolveWorkshopScopeCardFilter(item.workshopId, filterCtx, {
+    verdict: resolveWorkshopVerdict(item, filterCtx),
+    hasContent: hasFilterableWorkshopContent(item),
+    forceShowHiddenCards: options?.forceShowHiddenCards,
   });
 }
 
@@ -134,16 +161,18 @@ export function getFilteredAddonFallbackCover(
   const primary = addon.coverImage?.trim();
   if (!local || !primary || primary === local) return local;
   const config = filterCtx.filterConfig;
-  if (!config.enabled || !config.applyToLibrary || config.flaggedAction === 'mark_only' ||
-      filterCtx.exclusionsByAddonId.get(addon.id)?.fingerprintValid) {
+  if (
+    !config.enabled ||
+    !config.applyToLibrary ||
+    config.flaggedAction === 'mark_only' ||
+    filterCtx.exclusionsByAddonId.get(addon.id)?.fingerprintValid
+  ) {
     return local;
   }
   const slot = collectAddonImageSources(addon).indexOf(local);
   const verdict = resolveLookupVerdict(addonFilterKey(addon.id), filterCtx, buildAddonRevisionHint(addon));
   if (!verdict?.evaluatedImageIndices?.includes(slot)) return undefined;
-  return resolveLibraryAddonDetailFilter(addon, filterCtx).imageModeAt(slot) === 'none'
-    ? local
-    : undefined;
+  return resolveLibraryAddonDetailFilter(addon, filterCtx).imageModeAt(slot) === 'none' ? local : undefined;
 }
 
 export function shouldRedactAddonContentTags(
@@ -162,7 +191,10 @@ function isUnverifiedCardShielded(state: CardFilterState): boolean {
   return (state.blurWholeCard || state.hiddenCard) && !state.flagged && !state.isBlurCardRevealed;
 }
 
-function isCardTitleRedacted(state: CardFilterState, unverifiedCardShielded = isUnverifiedCardShielded(state)): boolean {
+export function isCardTitleRedacted(
+  state: CardFilterState,
+  unverifiedCardShielded = isUnverifiedCardShielded(state),
+): boolean {
   return (
     state.redactTitle ||
     ((state.blurWholeCard || state.hiddenCard) && state.titleSensitive) ||
@@ -181,14 +213,12 @@ export function getAddonSearchRedaction(
 export function getCardSearchRedaction(state: CardFilterState): AddonSearchRedactionOptions {
   const unverifiedCardShielded = isUnverifiedCardShielded(state);
   const unverifiedTitleShielded = !state.flagged && state.redactTitle;
-  const redactTitle = isCardTitleRedacted(state, unverifiedCardShielded);
-  const redactDescription =
-    state.redactDescription ||
-    ((state.blurWholeCard || state.hiddenCard) && state.descriptionSensitive) ||
-    unverifiedCardShielded;
   return {
-    redactTitle,
-    redactDescription,
+    redactTitle: isCardTitleRedacted(state, unverifiedCardShielded),
+    redactDescription:
+      state.redactDescription ||
+      ((state.blurWholeCard || state.hiddenCard) && state.descriptionSensitive) ||
+      unverifiedCardShielded,
     redactMeta: state.redactMeta || unverifiedCardShielded || unverifiedTitleShielded,
     redactTags: shouldRedactAddonContentTags(state, { includeHidden: true }),
   };
@@ -198,46 +228,32 @@ export function isAddonTitleRedacted(addon: AddonSummary, filterCtx: FilterLooku
   return Boolean(getAddonSearchRedaction(addon, filterCtx).redactTitle);
 }
 
-function resolveWorkshopKeyCardFilter(
-  workshopId: string,
-  rawTitle: string | undefined,
-  filterCtx: FilterLookupSource,
-  verdict: FilterItemVerdict | null | undefined = resolveLookupVerdict(
-    workshopFilterKey(workshopId),
-    filterCtx,
-  ),
-): CardFilterState {
-  const wsKey = workshopFilterKey(workshopId);
-  return resolveCardFilterState({
-    config: filterCtx.filterConfig,
-    scope: 'workshop',
-    verdict,
-    revealed: filterCtx.revealedCardIds?.has(wsKey) ?? false,
-    hasTargetFailed: filterCtx.failedTargetKeys?.has(wsKey),
-    hasContent: Boolean(rawTitle?.trim()),
-  });
-}
-
 export function isWorkshopKeyTitleRedacted(
   workshopId: string,
   rawTitle: string | undefined,
   filterCtx: FilterLookupSource,
 ): boolean {
-  return isCardTitleRedacted(resolveWorkshopKeyCardFilter(workshopId, rawTitle, filterCtx));
+  return isCardTitleRedacted(
+    resolveWorkshopScopeCardFilter(workshopId, filterCtx, {
+      verdict: resolveLookupVerdict(workshopFilterKey(workshopId), filterCtx),
+      hasContent: Boolean(rawTitle?.trim()),
+    }),
+  );
+}
+
+export function collectAddonKnownTitles(addon: AddonSummary, includeFileStem = false): string[] {
+  const candidates = [
+    addon.title,
+    addon.workshopTitle,
+    addon.addonTitle,
+    includeFileStem && addon.currentFileName ? stripVpkExtension(addon.currentFileName) : undefined,
+  ];
+  return candidates.map((s) => s?.trim()).filter((s): s is string => Boolean(s));
 }
 
 export function matchesEvaluatedAddonTitle(addon: AddonSummary, candidate: string): boolean {
   const trimmed = candidate.trim();
-  if (!trimmed) return true;
-  const known = [
-    addon.title,
-    addon.workshopTitle,
-    addon.addonTitle,
-    addon.currentFileName ? stripVpkExtension(addon.currentFileName) : undefined,
-  ]
-    .map((s) => s?.trim())
-    .filter((s): s is string => Boolean(s));
-  return known.includes(trimmed);
+  return !trimmed || collectAddonKnownTitles(addon, true).includes(trimmed);
 }
 
 export function isLinkedWorkshopTitleRedacted(
@@ -253,9 +269,7 @@ export function isLinkedWorkshopTitleRedacted(
 
   const addonKey = addonFilterKey(addon.id);
   const localState = resolveLibraryAddonCardFilter(addon, filterCtx);
-  if (localState.exclusionActive) {
-    return localState.redactTitle;
-  }
+  if (localState.exclusionActive) return localState.redactTitle;
 
   const addonVerdict = resolveAddonVerdict(addon, filterCtx);
   const addonFailed = filterCtx.failedTargetKeys?.has(addonKey) ?? false;
@@ -267,8 +281,7 @@ export function isLinkedWorkshopTitleRedacted(
     options?.transferKind === 'download' &&
     addonVerdict === undefined &&
     !addonFailed &&
-    (wsVerdict === null ||
-      (wsVerdict !== undefined && !wsVerdict.flagged && wsVerdict.complete !== false))
+    (wsVerdict === null || (wsVerdict !== undefined && !wsVerdict.flagged && wsVerdict.complete !== false))
   ) {
     const candidate = (rawTitle ?? addon.title).trim();
     const trustedWsTitle = addon.workshopTitle?.trim();
@@ -277,9 +290,7 @@ export function isLinkedWorkshopTitleRedacted(
     }
   }
 
-  if (isAddonTitleRedacted(addon, filterCtx)) {
-    return true;
-  }
+  if (isAddonTitleRedacted(addon, filterCtx)) return true;
 
   if (!filterCtx.filterConfig.applyToLibrary) {
     return isWorkshopKeyTitleRedacted(workshopId, rawTitle ?? addon.title, filterCtx);
@@ -295,16 +306,11 @@ export function isLinkedWorkshopTitleRedacted(
   }
 
   if (wsVerdict?.flagged) {
-    const wsState = resolveWorkshopKeyCardFilter(
-      workshopId,
-      rawTitle ?? addon.title,
-      filterCtx,
-      wsVerdict,
-    );
-    return (
-      wsState.redactTitle ||
-      ((wsState.blurWholeCard || wsState.hiddenCard) && wsState.titleSensitive)
-    );
+    const wsState = resolveWorkshopScopeCardFilter(workshopId, filterCtx, {
+      verdict: wsVerdict,
+      hasContent: Boolean((rawTitle ?? addon.title).trim()),
+    });
+    return isCardTitleRedacted(wsState, false);
   }
 
   return false;
@@ -315,14 +321,21 @@ export function formatRedactedAddonLabel(
   t: FilterTranslateFn,
   failureDisplay?: FilterFailureDisplay,
 ): string {
-  if (failureDisplay === 'notice') {
-    return workshopId
-      ? t('filter.unverifiedTitleWithId', { id: workshopId })
-      : t('filter.unverifiedTitle');
+  const baseKey = failureDisplay === 'notice' ? 'filter.unverifiedTitle' : 'filter.redactedTitle';
+  return workshopId ? t(`${baseKey}WithId`, { id: workshopId }) : t(baseKey);
+}
+
+function formatWithTitleRedaction(
+  addon: AddonSummary,
+  filterCtx: FilterLookupSource,
+  t: FilterTranslateFn,
+  renderVisible: () => string,
+): string {
+  const state = resolveLibraryAddonCardFilter(addon, filterCtx);
+  if (getCardSearchRedaction(state).redactTitle) {
+    return formatRedactedAddonLabel(addon.workshopId, t, state.failureDisplay);
   }
-  return workshopId
-    ? t('filter.redactedTitleWithId', { id: workshopId })
-    : t('filter.redactedTitle');
+  return renderVisible();
 }
 
 export function formatFilteredAddonTitle(
@@ -331,11 +344,9 @@ export function formatFilteredAddonTitle(
   filterCtx: FilterLookupSource,
   t: FilterTranslateFn,
 ): string {
-  const state = resolveLibraryAddonCardFilter(addon, filterCtx);
-  if (getCardSearchRedaction(state).redactTitle) {
-    return formatRedactedAddonLabel(addon.workshopId, t, state.failureDisplay);
-  }
-  return formatAddonDisplayName(addon, namePreference);
+  return formatWithTitleRedaction(addon, filterCtx, t, () =>
+    formatAddonDisplayName(addon, namePreference),
+  );
 }
 
 export function formatFilteredBundleMemberLabel(
@@ -346,11 +357,9 @@ export function formatFilteredBundleMemberLabel(
   filterCtx: FilterLookupSource,
   t: FilterTranslateFn,
 ): string {
-  const state = resolveLibraryAddonCardFilter(addon, filterCtx);
-  if (getCardSearchRedaction(state).redactTitle) {
-    return formatRedactedAddonLabel(addon.workshopId, t, state.failureDisplay);
-  }
-  return formatBundleMemberLabel(addon, siblings, namePreference, bundleName);
+  return formatWithTitleRedaction(addon, filterCtx, t, () =>
+    formatBundleMemberLabel(addon, siblings, namePreference, bundleName),
+  );
 }
 
 export function formatDiagnosticVerdictBadge(
@@ -358,17 +367,18 @@ export function formatDiagnosticVerdictBadge(
   modalities: Pick<EffectiveModalities, 'imageSensitive' | 'textSensitive'>,
   labels: { imageTag: string; textTag: string },
 ): string {
-  const scoreText = `P=${verdict.evaluatedScore.toFixed(2)}`;
+  const { nsfwProb, goreProb } = verdict.probabilities;
   const categories: string[] = [];
-  if (verdict.probabilities.nsfwProb >= 0.25 || verdict.probabilities.nsfwProb >= verdict.probabilities.goreProb) {
-    if (verdict.probabilities.nsfwProb >= 0.15) categories.push('NSFW');
-  }
-  if (verdict.probabilities.goreProb >= 0.15) {
-    categories.push('Gore');
-  }
-  const catText = categories.length > 0 ? categories.join('/') : 'Flag';
+  if (nsfwProb >= 0.15 && (nsfwProb >= 0.25 || nsfwProb >= goreProb)) categories.push('NSFW');
+  if (goreProb >= 0.15) categories.push('Gore');
   const tags: string[] = [];
   if (modalities.imageSensitive) tags.push(`[${labels.imageTag}]`);
   if (modalities.textSensitive) tags.push(`[${labels.textTag}]`);
-  return [scoreText, catText, tags.join('')].filter(Boolean).join(' · ');
+  return [
+    `P=${verdict.evaluatedScore.toFixed(2)}`,
+    categories.length > 0 ? categories.join('/') : 'Flag',
+    tags.join(''),
+  ]
+    .filter(Boolean)
+    .join(' · ');
 }

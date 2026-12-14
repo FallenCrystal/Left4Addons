@@ -163,6 +163,23 @@ pub(super) fn companion_dir_chunks(
     Ok(chunks)
 }
 
+pub(super) fn map_companion_chunks(
+    companions: Vec<(String, PathBuf)>,
+    target: &Path,
+) -> Option<Vec<(PathBuf, PathBuf)>> {
+    if companions.is_empty() {
+        return Some(Vec::new());
+    }
+    let target_dir = target.parent()?;
+    let stem = dir_vpk_chunk_stem(target)?;
+    Some(
+        companions
+            .into_iter()
+            .map(|(idx, src)| (src, target_dir.join(format!("{stem}_{idx}.vpk"))))
+            .collect(),
+    )
+}
+
 pub(super) fn require_free(path: &Path) -> Result<(), CoreError> {
     if occupied(path)? {
         return Err(target_conflict(path));

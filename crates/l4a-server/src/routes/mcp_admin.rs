@@ -1,7 +1,4 @@
-use super::{
-    bad_request, err_resp, internal_err, spawn_detached, AdminActor, ApiError, ApiResult,
-    RouteState,
-};
+use super::{bad_request, err_resp, internal_err, AdminActor, ApiError, ApiResult, RouteState};
 use crate::config::ConfigUpdateError;
 use crate::mcp;
 use axum::{
@@ -11,10 +8,17 @@ use axum::{
 };
 use l4a_protocol::{CatalogMcpConfigDto, CatalogMcpStatus};
 
-fn config_update_err(err: ConfigUpdateError) -> ApiError {
+#[derive(Debug, thiserror::Error)]
+#[error("{0}已变更，请获取最新配置后重新编辑")]
+struct StaleMcpConfig(&'static str);
+
+fn mcp_update_err(err: ConfigUpdateError) -> ApiError {
     match err {
-        ConfigUpdateError::Invalid(e) => bad_request(e),
-        ConfigUpdateError::Persist(e) => internal_err(e),
+        ConfigUpdateError::Invalid(cause) if cause.is::<StaleMcpConfig>() => {
+            err_resp(StatusCode::PRECONDITION_FAILED, cause.to_string())
+        }
+        ConfigUpdateError::Invalid(cause) => bad_request(cause),
+        ConfigUpdateError::Persist(cause) => internal_err(cause),
     }
 }
 
@@ -23,19 +27,6 @@ pub(super) async fn admin_mcp_status(
     _actor: AdminActor,
 ) -> ApiResult<CatalogMcpStatus> {
     Ok(Json(state.server.mcp.status().await))
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("{0}已变更，请获取最新配置后重新编辑")]
-struct StaleMcpConfig(&'static str);
-
-fn mcp_update_err(err: ConfigUpdateError) -> ApiError {
-    if let ConfigUpdateError::Invalid(cause) = &err {
-        if cause.is::<StaleMcpConfig>() {
-            return err_resp(StatusCode::PRECONDITION_FAILED, cause.to_string());
-        }
-    }
-    config_update_err(err)
 }
 
 pub(super) async fn admin_update_mcp_config(
@@ -50,26 +41,25 @@ pub(super) async fn admin_update_mcp_config(
             "保存 MCP 配置需要 If-Match 版本",
         )
     })?;
-    let status = spawn_detached(async move {
-        let status = state
-            .server
-            .mcp
-            .update_config(move |cfg| {
-                if revision.as_bytes() != mcp::config_revision(&cfg.to_admin_dto()).as_bytes() {
-                    return Err(StaleMcpConfig("MCP 配置").into());
-                }
-                cfg.apply_admin_dto(&dto)
-            })
-            .await
-            .map_err(mcp_update_err)?;
-        let applied = &status.config;
-        let reason = format!(
-            "更新 MCP 配置: enabled={}, images={}, max_results={}, max_page={}",
-            applied.enabled, applied.allow_images, applied.max_results, applied.max_page,
-        );
-        state.audit(actor, "mcp_config_update", reason).await;
-        Ok(status)
-    })
-    .await?;
-    Ok(Json(status))
+    let mcp = state.server.mcp.clone();
+    state
+        .run_audited(actor, "mcp_config_update", async move {
+            let status = mcp
+                .update_config(move |cfg| {
+                    if revision.as_bytes() != mcp::config_revision(&cfg.to_admin_dto()).as_bytes() {
+                        return Err(StaleMcpConfig("MCP 配置").into());
+                    }
+                    cfg.apply_admin_dto(&dto)
+                })
+                .await
+                .map_err(mcp_update_err)?;
+            let applied = &status.config;
+            let reason = format!(
+                "更新 MCP 配置: enabled={}, images={}, max_results={}, max_page={}",
+                applied.enabled, applied.allow_images, applied.max_results, applied.max_page,
+            );
+            Ok((status, reason))
+        })
+        .await
+        .map(Json)
 }

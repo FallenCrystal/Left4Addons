@@ -14,8 +14,9 @@ use self::load_order::{collect_ordered_vpk_inventory_from_db, compute_reordered_
 use self::paths_and_locks::{
     check_active_custom_map_unload_conflict, collect_startup_locked_set_from_db,
     expand_engine_path_aliases, path_in_list_with_junctions, push_unique_path,
+    EnginePathAliasResolver,
 };
-use super::L4aEngine;
+use super::{run_blocking, L4aEngine};
 use crate::error::CoreError;
 use crate::game::{collect_managed_vpk_dir_prefixes, StartupLockedSet};
 use l4a_protocol::{
@@ -43,6 +44,23 @@ pub(super) const ACTIVE_CUSTOM_MAP_UNLOAD: &str = "i18n:game.errors.activeMapUnl
 
 pub(super) fn has_active_map(snapshot: &HookRuntimeSnapshot) -> bool {
     snapshot.is_in_game && !snapshot.level_name_short.trim().is_empty()
+}
+
+pub(super) fn active_mounted_vpks(snapshot: &HookRuntimeSnapshot) -> &[String] {
+    if snapshot.is_connected {
+        head_mounted_vpks(&snapshot.mounted_vpks)
+    } else {
+        snapshot.mounted_vpks.as_slice()
+    }
+}
+
+pub(super) fn existing_vpk_or_disabled(path: &str) -> Option<PathBuf> {
+    let candidate = Path::new(path);
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    let disabled = PathBuf::from(format!("{path}.disabled"));
+    disabled.is_file().then_some(disabled)
 }
 
 pub(super) fn merge_reload_hints(hints: &mut HotplugReloadHints, paths: &[String]) {
@@ -147,31 +165,28 @@ pub(super) fn hotplug_apply_options(
 ) -> HotplugApplyOptions {
     // Include desired/native menu entries and active HEAD mounts so `HookStateMachine::vpk_scopes`
     // has full scope coverage across transitions and NTFS junction aliases.
+    let aliases = EnginePathAliasResolver::new(cfg, &snapshot.mod_dir);
     let mut raw_targets = candidates.to_vec();
-    for path in desired {
+    for path in desired
+        .iter()
+        .chain(head_mounted_vpks(&snapshot.mounted_vpks))
+        .chain(unmounts)
+    {
         push_unique_path(&mut raw_targets, path.clone());
     }
-    for path in head_mounted_vpks(&snapshot.mounted_vpks) {
-        push_unique_path(&mut raw_targets, path.clone());
-    }
-    for path in unmounts {
-        push_unique_path(&mut raw_targets, path.clone());
-    }
-    let targets = expand_engine_path_aliases(&raw_targets, cfg, &snapshot.mod_dir);
+    let targets = aliases.expand_slice(&raw_targets);
 
     let mut raw_scope_pool = on_disk.to_vec();
     for path in head_mounted_vpks(&snapshot.mounted_vpks) {
         push_unique_path(&mut raw_scope_pool, path.clone());
     }
-    let scope_pool = expand_engine_path_aliases(&raw_scope_pool, cfg, &snapshot.mod_dir);
+    let scope_pool = aliases.expand_slice(&raw_scope_pool);
 
     let base_scopes = inspect_hotplug_vpk_scopes(&targets, &scope_pool);
     let mut vpk_scopes = Vec::with_capacity(base_scopes.len() * 2);
     let mut seen_keys = HashSet::new();
     for entry in base_scopes {
-        let aliases =
-            expand_engine_path_aliases(std::slice::from_ref(&entry.path), cfg, &snapshot.mod_dir);
-        for alias in aliases {
+        for alias in aliases.expand_one(&entry.path) {
             let k = win_vpk_match_key(&alias);
             if !k.is_empty() && seen_keys.insert(k) {
                 vpk_scopes.push(l4a_protocol::HotplugVpkScopeEntry {
@@ -303,17 +318,13 @@ impl L4aEngine {
             self.capture_startup_locked_set(&cfg)
         };
         let manager = self.game_manager.clone();
-        tokio::task::spawn_blocking(move || manager.launch_game(&cfg, &request, startup_set))
-            .await
-            .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
+        run_blocking(move || manager.launch_game(&cfg, &request, startup_set)).await
     }
 
     pub async fn attach_game_hook(&self) -> Result<GameInstanceStatus, CoreError> {
         let cfg = self.config();
         let manager = self.game_manager.clone();
-        tokio::task::spawn_blocking(move || manager.attach_manual(&cfg))
-            .await
-            .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
+        run_blocking(move || manager.attach_manual(&cfg)).await
     }
 
     pub async fn detach_game_hook(&self) -> Result<GameInstanceStatus, CoreError> {
@@ -321,15 +332,14 @@ impl L4aEngine {
         let db_lock = self.db.clone();
         let db = self.db.clone();
         let manager = self.game_manager.clone();
-        let status = tokio::task::spawn_blocking(move || {
+        let status = run_blocking(move || {
             let _workspace = db_lock.lock_workspace()?;
             let cfg_cap = cfg.clone();
             manager.detach_manual_with_capture(&cfg, move || {
                 collect_startup_locked_set_from_db(&db, &cfg_cap)
             })
         })
-        .await
-        .map_err(|err| CoreError::Io(std::io::Error::other(err)))??;
+        .await?;
         self.clear_deferred_hotplug();
         Ok(status)
     }
@@ -339,32 +349,18 @@ impl L4aEngine {
         force_full_reload: bool,
     ) -> Result<HotplugSyncReport, CoreError> {
         let engine = self.clone_game_sync_ctx();
-        tokio::task::spawn_blocking(move || engine.sync_game_hotplug_blocking(force_full_reload))
-            .await
-            .map_err(|err| CoreError::Io(std::io::Error::other(err)))?
+        run_blocking(move || engine.sync_game_hotplug_blocking(force_full_reload)).await
     }
 
     pub(in crate::engine) fn target_for_addons(&self, addon_ids: &[AddonId]) -> VpkMutationTarget {
-        VpkMutationTarget {
-            addon_ids: addon_ids.to_vec(),
-            issue_targets: HashMap::new(),
-            extra_paths: Vec::new(),
-            include_workshop_dummies: true,
-            report_addon_conflicts: addon_ids.len() > 1,
-        }
+        VpkMutationTarget::for_addons(addon_ids.to_vec(), true, addon_ids.len() > 1)
     }
 
     pub(in crate::engine) fn target_for_addons_primary_only(
         &self,
         addon_ids: &[AddonId],
     ) -> VpkMutationTarget {
-        VpkMutationTarget {
-            addon_ids: addon_ids.to_vec(),
-            issue_targets: HashMap::new(),
-            extra_paths: Vec::new(),
-            include_workshop_dummies: false,
-            report_addon_conflicts: addon_ids.len() > 1,
-        }
+        VpkMutationTarget::for_addons(addon_ids.to_vec(), false, addon_ids.len() > 1)
     }
 
     pub(in crate::engine) fn target_for_profile(
@@ -391,26 +387,18 @@ impl L4aEngine {
             })
             .map(|a| a.id)
             .collect();
-        VpkMutationTarget {
-            addon_ids,
-            issue_targets: HashMap::new(),
-            extra_paths: Vec::new(),
-            include_workshop_dummies: false,
-            report_addon_conflicts: true,
-        }
+        VpkMutationTarget::for_addons(addon_ids, false, true)
     }
 
     pub(in crate::engine) fn target_for_folder_plan(
         &self,
         plan: &crate::grouping::FolderTogglePlan,
     ) -> VpkMutationTarget {
-        VpkMutationTarget {
-            addon_ids: plan.to_disable.clone(),
-            issue_targets: HashMap::new(),
-            extra_paths: Vec::new(),
-            include_workshop_dummies: false,
-            report_addon_conflicts: plan.to_disable.len() > 1 || !plan.to_enable.is_empty(),
-        }
+        VpkMutationTarget::for_addons(
+            plan.to_disable.clone(),
+            false,
+            plan.to_disable.len() > 1 || !plan.to_enable.is_empty(),
+        )
     }
 
     pub(in crate::engine) fn target_for_issues_with_actions(
@@ -525,11 +513,7 @@ impl GameSyncCtx {
         force_full_reload: bool,
         pre_unmount_hints: &HotplugReloadHints,
     ) -> Result<HotplugSyncReport, CoreError> {
-        let active_mounted = if snapshot.is_connected {
-            head_mounted_vpks(&snapshot.mounted_vpks)
-        } else {
-            snapshot.mounted_vpks.as_slice()
-        };
+        let active_mounted = active_mounted_vpks(snapshot);
 
         let inv = collect_ordered_vpk_inventory_from_db(&self.db, &self.config, active_mounted)?;
         let all_enabled_disk_vpks = inv.enabled_disk;
@@ -632,15 +616,13 @@ impl GameSyncCtx {
             let mut check_pool = post_enabled_vpks.clone();
             let mut probes = Vec::with_capacity(to_unmount.len());
             for u in &to_unmount {
-                let disabled_path = format!("{u}.disabled");
-                let probe = if Path::new(u).is_file() {
-                    push_unique_path(&mut check_pool, u.clone());
-                    u.clone()
-                } else if Path::new(&disabled_path).is_file() {
-                    push_unique_path(&mut check_pool, disabled_path.clone());
-                    disabled_path
-                } else {
-                    u.clone()
+                let probe = match existing_vpk_or_disabled(u) {
+                    Some(existing) => {
+                        let s = existing.to_string_lossy().into_owned();
+                        push_unique_path(&mut check_pool, s.clone());
+                        s
+                    }
+                    None => u.clone(),
                 };
                 probes.push(probe);
             }
@@ -666,15 +648,10 @@ impl GameSyncCtx {
             {
                 continue;
             }
-            let candidate = Path::new(p);
-            let fallback_disabled = PathBuf::from(format!("{p}.disabled"));
-            let hint_path = if candidate.is_file() {
-                candidate
-            } else {
-                fallback_disabled.as_path()
-            };
-            if let Ok(file_hints) = inspect_vpk_reload_hints(hint_path) {
-                hints.merge(&file_hints);
+            if let Some(hint_path) = existing_vpk_or_disabled(p) {
+                if let Ok(file_hints) = inspect_vpk_reload_hints(&hint_path) {
+                    hints.merge(&file_hints);
+                }
             }
         }
 

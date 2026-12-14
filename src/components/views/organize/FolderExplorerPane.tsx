@@ -70,84 +70,53 @@ export interface FolderExplorerPaneProps {
   onRootContextMenu: (e: ReactMouseEvent) => void;
 }
 
-export function FolderExplorerPane({
-  selection,
-  tree,
-  dnd,
-  addons,
-  addonsById,
-  bundles,
-  priorityRankById,
-  hiddenAddonIds,
-  namePreference,
-  collapseBundles,
-  onToggleCollapseBundles,
-  query,
-  onQueryChange,
-  busy,
-  onSelect,
-  onToggleFolder,
-  onRollFolder,
-  onMoveAddonsToFolder,
-  onOpenMoveDialog,
-  onCreateBundle,
-  onBoostPriority,
-  onDemotePriority,
-  onToggleSingle,
-  onBulkToggle,
-  onSelectAddon,
-  onInspectBundle,
-  onOpenInFileManager,
-  onOpenContextMenu,
-  onFolderContextMenu,
-  onRootContextMenu,
-}: FolderExplorerPaneProps) {
-  const { t } = useTranslation();
-  const state = useFolderExplorerState({
+const SORT_OPTIONS: LibrarySort[] = ['title', 'priority', 'size', 'enabled', 'disabled'];
+
+export function FolderExplorerPane(props: FolderExplorerPaneProps) {
+  const {
     selection,
     tree,
-    addons,
+    dnd,
     addonsById,
-    bundles,
-    priorityRankById,
-    hiddenAddonIds,
     namePreference,
     collapseBundles,
+    onToggleCollapseBundles,
     query,
+    onQueryChange,
     busy,
-    onOpenMoveDialog,
+    onSelect,
+    onToggleFolder,
+    onRollFolder,
     onMoveAddonsToFolder,
+    onOpenMoveDialog,
     onCreateBundle,
-    onBoostPriority,
-    onDemotePriority,
-    onToggleSingle,
     onBulkToggle,
-    onOpenInFileManager,
-    onOpenContextMenu,
-  });
-
+    onSelectAddon,
+    onInspectBundle,
+    onFolderContextMenu,
+    onRootContextMenu,
+  } = props;
+  const { t } = useTranslation();
+  const state = useFolderExplorerState(props);
   const { currentNode } = state;
+
   const lockstepChecked = Boolean(
-    currentNode &&
-      currentNode.folder.mode === 'lockstep' &&
+    currentNode?.folder.mode === 'lockstep' &&
       currentNode.subtreeLoading.length > 0 &&
       currentNode.subtreeEnabledLoading.length === currentNode.subtreeLoading.length,
   );
   const isParentSingle = Boolean(
-    currentNode &&
-      (currentNode.folder.mode === 'single' || currentNode.folder.mode === 'single_random'),
+    currentNode && (currentNode.folder.mode === 'single' || currentNode.folder.mode === 'single_random'),
   );
-  const hasSingleConflict = Boolean(
-    isParentSingle && currentNode && currentNode.activeLogicalUnits > 1,
-  );
+  const hasSingleConflict = Boolean(isParentSingle && currentNode && currentNode.activeLogicalUnits > 1);
   const hasDirectRadioControls = Boolean(
     isParentSingle &&
       !state.includeSubtreeItems &&
       (state.visibleSubfolders.some((c) => c.subtreeLoading.length > 0) ||
         state.displayItems.some((i) =>
-          i.kind === 'bundle'
-            ? i.allMembers.some((m) => m.installState === 'installed' && m.primaryDir === 'loading')
-            : i.addon.installState === 'installed' && i.addon.primaryDir === 'loading',
+          (i.kind === 'bundle' ? i.allMembers : [i.addon]).some(
+            (m) => m.installState === 'installed' && m.primaryDir === 'loading',
+          ),
         )),
   );
 
@@ -175,11 +144,7 @@ export function FolderExplorerPane({
                   {t(`organize.folderModes.${currentNode.folder.mode}`)}
                 </span>
               )}
-              <FolderStatusPill
-                node={currentNode}
-                addonsById={addonsById}
-                namePreference={namePreference}
-              />
+              <FolderStatusPill node={currentNode} addonsById={addonsById} namePreference={namePreference} />
             </>
           }
           meta={
@@ -239,24 +204,15 @@ export function FolderExplorerPane({
       ) : (
         <OrganizeContextBar
           icon={selection.kind === 'unorganized' ? <Inbox size={18} /> : <Package size={18} />}
-          title={
-            selection.kind === 'unorganized' ? t('organize.viewUnorganized') : t('organize.viewAll')
-          }
+          title={t(selection.kind === 'unorganized' ? 'organize.viewUnorganized' : 'organize.viewAll')}
           countLabel={t('common.items', { count: state.displayItems.length })}
-          subtitle={
-            selection.kind === 'unorganized'
-              ? t('organize.unorganizedHint')
-              : t('organize.allViewHint')
-          }
+          subtitle={t(selection.kind === 'unorganized' ? 'organize.unorganizedHint' : 'organize.allViewHint')}
           onContextMenu={onRootContextMenu}
         />
       )}
 
       {hasSingleConflict && currentNode && (
-        <Callout
-          tone="error"
-          icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />}
-        >
+        <Callout tone="error" icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 1 }} />}>
           <span className="md-body-small" style={{ flex: 1 }}>
             {t('organize.singleConflictBanner', { count: currentNode.activeLogicalUnits })}
           </span>
@@ -282,11 +238,7 @@ export function FolderExplorerPane({
           }
         />
         {currentNode && currentNode.children.length > 0 && (
-          <FilterChip
-            label={t('organize.flattenSubfolders')}
-            selected={state.flatten}
-            onClick={state.toggleFlatten}
-          />
+          <FilterChip label={t('organize.flattenSubfolders')} selected={state.flatten} onClick={state.toggleFlatten} />
         )}
         {state.hasCollapsibleBundles && onToggleCollapseBundles && (
           <FilterChip
@@ -301,27 +253,16 @@ export function FolderExplorerPane({
             ariaLabel={t('common.sort')}
             value={state.sortBy}
             onChange={state.setSortBy}
-            options={[
-              { value: 'title', label: t('sort.title') },
-              { value: 'priority', label: t('sort.priority') },
-              { value: 'size', label: t('sort.size') },
-              { value: 'enabled', label: t('sort.enabled') },
-              { value: 'disabled', label: t('sort.disabled') },
-            ]}
+            options={SORT_OPTIONS.map((value) => ({ value, label: t(`sort.${value}`) }))}
           />
           <IconButton
             size="sm"
-            label={state.layout === 'grid' ? t('library.listView') : t('library.gridView')}
+            label={t(state.layout === 'grid' ? 'library.listView' : 'library.gridView')}
             onClick={() => state.setLayout((l) => (l === 'grid' ? 'list' : 'grid'))}
           >
             {state.layout === 'grid' ? <List size={18} /> : <LayoutGrid size={18} />}
           </IconButton>
-          <IconButton
-            size="sm"
-            label={t('library.batch')}
-            active={state.showBatchBar}
-            onClick={state.toggleBatchMode}
-          >
+          <IconButton size="sm" label={t('library.batch')} active={state.showBatchBar} onClick={state.toggleBatchMode}>
             <CheckSquare size={17} />
           </IconButton>
         </div>
@@ -374,16 +315,14 @@ export function FolderExplorerPane({
           {state.displayItems.length === 0 ? (
             state.visibleSubfolders.length === 0 ? (
               <EmptyState
-                icon={
-                  selection.kind === 'unorganized' ? <Inbox size={26} /> : <Package size={26} />
-                }
-                title={
+                icon={selection.kind === 'unorganized' ? <Inbox size={26} /> : <Package size={26} />}
+                title={t(
                   state.trimmedQuery
-                    ? t('common.noResults')
+                    ? 'common.noResults'
                     : selection.kind === 'unorganized'
-                      ? t('organize.allOrganizedTitle')
-                      : t('common.empty')
-                }
+                      ? 'organize.allOrganizedTitle'
+                      : 'common.empty',
+                )}
               />
             ) : null
           ) : (

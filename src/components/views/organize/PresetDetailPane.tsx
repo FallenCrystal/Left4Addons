@@ -7,11 +7,7 @@ import { resolveLibraryAddonCardFilter } from '../../../utils/contentFilter';
 import { AddonCover } from '../../m3/AddonCover';
 import { Button, EmptyState, IconButton } from '../../m3/primitives';
 import { computeProfileDiff, usePrioritizeFilterKeys, type MemberRowBadge } from './helpers';
-import {
-  HiddenMemberCountPill,
-  OrganizeMemberRow,
-  OrganizePaneHero,
-} from './OrganizeShared';
+import { HiddenMemberCountPill, OrganizeMemberRow, OrganizePaneHero } from './OrganizeShared';
 
 export interface PresetDetailPaneProps {
   profile: LoadoutProfile | null;
@@ -50,24 +46,19 @@ export function PresetDetailPane({
 
   const priorityAddons = useMemo(() => {
     if (!profileDiff) return [];
-    const list = [
+    return [
       ...profileDiff.toEnable,
       ...profileDiff.toDisable,
       ...profileDiff.unchangedEnabled,
       ...profileDiff.skippedWorkshop,
+      ...profileDiff.missingIds.map((id) => addonsById.get(id)).filter((a): a is AddonSummary => Boolean(a)),
     ];
-    for (const id of profileDiff.missingIds) {
-      const found = addonsById.get(id);
-      if (found) list.push(found);
-    }
-    return list;
   }, [profileDiff, addonsById]);
 
   usePrioritizeFilterKeys(priorityAddons, 'organize-preset-pane', { urgent: true });
 
   const hiddenCount = useMemo(
-    () =>
-      priorityAddons.filter((a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard).length,
+    () => priorityAddons.filter((a) => resolveLibraryAddonCardFilter(a, filterCtx).hiddenCard).length,
     [priorityAddons, filterCtx],
   );
 
@@ -125,10 +116,7 @@ export function PresetDetailPane({
         }
         subtitle={
           profile.description ? (
-            <p
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
-            >
+            <p className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}>
               {profile.description}
             </p>
           ) : null
@@ -250,11 +238,7 @@ export function PresetDetailPane({
                 );
               }
               return (
-                <div
-                  key={missingId}
-                  className="l4a-list-row l4a-list-row-dense"
-                  style={{ cursor: 'default' }}
-                >
+                <div key={missingId} className="l4a-list-row l4a-list-row-dense" style={{ cursor: 'default' }}>
                   <div className="l4a-picker-thumb">
                     <AddonCover compact title={missingId} />
                   </div>

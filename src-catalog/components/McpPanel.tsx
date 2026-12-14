@@ -8,7 +8,8 @@ import {
   Switch,
   TextField,
 } from '../../src/components/m3/primitives';
-import { CatalogPageHeader } from './shared/CatalogPageHeader';
+import { CatalogPageHeader, SectionCard, StatusPill } from './shared/ui';
+import type { NotifyFn } from './shared/hooks';
 import { McpQuickConnectCard } from './mcp/McpQuickConnectCard';
 import { McpToolSpecCard } from './mcp/McpToolSpecCard';
 import { useMcpDraft } from './mcp/useMcpDraft';
@@ -17,8 +18,20 @@ export interface McpPanelProps {
   mcp: CatalogMcpStatus;
   hidden?: boolean;
   onMcpUpdated: (next: CatalogMcpStatus) => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
+
+const MCP_INT_FIELDS = [
+  { key: 'maxResults', id: 'mcp-max-results', label: '单页最多条数 (1–100)', min: 1, max: 100 },
+  { key: 'maxPage', id: 'mcp-max-page', label: '最大翻页页码', min: 1, max: 10000 },
+  {
+    key: 'imageMaxBytes',
+    id: 'mcp-image-limit',
+    label: '单张预览图大小上限（字节）',
+    min: 1,
+    max: 16 * 1024 * 1024,
+  },
+] as const;
 
 export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPanelProps) {
   const {
@@ -95,25 +108,18 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
         <div className="l4a-section-card cat-kpi">
           <span className="md-label-medium cat-muted">MCP 服务状态</span>
           <div className="l4a-row-wrap">
-            <span
-              className="md-pill"
-              data-tone={mcp.active ? 'primary' : mcp.lastError ? 'error' : 'tertiary'}
-            >
+            <StatusPill tone={mcp.active ? 'primary' : mcp.lastError ? 'error' : 'tertiary'}>
               {mcp.active ? '运行中' : mcp.lastError ? '配置异常' : '未启用'}
-            </span>
-            {dirty && (
-              <span className="md-pill" data-tone="secondary">
-                有未保存修改
-              </span>
-            )}
+            </StatusPill>
+            {dirty && <StatusPill tone="secondary">有未保存修改</StatusPill>}
           </div>
         </div>
         <div className="l4a-section-card cat-kpi">
           <span className="md-label-medium cat-muted">开放工具能力</span>
           <div className="l4a-row-wrap">
-            <span className="md-pill" data-tone={effective.allowImages ? 'primary' : 'surface'}>
+            <StatusPill tone={effective.allowImages ? 'primary' : 'surface'}>
               {effective.allowImages ? '已暴露看图工具' : '未暴露看图工具'}
-            </span>
+            </StatusPill>
           </div>
         </div>
         <div className="l4a-section-card cat-kpi">
@@ -157,12 +163,7 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
         onNotify={onNotify}
       />
 
-      <section className="l4a-section-card">
-        <h3 className="md-title-medium l4a-row-wrap">
-          <ShieldCheck size={16} />
-          <span>基础与能力设置</span>
-        </h3>
-
+      <SectionCard title="基础与能力设置" icon={<ShieldCheck size={16} />}>
         <SettingRow
           label="启用 MCP 服务"
           hint={
@@ -226,38 +227,21 @@ export function McpPanel({ mcp, hidden = false, onMcpUpdated, onNotify }: McpPan
         </SettingRow>
 
         <div className="l4a-filter-param-grid">
-          <NumericTextField
-            id="mcp-max-results"
-            label="单页最多条数 (1–100)"
-            className="md-mono"
-            integer
-            min={1}
-            max={100}
-            value={effective.maxResults}
-            onCommit={(maxResults) => updateDraft((curr) => ({ ...curr, maxResults }))}
-          />
-          <NumericTextField
-            id="mcp-max-page"
-            label="最大翻页页码"
-            className="md-mono"
-            integer
-            min={1}
-            max={10000}
-            value={effective.maxPage}
-            onCommit={(maxPage) => updateDraft((curr) => ({ ...curr, maxPage }))}
-          />
-          <NumericTextField
-            id="mcp-image-limit"
-            label="单张预览图大小上限（字节）"
-            className="md-mono"
-            integer
-            min={1}
-            max={16 * 1024 * 1024}
-            value={effective.imageMaxBytes}
-            onCommit={(imageMaxBytes) => updateDraft((curr) => ({ ...curr, imageMaxBytes }))}
-          />
+          {MCP_INT_FIELDS.map((spec) => (
+            <NumericTextField
+              key={spec.key}
+              id={spec.id}
+              label={spec.label}
+              className="md-mono"
+              integer
+              min={spec.min}
+              max={spec.max}
+              value={effective[spec.key]}
+              onCommit={(val) => updateDraft((curr) => ({ ...curr, [spec.key]: val }))}
+            />
+          ))}
         </div>
-      </section>
+      </SectionCard>
 
       <McpToolSpecCard
         effective={effective}

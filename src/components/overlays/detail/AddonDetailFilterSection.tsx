@@ -12,13 +12,7 @@ import type { resolveLibraryAddonDetailFilter } from '../../../utils/contentFilt
 import { FlaggedVerdictCallout } from '../../m3/ContentFilterIndicators';
 import { Button, Callout, Select, Switch } from '../../m3/primitives';
 
-const EXCLUSION_LEVELS: ExclusionDisplayLevel[] = [
-  'normal',
-  'lazy_load',
-  'blur_image',
-  'hide_image',
-  'hide_text',
-];
+const EXCLUSION_LEVELS: ExclusionDisplayLevel[] = ['normal', 'lazy_load', 'blur_image', 'hide_image', 'hide_text'];
 
 export interface AddonDetailFilterSectionProps {
   addon: AddonSummary;
@@ -55,7 +49,6 @@ export function AddonDetailFilterSection({
   }
 
   const { upsertFilterExclusion, deleteFilterExclusion } = filterCtx;
-
   const isSameDraftAddon = draftExclAddonId === addon.id;
   const effectiveDraftLevel: ExclusionDisplayLevel = exclusion
     ? exclusion.displayLevel
@@ -74,33 +67,20 @@ export function AddonDetailFilterSection({
     <div className="l4a-filter-box">
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
         <div className="l4a-row-wrap" style={{ gap: 6 }}>
-          <ShieldAlert
-            size={15}
-            style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }}
-          />
+          <ShieldAlert size={15} style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }} />
           <span className="md-label-large">{t('filter.detailSectionTitle')}</span>
         </div>
         {exclusion && (
-          <span
-            className="md-pill"
-            data-tone={exclusion.fingerprintValid ? 'primary' : 'error'}
-          >
-            {exclusion.fingerprintValid
-              ? t(`filter.levels.${exclusion.displayLevel}`)
-              : t('filter.exclusionInvalidPill')}
+          <span className="md-pill" data-tone={exclusion.fingerprintValid ? 'primary' : 'error'}>
+            {exclusion.fingerprintValid ? t(`filter.levels.${exclusion.displayLevel}`) : t('filter.exclusionInvalidPill')}
           </span>
         )}
       </div>
 
-      {detailFilter.flagged && verdict && (
-        <FlaggedVerdictCallout verdict={verdict} state={detailFilter} compact />
-      )}
+      {detailFilter.flagged && verdict && <FlaggedVerdictCallout verdict={verdict} state={detailFilter} compact />}
 
       {exclusion && !exclusion.fingerprintValid && (
-        <Callout
-          tone="error"
-          icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />}
-        >
+        <Callout tone="error" icon={<AlertTriangle size={16} style={{ flexShrink: 0, marginTop: 2 }} />}>
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
             <span className="md-label-large">{t('filter.fingerprintInvalidBanner')}</span>
             <span className="md-body-small md-mono">
@@ -140,28 +120,16 @@ export function AddonDetailFilterSection({
           onChange={(nextLevel) => {
             setDraftExclAddonId(addon.id);
             setDraftLevel(nextLevel);
-            if (exclusion) {
-              void upsertFilterExclusion({
-                addonId: addon.id,
-                displayLevel: nextLevel,
-                note: exclusion.note,
-              });
-            }
+            if (exclusion) void upsertFilterExclusion({ addonId: addon.id, displayLevel: nextLevel, note: exclusion.note });
           }}
-          options={EXCLUSION_LEVELS.map((lvl) => ({
-            value: lvl,
-            label: t(`filter.levels.${lvl}`),
-          }))}
+          options={EXCLUSION_LEVELS.map((lvl) => ({ value: lvl, label: t(`filter.levels.${lvl}`) }))}
         />
       </div>
 
       <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
         <div style={{ display: 'flex', flexDirection: 'column', gap: 2 }}>
           <span className="md-body-small">{t('filter.bindFingerprint')}</span>
-          <span
-            className="md-body-small md-mono"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)', fontSize: 11 }}
-          >
+          <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)', fontSize: 11 }}>
             {activeFingerprint ? activeFingerprint.slice(0, 16) : t('filter.noFingerprintHint')}
           </span>
         </div>
@@ -194,8 +162,7 @@ export function AddonDetailFilterSection({
             disabled={busy}
             icon={<Trash2 size={14} />}
             onClick={async () => {
-              const ok = await deleteFilterExclusion(addon.id);
-              if (ok) {
+              if (await deleteFilterExclusion(addon.id)) {
                 setDraftExclAddonId(null);
                 setDraftLevel('lazy_load');
                 setDraftBindFingerprint(true);

@@ -1,6 +1,5 @@
 use super::{
-    bad_gateway, err_resp, internal_err, spawn_detached, AdminActor, ApiResult, RouteState,
-    MAX_BATCH_SIZE,
+    bad_gateway, err_resp, internal_err, AdminActor, ApiResult, RouteState, MAX_BATCH_SIZE,
 };
 use axum::{
     extract::{Query, State},
@@ -60,10 +59,10 @@ pub(super) async fn admin_list_audit(
     Query(query): Query<AuditQuery>,
 ) -> ApiResult<Vec<AuditLogEntry>> {
     let limit = query.limit.unwrap_or(200).clamp(1, 500);
-    let list = state
+    state
         .db_admin_read(move |repo| repo.list_audit_logs(limit))
-        .await?;
-    Ok(Json(list))
+        .await
+        .map(Json)
 }
 
 pub(super) async fn admin_sync_status(
@@ -78,21 +77,18 @@ pub(super) async fn admin_update_sync_config(
     AdminActor(actor): AdminActor,
     Json(patch): Json<CatalogSyncConfigPatch>,
 ) -> ApiResult<CatalogSyncStatus> {
-    let state_for_status = state.clone();
-    spawn_detached(async move {
-        let applied = state
-            .server
-            .config_store
-            .update_async(move |cfg| cfg.sync.apply_patch(&patch))
-            .await
-            .map_err(internal_err)?
-            .sync;
-        state.server.sync.notify_config_changed();
-
-        state
-            .audit(
-                actor,
-                "sync_config_updated",
+    let srv = state.server.clone();
+    state
+        .run_audited(actor, "sync_config_updated", async move {
+            let applied = srv
+                .config_store
+                .update_async(move |cfg| cfg.sync.apply_patch(&patch))
+                .await
+                .map_err(internal_err)?
+                .sync;
+            srv.sync.notify_config_changed();
+            Ok((
+                (),
                 format!(
                     "更新同步策略: read_through={}, ttl={}s, recheck={}s, incremental={}, backfill={}",
                     applied.enable_read_through,
@@ -101,12 +97,10 @@ pub(super) async fn admin_update_sync_config(
                     applied.enable_incremental_sync,
                     applied.enable_backfill
                 ),
-            )
-            .await;
-        Ok(())
-    })
-    .await?;
-    state_for_status.sync_status().await
+            ))
+        })
+        .await?;
+    state.sync_status().await
 }
 
 pub(super) async fn admin_trigger_sync(
@@ -126,21 +120,14 @@ pub(super) async fn admin_reset_backfill_cursor(
     State(state): State<RouteState>,
     AdminActor(actor): AdminActor,
 ) -> ApiResult<CatalogSyncStatus> {
-    let state_for_status = state.clone();
-    spawn_detached(async move {
-        state
-            .server
-            .sync
-            .reset_backfill_cursor()
-            .await
-            .map_err(internal_err)?;
-        state
-            .audit(actor, "backfill_reset", "重置全量创意工坊游标为 *".into())
-            .await;
-        Ok(())
-    })
-    .await?;
-    state_for_status.sync_status().await
+    let sync = state.server.sync.clone();
+    state
+        .run_audited(actor, "backfill_reset", async move {
+            sync.reset_backfill_cursor().await.map_err(internal_err)?;
+            Ok(((), "重置全量创意工坊游标为 *".into()))
+        })
+        .await?;
+    state.sync_status().await
 }
 
 pub(super) async fn admin_fetch_upstream(

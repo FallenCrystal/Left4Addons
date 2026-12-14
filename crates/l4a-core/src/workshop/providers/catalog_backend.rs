@@ -1,4 +1,4 @@
-use super::send_json;
+use super::{send_json, send_post};
 use crate::db::repo::metadata::serialize_enum;
 use crate::mirror::MirrorRouter;
 use crate::workshop::error::WorkshopError;
@@ -73,20 +73,12 @@ impl WorkshopProvider for CatalogBackendProvider {
             ids: ids.to_vec(),
             force_refresh: false,
         };
-        let batch: BatchItemsResponse = send_json(
+        let batch: BatchItemsResponse = send_post(
             &self.mirror,
-            Method::POST,
             &url,
             self.timeout,
             "catalog.items.batch",
-            false,
-            |req, _, method| {
-                if *method == Method::POST {
-                    req.json(&payload)
-                } else {
-                    req
-                }
-            },
+            |req| req.json(&payload),
         )
         .await?;
         let now = Utc::now();
@@ -151,6 +143,16 @@ impl WorkshopProvider for CatalogBackendProvider {
             ("page", page.to_string()),
             ("pageSize", page_size.to_string()),
         ];
+        let push_trimmed = |params: &mut Vec<(&'static str, String)>, key, val: Option<&str>| {
+            if let Some(trimmed) = val.map(str::trim).filter(|s| !s.is_empty()) {
+                params.push((key, trimmed.to_string()));
+            }
+        };
+        let push_enum = |params: &mut Vec<(&'static str, String)>, key, val: String| {
+            if !val.is_empty() {
+                params.push((key, val));
+            }
+        };
         if let Some(trimmed) = query
             .query
             .as_deref()
@@ -161,31 +163,15 @@ impl WorkshopProvider for CatalogBackendProvider {
                 .unwrap_or_else(|| trimmed.to_string());
             params.push(("q", normalized));
         }
-        for (key, value) in [
-            ("tag", query.tag.as_deref()),
-            ("lang", query.language.as_deref()),
-            ("searchTarget", query.search_target.as_deref()),
-        ] {
-            if let Some(trimmed) = value.map(str::trim).filter(|s| !s.is_empty()) {
-                params.push((key, trimmed.to_string()));
-            }
-        }
+        push_trimmed(&mut params, "tag", query.tag.as_deref());
+        push_trimmed(&mut params, "lang", query.language.as_deref());
+        push_trimmed(&mut params, "searchTarget", query.search_target.as_deref());
+        push_trimmed(&mut params, "sort", query.sort.as_deref());
         if let Some(status) = query.status {
-            let status_str = serialize_enum(&status);
-            if !status_str.is_empty() {
-                params.push(("status", status_str));
-            }
-        }
-        if let Some(ref sort) = query.sort {
-            if !sort.trim().is_empty() {
-                params.push(("sort", sort.clone()));
-            }
+            push_enum(&mut params, "status", serialize_enum(&status));
         }
         if let Some(file_type) = query.file_type {
-            let ft_str = serialize_enum(&file_type);
-            if !ft_str.is_empty() {
-                params.push(("fileType", ft_str));
-            }
+            push_enum(&mut params, "fileType", serialize_enum(&file_type));
         }
         if let Some(search_source) = query.search_source {
             params.push(("source", search_source.as_str().to_string()));

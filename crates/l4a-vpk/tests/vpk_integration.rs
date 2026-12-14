@@ -5,7 +5,21 @@ use l4a_vpk::{
     VpkFileToWrite,
 };
 use std::fs;
+use std::path::Path;
 use tempfile::tempdir;
+
+fn write_test_vpk(path: &Path, entries: &[(&str, &str, &str, &[u8])]) {
+    let files: Vec<_> = entries
+        .iter()
+        .map(|&(p, name, ext, bytes)| VpkFileToWrite {
+            ext: ext.into(),
+            path: p.into(),
+            filename: name.into(),
+            content: bytes.to_vec(),
+        })
+        .collect();
+    write_vpk(path, &files).unwrap();
+}
 
 #[test]
 fn extracts_non_utf8_metadata_and_nested_missions() {
@@ -19,6 +33,7 @@ fn extracts_non_utf8_metadata_and_nested_missions() {
     let le = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
     let be = |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_be_bytes).collect() };
     let latin1 = addoninfo.chars().map(|c| c as u8).chain([0]).collect();
+    let mission_be = [vec![0xfe, 0xff], be(mission)].concat();
     for encoded in [
         [vec![0xef, 0xbb, 0xbf], addoninfo.as_bytes().to_vec()].concat(),
         [vec![0xff, 0xfe], le(addoninfo)].concat(),
@@ -27,24 +42,13 @@ fn extracts_non_utf8_metadata_and_nested_missions() {
         be(addoninfo),
         latin1,
     ] {
-        write_vpk(
+        write_test_vpk(
             &vpk_path,
             &[
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "".into(),
-                    filename: "addoninfo".into(),
-                    content: encoded,
-                },
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "missions".into(),
-                    filename: "encoded".into(),
-                    content: [vec![0xfe, 0xff], be(mission)].concat(),
-                },
+                ("", "addoninfo", "txt", &encoded),
+                ("missions", "encoded", "txt", &mission_be),
             ],
-        )
-        .unwrap();
+        );
         let metadata = extract_addon_metadata(&vpk_path, &cache_dir);
         assert_eq!(metadata.addon_info["addontitle"], "Café");
         assert_eq!(metadata.maps.len(), 1);
@@ -94,38 +98,17 @@ fn vpk_write_and_read_roundtrip_extracts_metadata_and_maps() {
     }
 }"#;
 
-    let fake_jpg = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+    let fake_jpg = [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
 
-    write_vpk(
+    write_test_vpk(
         &vpk_path,
         &[
-            VpkFileToWrite {
-                ext: "txt".into(),
-                path: "".into(),
-                filename: "addoninfo".into(),
-                content: addoninfo.to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "txt".into(),
-                path: "missions".into(),
-                filename: "city17".into(),
-                content: mission.to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "bsp".into(),
-                path: "maps".into(),
-                filename: "c17_extra".into(),
-                content: b"VBSP_FAKE".to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "jpg".into(),
-                path: "materials/vgui".into(),
-                filename: "city17_poster".into(),
-                content: fake_jpg.clone(),
-            },
+            ("", "addoninfo", "txt", addoninfo),
+            ("missions", "city17", "txt", mission),
+            ("maps", "c17_extra", "bsp", b"VBSP_FAKE"),
+            ("materials/vgui", "city17_poster", "jpg", &fake_jpg),
         ],
-    )
-    .unwrap();
+    );
 
     let mut archive = parse_vpk(&vpk_path).unwrap();
     assert_eq!(archive.entries.len(), 4);
@@ -157,27 +140,8 @@ fn content_fingerprint_changes_when_entry_bytes_change() {
     let p2 = dir.path().join("b.vpk");
     let cache = dir.path().join("cache");
 
-    write_vpk(
-        &p1,
-        &[VpkFileToWrite {
-            ext: "bsp".into(),
-            path: "maps".into(),
-            filename: "m1".into(),
-            content: b"version-1".to_vec(),
-        }],
-    )
-    .unwrap();
-
-    write_vpk(
-        &p2,
-        &[VpkFileToWrite {
-            ext: "bsp".into(),
-            path: "maps".into(),
-            filename: "m1".into(),
-            content: b"version-2".to_vec(),
-        }],
-    )
-    .unwrap();
+    write_test_vpk(&p1, &[("maps", "m1", "bsp", b"version-1")]);
+    write_test_vpk(&p2, &[("maps", "m1", "bsp", b"version-2")]);
 
     let m1 = extract_addon_metadata(&p1, &cache);
     let m2 = extract_addon_metadata(&p2, &cache);
@@ -192,25 +156,18 @@ fn dummy_v2_roundtrip_and_legacy_v1_detection() {
     let dummy_v1_path = dir.path().join("dummy_v1.vpk");
     let cache = dir.path().join("cache");
 
-    write_vpk(
+    write_test_vpk(
         &real_path,
         &[
-            VpkFileToWrite {
-                ext: "txt".into(),
-                path: "".into(),
-                filename: "addoninfo".into(),
-                content: br#""AddonInfo" { "addontitle" "Real Mod" "addonversion" "1.2" }"#
-                    .to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "jpg".into(),
-                path: "".into(),
-                filename: "addonimage".into(),
-                content: vec![1, 2, 3, 4],
-            },
+            (
+                "",
+                "addoninfo",
+                "txt",
+                br#""AddonInfo" { "addontitle" "Real Mod" "addonversion" "1.2" }"#,
+            ),
+            ("", "addonimage", "jpg", &[1, 2, 3, 4]),
         ],
-    )
-    .unwrap();
+    );
 
     let real_meta = extract_addon_metadata(&real_path, &cache);
     let real_size = fs::metadata(&real_path).unwrap().len();
@@ -253,16 +210,15 @@ fn dummy_v2_roundtrip_and_legacy_v1_detection() {
     }
 
     // Legacy v1 dummy detection
-    write_vpk(
+    write_test_vpk(
         &dummy_v1_path,
-        &[VpkFileToWrite {
-            ext: "txt".into(),
-            path: "".into(),
-            filename: "addoninfo".into(),
-            content: br#""AddonInfo" { "addonDescription" "A dummy addon generated by Left 4 Addons" "l4aDummy" "1" }"#.to_vec(),
-        }],
-    )
-    .unwrap();
+        &[(
+            "",
+            "addoninfo",
+            "txt",
+            br#""AddonInfo" { "addonDescription" "A dummy addon generated by Left 4 Addons" "l4aDummy" "1" }"#,
+        )],
+    );
 
     match inspect_dummy_vpk(&dummy_v1_path) {
         DummyInspection::Dummy(meta) => {
@@ -313,16 +269,15 @@ fn corrupted_huge_tree_size_is_rejected_without_oom_and_dummy_escapes_quotes() {
     let real_path = dir.path().join("special.vpk");
     let dummy_path = dir.path().join("special_dummy.vpk");
     let cache = dir.path().join("cache");
-    write_vpk(
+    write_test_vpk(
         &real_path,
-        &[VpkFileToWrite {
-            ext: "txt".into(),
-            path: "".into(),
-            filename: "addoninfo".into(),
-            content: b"\"AddonInfo\"\n{\n    \"addontitle\" \"Map \\\"Quoted\\\" \\\\ Path\\nNext\"\n    \"addonversion\" \"1.0\"\n}\n".to_vec(),
-        }],
-    )
-    .unwrap();
+        &[(
+            "",
+            "addoninfo",
+            "txt",
+            b"\"AddonInfo\"\n{\n    \"addontitle\" \"Map \\\"Quoted\\\" \\\\ Path\\nNext\"\n    \"addonversion\" \"1.0\"\n}\n",
+        )],
+    );
     let meta = extract_addon_metadata(&real_path, &cache);
     let size = fs::metadata(&real_path).unwrap().len();
     let wid = WorkshopId::new(777888).unwrap();
@@ -355,36 +310,25 @@ fn detects_content_tags_from_real_vpk_and_skips_dummy_vpk() {
     let dummy_path = dir.path().join("rochelle_dummy.vpk");
     let cache = dir.path().join("cache");
 
-    write_vpk(
+    write_test_vpk(
         &vpk_path,
         &[
-            VpkFileToWrite {
-                ext: "txt".into(),
-                path: "".into(),
-                filename: "addoninfo".into(),
-                content: b"\"AddonInfo\" { \"addontitle\" \"Rochelle Pack\" }".to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "mdl".into(),
-                path: "models/survivors".into(),
-                filename: "survivor_producer".into(),
-                content: b"IDST".to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "wav".into(),
-                path: "sound/player/survivor/voice/producer".into(),
-                filename: "hello".into(),
-                content: b"RIFF".to_vec(),
-            },
-            VpkFileToWrite {
-                ext: "vtf".into(),
-                path: "materials/vgui".into(),
-                filename: "s_panel_producer".into(),
-                content: b"VTF\0".to_vec(),
-            },
+            (
+                "",
+                "addoninfo",
+                "txt",
+                br#""AddonInfo" { "addontitle" "Rochelle Pack" }"#,
+            ),
+            ("models/survivors", "survivor_producer", "mdl", b"IDST"),
+            (
+                "sound/player/survivor/voice/producer",
+                "hello",
+                "wav",
+                b"RIFF",
+            ),
+            ("materials/vgui", "s_panel_producer", "vtf", b"VTF\0"),
         ],
-    )
-    .unwrap();
+    );
 
     let meta = extract_addon_metadata(&vpk_path, &cache);
     assert_eq!(

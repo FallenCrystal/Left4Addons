@@ -1,65 +1,46 @@
-import { useState } from 'react';
 import { Activity, Play, RotateCcw } from 'lucide-react';
 import {
-  formatErrorMessage,
   formatTimestamp,
   resetBackfillCursor,
   triggerIncrementalSync,
   type CatalogSyncStatus,
 } from '../../api';
 import { Button, Callout, KvGrid, LinearProgress } from '../../../src/components/m3/primitives';
+import { SectionCard } from '../shared/ui';
+import { useBusyAction, type NotifyFn } from '../shared/hooks';
 
 export interface SyncProgressCardProps {
   sync: CatalogSyncStatus;
   onRefresh: () => Promise<void>;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export function SyncProgressCard({ sync, onRefresh, onNotify }: SyncProgressCardProps) {
-  const [triggering, setTriggering] = useState(false);
+  const { busy: triggering, run } = useBusyAction(onNotify);
 
   const backfillPercent =
     sync.remoteWorkshopTotal && sync.remoteWorkshopTotal > 0
       ? Math.min(100, Math.round((sync.backfillSyncedTotal / sync.remoteWorkshopTotal) * 100))
       : 0;
 
-  const handleTriggerIncremental = async () => {
-    setTriggering(true);
-    try {
-      await triggerIncrementalSync();
+  const triggerAndRefresh = (action: () => Promise<unknown>, toast: string) =>
+    run(async () => {
+      await action();
       await onRefresh();
-      onNotify('已触发增量同步任务');
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setTriggering(false);
-    }
-  };
-
-  const handleResetCursor = async () => {
-    try {
-      await resetBackfillCursor();
-      await onRefresh();
-      onNotify('全量回填游标已重置为起始位置');
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    }
-  };
+    }, toast);
 
   return (
-    <section className="l4a-section-card">
-      <div className="l4a-row-wrap cat-between">
-        <h3 className="md-title-medium l4a-row-wrap">
-          <Activity size={16} />
-          <span>增量更新追踪与全量游标状态</span>
-        </h3>
-        <div className="l4a-row-wrap">
+    <SectionCard
+      title="增量更新追踪与全量游标状态"
+      icon={<Activity size={16} />}
+      actions={
+        <>
           <Button
             variant="filled"
             size="sm"
             icon={<Play size={13} />}
             disabled={triggering || sync.incrementalRunning}
-            onClick={() => void handleTriggerIncremental()}
+            onClick={() => void triggerAndRefresh(triggerIncrementalSync, '已触发增量同步任务')}
           >
             {sync.incrementalRunning ? '增量同步运行中…' : '立即执行增量同步'}
           </Button>
@@ -67,13 +48,13 @@ export function SyncProgressCard({ sync, onRefresh, onNotify }: SyncProgressCard
             variant="outlined"
             size="sm"
             icon={<RotateCcw size={13} />}
-            onClick={() => void handleResetCursor()}
+            onClick={() => void triggerAndRefresh(resetBackfillCursor, '全量回填游标已重置为起始位置')}
           >
             重置全量游标
           </Button>
-        </div>
-      </div>
-
+        </>
+      }
+    >
       <KvGrid
         items={[
           { key: 'lastInc', label: '上次增量同步', value: formatTimestamp(sync.lastIncrementalAt) },
@@ -111,6 +92,6 @@ export function SyncProgressCard({ sync, onRefresh, onNotify }: SyncProgressCard
           <span className="md-body-small">同步告警：{sync.lastSyncError}</span>
         </Callout>
       )}
-    </section>
+    </SectionCard>
   );
 }

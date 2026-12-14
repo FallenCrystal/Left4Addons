@@ -1,4 +1,4 @@
-import type { MouseEvent as ReactMouseEvent } from 'react';
+import type { MouseEvent as ReactMouseEvent, ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { BookmarkPlus, Dices, Plus, RefreshCw } from 'lucide-react';
 import type {
@@ -169,59 +169,34 @@ export function OrganizeView(props: OrganizeViewProps) {
     }
   };
 
+  const selKind = state.effectiveSelection.kind;
+  const isFolderScope = selKind === 'all' || selKind === 'unorganized' || selKind === 'folder';
+
+  let headerAction: { icon: ReactNode; label: string; onClick: () => void } | null = null;
+  if (selKind === 'bundles') {
+    headerAction = { icon: <RefreshCw size={14} />, label: t('organize.rebuild'), onClick: props.onRebuildBundles };
+  } else if (selKind === 'preset') {
+    headerAction = { icon: <Plus size={15} />, label: t('organize.newProfile'), onClick: props.onCreateProfile };
+  } else if (selKind === 'collection') {
+    headerAction = { icon: <BookmarkPlus size={15} />, label: t('organize.newCollection'), onClick: props.onTrackCollection };
+  } else if (isFolderScope && state.randomFolders.length > 0) {
+    headerAction = {
+      icon: <Dices size={15} />,
+      label: t('organize.rollAllRandom'),
+      onClick: () => props.onRollAllRandomFolders(state.randomFolders.map((f) => f.id)),
+    };
+  }
+
   return (
     <div className="l4a-view">
       <header className="l4a-view-header l4a-organize-header">
         <h1 className="md-headline-small">{t('nav.organize')}</h1>
         <div className="l4a-spacer" />
-
-        {state.effectiveSelection.kind === 'bundles' && (
-          <Button
-            variant="tonal"
-            size="sm"
-            disabled={busy}
-            icon={<RefreshCw size={14} />}
-            onClick={props.onRebuildBundles}
-          >
-            {t('organize.rebuild')}
+        {headerAction && (
+          <Button variant="tonal" size="sm" disabled={busy} icon={headerAction.icon} onClick={headerAction.onClick}>
+            {headerAction.label}
           </Button>
         )}
-        {state.effectiveSelection.kind === 'preset' && (
-          <Button
-            variant="tonal"
-            size="sm"
-            disabled={busy}
-            icon={<Plus size={15} />}
-            onClick={props.onCreateProfile}
-          >
-            {t('organize.newProfile')}
-          </Button>
-        )}
-        {state.effectiveSelection.kind === 'collection' && (
-          <Button
-            variant="tonal"
-            size="sm"
-            disabled={busy}
-            icon={<BookmarkPlus size={15} />}
-            onClick={props.onTrackCollection}
-          >
-            {t('organize.newCollection')}
-          </Button>
-        )}
-        {(state.effectiveSelection.kind === 'all' ||
-          state.effectiveSelection.kind === 'unorganized' ||
-          state.effectiveSelection.kind === 'folder') &&
-          state.randomFolders.length > 0 && (
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={busy}
-              icon={<Dices size={15} />}
-              onClick={() => props.onRollAllRandomFolders(state.randomFolders.map((f) => f.id))}
-            >
-              {t('organize.rollAllRandom')}
-            </Button>
-          )}
       </header>
 
       <div className="l4a-organize-layout">
@@ -277,13 +252,13 @@ export function OrganizeView(props: OrganizeViewProps) {
               onRollFolder={props.onRollRandomFolder}
               onMoveAddonsToFolder={props.onMoveAddonsToFolder}
               onOpenMoveDialog={props.onOpenMoveToFolderDialog}
-              onCreateBundle={(ids) => props.onCreateBundle(ids)}
+              onCreateBundle={props.onCreateBundle}
               onBoostPriority={props.onSaveLoadOrder ? state.handleBoostPriority : undefined}
               onDemotePriority={props.onSaveLoadOrder ? state.handleDemotePriority : undefined}
               onToggleSingle={props.onToggleSingle}
               onBulkToggle={props.onBulkToggle}
               onSelectAddon={props.onSelectAddon}
-              onInspectBundle={(id) => state.setInspectedBundleId(id)}
+              onInspectBundle={state.setInspectedBundleId}
               onOpenInFileManager={props.onOpenInFileManager}
               onOpenContextMenu={menus.setContextMenu}
               onFolderContextMenu={menus.openFolderContextMenu}
@@ -291,7 +266,7 @@ export function OrganizeView(props: OrganizeViewProps) {
             />
           )}
 
-          {state.effectiveSelection.kind === 'priority' && (
+          {selKind === 'priority' && (
             <LoadPriorityPane
               addons={addons}
               addonsById={state.addonsById}
@@ -312,13 +287,13 @@ export function OrganizeView(props: OrganizeViewProps) {
               onResetOrder={props.onResetLoadOrder ?? (async () => false)}
               onSelect={handleSelectWithMenuClose}
               onSelectAddon={props.onSelectAddon}
-              onInspectBundle={(id) => state.setInspectedBundleId(id)}
+              onInspectBundle={state.setInspectedBundleId}
               onOpenInFileManager={props.onOpenInFileManager}
               onOpenContextMenu={menus.setContextMenu}
             />
           )}
 
-          {state.effectiveSelection.kind === 'bundles' && (
+          {selKind === 'bundles' && (
             <BundlesTab
               bundles={bundles}
               visibleEntries={state.visibleBundleEntries}
@@ -331,10 +306,10 @@ export function OrganizeView(props: OrganizeViewProps) {
               onQueryChange={state.setQuery}
               busy={busy}
               onCreateBundle={props.onCreateBundle}
-              onInspectBundle={(id) => state.setInspectedBundleId(id)}
+              onInspectBundle={state.setInspectedBundleId}
               onToggleBundleLock={props.onToggleBundleLock}
               onBulkToggle={props.onBulkToggle}
-              onMoveBundleToFolder={(memberIds) => props.onOpenMoveToFolderDialog(memberIds)}
+              onMoveBundleToFolder={props.onOpenMoveToFolderDialog}
               onOpenInFileManager={props.onOpenInFileManager}
               onDeleteBundle={props.onDeleteBundle}
               onOpenFilterInLibrary={props.onOpenFilterInLibrary}
@@ -342,7 +317,7 @@ export function OrganizeView(props: OrganizeViewProps) {
             />
           )}
 
-          {state.effectiveSelection.kind === 'preset' && (
+          {selKind === 'preset' && (
             <PresetDetailPane
               profile={state.selectedProfile}
               addonsById={state.addonsById}
@@ -358,7 +333,7 @@ export function OrganizeView(props: OrganizeViewProps) {
             />
           )}
 
-          {state.effectiveSelection.kind === 'collection' && (
+          {selKind === 'collection' && (
             <CollectionDetailPane
               collection={state.selectedCollection}
               addonsByWorkshopId={state.addonsByWorkshopId}
@@ -388,10 +363,7 @@ export function OrganizeView(props: OrganizeViewProps) {
         busy={busy}
         folderBadge={
           state.inspectedBundle
-            ? getFolderBadgeFromTree(
-                state.tree,
-                state.tree.bundleToFolderId.get(state.inspectedBundle.id),
-              )
+            ? getFolderBadgeFromTree(state.tree, state.tree.bundleToFolderId.get(state.inspectedBundle.id))
             : null
         }
         onMoveToFolder={props.onOpenMoveToFolderDialog}

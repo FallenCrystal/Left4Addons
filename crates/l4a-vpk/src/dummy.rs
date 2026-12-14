@@ -1,6 +1,6 @@
 use crate::kv::{flatten_kv_strings, parse_key_values};
 use crate::metadata::compute_content_fingerprint;
-use crate::reader::{parse_vpk, read_vpk_entry_from_path};
+use crate::reader::parse_vpk;
 use crate::writer::{write_vpk, VpkFileToWrite};
 use chrono::Utc;
 use l4a_protocol::WorkshopId;
@@ -41,65 +41,45 @@ pub struct DummySpec {
     pub original_time_updated: Option<i64>,
 }
 
+fn non_empty_kv(map: &BTreeMap<String, String>, key: &str) -> Option<String> {
+    map.get(key).filter(|s| !s.trim().is_empty()).cloned()
+}
+
 /// 生成 v2 Dummy VPK（嵌入原包的指纹、大小与更新时间戳，供对账引擎精确检测游戏覆写）。
 pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
     original_vpk_path: P,
     dummy_vpk_path: Q,
     spec: &DummySpec,
 ) -> Result<DummyMetadata, String> {
-    let mut archive = parse_vpk(&original_vpk_path).map_err(|e| e.to_string())?;
+    let orig_path = original_vpk_path.as_ref();
+    let mut archive = parse_vpk(orig_path).map_err(|e| e.to_string())?;
+    let (_, info_map) = read_archive_addoninfo_kv(orig_path, &mut archive);
 
-    let mut steam_app_id = "550".to_string();
-    let mut addon_version = "1.0".to_string();
-    let raw_file_name = original_vpk_path
-        .as_ref()
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("Workshop Addon");
-    let mut addon_title = strip_vpk_suffixes(raw_file_name).to_string();
-
-    if let Some(key) = archive.find_entry_by_basename(&["addoninfo.txt"]) {
-        if let Some(entry) = archive.entries.get(&key) {
-            if let Ok(bytes) =
-                read_vpk_entry_from_path(original_vpk_path.as_ref(), &mut archive.file, entry)
-            {
-                let text = String::from_utf8_lossy(&bytes);
-                let map = flatten_kv_strings(&parse_key_values(&text));
-                if let Some(v) = map.get("addonsteamappid").filter(|s| !s.trim().is_empty()) {
-                    steam_app_id = v.clone();
-                }
-                if let Some(v) = map.get("addonversion").filter(|s| !s.trim().is_empty()) {
-                    addon_version = v.clone();
-                }
-                if let Some(v) = map.get("addontitle").filter(|s| !s.trim().is_empty()) {
-                    addon_title = v.clone();
-                }
-            }
-        }
-    }
+    let steam_app_id = non_empty_kv(&info_map, "addonsteamappid").unwrap_or_else(|| "550".into());
+    let addon_version = non_empty_kv(&info_map, "addonversion").unwrap_or_else(|| "1.0".into());
+    let addon_title = non_empty_kv(&info_map, "addontitle").unwrap_or_else(|| {
+        let raw_file_name = orig_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Workshop Addon");
+        strip_vpk_suffixes(raw_file_name).to_string()
+    });
 
     let mut files_to_write = Vec::new();
     for (ext, target) in [("jpg", "addonimage.jpg"), ("vtf", "addonimage.vtf")] {
         if let Some(key) = archive.find_entry_by_basename(&[target]) {
-            if let Some(entry) = archive.entries.get(&key) {
-                if let Ok(bytes) =
-                    read_vpk_entry_from_path(original_vpk_path.as_ref(), &mut archive.file, entry)
-                {
-                    files_to_write.push(VpkFileToWrite {
-                        ext: ext.to_string(),
-                        path: String::new(),
-                        filename: "addonimage".to_string(),
-                        content: bytes,
-                    });
-                }
+            if let Some(content) = archive.read_entry_bytes(orig_path, &key) {
+                files_to_write.push(VpkFileToWrite {
+                    ext: ext.to_string(),
+                    path: String::new(),
+                    filename: "addonimage".to_string(),
+                    content,
+                });
             }
         }
     }
 
     let generated_at = Utc::now().to_rfc3339();
-    let escaped_app_id = escape_kv_value(&steam_app_id);
-    let escaped_version = escape_kv_value(&addon_version);
-    let escaped_title = escape_kv_value(&addon_title);
     let time_updated_line = spec
         .original_time_updated
         .map(|ts| format!("    \"l4aOriginalTimeUpdated\" \"{ts}\"\n"))
@@ -107,9 +87,9 @@ pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
 
     let addoninfo_content = format!(
         "\"AddonInfo\"\n{{\n    \"addonSteamAppID\" \"{}\"\n    \"addonversion\" \"{}\"\n    \"addontitle\" \"{} (L4A Dummy)\"\n    \"addonDescription\" \"{}\"\n    \"l4aDummy\" \"2\"\n    \"l4aWorkshopId\" \"{}\"\n    \"l4aOriginalHash\" \"{}\"\n    \"l4aOriginalSize\" \"{}\"\n{}    \"l4aGeneratedAt\" \"{}\"\n}}\n",
-        escaped_app_id,
-        escaped_version,
-        escaped_title,
+        escape_kv_value(&steam_app_id),
+        escape_kv_value(&addon_version),
+        escape_kv_value(&addon_title),
         LEGACY_DUMMY_DESCRIPTION,
         spec.workshop_id,
         spec.original_hash,
@@ -137,6 +117,17 @@ pub fn generate_dummy_vpk<P: AsRef<Path>, Q: AsRef<Path>>(
     })
 }
 
+fn empty_dummy_meta(schema_version: u8, workshop_id: Option<WorkshopId>) -> DummyInspection {
+    DummyInspection::Dummy(DummyMetadata {
+        schema_version,
+        workshop_id,
+        original_hash: None,
+        original_size: None,
+        original_time_updated: None,
+        generated_at: None,
+    })
+}
+
 /// 检测指定 `.vpk` 是 v1/v2 Dummy 还是真实模组包。
 pub fn inspect_dummy_vpk<P: AsRef<Path>>(path: P) -> DummyInspection {
     let file_size = match std::fs::metadata(&path) {
@@ -154,63 +145,35 @@ pub fn inspect_dummy_vpk<P: AsRef<Path>>(path: P) -> DummyInspection {
     let is_legacy_desc = info_map
         .get("addondescription")
         .is_some_and(|d| d.trim() == LEGACY_DUMMY_DESCRIPTION);
+    let parse_wid = || {
+        info_map
+            .get("l4aworkshopid")
+            .and_then(|s| WorkshopId::from_str(s).ok())
+    };
 
     match marker {
-        Some("2") => {
-            let workshop_id = info_map
-                .get("l4aworkshopid")
-                .and_then(|s| WorkshopId::from_str(s).ok());
-            let original_hash = info_map
-                .get("l4aoriginalhash")
-                .filter(|s| !s.trim().is_empty())
-                .cloned();
-            let original_size = info_map
+        Some("2") => DummyInspection::Dummy(DummyMetadata {
+            schema_version: 2,
+            workshop_id: parse_wid(),
+            original_hash: non_empty_kv(&info_map, "l4aoriginalhash"),
+            original_size: info_map
                 .get("l4aoriginalsize")
-                .and_then(|s| s.trim().parse::<u64>().ok());
-            let original_time_updated = info_map
+                .and_then(|s| s.trim().parse::<u64>().ok()),
+            original_time_updated: info_map
                 .get("l4aoriginaltimeupdated")
-                .and_then(|s| s.trim().parse::<i64>().ok());
-            let generated_at = info_map.get("l4ageneratedat").cloned();
-
-            DummyInspection::Dummy(DummyMetadata {
-                schema_version: 2,
-                workshop_id,
-                original_hash,
-                original_size,
-                original_time_updated,
-                generated_at,
-            })
-        }
-        Some("1") => DummyInspection::Dummy(DummyMetadata {
-            schema_version: 1,
-            workshop_id: info_map
-                .get("l4aworkshopid")
-                .and_then(|s| WorkshopId::from_str(s).ok()),
-            original_hash: None,
-            original_size: None,
-            original_time_updated: None,
-            generated_at: None,
+                .and_then(|s| s.trim().parse::<i64>().ok()),
+            generated_at: info_map.get("l4ageneratedat").cloned(),
         }),
-        None if is_legacy_desc => DummyInspection::Dummy(DummyMetadata {
-            schema_version: 1,
-            workshop_id: None,
-            original_hash: None,
-            original_size: None,
-            original_time_updated: None,
-            generated_at: None,
-        }),
-        _ => {
-            let content_hash = compute_content_fingerprint(&archive.entries, &addoninfo_text);
-            let title = info_map
+        Some("1") => empty_dummy_meta(1, parse_wid()),
+        None if is_legacy_desc => empty_dummy_meta(1, None),
+        _ => DummyInspection::RealVpk {
+            content_hash: compute_content_fingerprint(&archive.entries, &addoninfo_text),
+            file_size,
+            title: info_map
                 .get("addontitle")
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty());
-            DummyInspection::RealVpk {
-                content_hash,
-                file_size,
-                title,
-            }
-        }
+                .filter(|s| !s.is_empty()),
+        },
     }
 }
 
@@ -226,13 +189,10 @@ fn read_archive_addoninfo_kv(
     path: &Path,
     archive: &mut crate::reader::VpkArchive,
 ) -> (String, BTreeMap<String, String>) {
-    let Some(key) = archive.find_entry_by_basename(&["addoninfo.txt"]) else {
-        return (String::new(), BTreeMap::new());
-    };
-    let Some(entry) = archive.entries.get(&key) else {
-        return (String::new(), BTreeMap::new());
-    };
-    let Ok(bytes) = read_vpk_entry_from_path(path, &mut archive.file, entry) else {
+    let Some(bytes) = archive
+        .find_entry_by_basename(&["addoninfo.txt"])
+        .and_then(|key| archive.read_entry_bytes(path, &key))
+    else {
         return (String::new(), BTreeMap::new());
     };
     let addoninfo_text = String::from_utf8_lossy(&bytes).into_owned();

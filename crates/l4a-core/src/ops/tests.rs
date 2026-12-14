@@ -42,22 +42,17 @@ fn cleanup_converts_fullwidth_replaces_dots_and_cleans_non_ascii() {
         "Map（v2.4）：Part One.vpk"
     );
 
-    // Rejects too-small non-zero max_filename_length, allows 0 and >= MIN_MAX_FILENAME_LENGTH
-    assert!(validate_rename_rules(&RenameRuleConfig {
-        max_filename_length: 0,
-        ..Default::default()
-    })
-    .is_ok());
-    assert!(validate_rename_rules(&RenameRuleConfig {
-        max_filename_length: 5,
-        ..Default::default()
-    })
-    .is_err());
-    assert!(validate_rename_rules(&RenameRuleConfig {
-        max_filename_length: l4a_protocol::MIN_MAX_FILENAME_LENGTH,
-        ..Default::default()
-    })
-    .is_ok());
+    for (max_len, ok) in [
+        (0, true),
+        (5, false),
+        (l4a_protocol::MIN_MAX_FILENAME_LENGTH, true),
+    ] {
+        let cfg = RenameRuleConfig {
+            max_filename_length: max_len,
+            ..Default::default()
+        };
+        assert_eq!(validate_rename_rules(&cfg).is_ok(), ok);
+    }
 }
 
 fn setup_multi_volume_workspace(
@@ -285,48 +280,36 @@ fn apply_renames_preserves_dir_suffix_when_clamping_multi_volume_vpk() {
     assert!(fname2.ends_with("_dir.vpk"));
     assert!(fname2.chars().count() <= 16);
 
-    // Reserved stem with dots + _dir (when replace_dots = false) must still get '_' prefix.
+    let no_dots = |max_len: usize| RenameRuleConfig {
+        replace_dots: false,
+        max_filename_length: max_len,
+        ..Default::default()
+    };
     let dir_reserved = Path::new("/tmp/addons");
-    let no_dots = RenameRuleConfig {
-        replace_dots: false,
-        ..Default::default()
-    };
-    assert_eq!(
-        sanitize_vpk_filename_with_options("CON.1_dir.vpk", &no_dots, Some(dir_reserved), true),
-        "_CON.1_dir.vpk"
-    );
-
-    // Leading dots with replace_dots = false + max_filename_length must not collapse _dir stem to "_dir.vpk".
-    let no_dots_10 = RenameRuleConfig {
-        replace_dots: false,
-        max_filename_length: 10,
-        ..Default::default()
-    };
-    assert_eq!(
-        sanitize_vpk_filename_with_options("...abcdefgh_dir.vpk", &no_dots_10, None, true),
-        "ab_dir.vpk"
-    );
-
-    // Reserved stem prefixing stays within max_filename_length and remains idempotent.
-    let reserved_clamped = sanitize_vpk_filename("CON.12345.vpk", &no_dots_10);
-    assert_eq!(reserved_clamped, "_CON.1.vpk");
-    assert!(reserved_clamped.chars().count() <= 10);
-    assert_eq!(
-        sanitize_vpk_filename(&reserved_clamped, &no_dots_10),
-        reserved_clamped
-    );
-
-    let no_dots_14 = RenameRuleConfig {
-        replace_dots: false,
-        max_filename_length: 14,
-        ..Default::default()
-    };
-    let reserved_dir_clamped =
-        sanitize_vpk_filename_with_options("CON.12345_dir.vpk", &no_dots_14, None, true);
-    assert_eq!(reserved_dir_clamped, "_CON.1_dir.vpk");
-    assert!(reserved_dir_clamped.chars().count() <= 14);
-    assert_eq!(
-        sanitize_vpk_filename_with_options(&reserved_dir_clamped, &no_dots_14, None, true),
-        reserved_dir_clamped
-    );
+    for (input, max_len, base_dir, preserve_dir, expected) in [
+        // Reserved stem with dots + _dir (when replace_dots = false) must still get '_' prefix.
+        (
+            "CON.1_dir.vpk",
+            0,
+            Some(dir_reserved),
+            true,
+            "_CON.1_dir.vpk",
+        ),
+        // Leading dots with replace_dots = false + max_filename_length must not collapse _dir stem to "_dir.vpk".
+        ("...abcdefgh_dir.vpk", 10, None, true, "ab_dir.vpk"),
+        // Reserved stem prefixing stays within max_filename_length and remains idempotent.
+        ("CON.12345.vpk", 10, None, false, "_CON.1.vpk"),
+        ("CON.12345_dir.vpk", 14, None, true, "_CON.1_dir.vpk"),
+    ] {
+        let rules = no_dots(max_len);
+        let out = sanitize_vpk_filename_with_options(input, &rules, base_dir, preserve_dir);
+        assert_eq!(out, expected);
+        if max_len > 0 {
+            assert!(out.chars().count() <= max_len);
+            assert_eq!(
+                sanitize_vpk_filename_with_options(&out, &rules, base_dir, preserve_dir),
+                out
+            );
+        }
+    }
 }

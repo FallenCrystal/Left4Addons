@@ -13,6 +13,10 @@ import { WORKSHOP_TAGS } from './useWorkshopSearch';
 
 type WorkshopSearchSourceOption = 'default' | SearchSource;
 
+const STEAM_SORTS = ['relevance', 'trend', 'toprated', 'subscriptions', 'updated', 'newest'] as const;
+const CATALOG_SORTS = ['relevance', 'updated', 'updated_asc', 'subscriptions', 'newest', 'title'] as const;
+const SEARCH_SOURCES: readonly WorkshopSearchSourceOption[] = ['default', 'steam', 'catalog'];
+
 export interface WorkshopToolbarProps {
   draftQuery: string;
   onDraftQueryChange: (value: string) => void;
@@ -57,6 +61,7 @@ export function WorkshopToolbar({
   onImportSubscribed,
 }: WorkshopToolbarProps) {
   const { t } = useTranslation();
+  const sortKeys = searchSource === 'steam' ? STEAM_SORTS : CATALOG_SORTS;
 
   return (
     <>
@@ -80,11 +85,7 @@ export function WorkshopToolbar({
             aria-label={t('workshop.searchPlaceholder')}
           />
           {draftQuery && (
-            <IconButton
-              size="sm"
-              label={t('common.clear')}
-              onClick={onClearQuery}
-            >
+            <IconButton size="sm" label={t('common.clear')} onClick={onClearQuery}>
               <X size={16} />
             </IconButton>
           )}
@@ -97,32 +98,10 @@ export function WorkshopToolbar({
           ariaLabel={t('common.sort')}
           value={sort}
           onChange={onSortChange}
-          options={
-            searchSource === 'steam'
-              ? [
-                  { value: 'relevance', label: t('workshop.sort.relevance') },
-                  { value: 'trend', label: t('workshop.sort.trend') },
-                  { value: 'toprated', label: t('workshop.sort.toprated') },
-                  { value: 'subscriptions', label: t('workshop.sort.subscriptions') },
-                  { value: 'updated', label: t('workshop.sort.updated') },
-                  { value: 'newest', label: t('workshop.sort.newest') },
-                ]
-              : [
-                  { value: 'relevance', label: t('workshop.sort.relevance') },
-                  { value: 'updated', label: t('workshop.sort.updated') },
-                  { value: 'updated_asc', label: t('workshop.sort.updated_asc') },
-                  { value: 'subscriptions', label: t('workshop.sort.subscriptions') },
-                  { value: 'newest', label: t('workshop.sort.newest') },
-                  { value: 'title', label: t('workshop.sort.title') },
-                ]
-          }
+          options={sortKeys.map((value) => ({ value, label: t(`workshop.sort.${value}`) }))}
         />
 
-        <Button
-          variant="outlined"
-          icon={<CloudDownload size={15} />}
-          onClick={onImportSubscribed}
-        >
+        <Button variant="outlined" icon={<CloudDownload size={15} />} onClick={onImportSubscribed}>
           {t('workshop.importSubscribed')}
         </Button>
       </header>
@@ -132,8 +111,7 @@ export function WorkshopToolbar({
           ariaLabel={t('workshop.contentType')}
           value={displayedFileType}
           onChange={(next) => {
-            if (next === displayedFileType) return;
-            onFileTypeChange(next);
+            if (next !== displayedFileType) onFileTypeChange(next);
           }}
           options={[
             { value: 'item', label: t('workshop.type.item') },
@@ -143,14 +121,11 @@ export function WorkshopToolbar({
         <SegmentedButton<WorkshopSearchSourceOption>
           ariaLabel={t('workshop.searchSource')}
           value={searchSource ?? 'default'}
-          onChange={(next) => {
-            onSearchSourceChange(next === 'default' ? undefined : next);
-          }}
-          options={[
-            { value: 'default', label: t('workshop.searchSources.default') },
-            { value: 'steam', label: t('workshop.searchSources.steam') },
-            { value: 'catalog', label: t('workshop.searchSources.catalog') },
-          ]}
+          onChange={(next) => onSearchSourceChange(next === 'default' ? undefined : next)}
+          options={SEARCH_SOURCES.map((value) => ({
+            value,
+            label: t(`workshop.searchSources.${value}`),
+          }))}
         />
         <div className="md-chip-row">
           <FilterChip
@@ -169,11 +144,9 @@ export function WorkshopToolbar({
         </div>
         {filteredOutCount > 0 && (
           <FilterChip
-            label={
-              showingFilteredCards
-                ? t('filter.filteredCountShowing', { count: filteredOutCount })
-                : t('filter.filteredCount', { count: filteredOutCount })
-            }
+            label={t(showingFilteredCards ? 'filter.filteredCountShowing' : 'filter.filteredCount', {
+              count: filteredOutCount,
+            })}
             selected={showingFilteredCards}
             tone={showingFilteredCards ? 'tertiary' : 'surface'}
             icon={<EyeOff size={14} />}

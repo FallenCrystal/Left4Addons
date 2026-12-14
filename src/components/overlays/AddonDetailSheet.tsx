@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from 'react';
+import { useId, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -50,6 +50,7 @@ import { ContentTagChips } from '../m3/ContentTagChips';
 import { FilterFailureBadge } from '../m3/ContentFilterIndicators';
 import { WorkshopDependenciesSection } from '../m3/WorkshopDependenciesSection';
 import { Button, SideSheet, Switch, Tabs } from '../m3/primitives';
+import { isRemoteUnavailable } from '../views/library/helpers';
 import { BundleMapsList, SheetFolderSection } from '../views/organize/OrganizeShared';
 import {
   buildCohesiveFolderLookup,
@@ -57,10 +58,7 @@ import {
   type FolderBadgeInfo,
 } from '../views/organize/treeHelpers';
 import { AddonDetailFilterSection } from './detail/AddonDetailFilterSection';
-import {
-  AddonDetailKvGrid,
-  AddonDetailMetadataSection,
-} from './detail/AddonDetailMetadataSection';
+import { AddonDetailKvGrid, AddonDetailMetadataSection } from './detail/AddonDetailMetadataSection';
 import { AddonDetailPrioritySection } from './detail/AddonDetailPrioritySection';
 import { useAddonDetailFilterSync } from './detail/useAddonDetailFilterSync';
 
@@ -144,19 +142,12 @@ export function AddonDetailSheet({
       byId.set(a.id, a);
       if (a.workshopId) byWid.set(a.workshopId, a);
     }
-    if (addon && !byId.has(addon.id)) {
-      byId.set(addon.id, addon);
-    }
+    if (addon && !byId.has(addon.id)) byId.set(addon.id, addon);
     return { addonsById: byId, addonsByWid: byWid };
   }, [addon, addons]);
 
   const filterCtx = useContentFilterContext();
-  const depCheck = useAddonDetailFilterSync({
-    addon,
-    addonsByWid,
-    filterCtx,
-    onCheckDependencies,
-  });
+  const depCheck = useAddonDetailFilterSync({ addon, addonsByWid, filterCtx, onCheckDependencies });
   const { effectiveDependencies } = depCheck;
 
   if (!addon) return null;
@@ -165,25 +156,16 @@ export function AddonDetailSheet({
   const exclusion = filterCtx.exclusionsByAddonId.get(addon.id);
   const verdict = resolveAddonVerdict(addon, filterCtx) ?? undefined;
   const detailFilter = resolveLibraryAddonDetailFilter(addon, filterCtx);
-
   const canBindFingerprint = installed && Boolean(addon.contentHash);
   const activeFingerprint = installed ? addon.contentHash : exclusion?.currentFingerprint;
-
   const rawDisplayName = formatAddonDisplayName(addon, namePreference);
   const displayName = detailFilter.redactText
     ? formatRedactedAddonLabel(addon.workshopId, t, detailFilter.failureDisplay)
     : rawDisplayName;
-
-  const titleRedactedForTasks =
-    detailFilter.redactText || isAddonTitleRedacted(addon, filterCtx);
+  const titleRedactedForTasks = detailFilter.redactText || isAddonTitleRedacted(addon, filterCtx);
   const metadataTitle = titleRedactedForTasks
     ? undefined
-    : resolveAddonMetadataTitle(
-        addon,
-        namePreference === 'addon_title' ? 'addon_title' : 'workshop_title',
-      );
-  const workshopTitle = addon.workshopTitle?.trim();
-  const addonInfoTitle = addon.addonTitle?.trim();
+    : resolveAddonMetadataTitle(addon, namePreference === 'addon_title' ? 'addon_title' : 'workshop_title');
   const hasMaps = addon.maps.length > 0;
   const activeTab: 'info' | 'maps' = hasMaps ? tab : 'info';
   const memberBundles = bundles.filter((b) => b.memberAddonIds.includes(addon.id));
@@ -191,20 +173,50 @@ export function AddonDetailSheet({
     folderBadge !== undefined
       ? folderBadge
       : (() => {
-          const { cohesiveAddonFolder } = buildCohesiveFolderLookup(folders, bundles, addonsById);
-          const fid = cohesiveAddonFolder.get(addon.id);
+          const fid = buildCohesiveFolderLookup(folders, bundles, addonsById).cohesiveAddonFolder.get(addon.id);
           const found = fid ? folders.find((f) => f.id === fid) : null;
-          if (!found) return null;
-          return {
-            id: found.id,
-            name: found.name,
-            color: found.color,
-            mode: found.mode,
-            pathLabel: getFolderPathString(found.id, folders) ?? found.name,
-          };
+          return found
+            ? {
+                id: found.id,
+                name: found.name,
+                color: found.color,
+                mode: found.mode,
+                pathLabel: getFolderPathString(found.id, folders) ?? found.name,
+              }
+            : null;
         })();
-  const remoteUnavailable =
-    addon.remoteStatus === 'removed' || addon.remoteStatus === 'private_or_unavailable';
+  const remoteUnavailable = isRemoteUnavailable(addon);
+
+  const coverPills: Array<{ key: string; tone: string; icon?: ReactNode; label: string }> = [
+    ...(addon.primaryDir
+      ? [
+          {
+            key: 'dir',
+            tone: 'surface',
+            icon: addon.primaryDir === 'loading' ? <Folder size={12} /> : <Store size={12} />,
+            label: t(addon.primaryDir === 'loading' ? 'library.loadingDir' : 'library.workshopDir'),
+          },
+        ]
+      : []),
+    ...(addon.installState === 'uninstalled_known'
+      ? [{ key: 'uninstalled', tone: 'surface', label: t('library.uninstalledKnown') }]
+      : []),
+    ...(addon.installState === 'missing_file'
+      ? [{ key: 'missing', tone: 'error', icon: <AlertTriangle size={12} />, label: t('library.missingFile') }]
+      : []),
+    ...(addon.hasDummyBypass
+      ? [{ key: 'bypass', tone: 'primary', icon: <ShieldCheck size={12} />, label: t('library.dummyBypass') }]
+      : []),
+    ...(addon.updateAvailable
+      ? [{ key: 'update', tone: 'tertiary', icon: <ArrowUpCircle size={12} />, label: t('library.updateAvailable') }]
+      : []),
+    ...(addon.remoteStatus === 'removed'
+      ? [{ key: 'removed', tone: 'error', icon: <CloudOff size={12} />, label: t('library.removedUpstream') }]
+      : []),
+    ...(addon.remoteStatus === 'private_or_unavailable'
+      ? [{ key: 'private', tone: 'error', icon: <CloudOff size={12} />, label: t('library.privateUpstream') }]
+      : []),
+  ];
 
   return (
     <SideSheet
@@ -216,7 +228,7 @@ export function AddonDetailSheet({
           <Switch
             checked={addon.enabled}
             disabled={busy}
-            label={addon.enabled ? t('common.enabled') : t('common.disabled')}
+            label={t(addon.enabled ? 'common.enabled' : 'common.disabled')}
             onChange={(next) => onToggle(addon, next)}
           />
         ) : undefined
@@ -224,27 +236,13 @@ export function AddonDetailSheet({
       footer={
         <>
           {installed && addon.primaryDir === 'loading' && (
-            <Button
-              variant="text"
-              size="sm"
-              disabled={busy}
-              icon={<Pencil size={15} />}
-              onClick={() => onRename(addon)}
-            >
+            <Button variant="text" size="sm" disabled={busy} icon={<Pencil size={15} />} onClick={() => onRename(addon)}>
               {t('common.rename')}
             </Button>
           )}
           {installed && (
-            <Button
-              variant="tonal"
-              size="sm"
-              disabled={busy}
-              icon={<ArrowRightLeft size={15} />}
-              onClick={() => onMove(addon)}
-            >
-              {addon.primaryDir === 'loading'
-                ? t('library.moveToWorkshop')
-                : t('library.moveToLoading')}
+            <Button variant="tonal" size="sm" disabled={busy} icon={<ArrowRightLeft size={15} />} onClick={() => onMove(addon)}>
+              {t(addon.primaryDir === 'loading' ? 'library.moveToWorkshop' : 'library.moveToLoading')}
             </Button>
           )}
           {addon.workshopId && !installed && !remoteUnavailable && (
@@ -269,14 +267,7 @@ export function AddonDetailSheet({
               {t('common.update')}
             </Button>
           )}
-          <Button
-            variant="text"
-            tone="error"
-            size="sm"
-            disabled={busy}
-            icon={<Trash2 size={15} />}
-            onClick={() => onDelete(addon)}
-          >
+          <Button variant="text" tone="error" size="sm" disabled={busy} icon={<Trash2 size={15} />} onClick={() => onDelete(addon)}>
             {t('common.delete')}
           </Button>
         </>
@@ -303,10 +294,7 @@ export function AddonDetailSheet({
       >
         {activeTab === 'info' ? (
           <>
-            <div
-              className="l4a-addon-cover-wrap"
-              style={{ borderRadius: 'var(--md-sys-shape-corner-medium)' }}
-            >
+            <div className="l4a-addon-cover-wrap" style={{ borderRadius: 'var(--md-sys-shape-corner-medium)' }}>
               <AddonCover
                 src={addon.coverImage}
                 fallbackSrc={getFilteredAddonFallbackCover(addon, filterCtx)}
@@ -319,53 +307,12 @@ export function AddonDetailSheet({
               <div className="l4a-cover-overlay-top">
                 <div className="l4a-status-pills">
                   <FilterFailureBadge state={detailFilter} />
-                  {addon.primaryDir && (
-                    <span className="md-pill" data-tone="surface">
-                      {addon.primaryDir === 'loading' ? (
-                        <Folder size={12} />
-                      ) : (
-                        <Store size={12} />
-                      )}
-                      {addon.primaryDir === 'loading'
-                        ? t('library.loadingDir')
-                        : t('library.workshopDir')}
+                  {coverPills.map((p) => (
+                    <span key={p.key} className="md-pill" data-tone={p.tone}>
+                      {p.icon}
+                      {p.label}
                     </span>
-                  )}
-                  {addon.installState === 'uninstalled_known' && (
-                    <span className="md-pill" data-tone="surface">
-                      {t('library.uninstalledKnown')}
-                    </span>
-                  )}
-                  {addon.installState === 'missing_file' && (
-                    <span className="md-pill" data-tone="error">
-                      <AlertTriangle size={12} />
-                      {t('library.missingFile')}
-                    </span>
-                  )}
-                  {addon.hasDummyBypass && (
-                    <span className="md-pill" data-tone="primary">
-                      <ShieldCheck size={12} />
-                      {t('library.dummyBypass')}
-                    </span>
-                  )}
-                  {addon.updateAvailable && (
-                    <span className="md-pill" data-tone="tertiary">
-                      <ArrowUpCircle size={12} />
-                      {t('library.updateAvailable')}
-                    </span>
-                  )}
-                  {addon.remoteStatus === 'removed' && (
-                    <span className="md-pill" data-tone="error">
-                      <CloudOff size={12} />
-                      {t('library.removedUpstream')}
-                    </span>
-                  )}
-                  {addon.remoteStatus === 'private_or_unavailable' && (
-                    <span className="md-pill" data-tone="error">
-                      <CloudOff size={12} />
-                      {t('library.privateUpstream')}
-                    </span>
-                  )}
+                  ))}
                 </div>
               </div>
             </div>
@@ -373,12 +320,7 @@ export function AddonDetailSheet({
             {(addon.currentPath || addon.workshopId) && (
               <div className="l4a-row-wrap">
                 {addon.currentPath && installed && (
-                  <Button
-                    variant="tonal"
-                    size="sm"
-                    icon={<FolderOpen size={14} />}
-                    onClick={() => onOpenInFileManager(addon.currentPath!)}
-                  >
+                  <Button variant="tonal" size="sm" icon={<FolderOpen size={14} />} onClick={() => onOpenInFileManager(addon.currentPath!)}>
                     {t('common.openInExplorer')}
                   </Button>
                 )}
@@ -400,12 +342,7 @@ export function AddonDetailSheet({
                     >
                       {t('detail.openWeb')}
                     </Button>
-                    <Button
-                      variant="text"
-                      size="sm"
-                      icon={<Copy size={14} />}
-                      onClick={() => onCopy(addon.workshopId!)}
-                    >
+                    <Button variant="text" size="sm" icon={<Copy size={14} />} onClick={() => onCopy(addon.workshopId!)}>
                       {addon.workshopId}
                     </Button>
                   </>
@@ -416,8 +353,8 @@ export function AddonDetailSheet({
             <AddonDetailKvGrid
               addon={addon}
               displayName={displayName}
-              workshopTitle={workshopTitle}
-              addonInfoTitle={addonInfoTitle}
+              workshopTitle={addon.workshopTitle?.trim()}
+              addonInfoTitle={addon.addonTitle?.trim()}
               activeFingerprint={activeFingerprint}
               redactText={detailFilter.redactText}
               onCopy={onCopy}
@@ -434,9 +371,7 @@ export function AddonDetailSheet({
                   useIdiomaticWeaponNames={useIdiomaticWeaponNames}
                   interactive={
                     Boolean(onSelectContentTag) &&
-                    !shouldRedactAddonContentTags(resolveLibraryAddonCardFilter(addon, filterCtx), {
-                      includeHidden: true,
-                    })
+                    !shouldRedactAddonContentTags(resolveLibraryAddonCardFilter(addon, filterCtx), { includeHidden: true })
                   }
                   selectionMode="action"
                   onSelectTag={
@@ -492,10 +427,7 @@ export function AddonDetailSheet({
 
             {memberBundles.length > 0 && (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                <span
-                  className="md-label-medium"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
+                <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                   {t('detail.bundles')}
                 </span>
                 <div className="md-chip-row">
@@ -508,8 +440,7 @@ export function AddonDetailSheet({
                       bundleCoverImage: b.coverImage,
                       bundleName: b.name,
                     });
-                    const redactBundleChip =
-                      titleRedactedForTasks || bPres.redactTitle || bPres.blurWholeCard;
+                    const redactBundleChip = titleRedactedForTasks || bPres.redactTitle || bPres.blurWholeCard;
                     return (
                       <span key={b.id} className="md-pill" data-tone="primary">
                         <Layers size={12} />
@@ -569,10 +500,7 @@ export function AddonDetailSheet({
             <div className="md-title-small">{t('detail.noMaps')}</div>
           </div>
         ) : (
-          <BundleMapsList
-            maps={buildFilteredAddonMaps(addon, filterCtx, detailFilter)}
-            onCopy={onCopy}
-          />
+          <BundleMapsList maps={buildFilteredAddonMaps(addon, filterCtx, detailFilter)} onCopy={onCopy} />
         )}
       </div>
     </SideSheet>

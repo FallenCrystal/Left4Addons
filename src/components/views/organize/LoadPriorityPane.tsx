@@ -40,50 +40,24 @@ export interface LoadPriorityPaneProps {
   onOpenContextMenu: (menu: ContextMenuState) => void;
 }
 
-export function LoadPriorityPane({
-  addons,
-  addonsById,
-  bundles,
-  tree,
-  loadPriority = DEFAULT_LOAD_PRIORITY_STATE,
-  gameStatus,
-  hiddenAddonIds,
-  namePreference,
-  collapseBundles,
-  onToggleCollapseBundles,
-  query,
-  onQueryChange,
-  draftOverride,
-  onDraftChange,
-  busy,
-  onSaveOrder,
-  onResetOrder,
-  onSelect,
-  onSelectAddon,
-  onInspectBundle,
-  onOpenInFileManager,
-  onOpenContextMenu,
-}: LoadPriorityPaneProps) {
-  const { t } = useTranslation();
-  const { listRef, ghostRef, ...state } = usePriorityOrdering({
-    addons,
+export function LoadPriorityPane(props: LoadPriorityPaneProps) {
+  const {
     addonsById,
-    bundles,
     tree,
-    loadPriority,
-    hiddenAddonIds,
+    loadPriority = DEFAULT_LOAD_PRIORITY_STATE,
+    gameStatus,
+    namePreference,
     collapseBundles,
+    onToggleCollapseBundles,
     query,
-    draftOverride,
-    onDraftChange,
+    onQueryChange,
     busy,
-    onSaveOrder,
-    onResetOrder,
     onSelect,
-    onOpenInFileManager,
-    onOpenContextMenu,
-  });
-
+    onSelectAddon,
+    onInspectBundle,
+  } = props;
+  const { t } = useTranslation();
+  const { listRef, ghostRef, ...state } = usePriorityOrdering({ ...props, loadPriority });
   const gameHookReady = gameStatus?.state === 'hook_ready';
   const changedRowsCount = state.rankDeltas.size;
 
@@ -106,15 +80,15 @@ export function LoadPriorityPane({
                       ? 'primary'
                       : 'surface'
                 }
-                data-tooltip={
-                  loadPriority.addonlistOutOfSync ? t('priority.outOfSyncDesc') : undefined
-                }
+                data-tooltip={loadPriority.addonlistOutOfSync ? t('priority.outOfSyncDesc') : undefined}
               >
-                {loadPriority.addonlistOutOfSync
-                  ? t('priority.statusOutOfSync')
-                  : loadPriority.customOrderActive
-                    ? t('priority.statusCustom')
-                    : t('priority.statusDefault')}
+                {t(
+                  loadPriority.addonlistOutOfSync
+                    ? 'priority.statusOutOfSync'
+                    : loadPriority.customOrderActive
+                      ? 'priority.statusCustom'
+                      : 'priority.statusDefault',
+                )}
               </span>
               {gameHookReady && (
                 <span className="md-pill" data-tone="tertiary">
@@ -123,10 +97,7 @@ export function LoadPriorityPane({
                 </span>
               )}
             </div>
-            <p
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}
-            >
+            <p className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)', margin: '2px 0 0' }}>
               {t('priority.subtitle')}
             </p>
           </div>
@@ -155,13 +126,13 @@ export function LoadPriorityPane({
       {state.displayedEntries.length === 0 ? (
         <EmptyState
           icon={<ArrowUpDown size={26} />}
-          title={
+          title={t(
             state.isSearching
-              ? t('common.noResults')
+              ? 'common.noResults'
               : state.scope === 'enabled'
-                ? t('priority.emptyEnabled')
-                : t('common.empty')
-          }
+                ? 'priority.emptyEnabled'
+                : 'common.empty',
+          )}
           description={
             !state.isSearching && state.scope === 'enabled' && state.allRowsCount > 0
               ? t('priority.emptyEnabledDesc')
@@ -176,58 +147,46 @@ export function LoadPriorityPane({
           }
         />
       ) : (
-        <div
-          ref={listRef}
-          className="l4a-priority-list"
-          role="list"
-          aria-label={t('priority.title')}
-        >
-          {state.displayedEntries.map(({ row, scopeIndex }, displayIndex) => {
-            const prevVisibleScopeIndex =
-              displayIndex > 0 ? state.displayedEntries[displayIndex - 1].scopeIndex : null;
-            const nextVisibleScopeIndex =
-              displayIndex < state.displayedEntries.length - 1
-                ? state.displayedEntries[displayIndex + 1].scopeIndex
-                : null;
-            const isInGameUnchecked =
-              row.kind === 'bundle'
-                ? row.members.some((m) => state.addonlistDisabledSet.has(m.id))
-                : state.addonlistDisabledSet.has(row.addon.id);
-
-            return (
-              <PriorityRow
-                key={row.key}
-                row={row}
-                scopeIndex={scopeIndex}
-                allScopeCount={state.allScopeRows.length}
-                displayedCount={state.displayedEntries.length}
-                prevVisibleScopeIndex={prevVisibleScopeIndex}
-                nextVisibleScopeIndex={nextVisibleScopeIndex}
-                delta={state.rankDeltas.get(row.key) ?? 0}
-                isBeingDragged={state.activeDrag?.source.rowKey === row.key}
-                dropState={
-                  state.dropTarget?.hoverIndex === scopeIndex ? state.dropTarget.placement : 'none'
-                }
-                isInGameUnchecked={isInGameUnchecked}
-                isEditingRank={state.editingRankKey === row.key}
-                editingRankValue={state.editingRankValue}
-                addonsById={addonsById}
-                tree={tree}
-                namePreference={namePreference}
-                busy={busy}
-                onStartPointerDrag={state.startRowPointerDrag}
-                onOpenContextMenu={state.openRowContextMenu}
-                onStartRankEdit={state.startRankEdit}
-                onEditingRankValueChange={state.setEditingRankValue}
-                onCommitRankJump={state.commitRankJump}
-                onRankInputKeyDown={state.handleRankInputKeyDown}
-                onMoveRowToIndex={state.moveRowToIndex}
-                onSelectFolder={(folderId) => onSelect({ kind: 'folder', id: folderId })}
-                onSelectAddon={onSelectAddon}
-                onInspectBundle={onInspectBundle}
-              />
-            );
-          })}
+        <div ref={listRef} className="l4a-priority-list" role="list" aria-label={t('priority.title')}>
+          {state.displayedEntries.map(({ row, scopeIndex }, displayIndex) => (
+            <PriorityRow
+              key={row.key}
+              row={row}
+              scopeIndex={scopeIndex}
+              allScopeCount={state.allScopeRows.length}
+              displayedCount={state.displayedEntries.length}
+              prevVisibleScopeIndex={displayIndex > 0 ? state.displayedEntries[displayIndex - 1].scopeIndex : null}
+              nextVisibleScopeIndex={
+                displayIndex < state.displayedEntries.length - 1
+                  ? state.displayedEntries[displayIndex + 1].scopeIndex
+                  : null
+              }
+              delta={state.rankDeltas.get(row.key) ?? 0}
+              isBeingDragged={state.activeDrag?.source.rowKey === row.key}
+              dropState={state.dropTarget?.hoverIndex === scopeIndex ? state.dropTarget.placement : 'none'}
+              isInGameUnchecked={
+                row.kind === 'bundle'
+                  ? row.members.some((m) => state.addonlistDisabledSet.has(m.id))
+                  : state.addonlistDisabledSet.has(row.addon.id)
+              }
+              isEditingRank={state.editingRankKey === row.key}
+              editingRankValue={state.editingRankValue}
+              addonsById={addonsById}
+              tree={tree}
+              namePreference={namePreference}
+              busy={busy}
+              onStartPointerDrag={state.startRowPointerDrag}
+              onOpenContextMenu={state.openRowContextMenu}
+              onStartRankEdit={state.startRankEdit}
+              onEditingRankValueChange={state.setEditingRankValue}
+              onCommitRankJump={state.commitRankJump}
+              onRankInputKeyDown={state.handleRankInputKeyDown}
+              onMoveRowToIndex={state.moveRowToIndex}
+              onSelectFolder={(folderId) => onSelect({ kind: 'folder', id: folderId })}
+              onSelectAddon={onSelectAddon}
+              onInspectBundle={onInspectBundle}
+            />
+          ))}
         </div>
       )}
 
@@ -240,22 +199,13 @@ export function LoadPriorityPane({
                 : t('priority.unsavedChanges')}
             </span>
             {gameHookReady && (
-              <span
-                className="md-body-small"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
+              <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {t('priority.saveApplyLiveHint')}
               </span>
             )}
           </div>
           <div className="l4a-row-wrap" style={{ gap: 8 }}>
-            <Button
-              variant="text"
-              size="sm"
-              disabled={busy}
-              icon={<Undo2 size={14} />}
-              onClick={state.discardDraft}
-            >
+            <Button variant="text" size="sm" disabled={busy} icon={<Undo2 size={14} />} onClick={state.discardDraft}>
               {t('common.discard')}
             </Button>
             <Button

@@ -71,97 +71,61 @@ export function TaskCenterSheet({
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
   const tabsId = useId();
-
   const activeList = Object.values(liveDownloads);
 
-  const addonsById = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
-    for (const a of addons) map.set(a.id, a);
-    return map;
-  }, [addons]);
-
-  const addonsByWid = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
+  const { addonsById, addonsByWid } = useMemo(() => {
+    const byId = new Map<string, AddonSummary>();
+    const byWid = new Map<string, AddonSummary>();
     for (const a of addons) {
-      if (a.workshopId) map.set(a.workshopId, a);
+      byId.set(a.id, a);
+      if (a.workshopId) byWid.set(a.workshopId, a);
     }
-    return map;
+    return { addonsById: byId, addonsByWid: byWid };
   }, [addons]);
 
-  const isWidTitleRedacted = (wid: string, rawTitle?: string | null, addonId?: string): boolean => {
-    const found = (addonId ? addonsById.get(addonId) : undefined) ?? addonsByWid.get(wid);
-    return isLinkedWorkshopTitleRedacted(wid, found, rawTitle ?? undefined, filterCtx);
-  };
+  const findAddon = (wid: string, addonId?: string) =>
+    (addonId ? addonsById.get(addonId) : undefined) ?? addonsByWid.get(wid);
 
-  const resolveSafeWidTitle = (
-    wid: string,
-    rawFallback?: string | null,
-    addonId?: string,
-  ): string | undefined => {
-    const found = (addonId ? addonsById.get(addonId) : undefined) ?? addonsByWid.get(wid);
+  const resolveSafeWidTitle = (wid: string, rawFallback?: string | null, addonId?: string) => {
+    const found = findAddon(wid, addonId);
     if (isLinkedWorkshopTitleRedacted(wid, found, rawFallback ?? undefined, filterCtx)) {
       return formatRedactedAddonLabel(wid, t);
     }
-    if (found) {
-      return rawFallback?.trim() || formatAddonDisplayName(found, namePreference);
-    }
-    return rawFallback?.trim() || undefined;
+    return found ? rawFallback?.trim() || formatAddonDisplayName(found, namePreference) : rawFallback?.trim() || undefined;
   };
 
-  const addonLabel = (wid: string): string | undefined => {
+  const addonLabel = (wid: string) => {
     const found = addonsByWid.get(wid);
     if (isLinkedWorkshopTitleRedacted(wid, found, undefined, filterCtx)) {
       return formatRedactedAddonLabel(wid, t);
     }
-    if (found) {
-      return formatFilteredAddonTitle(found, namePreference, filterCtx, t);
-    }
-    return undefined;
+    return found ? formatFilteredAddonTitle(found, namePreference, filterCtx, t) : undefined;
   };
 
-  const safeTitleHint = (wid: string, rawHint?: string | null): string | undefined => {
-    if (isWidTitleRedacted(wid, rawHint)) {
-      return undefined;
-    }
-    return rawHint?.trim() || undefined;
-  };
+  const safeTitleHint = (wid: string, rawHint?: string | null) =>
+    isLinkedWorkshopTitleRedacted(wid, addonsByWid.get(wid), rawHint ?? undefined, filterCtx)
+      ? undefined
+      : rawHint?.trim() || undefined;
 
   const activeTasksByWid = useMemo(() => {
     const map = new Map<string, TaskRecord>();
     for (const task of tasks) {
-      if (
-        task.kind === 'download' &&
-        (task.status === 'running' || task.status === 'queued') &&
-        !map.has(task.targetId)
-      ) {
+      if (task.kind === 'download' && (task.status === 'running' || task.status === 'queued') && !map.has(task.targetId)) {
         map.set(task.targetId, task);
       }
     }
     return map;
   }, [tasks]);
 
-  const activeTaskIds = useMemo(
-    () => new Set(activeList.map((dl) => dl.taskId)),
-    [activeList],
-  );
-  const activeWids = useMemo(
-    () => new Set(activeList.map((dl) => dl.workshopId)),
-    [activeList],
-  );
-
-  const historyTasks = useMemo(
-    () =>
-      tasks.filter(
-        (task) =>
-          !activeTaskIds.has(task.id) &&
-          !(
-            task.kind === 'download' &&
-            (task.status === 'running' || task.status === 'queued') &&
-            activeWids.has(task.targetId)
-          ),
-      ),
-    [tasks, activeTaskIds, activeWids],
-  );
+  const historyTasks = useMemo(() => {
+    const activeTaskIds = new Set(activeList.map((dl) => dl.taskId));
+    const activeWids = new Set(activeList.map((dl) => dl.workshopId));
+    return tasks.filter(
+      (task) =>
+        !activeTaskIds.has(task.id) &&
+        !(task.kind === 'download' && (task.status === 'running' || task.status === 'queued') && activeWids.has(task.targetId)),
+    );
+  }, [tasks, activeList]);
 
   const allMissingDeps = useMemo(() => {
     const seen = new Set<string>();
@@ -209,16 +173,8 @@ export function TaskCenterSheet({
         value={tab}
         onChange={onTabChange}
         tabs={[
-          {
-            value: 'queue',
-            label: t('tasks.queue'),
-            count: activeList.length + historyTasks.length + allMissingDeps.length,
-          },
-          {
-            value: 'sync',
-            label: t('tasks.syncReport'),
-            count: syncIssueCount,
-          },
+          { value: 'queue', label: t('tasks.queue'), count: activeList.length + historyTasks.length + allMissingDeps.length },
+          { value: 'sync', label: t('tasks.syncReport'), count: syncIssueCount },
         ]}
       />
 
@@ -229,9 +185,7 @@ export function TaskCenterSheet({
         aria-labelledby={`${tabsId}-tab-${tab}`}
       >
         {tab === 'queue' ? (
-          activeList.length === 0 &&
-          historyTasks.length === 0 &&
-          missingDependencyPrompts.length === 0 ? (
+          activeList.length === 0 && historyTasks.length === 0 && missingDependencyPrompts.length === 0 ? (
             <EmptyState icon={<Activity size={24} />} title={t('tasks.emptyTasks')} />
           ) : (
             <>

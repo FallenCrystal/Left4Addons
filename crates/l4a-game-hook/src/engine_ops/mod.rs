@@ -336,21 +336,13 @@ impl<B: EngineBackend> HookStateMachine<B> {
             .retain(|existing| vpk_match_key(existing) != key);
         self.hotplug_override_vpks
             .retain(|existing| vpk_match_key(existing) != key);
-        if !self
-            .session_unmounted_vpks
-            .iter()
-            .any(|existing| vpk_match_key(existing) == key)
-        {
+        if !contains_vpk_path(&self.session_unmounted_vpks, norm_path) {
             self.session_unmounted_vpks.push(norm_path.to_string());
         }
     }
 
     fn record_hotplug_override(&mut self, path: &str) {
-        if !self
-            .hotplug_override_vpks
-            .iter()
-            .any(|saved| vpk_paths_equivalent(saved, path))
-        {
+        if !contains_vpk_path(&self.hotplug_override_vpks, path) {
             self.hotplug_override_vpks.push(path.to_string());
         }
     }
@@ -381,6 +373,10 @@ impl<B: EngineBackend> HookStateMachine<B> {
     }
 }
 
+pub(super) fn contains_vpk_path(paths: &[String], target: &str) -> bool {
+    paths.iter().any(|p| vpk_paths_equivalent(p, target))
+}
+
 pub(super) fn collect_unmanaged_addons_dir_vpks(
     mod_dir: &str,
     head_mounted: &[String],
@@ -395,7 +391,7 @@ pub(super) fn collect_unmanaged_addons_dir_vpks(
         let norm_m = normalize_win_path(mounted);
         if strip_win_dir_prefix(&norm_m, &addons_dir).is_some()
             && !desired_keys.contains(&vpk_match_key(&norm_m))
-            && !out.iter().any(|e| vpk_paths_equivalent(e, &norm_m))
+            && !contains_vpk_path(out, &norm_m)
         {
             out.push(norm_m);
         }

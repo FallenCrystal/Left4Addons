@@ -5,23 +5,49 @@ mod restrictions;
 
 use std::collections::HashSet;
 
-use l4a_protocol::{HookRpcResponse, HotplugApplyOptions, HotplugVpkScope, HotplugVpkScopeEntry};
+use l4a_protocol::{
+    HookRpcRequest, HookRpcResponse, HookRuntimeSnapshot, HotplugApplyOptions, HotplugMapState,
+    HotplugReloadHints, HotplugSyncReport, HotplugVpkScope, HotplugVpkScopeEntry,
+};
 
 use super::{
     dispatch_rpc_json_line, normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend,
     EngineObservation, HookStateMachine,
 };
 
-pub(super) fn global_vpk_scopes(paths: &[&str]) -> HotplugApplyOptions {
+pub(super) fn to_strings(paths: &[&str]) -> Vec<String> {
+    paths.iter().map(|p| (*p).to_string()).collect()
+}
+
+pub(super) fn scopes(entries: &[(&str, HotplugVpkScope)]) -> HotplugApplyOptions {
     HotplugApplyOptions {
-        vpk_scopes: paths
+        vpk_scopes: entries
             .iter()
-            .map(|path| HotplugVpkScopeEntry {
-                path: path.to_string(),
-                scope: HotplugVpkScope::Global,
+            .map(|(path, scope)| HotplugVpkScopeEntry {
+                path: (*path).to_string(),
+                scope: scope.clone(),
             })
             .collect(),
         ..Default::default()
+    }
+}
+
+pub(super) fn global_vpk_scopes(paths: &[&str]) -> HotplugApplyOptions {
+    let entries: Vec<_> = paths
+        .iter()
+        .map(|&p| (p, HotplugVpkScope::Global))
+        .collect();
+    scopes(&entries)
+}
+
+pub(super) fn assert_vpks_eq(actual: &[String], expected: &[&str]) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "actual={actual:?}, expected={expected:?}"
+    );
+    for (a, e) in actual.iter().zip(expected) {
+        assert!(vpk_paths_equivalent(a, e), "mismatch: {a} != {e}");
     }
 }
 
@@ -74,22 +100,31 @@ impl MockEngineBackend {
             mounted_vpks: vec![old_mod.clone(), pak01_path()],
             ..Default::default()
         };
-        b.add_disk_file(&old_mod);
-        b.add_disk_file(&new_skin);
+        b.add_disk_files(&[&old_mod, &new_skin]);
         b
     }
 
     pub(super) fn new_in_game(level_short: &str) -> Self {
         let mut b = Self::new_main_menu();
-        b.is_connected = true;
-        b.is_in_game = true;
-        b.set_map(level_short);
+        b.enter_game(level_short);
         b
     }
 
     pub(super) fn set_map(&mut self, level_short: &str) {
         self.level_name = format!("maps/{level_short}.bsp");
         self.level_name_short = level_short.to_string();
+    }
+
+    pub(super) fn set_map_vpks(&mut self, level_short: &str, vpks: &[&str]) {
+        self.set_map(level_short);
+        self.mounted_vpks = to_strings(vpks);
+    }
+
+    pub(super) fn enter_game(&mut self, level_short: &str) {
+        self.executed_cmds.clear();
+        self.is_connected = true;
+        self.is_in_game = true;
+        self.set_map(level_short);
     }
 
     pub(super) fn disconnect_to_menu(&mut self) {
@@ -110,8 +145,64 @@ impl MockEngineBackend {
         self.disk_files.insert(vpk_match_key(p));
     }
 
+    pub(super) fn add_disk_files(&mut self, paths: &[&str]) {
+        for path in paths {
+            self.add_disk_file(path);
+        }
+    }
+
     pub(super) fn remove_disk_file(&mut self, p: &str) {
         self.disk_files.remove(&vpk_match_key(p));
+    }
+}
+
+impl HookStateMachine<MockEngineBackend> {
+    pub(super) fn apply(
+        &mut self,
+        unmount: &[&str],
+        mount: &[&str],
+        desired: &[&str],
+        hints: HotplugReloadHints,
+        options: HotplugApplyOptions,
+    ) -> HookRpcResponse {
+        self.handle_request(HookRpcRequest::ApplyHotplug {
+            unmount_vpks: to_strings(unmount),
+            mount_vpks: to_strings(mount),
+            desired_enabled_addon_vpks: to_strings(desired),
+            hints,
+            options,
+        })
+    }
+
+    pub(super) fn apply_ok(
+        &mut self,
+        unmount: &[&str],
+        mount: &[&str],
+        desired: &[&str],
+        hints: HotplugReloadHints,
+        options: HotplugApplyOptions,
+    ) -> (HotplugSyncReport, HookRuntimeSnapshot) {
+        match self.apply(unmount, mount, desired, hints, options) {
+            HookRpcResponse::HotplugApplied { report, snapshot } => (report, snapshot),
+            other => panic!("unexpected response: {other:?}"),
+        }
+    }
+
+    pub(super) fn unmount(
+        &mut self,
+        paths: &[&str],
+        record_session_unmount: bool,
+        expected_map: Option<HotplugMapState>,
+    ) -> HookRpcResponse {
+        self.handle_request(HookRpcRequest::UnmountVpks {
+            paths: to_strings(paths),
+            record_session_unmount,
+            expected_map,
+        })
+    }
+
+    pub(super) fn assert_mounted(&self, expected: &[&str]) {
+        assert_vpks_eq(&self.backend().mounted_vpks, expected);
     }
 }
 

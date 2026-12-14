@@ -8,8 +8,8 @@ import {
   type RenameRuleConfig,
 } from '../../../api/ipc';
 import { RENAME_BOOL_RULE_OPTIONS, previewFilenameByRules } from '../../../utils/format';
-import { Button, SegmentedButton, Switch, TextField } from '../../m3/primitives';
-import { SettingRow } from './SettingPrimitives';
+import { Button, SegmentedButton, TextField } from '../../m3/primitives';
+import { SettingRow, SettingSwitchRow } from './SettingPrimitives';
 
 const DEFAULT_RENAME_PREVIEW_SAMPLE = {
   workshopId: '2814104912',
@@ -50,9 +50,8 @@ export function RenameSettingsSection({
     { baseDir: effectiveConfig.loadingDir },
   );
 
-  const updateRule = <K extends keyof RenameRuleConfig>(key: K, value: RenameRuleConfig[K]) => {
+  const updateRule = <K extends keyof RenameRuleConfig>(key: K, value: RenameRuleConfig[K]) =>
     onUpdateRenameRules((curr) => ({ ...curr, [key]: value }));
-  };
 
   return (
     <section className="l4a-section-card">
@@ -94,56 +93,39 @@ export function RenameSettingsSection({
         </div>
       </div>
 
-      {RENAME_BOOL_RULE_OPTIONS.map(({ key, labelKey }) => {
-        const label = t(labelKey);
-        return (
-          <Fragment key={key}>
-            <div className="l4a-divider" />
-            <SettingRow label={label}>
-              <Switch
-                checked={effectiveRenameRules[key]}
-                label={label}
-                onChange={(v) => updateRule(key, v)}
+      {RENAME_BOOL_RULE_OPTIONS.map(({ key, labelKey }) => (
+        <Fragment key={key}>
+          <div className="l4a-divider" />
+          <SettingSwitchRow
+            label={t(labelKey)}
+            checked={effectiveRenameRules[key]}
+            onChange={(v) => updateRule(key, v)}
+          />
+          {key === 'cleanNonAscii' && effectiveRenameRules.cleanNonAscii && (
+            <SettingRow label={t('settings.invalidCharReplace')}>
+              <SegmentedButton<InvalidCharReplace>
+                ariaLabel={t('settings.invalidCharReplace')}
+                value={effectiveRenameRules.invalidCharReplace}
+                onChange={(v) => updateRule('invalidCharReplace', v)}
+                options={[
+                  { value: 'underscore', label: t('settings.replace.underscore') },
+                  { value: 'space', label: t('settings.replace.space') },
+                  { value: 'empty', label: t('settings.replace.empty') },
+                ]}
               />
             </SettingRow>
-            {key === 'cleanNonAscii' && effectiveRenameRules.cleanNonAscii && (
-              <SettingRow label={t('settings.invalidCharReplace')}>
-                <SegmentedButton<InvalidCharReplace>
-                  ariaLabel={t('settings.invalidCharReplace')}
-                  value={effectiveRenameRules.invalidCharReplace}
-                  onChange={(v) => updateRule('invalidCharReplace', v)}
-                  options={[
-                    { value: 'underscore', label: t('settings.replace.underscore') },
-                    { value: 'space', label: t('settings.replace.space') },
-                    { value: 'empty', label: t('settings.replace.empty') },
-                  ]}
-                />
-              </SettingRow>
-            )}
-          </Fragment>
-        );
-      })}
+          )}
+        </Fragment>
+      ))}
 
       <div className="l4a-divider" />
-      <SettingRow
+      <SettingSwitchRow
         label={t('settings.measureUtf8PathLimit')}
-        hint={
-          isWindows
-            ? t('settings.measureUtf8PathLimitHintWindows')
-            : t('settings.measureUtf8PathLimitHintFixed')
-        }
-      >
-        <Switch
-          checked={effectiveRenameRules.measureUtf8PathLimit}
-          disabled={!isWindows}
-          label={t('settings.measureUtf8PathLimit')}
-          onChange={(v) => {
-            if (isWindows) {
-              updateRule('measureUtf8PathLimit', v);
-            }
-          }}
-        />
-      </SettingRow>
+        hint={t(isWindows ? 'settings.measureUtf8PathLimitHintWindows' : 'settings.measureUtf8PathLimitHintFixed')}
+        checked={effectiveRenameRules.measureUtf8PathLimit}
+        disabled={!isWindows}
+        onChange={(v) => isWindows && updateRule('measureUtf8PathLimit', v)}
+      />
 
       <div className="l4a-divider" />
       <TextField
@@ -153,10 +135,7 @@ export function RenameSettingsSection({
         max={240}
         value={effectiveRenameRules.maxFilenameLength}
         onChange={(e) =>
-          updateRule(
-            'maxFilenameLength',
-            Math.max(0, Math.min(240, Number.parseInt(e.target.value || '0', 10) || 0)),
-          )
+          updateRule('maxFilenameLength', Math.max(0, Math.min(240, Number.parseInt(e.target.value || '0', 10) || 0)))
         }
         trailing={
           <div className="l4a-row-wrap" style={{ gap: 4, flexWrap: 'nowrap' }}>
@@ -167,10 +146,7 @@ export function RenameSettingsSection({
               onClick={() =>
                 onUpdateRenameRules((curr) => {
                   const next = curr.maxFilenameLength - 10;
-                  return {
-                    ...curr,
-                    maxFilenameLength: next < MIN_MAX_FILENAME_LENGTH ? 0 : next,
-                  };
+                  return { ...curr, maxFilenameLength: next < MIN_MAX_FILENAME_LENGTH ? 0 : next };
                 })
               }
             >
@@ -193,18 +169,11 @@ export function RenameSettingsSection({
         }
       />
       {maxFilenameLengthError && (
-        <span
-          role="alert"
-          className="md-body-small"
-          style={{ color: 'var(--md-sys-color-error)' }}
-        >
+        <span role="alert" className="md-body-small" style={{ color: 'var(--md-sys-color-error)' }}>
           {t('settings.maxFilenameLengthTooSmall', { min: MIN_MAX_FILENAME_LENGTH })}
         </span>
       )}
-      <span
-        className="md-body-small"
-        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-      >
+      <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
         {t('settings.pathLimitNote')}
       </span>
     </section>

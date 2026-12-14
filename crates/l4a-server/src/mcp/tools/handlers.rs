@@ -63,6 +63,13 @@ fn parse_image_target(
     }
 }
 
+const INVALID_SEARCH_ARGS_MSG: &str =
+    "Check search filters, input lengths and the configured page limit.";
+
+fn invalid_search_args() -> CallToolResult {
+    tool_error("invalid_arguments", INVALID_SEARCH_ARGS_MSG)
+}
+
 impl CatalogTools {
     pub(super) async fn search(&self, args: SearchArgs) -> CallToolResult {
         let page = args.page.unwrap_or(1);
@@ -76,10 +83,7 @@ impl CatalogTools {
             None => Some(SearchTarget::All),
         };
         let (Some(sort), Some(search_target)) = (sort, search_target) else {
-            return tool_error(
-                "invalid_arguments",
-                "Check search filters, input lengths and the configured page limit.",
-            );
+            return invalid_search_args();
         };
         if page == 0
             || page > self.max_page
@@ -94,10 +98,7 @@ impl CatalogTools {
                 .as_ref()
                 .is_some_and(|lang| lang.chars().count() > 32)
         {
-            return tool_error(
-                "invalid_arguments",
-                "Check search filters, input lengths and the configured page limit.",
-            );
+            return invalid_search_args();
         }
         let parsed = args.query.as_deref().and_then(crate::search::parse_query);
         let direct_exact = is_direct_exact_query(parsed.as_ref(), search_target);
@@ -341,31 +342,27 @@ mod tests {
 
     #[test]
     fn parse_image_target_accepts_workshop_id_or_trusted_steam_url() {
+        let args = |wid: Option<&str>, idx: Option<usize>, url: Option<&str>| ImageArgs {
+            workshop_id: wid.map(str::to_owned),
+            image_index: idx,
+            url: url.map(str::to_owned),
+            source: None,
+        };
         assert_eq!(
-            parse_image_target(
-                &ImageArgs {
-                    workshop_id: Some("42".into()),
-                    image_index: None,
-                    url: None,
-                    source: None,
-                },
-                false,
-            )
-            .unwrap(),
+            parse_image_target(&args(Some("42"), None, None), false).unwrap(),
             ImageTarget::ByWorkshopId {
                 id: WorkshopId(42),
-                index: 0,
+                index: 0
             }
         );
         assert_eq!(
             parse_image_target(
-                &ImageArgs {
-                    workshop_id: Some("42".into()),
-                    image_index: Some(0),
-                    url: Some("http://images.steamusercontent.com/ugc/42/ABC/".into()),
-                    source: None,
-                },
-                false,
+                &args(
+                    Some("42"),
+                    Some(0),
+                    Some("http://images.steamusercontent.com/ugc/42/ABC/")
+                ),
+                false
             )
             .unwrap(),
             ImageTarget::DirectUrl(
@@ -373,36 +370,19 @@ mod tests {
             )
         );
         for bad in [
-            ImageArgs {
-                workshop_id: None,
-                image_index: None,
-                url: None,
-                source: None,
-            },
-            ImageArgs {
-                workshop_id: None,
-                image_index: None,
-                url: Some("https://invalid.example/private.png".into()),
-                source: None,
-            },
-            ImageArgs {
-                workshop_id: Some("42".into()),
-                image_index: Some(2),
-                url: Some("https://images.steamusercontent.com/ugc/42/ABC/".into()),
-                source: None,
-            },
-            ImageArgs {
-                workshop_id: Some("not-a-number".into()),
-                image_index: None,
-                url: Some("https://images.steamusercontent.com/ugc/42/ABC/".into()),
-                source: None,
-            },
-            ImageArgs {
-                workshop_id: Some("42".into()),
-                image_index: Some(PREVIEW_LIMIT),
-                url: None,
-                source: None,
-            },
+            args(None, None, None),
+            args(None, None, Some("https://invalid.example/private.png")),
+            args(
+                Some("42"),
+                Some(2),
+                Some("https://images.steamusercontent.com/ugc/42/ABC/"),
+            ),
+            args(
+                Some("not-a-number"),
+                None,
+                Some("https://images.steamusercontent.com/ugc/42/ABC/"),
+            ),
+            args(Some("42"), Some(PREVIEW_LIMIT), None),
         ] {
             assert!(parse_image_target(&bad, false).is_err());
         }

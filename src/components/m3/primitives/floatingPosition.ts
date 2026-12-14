@@ -10,7 +10,7 @@ import {
   type VirtualElement,
 } from '@floating-ui/dom';
 
-export interface FloatingPositionOptions {
+interface FloatingPositionOptions {
   reference: ReferenceElement;
   floating: HTMLElement;
   placement?: Placement;
@@ -21,7 +21,7 @@ export interface FloatingPositionOptions {
   minHeightFloor?: number;
 }
 
-export interface FloatingPositionResult {
+interface FloatingPositionResult {
   x: number;
   y: number;
   placement: Placement;

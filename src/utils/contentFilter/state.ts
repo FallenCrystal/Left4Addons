@@ -84,6 +84,17 @@ export interface ResolveDetailFilterOptions {
   hasContent?: boolean;
 }
 
+const EMPTY_MODALITIES: EffectiveModalities = {
+  imageSensitive: false,
+  textSensitive: false,
+  titleSensitive: false,
+  descriptionSensitive: false,
+  sensitiveImageIndices: [],
+};
+
+const SAFE_FALSE = () => false;
+const NONE_MODE = (): CoverFilterMode => 'none';
+
 function resolveEffectiveModalities(
   verdict: FilterItemVerdict,
   subdivideModalities: boolean,
@@ -148,32 +159,56 @@ function resolveEvaluationDisplay(
   return { pendingEvaluation: false };
 }
 
-interface FilterPreambleResult {
-  scopeEnabled: boolean;
-  activeExclusionLevel?: ExclusionDisplayLevel;
-  exclusionInvalidated: boolean;
-}
+type CommonFilterPrelude =
+  | { kind: 'exclusion'; scopeEnabled: boolean; level: ExclusionDisplayLevel }
+  | { kind: 'disabled'; scopeEnabled: boolean; exclusionInvalidated: boolean }
+  | {
+      kind: 'evaluate';
+      scopeEnabled: boolean;
+      exclusionInvalidated: boolean;
+      evaluation: FilterEvaluationDisplay;
+    };
 
-function resolveFilterPreamble(
-  config: Pick<FilterDisplayConfig, 'enabled' | 'applyToLibrary' | 'applyToWorkshop'>,
+function resolveCommonFilterPrelude(
+  config: Omit<FilterDisplayConfig, 'flaggedAction'>,
   scope: 'library' | 'workshop',
-  exclusion?: FilterExclusionRecord | null,
-): FilterPreambleResult {
+  verdict: FilterItemVerdict | null | undefined,
+  exclusion: FilterExclusionRecord | null | undefined,
+  hasTargetFailed: boolean | undefined,
+  hasContent: boolean,
+): CommonFilterPrelude {
   const scopeEnabled =
     config.enabled && (scope === 'library' ? config.applyToLibrary : config.applyToWorkshop);
 
+  let exclusionInvalidated = false;
   if (scope === 'library' && exclusion) {
     if (exclusion.fingerprintValid) {
-      return {
-        scopeEnabled,
-        activeExclusionLevel: exclusion.displayLevel,
-        exclusionInvalidated: false,
-      };
+      return { kind: 'exclusion', scopeEnabled, level: exclusion.displayLevel };
     }
-    return { scopeEnabled, exclusionInvalidated: true };
+    exclusionInvalidated = true;
   }
 
-  return { scopeEnabled, exclusionInvalidated: false };
+  if (!scopeEnabled) {
+    return { kind: 'disabled', scopeEnabled, exclusionInvalidated };
+  }
+
+  return {
+    kind: 'evaluate',
+    scopeEnabled,
+    exclusionInvalidated,
+    evaluation: resolveEvaluationDisplay(verdict, hasTargetFailed, hasContent, config.failureDisplay),
+  };
+}
+
+function createCommonNeutral(scopeEnabled: boolean, exclusionInvalidated = false) {
+  return {
+    scopeEnabled,
+    pendingEvaluation: false,
+    flagged: false,
+    exclusionActive: false,
+    exclusionInvalidated,
+    ...EMPTY_MODALITIES,
+  };
 }
 
 export function resolveCardFilterState({
@@ -187,16 +222,20 @@ export function resolveCardFilterState({
   hasTargetFailed,
   hasContent = true,
 }: ResolveCardFilterOptions): CardFilterState {
-  const { scopeEnabled, activeExclusionLevel, exclusionInvalidated } = resolveFilterPreamble(
+  const prelude = resolveCommonFilterPrelude(
     config,
     scope,
+    verdict,
     exclusion,
+    hasTargetFailed,
+    hasContent,
   );
 
   const neutral: CardFilterState = {
-    scopeEnabled,
-    pendingEvaluation: false,
-    flagged: false,
+    ...createCommonNeutral(
+      prelude.scopeEnabled,
+      prelude.kind === 'exclusion' ? false : prelude.exclusionInvalidated,
+    ),
     hiddenCard: false,
     coverMode: 'none',
     blurWholeCard: false,
@@ -205,45 +244,29 @@ export function resolveCardFilterState({
     redactDescription: false,
     redactMeta: false,
     showDiagnosticBadge: false,
-    exclusionActive: false,
-    exclusionInvalidated: false,
-    imageSensitive: false,
-    textSensitive: false,
-    titleSensitive: false,
-    descriptionSensitive: false,
-    sensitiveImageIndices: [],
   };
 
-  if (activeExclusionLevel) {
-    const hideText = activeExclusionLevel === 'hide_text';
+  if (prelude.kind === 'exclusion') {
+    const hideText = prelude.level === 'hide_text';
     return {
       ...neutral,
       exclusionActive: true,
-      exclusionDisplayLevel: activeExclusionLevel,
-      coverMode: exclusionLevelToCoverMode(activeExclusionLevel),
+      exclusionDisplayLevel: prelude.level,
+      coverMode: exclusionLevelToCoverMode(prelude.level),
       redactTitle: hideText,
       redactDescription: hideText,
       redactMeta: hideText,
     };
   }
 
-  if (!scopeEnabled) {
-    return {
-      ...neutral,
-      exclusionInvalidated,
-    };
+  if (prelude.kind === 'disabled') {
+    return neutral;
   }
 
-  const evaluation = resolveEvaluationDisplay(
-    verdict, hasTargetFailed, hasContent, config.failureDisplay,
-  );
+  const { evaluation } = prelude;
   if (evaluation.pendingEvaluation || evaluation.failureDisplay) {
     if (config.flaggedAction === 'mark_only') {
-      return {
-        ...neutral,
-        ...evaluation,
-        exclusionInvalidated,
-      };
+      return { ...neutral, ...evaluation };
     }
     const isHideImage = config.flaggedAction === 'hide_image';
     const hiddenCard =
@@ -255,7 +278,6 @@ export function resolveCardFilterState({
     return {
       ...neutral,
       ...evaluation,
-      exclusionInvalidated,
       hiddenCard,
       coverMode: 'hide',
       redactTitle: isHideImage,
@@ -266,13 +288,11 @@ export function resolveCardFilterState({
   }
 
   if (!verdict?.flagged || verdict.complete === false) {
-    return {
-      ...neutral,
-      exclusionInvalidated,
-    };
+    return neutral;
   }
 
   const modalities = resolveEffectiveModalities(verdict, config.subdivideModalities, totalImages);
+  const flaggedBase: CardFilterState = { ...neutral, ...modalities, flagged: true };
   const action =
     forceShowHiddenCards && config.flaggedAction === 'hide_card'
       ? 'blur_card'
@@ -280,13 +300,7 @@ export function resolveCardFilterState({
 
   switch (action) {
     case 'mark_only':
-      return {
-        ...neutral,
-        ...modalities,
-        flagged: true,
-        exclusionInvalidated,
-        showDiagnosticBadge: true,
-      };
+      return { ...flaggedBase, showDiagnosticBadge: true };
     case 'hide_image': {
       const pureTextFallback =
         !modalities.imageSensitive &&
@@ -294,10 +308,7 @@ export function resolveCardFilterState({
         !modalities.titleSensitive &&
         !modalities.descriptionSensitive;
       return {
-        ...neutral,
-        ...modalities,
-        flagged: true,
-        exclusionInvalidated,
+        ...flaggedBase,
         coverMode: modalities.imageSensitive ? 'hide' : 'none',
         redactTitle: modalities.titleSensitive || pureTextFallback,
         redactDescription: modalities.descriptionSensitive || pureTextFallback,
@@ -305,24 +316,14 @@ export function resolveCardFilterState({
     }
     case 'blur_card':
       return {
-        ...neutral,
-        ...modalities,
-        flagged: true,
-        exclusionInvalidated,
+        ...flaggedBase,
         coverMode: 'hide',
         blurWholeCard: !revealed,
         isBlurCardRevealed: revealed,
       };
     case 'hide_card':
     default:
-      return {
-        ...neutral,
-        ...modalities,
-        flagged: true,
-        exclusionInvalidated,
-        hiddenCard: true,
-        coverMode: 'hide',
-      };
+      return { ...flaggedBase, hiddenCard: true, coverMode: 'hide' };
   }
 }
 
@@ -336,65 +337,58 @@ export function resolveDetailFilterState({
   hasTargetFailed,
   hasContent = true,
 }: ResolveDetailFilterOptions): DetailFilterState {
-  const { scopeEnabled, activeExclusionLevel, exclusionInvalidated } = resolveFilterPreamble(
+  const prelude = resolveCommonFilterPrelude(
     config,
     scope,
+    verdict,
     exclusion,
+    hasTargetFailed,
+    hasContent,
   );
 
-  const safeFn = () => false;
-  const noneModeFn = (): CoverFilterMode => 'none';
-
   const neutral: DetailFilterState = {
-    scopeEnabled,
-    pendingEvaluation: false,
-    flagged: false,
+    ...createCommonNeutral(
+      prelude.scopeEnabled,
+      prelude.kind === 'exclusion' ? false : prelude.exclusionInvalidated,
+    ),
     coverMode: 'none',
     mapCoverMode: 'none',
     redactText: false,
-    exclusionActive: false,
-    exclusionInvalidated: false,
-    imageSensitive: false,
-    textSensitive: false,
-    titleSensitive: false,
-    descriptionSensitive: false,
-    sensitiveImageIndices: [],
-    isImageIndexSensitive: safeFn,
-    imageModeAt: noneModeFn,
+    isImageIndexSensitive: SAFE_FALSE,
+    imageModeAt: NONE_MODE,
   };
 
-  if (activeExclusionLevel) {
-    const mode = exclusionLevelToCoverMode(activeExclusionLevel);
+  if (prelude.kind === 'exclusion') {
+    const mode = exclusionLevelToCoverMode(prelude.level);
     const isSensitive = mode === 'blur' || mode === 'hide';
     return {
       ...neutral,
       exclusionActive: true,
-      exclusionDisplayLevel: activeExclusionLevel,
+      exclusionDisplayLevel: prelude.level,
       coverMode: mode,
       mapCoverMode: mode,
-      redactText: activeExclusionLevel === 'hide_text',
+      redactText: prelude.level === 'hide_text',
       isImageIndexSensitive: () => isSensitive,
       imageModeAt: () => mode,
     };
   }
 
-  if (!scopeEnabled) {
-    return {
-      ...neutral,
-      exclusionInvalidated,
-    };
+  if (prelude.kind === 'disabled') {
+    return neutral;
   }
 
-  const evaluation = resolveEvaluationDisplay(
-    verdict, hasTargetFailed, hasContent, config.failureDisplay,
-  );
-  const unverifiedCoverMode: CoverFilterMode = config.flaggedAction === 'mark_only'
-    ? 'none'
-    : evaluation.pendingEvaluation ? 'hide' : evaluation.failureDisplay ? 'blur' : 'none';
+  const { evaluation } = prelude;
+  const unverifiedCoverMode: CoverFilterMode =
+    config.flaggedAction === 'mark_only'
+      ? 'none'
+      : evaluation.pendingEvaluation
+        ? 'hide'
+        : evaluation.failureDisplay
+          ? 'blur'
+          : 'none';
   const state: DetailFilterState = {
     ...neutral,
     ...evaluation,
-    exclusionInvalidated,
     coverMode: unverifiedCoverMode,
     mapCoverMode: unverifiedCoverMode,
     redactText: unverifiedCoverMode === 'hide' || (unverifiedCoverMode === 'blur' && !revealed),
@@ -409,35 +403,29 @@ export function resolveDetailFilterState({
   const isImageIndexSensitive = (slotIndex: number): boolean => {
     if (!config.subdivideModalities) return true;
     if (!modalities.imageSensitive) return false;
-    if (modalities.sensitiveImageIndices.length === 0) {
-      return true;
-    }
-    if (modalities.sensitiveImageIndices.includes(slotIndex)) {
-      return true;
-    }
+    if (modalities.sensitiveImageIndices.length === 0) return true;
+    if (modalities.sensitiveImageIndices.includes(slotIndex)) return true;
     const evaluatedIndices = verdict.evaluatedImageIndices ?? [];
     if (evaluatedIndices.length > 0) {
       return !evaluatedIndices.includes(slotIndex);
     }
     const evaluatedCount = verdict.probabilities.perImageProbs?.length ?? 0;
-    if (evaluatedCount === 0 || slotIndex >= evaluatedCount) {
-      return true;
-    }
-    return false;
+    return evaluatedCount === 0 || slotIndex >= evaluatedCount;
   };
-  const imageModeAt = (index: number): CoverFilterMode => {
-    if (unverifiedCoverMode !== 'none') return unverifiedCoverMode;
-    return isImageIndexSensitive(index) ? 'blur' : 'none';
-  };
+  const imageModeAt = (index: number): CoverFilterMode =>
+    unverifiedCoverMode !== 'none'
+      ? unverifiedCoverMode
+      : isImageIndexSensitive(index)
+        ? 'blur'
+        : 'none';
 
   return {
     ...state,
     ...modalities,
     flagged: verdict.complete !== false,
     coverMode: imageModeAt(0),
-    mapCoverMode: unverifiedCoverMode === 'none' && modalities.imageSensitive
-      ? 'blur'
-      : unverifiedCoverMode,
+    mapCoverMode:
+      unverifiedCoverMode === 'none' && modalities.imageSensitive ? 'blur' : unverifiedCoverMode,
     isImageIndexSensitive,
     imageModeAt,
   };

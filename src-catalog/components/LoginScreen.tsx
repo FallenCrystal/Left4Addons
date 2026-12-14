@@ -1,7 +1,8 @@
 import { useState, type FormEvent } from 'react';
-import { Lock, Moon, Server, Sun } from 'lucide-react';
+import { Lock } from 'lucide-react';
 import { formatErrorMessage, loginAdmin, type AdminLoginResponse } from '../api';
-import { Button, Callout, IconButton, TextField } from '../../src/components/m3/primitives';
+import { Button, Callout, TextField } from '../../src/components/m3/primitives';
+import { BrandThemeHeader } from './shared/ui';
 
 export interface LoginScreenProps {
   theme: 'dark' | 'light';
@@ -21,8 +22,7 @@ export function LoginScreen({ theme, onToggleTheme, onLoggedIn }: LoginScreenPro
     setSubmitting(true);
     setError(null);
     try {
-      const res = await loginAdmin(username.trim(), password);
-      onLoggedIn(res);
+      onLoggedIn(await loginAdmin(username.trim(), password));
     } catch (err) {
       setError(formatErrorMessage(err));
     } finally {
@@ -33,25 +33,13 @@ export function LoginScreen({ theme, onToggleTheme, onLoggedIn }: LoginScreenPro
   return (
     <div className="cat-login-shell">
       <form className="l4a-section-card cat-login-card" onSubmit={(e) => void handleSubmit(e)}>
-        <div className="l4a-row-wrap cat-between">
-          <div className="cat-brand">
-            <div className="cat-brand-mark">
-              <Server size={18} />
-            </div>
-            <div>
-              <h1 className="md-title-large">Left4Addons Catalog</h1>
-              <p className="md-body-small cat-muted">SteamKit CM 缓存控制台</p>
-            </div>
-          </div>
-          <IconButton
-            variant="outlined"
-            size="sm"
-            label="切换深浅色主题"
-            onClick={onToggleTheme}
-          >
-            {theme === 'dark' ? <Sun size={16} /> : <Moon size={16} />}
-          </IconButton>
-        </div>
+        <BrandThemeHeader
+          title="Left4Addons Catalog"
+          subtitle="SteamKit CM 缓存控制台"
+          heading
+          theme={theme}
+          onToggleTheme={onToggleTheme}
+        />
 
         {error && (
           <Callout tone="error" role="alert">

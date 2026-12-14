@@ -89,9 +89,9 @@ export function useModalBehavior(
   }, [open, containerRef]);
 }
 
-export type DismissReason = 'pointerdown' | 'escape' | 'tab' | 'scroll' | 'resize' | 'blur';
+type DismissReason = 'pointerdown' | 'escape' | 'tab' | 'scroll' | 'resize' | 'blur';
 
-export interface UseDismissableLayerOptions {
+interface UseDismissableLayerOptions {
   open: boolean;
   label?: string;
   insideRefs: ReadonlyArray<RefObject<HTMLElement | null>>;

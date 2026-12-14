@@ -7,10 +7,10 @@ import type {
   HotplugSyncReport,
   LaunchGameRequest,
 } from '../../../api/ipc';
-import { Button, Switch, TextField } from '../../m3/primitives';
+import { Button, TextField } from '../../m3/primitives';
 import { HotplugNoticeDialog } from './HotplugNoticeDialog';
 import { HotplugRuntimeCard } from './HotplugRuntimeCard';
-import { SettingRow } from './SettingPrimitives';
+import { SettingSwitchRow } from './SettingPrimitives';
 
 export interface GameHookSettingsSectionProps {
   effectiveConfig: AppConfig;
@@ -28,6 +28,15 @@ export interface GameHookSettingsSectionProps {
   onDetachGameHook: () => Promise<GameInstanceStatus | null>;
   onSyncGameHotplug: (forceFullReload?: boolean) => Promise<HotplugSyncReport | null>;
 }
+
+const KNOWN_GAME_STATES = new Set([
+  'stopped',
+  'launching',
+  'waiting_for_engine',
+  'connecting_hook',
+  'elevation_required',
+  'error',
+]);
 
 export function GameHookSettingsSection({
   effectiveConfig,
@@ -53,45 +62,13 @@ export function GameHookSettingsSection({
     gameStatus.state === 'launching' ||
     gameStatus.state === 'waiting_for_engine' ||
     gameStatus.state === 'connecting_hook';
-
-  const handleLaunch = async () => {
-    if (busy || gameBusy) return;
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-    }
-    const trimmedMap = startupMap.trim();
-    await onLaunchGame({
-      map: trimmedMap || null,
-    });
-  };
-
-  const handleAttach = async () => {
-    if (busy || gameBusy) return;
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-    }
-    await onAttachGameHook();
-  };
-
-  const handleMasterSwitchChange = (next: boolean) => {
-    if (busy || gameBusy) return;
-    if (next) {
-      setNoticeOpen(true);
-    } else {
-      void onSetHotplugEnabled(false);
-    }
-  };
-
-  const handleConfirmEnableHotplug = async () => {
-    const saved = await onSetHotplugEnabled(true);
-    if (saved) {
-      setNoticeOpen(false);
-    }
-  };
-
   const hookReady = gameStatus.hookAttached && gameStatus.state === 'hook_ready';
+
+  const runAfterSave = async (action: () => Promise<unknown>) => {
+    if (busy || gameBusy) return;
+    if (dirty && !(await onSaveDraftFirst())) return;
+    await action();
+  };
 
   const hookedLocationLabel =
     gameStatus.phase !== 'loading_map' && gameStatus.currentMap
@@ -116,21 +93,14 @@ export function GameHookSettingsSection({
                       ? 'warning'
                       : gameStatus.state === 'stopped'
                         ? 'surface'
-                        : gameStatus.state === 'launching' ||
-                            gameStatus.state === 'waiting_for_engine' ||
-                            gameStatus.state === 'connecting_hook'
+                        : transitioning
                           ? 'tertiary'
                           : 'secondary'
               }
             >
               {hookReady
                 ? `${t('game.titlebarHotplug')} · ${hookedLocationLabel}`
-                : gameStatus.state === 'stopped' ||
-                    gameStatus.state === 'launching' ||
-                    gameStatus.state === 'waiting_for_engine' ||
-                    gameStatus.state === 'connecting_hook' ||
-                    gameStatus.state === 'elevation_required' ||
-                    gameStatus.state === 'error'
+                : KNOWN_GAME_STATES.has(gameStatus.state)
                   ? t(`game.state.${gameStatus.state}`)
                   : t('game.titlebarRunning')}
             </span>
@@ -160,7 +130,7 @@ export function GameHookSettingsSection({
                 variant="filled"
                 disabled={busy || gameBusy}
                 icon={<Play size={15} />}
-                onClick={() => void handleLaunch()}
+                onClick={() => void runAfterSave(() => onLaunchGame({ map: startupMap.trim() || null }))}
               >
                 {t('game.settings.launchBtn')}
               </Button>
@@ -169,53 +139,29 @@ export function GameHookSettingsSection({
         )}
 
         <div className="l4a-divider" />
-
-        <SettingRow
+        <SettingSwitchRow
           label={t('game.settings.inheritSteamArgs')}
           hint={t('game.settings.inheritSteamArgsHint')}
-        >
-          <Switch
-            checked={effectiveConfig.inheritSteamLaunchArgs}
-            disabled={Boolean(effectiveConfig.gameExePath?.trim())}
-            label={t('game.settings.inheritSteamArgs')}
-            onChange={(next) =>
-              onUpdateConfig((curr) => ({ ...curr, inheritSteamLaunchArgs: next }))
-            }
-          />
-        </SettingRow>
-
+          checked={effectiveConfig.inheritSteamLaunchArgs}
+          disabled={Boolean(effectiveConfig.gameExePath?.trim())}
+          onChange={(inheritSteamLaunchArgs) => onUpdateConfig((curr) => ({ ...curr, inheritSteamLaunchArgs }))}
+        />
         <div className="l4a-divider" />
-
         <TextField
           label={t('game.settings.launchArgsLabel')}
           placeholder={t('game.settings.launchArgsPlaceholder')}
           value={effectiveConfig.gameLaunchArgs}
-          onChange={(e) =>
-            onUpdateConfig((curr) => ({
-              ...curr,
-              gameLaunchArgs: e.target.value,
-            }))
-          }
+          onChange={(e) => onUpdateConfig((curr) => ({ ...curr, gameLaunchArgs: e.target.value }))}
         />
-
         <div className="l4a-divider" />
-
         <TextField
           label={t('game.settings.exePathLabel')}
           placeholder={gameStatus.resolvedExePath || t('game.settings.exePathPlaceholder')}
           value={effectiveConfig.gameExePath ?? ''}
-          onChange={(e) =>
-            onUpdateConfig((curr) => ({
-              ...curr,
-              gameExePath: e.target.value || null,
-            }))
-          }
+          onChange={(e) => onUpdateConfig((curr) => ({ ...curr, gameExePath: e.target.value || null }))}
         />
         {!effectiveConfig.gameExePath?.trim() && gameStatus.resolvedExePath && (
-          <span
-            className="md-body-small md-mono selectable"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
+          <span className="md-body-small md-mono selectable" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('game.settings.resolvedExeHint', { path: gameStatus.resolvedExePath })}
           </span>
         )}
@@ -226,38 +172,27 @@ export function GameHookSettingsSection({
           <Plug size={17} style={{ color: 'var(--md-sys-color-primary)' }} />
           <span className="md-title-medium">{t('game.settings.hotplugCardTitle')}</span>
         </div>
-
-        <SettingRow
+        <SettingSwitchRow
           label={t('game.settings.enableHotplug')}
           hint={t('game.settings.enableHotplugHint')}
-        >
-          <Switch
-            checked={effectiveConfig.enableHotplug}
-            disabled={busy || gameBusy}
-            label={t('game.settings.enableHotplug')}
-            onChange={handleMasterSwitchChange}
-          />
-        </SettingRow>
-
+          checked={effectiveConfig.enableHotplug}
+          disabled={busy || gameBusy}
+          onChange={(next) => {
+            if (busy || gameBusy) return;
+            if (next) setNoticeOpen(true);
+            else void onSetHotplugEnabled(false);
+          }}
+        />
         {effectiveConfig.enableHotplug && (
           <>
             <div className="l4a-divider" />
-
-            <SettingRow
+            <SettingSwitchRow
               label={t('game.settings.enableLiveHotplug')}
               hint={t('game.settings.enableLiveHotplugHint')}
-            >
-              <Switch
-                checked={effectiveConfig.enableLiveHotplug}
-                label={t('game.settings.enableLiveHotplug')}
-                onChange={(next) =>
-                  onUpdateConfig((curr) => ({ ...curr, enableLiveHotplug: next }))
-                }
-              />
-            </SettingRow>
-
+              checked={effectiveConfig.enableLiveHotplug}
+              onChange={(enableLiveHotplug) => onUpdateConfig((curr) => ({ ...curr, enableLiveHotplug }))}
+            />
             <div className="l4a-divider" />
-
             <HotplugRuntimeCard
               busy={busy}
               gameBusy={gameBusy}
@@ -265,7 +200,7 @@ export function GameHookSettingsSection({
               lastHotplugReport={lastHotplugReport}
               transitioning={transitioning}
               hookReady={hookReady}
-              onAttach={() => void handleAttach()}
+              onAttach={() => void runAfterSave(onAttachGameHook)}
               onDetach={() => void onDetachGameHook()}
               onSyncHotplug={(forceFullReload) => void onSyncGameHotplug(forceFullReload)}
             />
@@ -277,7 +212,9 @@ export function GameHookSettingsSection({
         <HotplugNoticeDialog
           busy={busy || gameBusy}
           onBack={() => setNoticeOpen(false)}
-          onConfirmEnable={() => void handleConfirmEnableHotplug()}
+          onConfirmEnable={async () => {
+            if (await onSetHotplugEnabled(true)) setNoticeOpen(false);
+          }}
         />
       )}
     </>

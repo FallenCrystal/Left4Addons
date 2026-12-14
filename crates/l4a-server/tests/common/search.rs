@@ -3,22 +3,32 @@ use axum::http::StatusCode;
 use l4a_protocol::SearchResponse;
 use l4a_server::upstream::{
     MockWorkshopUpstream, SteamSearchRequest, WorkshopObservation, WorkshopQueryPage,
-    QUERY_TYPE_RANKED_BY_TREND,
+    MATCHING_FILE_TYPE_ITEMS, QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TREND,
 };
 
-pub async fn search_result_ids(app: &axum::Router, params: &str) -> (u64, Vec<u64>) {
-    let uri = if params.is_empty() {
+pub fn ids_of(resp: &SearchResponse) -> Vec<u64> {
+    resp.items.iter().map(|i| i.workshop_id.0).collect()
+}
+
+fn search_uri(params: &str) -> String {
+    if params.is_empty() {
         "/api/v1/items/search".to_string()
     } else {
         format!("/api/v1/items/search?{params}")
-    };
-    let response: SearchResponse = get_json(app, &uri).await;
-    let ids = response
-        .items
-        .iter()
-        .map(|item| item.workshop_id.0)
-        .collect();
-    (response.total, ids)
+    }
+}
+
+pub async fn search_result_ids(app: &axum::Router, params: &str) -> (u64, Vec<u64>) {
+    let resp: SearchResponse = get_json(app, &search_uri(params)).await;
+    (resp.total, ids_of(&resp))
+}
+
+pub async fn assert_cat(app: &axum::Router, params: &str, ids: &[u64]) {
+    assert_eq!(
+        search_result_ids(app, params).await,
+        (ids.len() as u64, ids.to_vec()),
+        "{params}"
+    );
 }
 
 pub async fn search_with_mode(
@@ -27,24 +37,44 @@ pub async fn search_with_mode(
     headers: Vec<(&str, &str)>,
 ) -> (StatusCode, Option<String>, SearchResponse) {
     let (status, resp_headers, bytes) = raw_request(app, "GET", uri, headers, None).await;
-    let mode = resp_headers
-        .get("x-l4a-search-mode")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let source = resp_headers
-        .get("x-l4a-search-source")
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
+    let hdr = |k| {
+        resp_headers
+            .get(k)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let (mode, source) = (hdr("x-l4a-search-mode"), hdr("x-l4a-search-source"));
     if let Some(ref m) = mode {
         let expected_source = if m == "steam" { "steam" } else { "catalog" };
         assert_eq!(
             source.as_deref(),
             Some(expected_source),
-            "X-L4A-Search-Source mismatch for mode={m} uri={uri}"
+            "source mismatch for mode={m} uri={uri}"
         );
     }
-    let body: SearchResponse = serde_json::from_slice(&bytes).unwrap();
-    (status, mode, body)
+    (status, mode, serde_json::from_slice(&bytes).unwrap())
+}
+
+pub async fn search_mode(
+    app: &axum::Router,
+    params: &str,
+) -> (StatusCode, Option<String>, SearchResponse) {
+    search_with_mode(app, &search_uri(params), vec![]).await
+}
+
+pub async fn assert_q(
+    app: &axum::Router,
+    params: &str,
+    expected_mode: &str,
+    expected_total: u64,
+    expected_ids: &[u64],
+) -> SearchResponse {
+    let (status, mode, resp) = search_mode(app, params).await;
+    assert_eq!(status, StatusCode::OK, "{params}");
+    assert_eq!(mode.as_deref(), Some(expected_mode), "{params}");
+    assert_eq!(resp.total, expected_total, "{params}");
+    assert_eq!(ids_of(&resp), expected_ids, "{params}");
+    resp
 }
 
 pub fn steam_req(
@@ -67,6 +97,65 @@ pub fn steam_req(
         days: (query_type == QUERY_TYPE_RANKED_BY_TREND).then_some(7),
         search_text_target: None,
     }
+}
+
+pub fn text_req(q: &str, language: i32) -> SteamSearchRequest {
+    steam_req(
+        QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+        MATCHING_FILE_TYPE_ITEMS,
+        1,
+        30,
+        Some(q),
+        None,
+        language,
+    )
+}
+
+pub fn insert_page(
+    upstream: &MockWorkshopUpstream,
+    req: SteamSearchRequest,
+    total: u64,
+    next_cursor: Option<&str>,
+    outcomes: Vec<WorkshopObservation>,
+) {
+    upstream.insert_search_page(
+        req,
+        WorkshopQueryPage {
+            total,
+            next_cursor: next_cursor.map(str::to_owned),
+            outcomes,
+        },
+    );
+}
+
+pub fn insert_text_page(
+    upstream: &MockWorkshopUpstream,
+    q: &str,
+    language: i32,
+    outcomes: Vec<WorkshopObservation>,
+) {
+    let total = outcomes.len() as u64;
+    insert_page(upstream, text_req(q, language), total, None, outcomes);
+}
+
+pub fn insert_query_items(
+    upstream: &MockWorkshopUpstream,
+    query_type: u32,
+    cursor: &str,
+    next_cursor: Option<&str>,
+    total: u64,
+    outcomes: Vec<WorkshopObservation>,
+) {
+    upstream.insert_query_page(
+        query_type,
+        MATCHING_FILE_TYPE_ITEMS,
+        cursor,
+        WorkshopQueryPage {
+            total,
+            next_cursor: next_cursor.map(str::to_owned),
+            outcomes,
+        },
+    );
 }
 
 pub fn insert_steam_search_results(

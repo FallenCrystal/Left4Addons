@@ -50,22 +50,18 @@ fn get_steam_install_paths() -> Vec<PathBuf> {
 
             let hkcu = RegKey::predef(HKEY_CURRENT_USER);
             if let Ok(key) = hkcu.open_subkey(r"Software\Valve\Steam") {
-                if let Ok(val) = key.get_value::<String, _>("SteamPath") {
-                    paths.push(PathBuf::from(val));
-                }
-                if let Ok(val) = key.get_value::<String, _>("InstallPath") {
-                    paths.push(PathBuf::from(val));
+                for name in ["SteamPath", "InstallPath"] {
+                    if let Ok(val) = key.get_value::<String, _>(name) {
+                        paths.push(PathBuf::from(val));
+                    }
                 }
             }
             let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-            if let Ok(key) = hklm.open_subkey(r"SOFTWARE\WOW6432Node\Valve\Steam") {
-                if let Ok(val) = key.get_value::<String, _>("InstallPath") {
-                    paths.push(PathBuf::from(val));
-                }
-            }
-            if let Ok(key) = hklm.open_subkey(r"SOFTWARE\Valve\Steam") {
-                if let Ok(val) = key.get_value::<String, _>("InstallPath") {
-                    paths.push(PathBuf::from(val));
+            for subkey in [r"SOFTWARE\WOW6432Node\Valve\Steam", r"SOFTWARE\Valve\Steam"] {
+                if let Ok(key) = hklm.open_subkey(subkey) {
+                    if let Ok(val) = key.get_value::<String, _>("InstallPath") {
+                        paths.push(PathBuf::from(val));
+                    }
                 }
             }
         }
@@ -214,6 +210,10 @@ fn find_child_case_insensitive(dir: &Path, name: &str) -> Option<PathBuf> {
     direct.exists().then_some(direct)
 }
 
+fn child_or_default(parent: &Path, name: &str) -> PathBuf {
+    find_child_case_insensitive(parent, name).unwrap_or_else(|| parent.join(name))
+}
+
 fn paths_from_game_root(game_root: &Path, explicit_exe: Option<PathBuf>) -> Option<L4d2GamePaths> {
     if !game_root.is_dir() {
         return None;
@@ -222,14 +222,10 @@ fn paths_from_game_root(game_root: &Path, explicit_exe: Option<PathBuf>) -> Opti
         Some(exe) if exe.is_file() => exe,
         _ => find_child_case_insensitive(game_root, "left4dead2.exe").filter(|p| p.is_file())?,
     };
-    let mod_dir = find_child_case_insensitive(game_root, "left4dead2")
-        .unwrap_or_else(|| game_root.join("left4dead2"));
-    let addons_dir =
-        find_child_case_insensitive(&mod_dir, "addons").unwrap_or_else(|| mod_dir.join("addons"));
-    let workshop_dir = find_child_case_insensitive(&addons_dir, "workshop")
-        .unwrap_or_else(|| addons_dir.join("workshop"));
-    let addonlist_path = find_child_case_insensitive(&mod_dir, "addonlist.txt")
-        .unwrap_or_else(|| mod_dir.join("addonlist.txt"));
+    let mod_dir = child_or_default(game_root, "left4dead2");
+    let addons_dir = child_or_default(&mod_dir, "addons");
+    let workshop_dir = child_or_default(&addons_dir, "workshop");
+    let addonlist_path = child_or_default(&mod_dir, "addonlist.txt");
     Some(L4d2GamePaths {
         game_root: game_root.to_path_buf(),
         exe_path,
@@ -302,60 +298,38 @@ pub fn resolve_l4d2_game_paths(
     None
 }
 
+fn find_steam_exe_in_dir(dir: &Path) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    let names: &[&str] = &["steam.exe"];
+    #[cfg(not(target_os = "windows"))]
+    let names: &[&str] = &["steam.sh", "steam"];
+    names
+        .iter()
+        .filter_map(|name| find_child_case_insensitive(dir, name))
+        .find(|exe| exe.is_file())
+}
+
 /// Locate the local Steam client executable (`steam.exe` on Windows) when launching via Steam.
 /// Checks filesystem ancestors and standard install paths first before falling back to registry `InstallPath`.
 pub fn detect_steam_exe_path(hint_dir: Option<&Path>) -> Option<PathBuf> {
-    if let Some(dir) = hint_dir {
-        for ancestor in dir.ancestors() {
-            #[cfg(target_os = "windows")]
-            if let Some(exe) = find_child_case_insensitive(ancestor, "steam.exe") {
-                if exe.is_file() {
-                    return Some(exe);
-                }
-            }
-            #[cfg(not(target_os = "windows"))]
-            for name in ["steam.sh", "steam"] {
-                if let Some(exe) = find_child_case_insensitive(ancestor, name) {
-                    if exe.is_file() {
-                        return Some(exe);
-                    }
-                }
-            }
-        }
+    if let Some(found) = hint_dir.and_then(|dir| dir.ancestors().find_map(find_steam_exe_in_dir)) {
+        return Some(found);
     }
 
     #[cfg(target_os = "windows")]
-    for p in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
-        let root = Path::new(p);
-        if root.is_dir() {
-            if let Some(exe) = find_child_case_insensitive(root, "steam.exe") {
-                if exe.is_file() {
-                    return Some(exe);
-                }
-            }
-        }
+    if let Some(found) = [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"]
+        .into_iter()
+        .map(Path::new)
+        .filter(|root| root.is_dir())
+        .find_map(find_steam_exe_in_dir)
+    {
+        return Some(found);
     }
 
-    for root in get_steam_install_paths() {
-        if !root.is_dir() {
-            continue;
-        }
-        #[cfg(target_os = "windows")]
-        if let Some(exe) = find_child_case_insensitive(&root, "steam.exe") {
-            if exe.is_file() {
-                return Some(exe);
-            }
-        }
-        #[cfg(not(target_os = "windows"))]
-        for name in ["steam.sh", "steam"] {
-            if let Some(exe) = find_child_case_insensitive(&root, name) {
-                if exe.is_file() {
-                    return Some(exe);
-                }
-            }
-        }
-    }
-    None
+    get_steam_install_paths()
+        .into_iter()
+        .filter(|root| root.is_dir())
+        .find_map(|root| find_steam_exe_in_dir(&root))
 }
 
 #[cfg(test)]

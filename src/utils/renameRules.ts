@@ -89,18 +89,12 @@ function clampStemToPathLimit(stem: string, baseDir: string): string {
     }
   }
 
-  let truncated = chars.slice(0, best).join('').replace(/[.\s]+$/g, '');
-  if (!truncated) {
-    truncated = chars[0];
-  }
+  let truncated = chars.slice(0, best).join('').replace(/[.\s]+$/g, '') || chars[0];
   if (WIN_RESERVED_RE.test(truncated.split('.', 1)[0])) {
     const prefixed = Array.from(`_${truncated}`);
     while (prefixed.length > 1 && !fits(prefixed.join(''))) {
       prefixed.pop();
-      while (
-        prefixed.length > 1 &&
-        (prefixed[prefixed.length - 1] === '.' || prefixed[prefixed.length - 1] === ' ')
-      ) {
+      while (prefixed.length > 1 && /[.\s]/.test(prefixed[prefixed.length - 1])) {
         prefixed.pop();
       }
     }

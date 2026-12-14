@@ -1,6 +1,8 @@
 import type { AddonSummary, BundleRecord, MapEntry } from '../../api/ipc';
 import {
+  collectAddonKnownTitles,
   getFilteredAddonFallbackCover,
+  isCardTitleRedacted,
   resolveLibraryAddonCardFilter,
   resolveLibraryAddonDetailFilter,
   type FilterLookupSource,
@@ -26,12 +28,10 @@ export interface BundleCoverPresentation extends FilterEvaluationDisplay {
 }
 
 function memberTitleOverlapsBundleName(member: AddonSummary, bundleNameLower: string): boolean {
-  const candidates = [member.title, member.workshopTitle, member.addonTitle]
-    .map((s) => s?.trim().toLowerCase())
-    .filter((s): s is string => Boolean(s));
-  return candidates.some(
-    (c) => c === bundleNameLower || c.includes(bundleNameLower) || bundleNameLower.includes(c),
-  );
+  return collectAddonKnownTitles(member).some((raw) => {
+    const c = raw.toLowerCase();
+    return c === bundleNameLower || c.includes(bundleNameLower) || bundleNameLower.includes(c);
+  });
 }
 
 export function resolveBundleCoverPresentation(
@@ -44,41 +44,31 @@ export function resolveBundleCoverPresentation(
     forceShowHiddenCards?: boolean;
   },
 ): BundleCoverPresentation {
-  const entries = visibleMembers.map((member) => ({
-    member,
-    state: resolveLibraryAddonCardFilter(member, filterCtx, {
-      forceShowHiddenCards: options?.forceShowHiddenCards,
-    }),
-  }));
-  const eligible = entries.filter(
-    (entry) => !entry.state.hiddenCard || options?.forceShowHiddenCards,
-  );
+  const cardFilterOpts = { forceShowHiddenCards: options?.forceShowHiddenCards };
+  const eligible = visibleMembers
+    .map((member) => ({
+      member,
+      state: resolveLibraryAddonCardFilter(member, filterCtx, cardFilterOpts),
+    }))
+    .filter((entry) => !entry.state.hiddenCard || options?.forceShowHiddenCards);
 
-  const memberNeedsTitleRedaction = (state: CardFilterState): boolean =>
-    state.redactTitle ||
-    ((state.blurWholeCard || state.hiddenCard) && (!state.flagged || state.titleSensitive));
-
-  let redactTitle =
-    eligible.length > 0 && eligible.some((e) => memberNeedsTitleRedaction(e.state));
+  let redactTitle = eligible.length > 0 && eligible.some((e) => isCardTitleRedacted(e.state));
 
   if (!redactTitle && options?.allMembers && options.allMembers.length > 0) {
     const bundleNameLower = options.bundleName?.trim().toLowerCase() ?? '';
     const visibleIdSet = new Set(eligible.map((e) => e.member.id));
-    const omittedTitleSensitiveMembers = options.allMembers.filter((member) => {
-      if (visibleIdSet.has(member.id)) return false;
-      const state = resolveLibraryAddonCardFilter(member, filterCtx, {
-        forceShowHiddenCards: options.forceShowHiddenCards,
-      });
-      return memberNeedsTitleRedaction(state);
-    });
+    const omittedTitleSensitiveMembers = options.allMembers.filter(
+      (member) =>
+        !visibleIdSet.has(member.id) &&
+        isCardTitleRedacted(resolveLibraryAddonCardFilter(member, filterCtx, cardFilterOpts)),
+    );
     if (omittedTitleSensitiveMembers.length > 0 && bundleNameLower) {
       const omittedMatches = omittedTitleSensitiveMembers.some((m) =>
         memberTitleOverlapsBundleName(m, bundleNameLower),
       );
       const safeVisibleMatches = eligible.some(
         (e) =>
-          !memberNeedsTitleRedaction(e.state) &&
-          memberTitleOverlapsBundleName(e.member, bundleNameLower),
+          !isCardTitleRedacted(e.state) && memberTitleOverlapsBundleName(e.member, bundleNameLower),
       );
       if (omittedMatches || !safeVisibleMatches) {
         redactTitle = true;
@@ -87,7 +77,8 @@ export function resolveBundleCoverPresentation(
   }
 
   const author = eligible.find((e) => !e.state.redactMeta && e.member.author?.trim())?.member.author;
-  const redactAuthor = !author && eligible.some((e) => e.state.redactMeta && e.member.author?.trim());
+  const redactAuthor =
+    !author && eligible.some((e) => e.state.redactMeta && e.member.author?.trim());
   const effectiveBlurWholeCard =
     eligible.length > 0 && eligible.every((e) => e.state.blurWholeCard);
   const anyPendingBlur =
@@ -104,8 +95,9 @@ export function resolveBundleCoverPresentation(
     withCover[0];
 
   const presentationForCover = (ownerState?: CardFilterState) => {
-    const coverMode: CoverFilterMode =
-      effectiveBlurWholeCard ? 'hide' : (ownerState?.coverMode ?? 'none');
+    const coverMode: CoverFilterMode = effectiveBlurWholeCard
+      ? 'hide'
+      : (ownerState?.coverMode ?? 'none');
     const coverPendingEvaluation = ownerState?.pendingEvaluation ?? false;
     return {
       coverMode,
@@ -141,9 +133,11 @@ export function resolveBundleCoverPresentation(
         m.localCoverImage?.trim() === fallbackBundleCover,
     );
     if (bundleOwner) {
-      const bundleOwnerState = resolveLibraryAddonCardFilter(bundleOwner, filterCtx, {
-        forceShowHiddenCards: options?.forceShowHiddenCards,
-      });
+      const bundleOwnerState = resolveLibraryAddonCardFilter(
+        bundleOwner,
+        filterCtx,
+        cardFilterOpts,
+      );
       if (!bundleOwnerState.hiddenCard || options?.forceShowHiddenCards) {
         return {
           ...presentationForCover(bundleOwnerState),
@@ -158,16 +152,27 @@ export function resolveBundleCoverPresentation(
     }
   }
 
-  return {
-    ...presentationForCover(),
-    ownerMember: eligible[0]?.member,
-  };
+  return { ...presentationForCover(), ownerMember: eligible[0]?.member };
 }
 
 export interface FilteredBundleMapItem extends FilterEvaluationDisplay {
   map: MapEntry;
   coverMode: CoverFilterMode;
   redactText: boolean;
+}
+
+function toFilteredMapItem(
+  map: MapEntry,
+  coverMode: CoverFilterMode,
+  detail: DetailFilterState,
+): FilteredBundleMapItem {
+  return {
+    map,
+    coverMode,
+    pendingEvaluation: detail.pendingEvaluation,
+    failureDisplay: detail.failureDisplay,
+    redactText: detail.redactText,
+  };
 }
 
 export function buildFilteredAddonMaps(
@@ -186,13 +191,7 @@ export function buildFilteredAddonMaps(
         ? detail.imageModeAt(imgIdx)
         : detail.mapCoverMode
       : 'none';
-    return {
-      map,
-      coverMode,
-      pendingEvaluation: detail.pendingEvaluation,
-      failureDisplay: detail.failureDisplay,
-      redactText: detail.redactText,
-    };
+    return toFilteredMapItem(map, coverMode, detail);
   });
 }
 
@@ -202,8 +201,7 @@ export function buildFilteredBundleMaps(
   allMembers: readonly AddonSummary[],
   filterCtx: FilterLookupSource,
 ): FilteredBundleMapItem[] {
-  const anyMemberHasMaps = allMembers.some((m) => m.maps.length > 0);
-  if (anyMemberHasMaps) {
+  if (allMembers.some((m) => m.maps.length > 0)) {
     const seenCodes = new Set<string>();
     const out: FilteredBundleMapItem[] = [];
     for (const member of visibleMembers) {
@@ -219,13 +217,9 @@ export function buildFilteredBundleMaps(
 
   if (bundle.maps.length > 0 && visibleMembers.length > 0) {
     const detail = resolveLibraryAddonDetailFilter(visibleMembers[0], filterCtx);
-    return bundle.maps.map((map) => ({
-      map,
-      coverMode: map.imagePath?.trim() ? detail.mapCoverMode : 'none',
-      pendingEvaluation: detail.pendingEvaluation,
-      failureDisplay: detail.failureDisplay,
-      redactText: detail.redactText,
-    }));
+    return bundle.maps.map((map) =>
+      toFilteredMapItem(map, map.imagePath?.trim() ? detail.mapCoverMode : 'none', detail),
+    );
   }
 
   return [];

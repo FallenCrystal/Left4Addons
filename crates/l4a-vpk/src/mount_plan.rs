@@ -1,7 +1,7 @@
 use crate::dummy::{inspect_dummy_vpk, DummyInspection};
 use crate::kv::parse_key_values;
 use crate::metadata::{decode_vpk_text, extract_mission_info_from_kv};
-use crate::reader::{parse_vpk, read_vpk_entry_from_path, VpkArchive, VpkEntry, VpkReadError};
+use crate::reader::{parse_vpk, VpkArchive, VpkEntry, VpkReadError};
 use l4a_protocol::{head_mounted_vpks, win_vpk_paths_eq, HotplugVpkScope, HotplugVpkScopeEntry};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -149,13 +149,11 @@ fn append_mission_map_codes(
     out_codes: &mut Vec<String>,
 ) {
     for key in mission_keys {
-        if let Some(entry) = archive.entries.get(key) {
-            if let Ok(bytes) = read_vpk_entry_from_path(path, &mut archive.file, entry) {
-                let kv = parse_key_values(&decode_vpk_text(&bytes));
-                let (parsed_maps, _) = extract_mission_info_from_kv(&kv);
-                for m in parsed_maps {
-                    push_unique_custom_map(out_codes, m.code.trim().to_ascii_lowercase());
-                }
+        if let Some(bytes) = archive.read_entry_bytes(path, key) {
+            let kv = parse_key_values(&decode_vpk_text(&bytes));
+            let (parsed_maps, _) = extract_mission_info_from_kv(&kv);
+            for m in parsed_maps {
+                push_unique_custom_map(out_codes, m.code.trim().to_ascii_lowercase());
             }
         }
     }
@@ -221,8 +219,8 @@ pub struct InGameVpkMountPlan {
     pub restricted_mounted_vpks: Vec<String>,
 }
 
-fn same_vpk_path(a: &str, b: &str) -> bool {
-    win_vpk_paths_eq(a, b)
+fn has_vpk_path(paths: &[String], target: &str) -> bool {
+    paths.iter().any(|p| win_vpk_paths_eq(p, target))
 }
 
 impl VpkMountScope {
@@ -258,8 +256,7 @@ pub fn vpk_backs_active_custom_map(
     let Some(crc) = scope.companion_crc() else {
         return false;
     };
-    let companion_maps = campaign_maps_by_companion_crc(all_enabled_vpks, &HashSet::from([crc]));
-    companion_maps
+    campaign_maps_by_companion_crc(all_enabled_vpks, &HashSet::from([crc]))
         .get(&crc)
         .is_some_and(|codes| codes.iter().any(|c| c == &map_norm))
 }
@@ -316,12 +313,15 @@ pub fn inspect_hotplug_vpk_scopes(
     let inspected: Vec<_> = paths
         .iter()
         .map(|path| {
-            let scope = if Path::new(path).is_file() {
-                inspect_vpk_mount_scope(Path::new(path))
+            let candidate = if Path::new(path).is_file() {
+                path.clone()
             } else {
-                inspect_vpk_mount_scope(Path::new(&format!("{path}.disabled")))
+                format!("{path}.disabled")
             };
-            (path.clone(), scope.ok())
+            (
+                path.clone(),
+                inspect_vpk_mount_scope(Path::new(&candidate)).ok(),
+            )
         })
         .collect();
     let companion_maps = collect_companion_maps(
@@ -384,11 +384,8 @@ pub fn plan_in_game_vpk_mounts_with_policy(
     if map_unknown_loading && restricts_addons {
         let mut restricted_mounted = Vec::new();
         for mounted in already_mounted_vpks {
-            if (candidates.iter().any(|c| same_vpk_path(c, mounted))
-                || all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted)))
-                && !restricted_mounted
-                    .iter()
-                    .any(|m: &String| same_vpk_path(m, mounted))
+            if (has_vpk_path(candidates, mounted) || has_vpk_path(all_enabled_vpks, mounted))
+                && !has_vpk_path(&restricted_mounted, mounted)
             {
                 restricted_mounted.push(mounted.clone());
             }
@@ -420,8 +417,8 @@ pub fn plan_in_game_vpk_mounts_with_policy(
         &[]
     };
     for mounted in extra_mounted {
-        if !eval_items.iter().any(|(p, _)| same_vpk_path(p, mounted))
-            && all_enabled_vpks.iter().any(|e| same_vpk_path(e, mounted))
+        if !eval_items.iter().any(|(p, _)| win_vpk_paths_eq(p, mounted))
+            && has_vpk_path(all_enabled_vpks, mounted)
         {
             eval_items.push((mounted.clone(), false));
         }
@@ -430,11 +427,8 @@ pub fn plan_in_game_vpk_mounts_with_policy(
     let inspected: Vec<_> = eval_items
         .into_iter()
         .map(|(path_str, is_candidate)| {
-            let is_head_mounted = head_mounted.iter().any(|m| same_vpk_path(m, &path_str));
-            let is_any_mounted = is_head_mounted
-                || already_mounted_vpks
-                    .iter()
-                    .any(|m| same_vpk_path(m, &path_str));
+            let is_head_mounted = has_vpk_path(head_mounted, &path_str);
+            let is_any_mounted = is_head_mounted || has_vpk_path(already_mounted_vpks, &path_str);
             let scope = if is_head_mounted && !evict_stray_campaigns && !restricts_addons {
                 None
             } else {
@@ -541,22 +535,20 @@ pub fn plan_in_game_vpk_mounts_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::writer::{write_vpk, VpkFileToWrite};
 
-    fn plan_in_game_vpk_mounts(
-        candidates: &[String],
-        all_enabled_vpks: &[String],
-        already_mounted_vpks: &[String],
-        current_map: &str,
-        evict_stray_campaigns: bool,
-    ) -> InGameVpkMountPlan {
-        plan_in_game_vpk_mounts_with_policy(
-            candidates,
-            all_enabled_vpks,
-            already_mounted_vpks,
-            current_map,
-            evict_stray_campaigns,
-            ServerAddonPolicy::default(),
-        )
+    fn write_test_vpk(path: &Path, entries: &[(&str, &str, &str, &[u8])]) -> String {
+        let files: Vec<_> = entries
+            .iter()
+            .map(|&(p, name, ext, bytes)| VpkFileToWrite {
+                ext: ext.into(),
+                path: p.into(),
+                filename: name.into(),
+                content: bytes.to_vec(),
+            })
+            .collect();
+        write_vpk(path, &files).unwrap();
+        path.to_string_lossy().into_owned()
     }
 
     #[test]
@@ -579,107 +571,71 @@ mod tests {
     #[test]
     fn plan_in_game_mounts_blocks_foreign_campaigns_and_companion_packs_while_allowing_global_skins(
     ) {
-        use crate::writer::{write_vpk, VpkFileToWrite};
         let dir = tempfile::tempdir().unwrap();
 
         // 1. Custom campaign VPK (`宜昌市`) bundling Nongfu Spring pain pills override
         let yichang_vpk = dir.path().join("yichang.vpk");
-        write_vpk(
+        let yichang_str = write_test_vpk(
             &yichang_vpk,
             &[
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "".into(),
-                    filename: "addoninfo".into(),
-                    content: b"\"AddonInfo\"\n{\n  \"addontitle\" \"Yichang\"\n}\n".to_vec(),
-                },
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "missions".into(),
-                    filename: "yichangshi".into(),
-                    content: b"\"mission\"\n{\n  \"Name\" \"Yichang\"\n  \"modes\" { \"coop\" { \"1\" { \"Map\" \"yichang01\" } } }\n}\n".to_vec(),
-                },
-                VpkFileToWrite {
-                    ext: "mdl".into(),
-                    path: "models/w_models/weapons".into(),
-                    filename: "w_eq_painpills".into(),
-                    content: b"IDST0_NONGFU".to_vec(),
-                },
+                ("", "addoninfo", "txt", br#""AddonInfo" { "addontitle" "Yichang" }"#),
+                (
+                    "missions",
+                    "yichangshi",
+                    "txt",
+                    br#""mission" { "Name" "Yichang" "modes" { "coop" { "1" { "Map" "yichang01" } } } }"#,
+                ),
+                ("models/w_models/weapons", "w_eq_painpills", "mdl", b"IDST0_NONGFU"),
             ],
-        )
-        .unwrap();
+        );
 
         // 2. Multi-part campaign (`Last Breath`) where Part 1 has `missions/*.txt` and Part 2
         //    (`Last Breath Content`) has NO `missions/*.txt` or `.bsp`, only identical `addoninfo.txt`!
         let shared_lb_addoninfo =
-            b"\"AddonInfo\"\n{\n  \"addontitle\" \"Last Breath\"\n  \"addonauthor\" \"jaiz\"\n}\n"
-                .to_vec();
+            br#""AddonInfo" { "addontitle" "Last Breath" "addonauthor" "jaiz" }"#;
         let lb_part1 = dir.path().join("lastbreath_part1.vpk");
-        write_vpk(
+        let lb_part1_str = write_test_vpk(
             &lb_part1,
             &[
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "".into(),
-                    filename: "addoninfo".into(),
-                    content: shared_lb_addoninfo.clone(),
-                },
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "missions".into(),
-                    filename: "lastbreath_missions".into(),
-                    content: b"\"mission\"\n{\n  \"Name\" \"LastBreath\"\n  \"modes\" { \"coop\" { \"1\" { \"Map\" \"lb_m1\" } } }\n}\n".to_vec(),
-                },
+                ("", "addoninfo", "txt", shared_lb_addoninfo),
+                (
+                    "missions",
+                    "lastbreath_missions",
+                    "txt",
+                    br#""mission" { "Name" "LastBreath" "modes" { "coop" { "1" { "Map" "lb_m1" } } } }"#,
+                ),
             ],
-        )
-        .unwrap();
+        );
 
         let lb_content = dir.path().join("lastbreath_content.vpk");
-        write_vpk(
+        let lb_content_str = write_test_vpk(
             &lb_content,
             &[
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "".into(),
-                    filename: "addoninfo".into(),
-                    content: shared_lb_addoninfo,
-                },
-                VpkFileToWrite {
-                    ext: "mdl".into(),
-                    path: "models/props".into(),
-                    filename: "lb_prop".into(),
-                    content: b"IDST0_LB".to_vec(),
-                },
+                ("", "addoninfo", "txt", shared_lb_addoninfo),
+                ("models/props", "lb_prop", "mdl", b"IDST0_LB"),
             ],
-        )
-        .unwrap();
+        );
 
         // 3. Normal global weapon/survivor model VPK (`eAddonType == 0`)
         let ak47_skin = dir.path().join("ak47_skin.vpk");
-        write_vpk(
+        let ak47_str = write_test_vpk(
             &ak47_skin,
             &[
-                VpkFileToWrite {
-                    ext: "txt".into(),
-                    path: "".into(),
-                    filename: "addoninfo".into(),
-                    content: b"\"AddonInfo\"\n{\n  \"addontitle\" \"AK47 Skin\"\n}\n".to_vec(),
-                },
-                VpkFileToWrite {
-                    ext: "mdl".into(),
-                    path: "models/weapons".into(),
-                    filename: "v_rifle_ak47".into(),
-                    content: b"IDST0_AK".to_vec(),
-                },
+                (
+                    "",
+                    "addoninfo",
+                    "txt",
+                    br#""AddonInfo" { "addontitle" "AK47 Skin" }"#,
+                ),
+                ("models/weapons", "v_rifle_ak47", "mdl", b"IDST0_AK"),
             ],
-        )
-        .unwrap();
+        );
 
         let all_enabled = vec![
-            yichang_vpk.to_string_lossy().into_owned(),
-            lb_part1.to_string_lossy().into_owned(),
-            lb_content.to_string_lossy().into_owned(),
-            ak47_skin.to_string_lossy().into_owned(),
+            yichang_str.clone(),
+            lb_part1_str.clone(),
+            lb_content_str.clone(),
+            ak47_str.clone(),
         ];
 
         let scopes = inspect_hotplug_vpk_scopes(&all_enabled, &all_enabled);
@@ -692,61 +648,59 @@ mod tests {
         assert_eq!(scopes[2].scope, scopes[1].scope);
         assert_eq!(scopes[3].scope, HotplugVpkScope::Global);
 
+        let plan = |cands: &[String],
+                    mounted: &[String],
+                    map: &str,
+                    evict: bool,
+                    policy: ServerAddonPolicy| {
+            plan_in_game_vpk_mounts_with_policy(cands, &all_enabled, mounted, map, evict, policy)
+        };
+        let default_policy = ServerAddonPolicy::default();
+
         // On official map `c2m1_highway`: ONLY `ak47_skin.vpk` mounts; all campaigns & companion packs defer!
-        let plan_official =
-            plan_in_game_vpk_mounts(&all_enabled, &all_enabled, &[], "c2m1_highway", false);
-        assert_eq!(
-            plan_official.mount_vpks,
-            vec![ak47_skin.to_string_lossy().into_owned()]
-        );
+        let plan_official = plan(&all_enabled, &[], "c2m1_highway", false, default_policy);
+        assert_eq!(plan_official.mount_vpks, vec![ak47_str.clone()]);
         assert_eq!(plan_official.deferred_selective_vpks.len(), 3);
 
         // On custom map `lb_m1`: `ak47_skin` + `lb_part1` + companion `lb_content` mount; `yichang` defers!
-        let plan_lb = plan_in_game_vpk_mounts(&all_enabled, &all_enabled, &[], "lb_m1", false);
+        let plan_lb = plan(&all_enabled, &[], "lb_m1", false, default_policy);
         assert_eq!(
             plan_lb.mount_vpks,
             vec![
-                lb_part1.to_string_lossy().into_owned(),
-                lb_content.to_string_lossy().into_owned(),
-                ak47_skin.to_string_lossy().into_owned(),
+                lb_part1_str.clone(),
+                lb_content_str.clone(),
+                ak47_str.clone()
             ]
         );
-        assert_eq!(
-            plan_lb.deferred_selective_vpks,
-            vec![yichang_vpk.to_string_lossy().into_owned()]
-        );
+        assert_eq!(plan_lb.deferred_selective_vpks, vec![yichang_str.clone()]);
 
         // With `evict_stray_campaigns = true` on `c2m1_highway`, an accidentally mounted `yichang.vpk` is evicted!
-        let plan_evict = plan_in_game_vpk_mounts(
+        let plan_evict = plan(
             &all_enabled,
-            &all_enabled,
-            std::slice::from_ref(&all_enabled[0]),
+            std::slice::from_ref(&yichang_str),
             "c2m1_highway",
             true,
+            default_policy,
         );
-        assert_eq!(
-            plan_evict.mount_vpks,
-            vec![ak47_skin.to_string_lossy().into_owned()]
-        );
+        assert_eq!(plan_evict.mount_vpks, vec![ak47_str.clone()]);
         assert_eq!(
             plan_evict.stray_mounted_campaign_vpks,
-            vec![yichang_vpk.to_string_lossy().into_owned()]
+            vec![yichang_str.clone()]
         );
 
         // Under default Versus (`server_vanilla_mode: true`) on official map `c2m1_highway`:
         // ALL third-party addons (including global `ak47_skin.vpk`) are blocked, and any previously
         // mounted global skin is scheduled for eviction (`restricted_mounted_vpks`)!
-        let ak47_str = ak47_skin.to_string_lossy().into_owned();
-        let plan_versus_official = plan_in_game_vpk_mounts_with_policy(
-            &all_enabled,
+        let versus = ServerAddonPolicy {
+            server_vanilla_mode: true,
+            sv_pure_level: 0,
+        };
+        let plan_versus_official = plan(
             &all_enabled,
             std::slice::from_ref(&ak47_str),
             "c2m1_highway",
             false,
-            ServerAddonPolicy {
-                server_vanilla_mode: true,
-                sv_pure_level: 0,
-            },
+            versus,
         );
         assert!(plan_versus_official.mount_vpks.is_empty());
         assert_eq!(
@@ -761,23 +715,10 @@ mod tests {
         // Under default Versus (`server_vanilla_mode: true`) on custom campaign map `lb_m1`:
         // Active campaign (`lb_part1` + companion `lb_content`) stays allowed per `addonconfig.cfg`,
         // while global replacement `ak47_skin` is still blocked!
-        let plan_versus_custom_map = plan_in_game_vpk_mounts_with_policy(
-            &all_enabled,
-            &all_enabled,
-            &[],
-            "lb_m1",
-            false,
-            ServerAddonPolicy {
-                server_vanilla_mode: true,
-                sv_pure_level: 0,
-            },
-        );
+        let plan_versus_custom_map = plan(&all_enabled, &[], "lb_m1", false, versus);
         assert_eq!(
             plan_versus_custom_map.mount_vpks,
-            vec![
-                lb_part1.to_string_lossy().into_owned(),
-                lb_content.to_string_lossy().into_owned(),
-            ]
+            vec![lb_part1_str, lb_content_str]
         );
         assert_eq!(
             plan_versus_custom_map.deferred_server_restricted_vpks,
@@ -785,36 +726,29 @@ mod tests {
         );
 
         // Under `sv_pure 2` even with incremental empty `candidates`, already-mounted `ak47_skin` is evicted!
-        let plan_sv_pure_2 = plan_in_game_vpk_mounts_with_policy(
+        let sv_pure_2 = ServerAddonPolicy {
+            server_vanilla_mode: false,
+            sv_pure_level: 2,
+        };
+        let plan_sv_pure_2 = plan(
             &[],
-            &all_enabled,
             std::slice::from_ref(&ak47_str),
             "c1m1_hotel",
             false,
-            ServerAddonPolicy {
-                server_vanilla_mode: false,
-                sv_pure_level: 2,
-            },
+            sv_pure_2,
         );
         assert!(plan_sv_pure_2.mount_vpks.is_empty());
-        assert_eq!(plan_sv_pure_2.restricted_mounted_vpks, vec![ak47_str]);
+        assert_eq!(
+            plan_sv_pure_2.restricted_mounted_vpks,
+            vec![ak47_str.clone()]
+        );
 
         let mounted_with_active_tail = vec![
             all_enabled[1].clone(),
             r"G:\L4D2\left4dead2\pak01_dir.vpk".into(),
             all_enabled[2].clone(),
         ];
-        let plan_active_tail = plan_in_game_vpk_mounts_with_policy(
-            &[],
-            &all_enabled,
-            &mounted_with_active_tail,
-            "lb_m1",
-            false,
-            ServerAddonPolicy {
-                sv_pure_level: 2,
-                ..Default::default()
-            },
-        );
+        let plan_active_tail = plan(&[], &mounted_with_active_tail, "lb_m1", false, sv_pure_2);
         assert!(plan_active_tail.restricted_mounted_vpks.is_empty());
         assert!(plan_active_tail.mount_vpks.is_empty());
 
@@ -824,25 +758,21 @@ mod tests {
         let singleplayer_m_vpks = vec![
             r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\update\pak01_dir.vpk".to_string(),
             r"G:\SteamLibrary\steamapps\common\Left 4 Dead 2\left4dead2\pak01_dir.vpk".to_string(),
-            yichang_vpk.to_string_lossy().into_owned(),
+            yichang_str,
         ];
-        let plan_sp_tail = plan_in_game_vpk_mounts(
-            &all_enabled,
+        let plan_sp_tail = plan(
             &all_enabled,
             &singleplayer_m_vpks,
             "c2m1_highway",
             true,
+            default_policy,
         );
-        assert_eq!(
-            plan_sp_tail.mount_vpks,
-            vec![ak47_skin.to_string_lossy().into_owned()]
-        );
+        assert_eq!(plan_sp_tail.mount_vpks, vec![ak47_str.clone()]);
         // During LoadingMap (`current_map == ""`), foreign campaigns & companion packs MUST still be deferred!
-        let plan_loading_unknown_map =
-            plan_in_game_vpk_mounts(&all_enabled, &all_enabled, &[], "", false);
+        let plan_loading_unknown_map = plan(&all_enabled, &[], "", false, default_policy);
         assert_eq!(
             plan_loading_unknown_map.mount_vpks,
-            vec![ak47_skin.to_string_lossy().into_owned()],
+            vec![ak47_str],
             "empty current_map during LoadingMap grace window must not force-mount foreign campaigns at HEAD"
         );
         assert_eq!(plan_loading_unknown_map.deferred_selective_vpks.len(), 3);

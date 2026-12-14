@@ -243,20 +243,8 @@ impl CatalogSearchService {
             None
         };
 
-        let search_text = query
-            .query
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let search_text = trim_opt(query.query.as_deref());
         let sort_plan = sort.steam_plan(search_text.is_some());
-        let required_tags = query
-            .tag
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|tag| vec![tag.to_owned()])
-            .unwrap_or_default();
         let request = SteamSearchRequest {
             query_type: sort_plan.query_type,
             file_type: match query.file_type {
@@ -266,8 +254,8 @@ impl CatalogSearchService {
             page: pagination.page,
             num_per_page: pagination.size,
             search_text_target: search_text.as_ref().and(search_target.to_steam()),
-            search_text: search_text.clone(),
-            required_tags,
+            search_text,
+            required_tags: trim_opt(query.tag.as_deref()).into_iter().collect(),
             language: resolve_steam_language(
                 query.language.as_deref(),
                 accept_language,
@@ -364,76 +352,60 @@ impl CatalogSearchService {
         sync: &SyncSection,
         allow_fallback: bool,
     ) -> anyhow::Result<CatalogSearchOutput> {
-        match self.lookup_exact(wid, ctx, sync, allow_fallback).await? {
+        let (items, total) = match self.lookup_exact(wid, ctx, sync, allow_fallback).await? {
             ExactLookup::ReadThroughDisabled => {
                 if allow_fallback {
-                    self.run_local_only(query, exact_untyped_id, SearchExecutionMode::Catalog)
-                        .await
-                } else {
-                    Err(SearchServiceError::SteamUnavailable(
-                        "服务端已关闭 Steam 穿透查询 (sync.enable_read_through = false)，请改用 catalog 搜索源"
-                            .to_owned(),
-                    )
-                    .into())
+                    return self
+                        .run_local_only(query, exact_untyped_id, SearchExecutionMode::Catalog)
+                        .await;
                 }
+                return Err(SearchServiceError::SteamUnavailable(
+                    "服务端已关闭 Steam 穿透查询 (sync.enable_read_through = false)，请改用 catalog 搜索源"
+                        .to_owned(),
+                )
+                .into());
             }
             ExactLookup::Indexed => {
-                let matched = self
+                let items: Vec<_> = self
                     .load_exact_match(query, ctx.app_id, None, Some(wid))
-                    .await?;
-                let items: Vec<_> = matched.into_iter().collect();
+                    .await?
+                    .into_iter()
+                    .collect();
                 let total = items.len() as u64;
-                let items = items.into_iter().skip(pagination.offset).collect();
-                self.finish_search_with_current_restrictions(
-                    pagination.output(items, total, SearchExecutionMode::Steam),
-                    query,
-                    exact_untyped_id,
-                    ctx,
-                    allow_fallback,
-                )
-                .await
+                (items.into_iter().skip(pagination.offset).collect(), total)
             }
-            ExactLookup::LocalRestricted => {
-                self.finish_search_with_current_restrictions(
-                    pagination.output(Vec::new(), 0, SearchExecutionMode::Steam),
-                    query,
-                    exact_untyped_id,
-                    ctx,
-                    allow_fallback,
-                )
-                .await
-            }
+            ExactLookup::LocalRestricted => (Vec::new(), 0),
             ExactLookup::Steam(observation) => {
                 let items = self
                     .apply_local_overlay(query, ctx.app_id, observation.as_deref(), false)
                     .await?;
                 let total = items.len() as u64;
-                let items = items.into_iter().skip(pagination.offset).collect();
-                self.finish_search_with_current_restrictions(
-                    pagination.output(items, total, SearchExecutionMode::Steam),
-                    query,
-                    exact_untyped_id,
-                    ctx,
-                    allow_fallback,
-                )
-                .await
+                (items.into_iter().skip(pagination.offset).collect(), total)
             }
             ExactLookup::Unavailable(reason) => {
                 if allow_fallback {
-                    self.run_local_only(
-                        query,
-                        exact_untyped_id,
-                        SearchExecutionMode::CatalogFallback,
-                    )
-                    .await
-                } else {
-                    Err(SearchServiceError::SteamUnavailable(format!(
-                        "Steam 精确查询暂不可用: {reason}"
-                    ))
-                    .into())
+                    return self
+                        .run_local_only(
+                            query,
+                            exact_untyped_id,
+                            SearchExecutionMode::CatalogFallback,
+                        )
+                        .await;
                 }
+                return Err(SearchServiceError::SteamUnavailable(format!(
+                    "Steam 精确查询暂不可用: {reason}"
+                ))
+                .into());
             }
-        }
+        };
+        self.finish_search_with_current_restrictions(
+            pagination.output(items, total, SearchExecutionMode::Steam),
+            query,
+            exact_untyped_id,
+            ctx,
+            allow_fallback,
+        )
+        .await
     }
 
     async fn finish_search_with_current_restrictions(
@@ -483,4 +455,10 @@ impl CatalogSearchService {
             .await?;
         Ok(CatalogSearchOutput::from_response(resp, mode))
     }
+}
+
+fn trim_opt(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }

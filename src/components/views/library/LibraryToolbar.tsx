@@ -58,6 +58,9 @@ export interface LibraryToolbarProps {
   onToggleShowFilteredCards?: () => void;
 }
 
+const SORT_OPTIONS: LibrarySort[] = ['title', 'priority', 'size', 'enabled', 'disabled'];
+const SEGMENTED_SCOPES: LibraryScope[] = ['all', 'loading', 'workshop', 'disabled'];
+
 export function LibraryToolbar({
   query,
   onQueryChange,
@@ -91,13 +94,11 @@ export function LibraryToolbar({
 }: LibraryToolbarProps) {
   const { t } = useTranslation();
 
-  const allScopeOptions: Array<{ value: LibraryScope; label: string; count: number }> = [
-    { value: 'all', label: t('scope.all'), count: counts.all },
-    { value: 'loading', label: t('scope.loading'), count: counts.loading },
-    { value: 'workshop', label: t('scope.workshop'), count: counts.workshop },
-    { value: 'disabled', label: t('scope.disabled'), count: counts.disabled },
-  ];
-  const scopeOptions = allScopeOptions.filter((opt) => opt.value === 'all' || opt.count > 0);
+  const scopeOptions = SEGMENTED_SCOPES.map((value) => ({
+    value,
+    label: t(`scope.${value}`),
+    count: counts[value],
+  })).filter((opt) => opt.value === 'all' || opt.count > 0);
 
   return (
     <>
@@ -115,13 +116,7 @@ export function LibraryToolbar({
           ariaLabel={t('common.sort')}
           value={sortBy}
           onChange={onSortChange}
-          options={[
-            { value: 'title', label: t('sort.title') },
-            { value: 'priority', label: t('sort.priority') },
-            { value: 'size', label: t('sort.size') },
-            { value: 'enabled', label: t('sort.enabled') },
-            { value: 'disabled', label: t('sort.disabled') },
-          ]}
+          options={SORT_OPTIONS.map((value) => ({ value, label: t(`sort.${value}`) }))}
         />
 
         <IconButton
@@ -178,6 +173,7 @@ export function LibraryToolbar({
             options={contentTagOptions}
           />
         )}
+
         {hasCollapsibleBundles && !externalFilter && onToggleCollapseBundles && (
           <FilterChip
             label={t('library.collapseBundles')}
@@ -187,35 +183,31 @@ export function LibraryToolbar({
           />
         )}
 
-        {counts.updates > 0 && (
-          <FilterChip
-            label={t('scope.updates')}
-            count={counts.updates}
-            selected={scope === 'updates'}
-            tone={scope === 'updates' ? 'default' : 'tertiary'}
-            icon={<ArrowUpCircle size={14} />}
-            onClick={() => onScopeChange(scope === 'updates' ? 'all' : 'updates')}
-          />
-        )}
-
-        {counts.removed > 0 && (
-          <FilterChip
-            label={t('scope.removed')}
-            count={counts.removed}
-            selected={scope === 'removed'}
-            tone={scope === 'removed' ? 'default' : 'error'}
-            icon={<CloudOff size={14} />}
-            onClick={() => onScopeChange(scope === 'removed' ? 'all' : 'removed')}
-          />
+        {(
+          [
+            { key: 'updates', count: counts.updates, defaultTone: 'tertiary', icon: <ArrowUpCircle size={14} /> },
+            { key: 'removed', count: counts.removed, defaultTone: 'error', icon: <CloudOff size={14} /> },
+          ] as const
+        ).map(
+          (chip) =>
+            chip.count > 0 && (
+              <FilterChip
+                key={chip.key}
+                label={t(`scope.${chip.key}`)}
+                count={chip.count}
+                selected={scope === chip.key}
+                tone={scope === chip.key ? 'default' : chip.defaultTone}
+                icon={chip.icon}
+                onClick={() => onScopeChange(scope === chip.key ? 'all' : chip.key)}
+              />
+            ),
         )}
 
         {filteredOutCount > 0 && (
           <FilterChip
-            label={
-              showingFilteredCards
-                ? t('filter.filteredCountShowing', { count: filteredOutCount })
-                : t('filter.filteredCount', { count: filteredOutCount })
-            }
+            label={t(showingFilteredCards ? 'filter.filteredCountShowing' : 'filter.filteredCount', {
+              count: filteredOutCount,
+            })}
             selected={showingFilteredCards}
             tone={showingFilteredCards ? 'tertiary' : 'surface'}
             icon={<EyeOff size={14} />}

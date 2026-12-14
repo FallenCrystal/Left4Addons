@@ -45,15 +45,9 @@ export interface UsePointerDragSessionOptions<TSource, TTarget> {
   autoExpand?: AutoExpandHook<TTarget>;
 }
 
-export function usePointerDragSession<TSource, TTarget>({
-  noDragSelector,
-  canStart,
-  resolveTarget,
-  areTargetsEqual,
-  onDrop,
-  onEscape,
-  autoExpand,
-}: UsePointerDragSessionOptions<TSource, TTarget>) {
+export function usePointerDragSession<TSource, TTarget>(
+  options: UsePointerDragSessionOptions<TSource, TTarget>,
+) {
   const [activeDrag, setActiveDrag] = useState<{
     source: TSource;
     initialX: number;
@@ -71,35 +65,17 @@ export function usePointerDragSession<TSource, TTarget>({
   const autoScrollRafRef = useRef<number | null>(null);
   const wheelRafRef = useRef<number | null>(null);
 
-  const callbacksRef = useRef({
-    noDragSelector,
-    canStart,
-    resolveTarget,
-    areTargetsEqual,
-    onDrop,
-    onEscape,
-    autoExpand,
-  });
+  const callbacksRef = useRef(options);
   useEffect(() => {
-    callbacksRef.current = {
-      noDragSelector,
-      canStart,
-      resolveTarget,
-      areTargetsEqual,
-      onDrop,
-      onEscape,
-      autoExpand,
-    };
+    callbacksRef.current = options;
   });
 
   useEffect(() => {
     const hook = callbacksRef.current.autoExpand;
-    if (!autoExpandId || !hook) return;
-    if (hook.canExpand && !hook.canExpand(autoExpandId)) return;
+    if (!autoExpandId || !hook || (hook.canExpand && !hook.canExpand(autoExpandId))) return;
     const timer = window.setTimeout(() => {
       const latest = callbacksRef.current.autoExpand;
-      if (!latest) return;
-      if (!latest.canExpand || latest.canExpand(autoExpandId)) {
+      if (latest && (!latest.canExpand || latest.canExpand(autoExpandId))) {
         latest.onExpand(autoExpandId);
       }
     }, hook.delayMs ?? DEFAULT_AUTO_EXPAND_DELAY_MS);
@@ -112,9 +88,7 @@ export function usePointerDragSession<TSource, TTarget>({
       autoExpandIdRef.current = nextExpandId;
       setAutoExpandId(nextExpandId);
     }
-    if (callbacksRef.current.areTargetsEqual(hoveredTargetRef.current, next)) {
-      return;
-    }
+    if (callbacksRef.current.areTargetsEqual(hoveredTargetRef.current, next)) return;
     hoveredTargetRef.current = next;
     setHoveredTarget(next);
   }, []);
@@ -144,9 +118,7 @@ export function usePointerDragSession<TSource, TTarget>({
       window.clearTimeout(timer);
       window.removeEventListener('click', swallowClick, true);
       window.removeEventListener('pointerdown', cleanup, true);
-      if (swallowClickCleanupRef.current === cleanup) {
-        swallowClickCleanupRef.current = null;
-      }
+      if (swallowClickCleanupRef.current === cleanup) swallowClickCleanupRef.current = null;
     };
     const swallowClick = (ev: MouseEvent) => {
       ev.preventDefault();
@@ -166,9 +138,7 @@ export function usePointerDragSession<TSource, TTarget>({
       autoExpandIdRef.current = null;
       stopRafs();
       clearSwallowClick();
-      if (typeof document !== 'undefined') {
-        delete document.body.dataset.l4aDragging;
-      }
+      if (typeof document !== 'undefined') delete document.body.dataset.l4aDragging;
       setActiveDrag(null);
       setHoveredTarget(null);
       setAutoExpandId(null);
@@ -176,10 +146,8 @@ export function usePointerDragSession<TSource, TTarget>({
       if (clickMode === 'immediate') {
         swallowNextReleaseRef.current = false;
         armOneTickClickSwallow();
-      } else if (clickMode === 'on_next_release') {
-        swallowNextReleaseRef.current = true;
       } else {
-        swallowNextReleaseRef.current = false;
+        swallowNextReleaseRef.current = clickMode === 'on_next_release';
       }
     },
     [armOneTickClickSwallow, clearSwallowClick, stopRafs],
@@ -194,14 +162,12 @@ export function usePointerDragSession<TSource, TTarget>({
         autoScrollRafRef.current = null;
         return;
       }
-
       const dtScale =
         lastFrameTime > 0 ? Math.min(2.5, Math.max(0.5, (now - lastFrameTime) / 16.67)) : 1;
       lastFrameTime = now;
 
       const { x, y, source } = session;
       let scrolledAny = false;
-
       document
         .querySelectorAll<HTMLElement>('[data-organize-scroll-container="true"]')
         .forEach((el) => {
@@ -218,7 +184,6 @@ export function usePointerDragSession<TSource, TTarget>({
           ) {
             return;
           }
-
           const edge = Math.min(AUTO_SCROLL_EDGE_PX, rect.height * 0.28);
           let delta = 0;
           if (y < rect.top + edge && el.scrollTop > 0) {
@@ -228,7 +193,6 @@ export function usePointerDragSession<TSource, TTarget>({
             const intensity = Math.min(1, Math.max(0.18, (y - (rect.bottom - edge)) / edge));
             delta = Math.ceil(intensity * AUTO_SCROLL_MAX_PX_PER_FRAME * dtScale);
           }
-
           if (delta !== 0) {
             const before = el.scrollTop;
             el.scrollTop = Math.max(0, Math.min(maxScroll, before + delta));
@@ -249,39 +213,26 @@ export function usePointerDragSession<TSource, TTarget>({
         clearDragSession('none');
         return;
       }
-
       if (!session.active) {
-        if (
-          Math.hypot(e.clientX - session.startX, e.clientY - session.startY) <
-          DRAG_ACTIVATION_DISTANCE_PX
-        ) {
+        if (Math.hypot(e.clientX - session.startX, e.clientY - session.startY) < DRAG_ACTIVATION_DISTANCE_PX) {
           return;
         }
         session.active = true;
         session.x = e.clientX;
         session.y = e.clientY;
-        if (typeof document !== 'undefined') {
-          document.body.dataset.l4aDragging = 'true';
-        }
-        setActiveDrag({
-          source: session.source,
-          initialX: e.clientX,
-          initialY: e.clientY,
-        });
+        if (typeof document !== 'undefined') document.body.dataset.l4aDragging = 'true';
+        setActiveDrag({ source: session.source, initialX: e.clientX, initialY: e.clientY });
         if (autoScrollRafRef.current === null) {
           lastFrameTime = 0;
           autoScrollRafRef.current = window.requestAnimationFrame(runAutoScrollFrame);
         }
       }
-
       session.x = e.clientX;
       session.y = e.clientY;
       if (ghostRef.current) {
         ghostRef.current.style.transform = `translate3d(${e.clientX + 14}px, ${e.clientY + 14}px, 0)`;
       }
-      updateHoveredTarget(
-        callbacksRef.current.resolveTarget(e.clientX, e.clientY, e.target, session.source),
-      );
+      updateHoveredTarget(callbacksRef.current.resolveTarget(e.clientX, e.clientY, e.target, session.source));
     };
 
     const handleWheelWhileDragging = () => {
@@ -290,10 +241,9 @@ export function usePointerDragSession<TSource, TTarget>({
       wheelRafRef.current = window.requestAnimationFrame(() => {
         wheelRafRef.current = null;
         const curr = sessionRef.current;
-        if (!curr?.active) return;
-        updateHoveredTarget(
-          callbacksRef.current.resolveTarget(curr.x, curr.y, null, curr.source),
-        );
+        if (curr?.active) {
+          updateHoveredTarget(callbacksRef.current.resolveTarget(curr.x, curr.y, null, curr.source));
+        }
       });
     };
 
@@ -308,7 +258,6 @@ export function usePointerDragSession<TSource, TTarget>({
         sessionRef.current = null;
         return;
       }
-
       const { source } = session;
       const target =
         callbacksRef.current.resolveTarget(e.clientX, e.clientY, e.target, source) ??
@@ -318,16 +267,11 @@ export function usePointerDragSession<TSource, TTarget>({
     };
 
     const handlePointerCancel = (e: PointerEvent) => {
-      const session = sessionRef.current;
-      if (session && e.pointerId === session.pointerId) {
-        clearDragSession('none');
-      }
+      if (sessionRef.current?.pointerId === e.pointerId) clearDragSession('none');
     };
-
     const handleAbort = () => {
       if (sessionRef.current) clearDragSession('none');
     };
-
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape' && sessionRef.current?.active) {
         e.preventDefault();
@@ -337,13 +281,16 @@ export function usePointerDragSession<TSource, TTarget>({
       }
     };
 
-    window.addEventListener('pointermove', handlePointerMove, { passive: true });
-    window.addEventListener('wheel', handleWheelWhileDragging, { passive: true, capture: true });
-    window.addEventListener('pointerup', handlePointerUp);
-    window.addEventListener('pointercancel', handlePointerCancel);
-    window.addEventListener('contextmenu', handleAbort, true);
-    window.addEventListener('blur', handleAbort);
-    window.addEventListener('keydown', handleKeyDown, true);
+    const listeners: Array<[string, EventListenerOrEventListenerObject, AddEventListenerOptions | boolean | undefined]> = [
+      ['pointermove', handlePointerMove as EventListener, { passive: true }],
+      ['wheel', handleWheelWhileDragging, { passive: true, capture: true }],
+      ['pointerup', handlePointerUp as EventListener, undefined],
+      ['pointercancel', handlePointerCancel as EventListener, undefined],
+      ['contextmenu', handleAbort, true],
+      ['blur', handleAbort, undefined],
+      ['keydown', handleKeyDown as EventListener, true],
+    ];
+    for (const [ev, fn, opts] of listeners) window.addEventListener(ev, fn, opts);
     return () => {
       sessionRef.current = null;
       hoveredTargetRef.current = null;
@@ -351,49 +298,35 @@ export function usePointerDragSession<TSource, TTarget>({
       swallowNextReleaseRef.current = false;
       stopRafs();
       clearSwallowClick();
-      if (typeof document !== 'undefined') {
-        delete document.body.dataset.l4aDragging;
+      if (typeof document !== 'undefined') delete document.body.dataset.l4aDragging;
+      for (const [ev, fn, opts] of listeners) {
+        window.removeEventListener(ev, fn, typeof opts === 'object' ? opts.capture : opts);
       }
-      window.removeEventListener('pointermove', handlePointerMove);
-      window.removeEventListener('wheel', handleWheelWhileDragging, true);
-      window.removeEventListener('pointerup', handlePointerUp);
-      window.removeEventListener('pointercancel', handlePointerCancel);
-      window.removeEventListener('contextmenu', handleAbort, true);
-      window.removeEventListener('blur', handleAbort);
-      window.removeEventListener('keydown', handleKeyDown, true);
     };
   }, [armOneTickClickSwallow, clearDragSession, clearSwallowClick, stopRafs, updateHoveredTarget]);
 
-  const startPointerDrag = useCallback(
-    (e: ReactPointerEvent<HTMLElement>, source: TSource) => {
-      if (
-        (e.pointerType === 'touch' && e.isPrimary === false) ||
-        e.button !== 0 ||
-        sessionRef.current !== null
-      ) {
-        return;
-      }
-      if (callbacksRef.current.canStart && !callbacksRef.current.canStart()) return;
-      swallowNextReleaseRef.current = false;
-      const targetEl = e.target instanceof Element ? e.target : null;
-      if (targetEl?.closest(callbacksRef.current.noDragSelector)) return;
-      sessionRef.current = {
-        source,
-        pointerId: e.pointerId,
-        startX: e.clientX,
-        startY: e.clientY,
-        x: e.clientX,
-        y: e.clientY,
-        active: false,
-      };
-    },
-    [],
-  );
+  const startPointerDrag = useCallback((e: ReactPointerEvent<HTMLElement>, source: TSource) => {
+    if (
+      (e.pointerType === 'touch' && e.isPrimary === false) ||
+      e.button !== 0 ||
+      sessionRef.current !== null ||
+      (callbacksRef.current.canStart && !callbacksRef.current.canStart())
+    ) {
+      return;
+    }
+    swallowNextReleaseRef.current = false;
+    const targetEl = e.target instanceof Element ? e.target : null;
+    if (targetEl?.closest(callbacksRef.current.noDragSelector)) return;
+    sessionRef.current = {
+      source,
+      pointerId: e.pointerId,
+      startX: e.clientX,
+      startY: e.clientY,
+      x: e.clientX,
+      y: e.clientY,
+      active: false,
+    };
+  }, []);
 
-  return {
-    activeDrag,
-    hoveredTarget,
-    ghostRef,
-    startPointerDrag,
-  };
+  return { activeDrag, hoveredTarget, ghostRef, startPointerDrag };
 }

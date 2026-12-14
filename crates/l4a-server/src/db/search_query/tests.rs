@@ -27,8 +27,7 @@ fn public_text_search_uses_an_index_suited_to_the_file_type() {
         ));
         let fts_source = filters.fts_source();
         let sql = format!(
-            "EXPLAIN QUERY PLAN
-             SELECT {SEARCH_ORDER_COLUMNS}, w.creator_name {fts_source}
+            "EXPLAIN QUERY PLAN SELECT {SEARCH_ORDER_COLUMNS}, w.creator_name {fts_source}
              WHERE workshop_items_fts MATCH ?{} AND {where_clause}",
             params.len()
         );
@@ -39,7 +38,6 @@ fn public_text_search_uses_an_index_suited_to_the_file_type() {
                 })?)
             })
             .unwrap();
-
         assert!(
             first_step.contains(expected_index),
             "{file_type:?}: {first_step}"
@@ -58,8 +56,6 @@ fn fast_browse_totals_stay_consistent_across_counts_deltas() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("catalog.db");
     let repo = ServerRepo::open(&db_path).unwrap();
-
-    // Warm cached_counts on an empty DB so every subsequent mutation tests CountsDelta.
     assert_eq!(repo.stats().unwrap().total_items, 0);
 
     let public_item = make_record(1, WorkshopFileType::Item, WorkshopItemStatus::Active);
@@ -78,7 +74,7 @@ fn fast_browse_totals_stay_consistent_across_counts_deltas() {
             WorkshopFetchOutcome::Found { item: removed_item }.into(),
             WorkshopObservation {
                 outcome: WorkshopFetchOutcome::Found {
-                    item: unlisted_item.clone(),
+                    item: unlisted_item,
                 },
                 listed: false,
                 consumer_appid: Some(550),
@@ -88,7 +84,6 @@ fn fast_browse_totals_stay_consistent_across_counts_deltas() {
     )
     .unwrap();
 
-    // Insert CacheOnly, then promote it to catalog_indexed = 1 via IndexInCatalog.
     repo.apply_upstream_outcomes_with_policy(
         &[WorkshopFetchOutcome::Found {
             item: cache_only_item.clone(),
@@ -109,7 +104,6 @@ fn fast_browse_totals_stay_consistent_across_counts_deltas() {
     )
     .unwrap();
 
-    // Demote a public item via persist_confirmed_restrictions (`is_listed = 0`) and override another.
     repo.persist_confirmed_restrictions(&[WorkshopObservation {
         outcome: WorkshopFetchOutcome::Found {
             item: WorkshopItemRecord {
@@ -136,10 +130,8 @@ fn fast_browse_totals_stay_consistent_across_counts_deltas() {
         },
     )
     .unwrap();
-
     assert!(repo.try_cached_stats().is_some());
 
-    // Compare warm fast_browse_total results against a freshly opened repo (cold cache -> COUNT(*)).
     let cold = ServerRepo::open(&db_path).unwrap();
     for public_only in [true, false] {
         for file_type in [
@@ -160,10 +152,9 @@ fn fast_browse_totals_stay_consistent_across_counts_deltas() {
                     page_size: 10,
                     ..SearchQuery::default()
                 };
-                let warm_res = repo.search(&query, public_only).unwrap();
-                let cold_res = cold.search(&query, public_only).unwrap();
                 assert_eq!(
-                    warm_res.total, cold_res.total,
+                    repo.search(&query, public_only).unwrap().total,
+                    cold.search(&query, public_only).unwrap().total,
                     "mismatch for public_only={public_only} file_type={file_type:?} status={status:?}"
                 );
             }

@@ -76,13 +76,24 @@ impl FolderContext {
             return branch;
         }
 
-        let direct_loading: Vec<AddonId> = folder
-            .addon_ids
-            .iter()
-            .filter(|id| self.is_in_dir(id, AddonDirType::Loading))
-            .cloned()
-            .collect();
+        let direct_loading = self.direct_loading_ids(folder);
         let children = self.children_by_parent.get(&Some(folder_id.clone()));
+        let select_children =
+            |selected: &mut Vec<AddonId>,
+             child_ids: Vec<&FolderId>,
+             child_opts: SubtreeSelectOpts<'_>,
+             active: &mut HashSet<FolderId>,
+             rems: &mut Vec<(FolderId, Vec<AddonId>)>| {
+                for child_id in child_ids {
+                    selected.extend(self.select_enable_targets_for_subtree(
+                        child_id,
+                        derive_sub_seed(rng_seed, child_id.as_str()),
+                        child_opts,
+                        active,
+                        rems,
+                    ));
+                }
+            };
 
         match folder.mode {
             FolderMode::Normal => {
@@ -92,23 +103,22 @@ impl FolderContext {
                             .into_iter()
                             .filter(|id| self.is_enabled(id) || targets.contains(id))
                             .collect();
-                        if let Some(child_ids) = children {
-                            for child_id in child_ids {
-                                if self
-                                    .subtree_ids_in_dir(child_id, AddonDirType::Loading)
-                                    .iter()
-                                    .any(|id| self.is_enabled(id))
-                                {
-                                    selected.extend(self.select_enable_targets_for_subtree(
-                                        child_id,
-                                        derive_sub_seed(rng_seed, child_id.as_str()),
-                                        opts,
-                                        active_enable_folders,
-                                        remember_updates,
-                                    ));
-                                }
-                            }
-                        }
+                        let active_children: Vec<&FolderId> = children
+                            .into_iter()
+                            .flatten()
+                            .filter(|cid| {
+                                !self
+                                    .enabled_subtree_ids_in_dir(cid, AddonDirType::Loading)
+                                    .is_empty()
+                            })
+                            .collect();
+                        select_children(
+                            &mut selected,
+                            active_children,
+                            opts,
+                            active_enable_folders,
+                            remember_updates,
+                        );
                         return selected;
                     }
                 }
@@ -129,31 +139,25 @@ impl FolderContext {
                         .collect();
                     if !rem_direct.is_empty() || !matching_children.is_empty() {
                         let mut selected = rem_direct;
-                        for child_id in matching_children {
-                            selected.extend(self.select_enable_targets_for_subtree(
-                                child_id,
-                                derive_sub_seed(rng_seed, child_id.as_str()),
-                                opts,
-                                active_enable_folders,
-                                remember_updates,
-                            ));
-                        }
+                        select_children(
+                            &mut selected,
+                            matching_children,
+                            opts,
+                            active_enable_folders,
+                            remember_updates,
+                        );
                         return selected;
                     }
                 }
                 active_enable_folders.insert(folder_id.clone());
                 let mut selected = direct_loading;
-                if let Some(child_ids) = children {
-                    for child_id in child_ids {
-                        selected.extend(self.select_enable_targets_for_subtree(
-                            child_id,
-                            derive_sub_seed(rng_seed, child_id.as_str()),
-                            opts,
-                            active_enable_folders,
-                            remember_updates,
-                        ));
-                    }
-                }
+                select_children(
+                    &mut selected,
+                    children.into_iter().flatten().collect(),
+                    opts,
+                    active_enable_folders,
+                    remember_updates,
+                );
                 selected
             }
             FolderMode::Lockstep => {
@@ -163,17 +167,13 @@ impl FolderContext {
                     remembered_filter: None,
                     ..opts
                 };
-                if let Some(child_ids) = children {
-                    for child_id in child_ids {
-                        selected.extend(self.select_enable_targets_for_subtree(
-                            child_id,
-                            derive_sub_seed(rng_seed, child_id.as_str()),
-                            child_opts,
-                            active_enable_folders,
-                            remember_updates,
-                        ));
-                    }
-                }
+                select_children(
+                    &mut selected,
+                    children.into_iter().flatten().collect(),
+                    child_opts,
+                    active_enable_folders,
+                    remember_updates,
+                );
                 selected
             }
             FolderMode::Single | FolderMode::SingleRandom => {
@@ -244,11 +244,7 @@ impl FolderContext {
             if recorded.contains(fid) || !self.is_single_mode(fid) {
                 continue;
             }
-            let active: Vec<AddonId> = self
-                .subtree_ids_in_dir(fid, AddonDirType::Loading)
-                .into_iter()
-                .filter(|id| self.is_enabled(id))
-                .collect();
+            let active = self.enabled_subtree_ids_in_dir(fid, AddonDirType::Loading);
             if !active.is_empty() && active.iter().all(|id| disable_set.contains(id)) {
                 remember_updates.push((fid.clone(), active));
             }
@@ -297,16 +293,8 @@ impl FolderContext {
     }
 
     pub(super) fn finish_disable_plan(&self, scope_id: &FolderId) -> FolderTogglePlan {
-        let to_disable: Vec<AddonId> = self
-            .subtree_ids_in_dir(scope_id, AddonDirType::Loading)
-            .into_iter()
-            .filter(|id| self.is_enabled(id))
-            .collect();
-        let skipped_workshop: Vec<AddonId> = self
-            .subtree_ids_in_dir(scope_id, AddonDirType::Workshop)
-            .into_iter()
-            .filter(|id| self.is_enabled(id))
-            .collect();
+        let to_disable = self.enabled_subtree_ids_in_dir(scope_id, AddonDirType::Loading);
+        let skipped_workshop = self.enabled_subtree_ids_in_dir(scope_id, AddonDirType::Workshop);
         let mut remember_updates = Vec::new();
         self.record_disabled_single_remembers(&to_disable, &mut remember_updates);
         FolderTogglePlan::without_enable(scope_id, to_disable, skipped_workshop, remember_updates)

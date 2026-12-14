@@ -1,4 +1,4 @@
-import { cmd, cmd0 } from './core';
+import { cmd, cmd0, cmd1 } from './core';
 import type {
   AddonId,
   DashboardSnapshot,
@@ -33,7 +33,6 @@ export const LEFT4FILTERS_DOCS_URL =
   'https://github.com/FallenCrystal/Left4Filters/blob/main/deploy/README.md';
 
 export const getLocalFilterStatus = cmd0<LocalFilterStatus>('get_local_filter_status');
-
 export const testLocalFilterCommand = cmd<
   [command: string, workingDir?: string | null],
   LocalFilterStatus
@@ -41,25 +40,20 @@ export const testLocalFilterCommand = cmd<
   command,
   workingDir: workingDir ?? null,
 }));
-
 export const startLocalFilterService = cmd0<LocalFilterStatus>('start_local_filter_service');
 export const stopLocalFilterService = cmd0<LocalFilterStatus>('stop_local_filter_service');
-
 export const evaluateFilterItems = cmd<
   [targets: FilterEvaluationTarget[], automatic?: boolean],
   FilterEvaluationBatchResponse
 >('evaluate_filter_items', (targets, automatic = false) =>
   automatic ? { targets, automatic } : { targets },
 );
-
 export const clearFilterCache = cmd0<FilterCacheClearResult>('clear_filter_cache');
-
-export const upsertFilterExclusion = cmd<
-  [request: UpsertFilterExclusionRequest],
-  DashboardSnapshot
->('upsert_filter_exclusion', (request) => ({ request }));
-
-export const deleteFilterExclusion = cmd<[addonId: AddonId], DashboardSnapshot>(
+export const upsertFilterExclusion = cmd1<UpsertFilterExclusionRequest, DashboardSnapshot>(
+  'upsert_filter_exclusion',
+  'request',
+);
+export const deleteFilterExclusion = cmd1<AddonId, DashboardSnapshot>(
   'delete_filter_exclusion',
-  (addonId) => ({ addonId }),
+  'addonId',
 );

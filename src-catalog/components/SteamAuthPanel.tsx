@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import { RefreshCw, UserCheck, UserX } from 'lucide-react';
 import {
-  formatErrorMessage,
   getSteamStatus,
   reconnectSteam,
   setSteamRefreshToken,
@@ -12,8 +11,8 @@ import {
   type CatalogSteamStatus,
 } from '../api';
 import { Button, Callout, KvGrid, Tabs } from '../../src/components/m3/primitives';
-import { CatalogPageHeader } from './shared/CatalogPageHeader';
-import { connectionTone } from './shared/statusTone';
+import { CatalogPageHeader, SectionCard, StatusPill } from './shared/ui';
+import { connectionTone, useBusyAction, type NotifyFn } from './shared/hooks';
 import { CredentialsAuthTab } from './steam/CredentialsAuthTab';
 import { QrAuthTab } from './steam/QrAuthTab';
 import { RefreshTokenTab } from './steam/RefreshTokenTab';
@@ -21,14 +20,14 @@ import { RefreshTokenTab } from './steam/RefreshTokenTab';
 export interface SteamAuthPanelProps {
   steam: CatalogSteamStatus;
   onSteamUpdated: (next: CatalogSteamStatus) => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 type AuthTab = 'qr' | 'credentials' | 'token';
 
 export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPanelProps) {
   const [tab, setTab] = useState<AuthTab>('qr');
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = useBusyAction(onNotify);
 
   const flow = steam.activeAuthFlow;
   const flowActive = Boolean(
@@ -49,10 +48,7 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
         .then((next) => {
           if (cancelled) return;
           onSteamUpdated(next);
-          if (
-            next.activeAuthFlow?.state === 'succeeded' &&
-            flow?.state !== 'succeeded'
-          ) {
+          if (next.activeAuthFlow?.state === 'succeeded' && flow?.state !== 'succeeded') {
             onNotify(`Steam 账号 ${next.accountName ?? ''} 已成功登录并保存 Refresh Token`);
           }
         })
@@ -73,34 +69,14 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
     action: () => Promise<CatalogSteamStatus | unknown>,
     options?: { refreshStatus?: boolean; toast?: string },
   ) => {
-    setBusy(true);
-    try {
+    await run(async () => {
       const result = await action();
       const next = options?.refreshStatus
         ? await getSteamStatus()
         : (result as CatalogSteamStatus);
       onSteamUpdated(next);
-      if (options?.toast) onNotify(options.toast);
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setBusy(false);
-    }
+    }, options?.toast);
   };
-
-  const handleStartQr = () => runSteamAction(() => startQrAuth(), { refreshStatus: true });
-  const handleStartCredentials = (accountName: string, password: string) =>
-    runSteamAction(() => startCredentialsAuth(accountName, password), { refreshStatus: true });
-  const handleSubmitGuard = (flowId: string, code: string) =>
-    runSteamAction(() => submitSteamGuardCode(flowId, code), { refreshStatus: true });
-  const handleSaveToken = (accountName: string, refreshToken: string) =>
-    runSteamAction(() => setSteamRefreshToken(accountName, refreshToken), {
-      toast: 'Refresh Token 已验证并写入 catalog.toml',
-    });
-  const handleAnonymous = () =>
-    runSteamAction(() => switchSteamAnonymous(), { toast: '已切换回匿名 SteamKit CM 会话' });
-  const handleReconnect = () =>
-    runSteamAction(() => reconnectSteam(), { toast: '已重新建立 Steam CM 会话' });
 
   return (
     <>
@@ -119,7 +95,9 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
               variant="tonal"
               icon={<RefreshCw size={14} />}
               disabled={busy}
-              onClick={() => void handleReconnect()}
+              onClick={() =>
+                void runSteamAction(reconnectSteam, { toast: '已重新建立 Steam CM 会话' })
+              }
             >
               重连 CM
             </Button>
@@ -129,7 +107,11 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
                 tone="error"
                 icon={<UserX size={14} />}
                 disabled={busy}
-                onClick={() => void handleAnonymous()}
+                onClick={() =>
+                  void runSteamAction(switchSteamAnonymous, {
+                    toast: '已切换回匿名 SteamKit CM 会话',
+                  })
+                }
               >
                 退出账号并切回匿名
               </Button>
@@ -138,16 +120,15 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
         }
       />
 
-      <section className="l4a-section-card">
-        <div className="l4a-row-wrap cat-between">
-          <h3 className="md-title-medium l4a-row-wrap">
-            <UserCheck size={16} />
-            <span>当前连接身份</span>
-          </h3>
-          <span className="md-pill" data-tone={connectionTone(steam.connectionState)}>
+      <SectionCard
+        title="当前连接身份"
+        icon={<UserCheck size={16} />}
+        actions={
+          <StatusPill tone={connectionTone(steam.connectionState)}>
             {steam.connectionState}
-          </span>
-        </div>
+          </StatusPill>
+        }
+      >
         <KvGrid
           items={[
             {
@@ -168,7 +149,7 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
             { key: 'provider', label: '协议后端', value: steam.providerName, mono: true },
           ]}
         />
-      </section>
+      </SectionCard>
 
       <section className="l4a-section-card">
         <Tabs<AuthTab>
@@ -201,7 +182,7 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
             flow={flow}
             flowActive={flowActive}
             busy={busy}
-            onStartQr={handleStartQr}
+            onStartQr={() => runSteamAction(startQrAuth, { refreshStatus: true })}
           />
         )}
 
@@ -209,13 +190,26 @@ export function SteamAuthPanel({ steam, onSteamUpdated, onNotify }: SteamAuthPan
           <CredentialsAuthTab
             flow={flow}
             busy={busy}
-            onStartCredentials={handleStartCredentials}
-            onSubmitGuard={handleSubmitGuard}
+            onStartCredentials={(accountName, password) =>
+              runSteamAction(() => startCredentialsAuth(accountName, password), {
+                refreshStatus: true,
+              })
+            }
+            onSubmitGuard={(flowId, code) =>
+              runSteamAction(() => submitSteamGuardCode(flowId, code), { refreshStatus: true })
+            }
           />
         )}
 
         {tab === 'token' && (
-          <RefreshTokenTab busy={busy} onSaveToken={handleSaveToken} />
+          <RefreshTokenTab
+            busy={busy}
+            onSaveToken={(accountName, refreshToken) =>
+              runSteamAction(() => setSteamRefreshToken(accountName, refreshToken), {
+                toast: 'Refresh Token 已验证并写入 catalog.toml',
+              })
+            }
+          />
         )}
       </section>
     </>

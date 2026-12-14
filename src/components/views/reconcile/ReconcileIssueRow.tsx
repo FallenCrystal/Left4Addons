@@ -37,6 +37,79 @@ export function ReconcileKindPill({
   );
 }
 
+export function ReconcilePathChips({
+  issue,
+  formatSafePathLabel,
+  onOpenInFileManager,
+}: {
+  issue: ReconcileIssue;
+  formatSafePathLabel: (path: string, issue: ReconcileIssue) => string;
+  onOpenInFileManager?: (path: string) => void;
+}) {
+  const { t } = useTranslation();
+  if (!issue.loadingPath && !issue.workshopPath) return null;
+
+  const interactive = Boolean(onOpenInFileManager);
+  const iconSize = interactive ? 12 : 13;
+  const entries = [
+    issue.loadingPath && { path: issue.loadingPath, isWorkshop: false },
+    issue.workshopPath && { path: issue.workshopPath, isWorkshop: true },
+  ].filter(Boolean) as Array<{ path: string; isWorkshop: boolean }>;
+
+  const renderChip = ({ path, isWorkshop }: { path: string; isWorkshop: boolean }) => {
+    const Icon = isWorkshop ? Store : Folder;
+    const iconColor = isWorkshop ? 'var(--md-sys-color-tertiary)' : 'var(--md-sys-color-primary)';
+    const content = (
+      <>
+        <Icon size={iconSize} style={{ color: iconColor, flexShrink: 0 }} />
+        <span className={interactive ? 'md-mono l4a-truncate' : 'md-mono'}>
+          {formatSafePathLabel(path, issue)}
+        </span>
+        {interactive && <FolderOpen size={11} style={{ opacity: 0.65, flexShrink: 0 }} />}
+      </>
+    );
+
+    if (onOpenInFileManager) {
+      return (
+        <button
+          key={isWorkshop ? 'ws' : 'loading'}
+          type="button"
+          className="l4a-path-chip l4a-path-chip-btn"
+          data-tooltip={t('common.openInExplorer')}
+          onClick={() => onOpenInFileManager(path)}
+        >
+          {content}
+        </button>
+      );
+    }
+
+    return (
+      <span key={isWorkshop ? 'ws' : 'loading'} className="l4a-path-chip">
+        {content}
+      </span>
+    );
+  };
+
+  return (
+    <div className="l4a-path-compare">
+      {entries.length === 2 ? (
+        <>
+          {renderChip(entries[0])}
+          {interactive && (
+            <ArrowLeftRight
+              size={12}
+              style={{ color: 'var(--md-sys-color-on-surface-variant)', flexShrink: 0 }}
+            />
+          )}
+          {renderChip(entries[1])}
+        </>
+      ) : (
+        renderChip(entries[0])
+      )}
+    </div>
+  );
+}
+
 export interface ReconcileIssueRowProps {
   issue: ReconcileIssue;
   title: string;
@@ -65,16 +138,9 @@ export function ReconcileIssueRow({
   const { t } = useTranslation();
 
   return (
-    <article
-      className="l4a-reconcile-row"
-      data-selected={selected ? 'true' : 'false'}
-    >
+    <article className="l4a-reconcile-row" data-selected={selected ? 'true' : 'false'}>
       <div className="l4a-reconcile-row-main">
-        <Checkbox
-          checked={selected}
-          label={title}
-          onChange={() => onToggleSelect(issue.id)}
-        />
+        <Checkbox checked={selected} label={title} onChange={() => onToggleSelect(issue.id)} />
         <div className="l4a-reconcile-row-content">
           <div className="l4a-reconcile-row-top">
             <ReconcileKindPill kind={issue.kind} />
@@ -96,53 +162,11 @@ export function ReconcileIssueRow({
           </div>
 
           <div className="l4a-reconcile-row-bottom">
-            {(issue.loadingPath || issue.workshopPath) && (
-              <div className="l4a-path-compare">
-                {issue.loadingPath && (
-                  <button
-                    type="button"
-                    className="l4a-path-chip l4a-path-chip-btn"
-                    data-tooltip={t('common.openInExplorer')}
-                    onClick={() => onOpenInFileManager(issue.loadingPath!)}
-                  >
-                    <Folder
-                      size={12}
-                      style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }}
-                    />
-                    <span className="md-mono l4a-truncate">
-                      {formatSafePathLabel(issue.loadingPath, issue)}
-                    </span>
-                    <FolderOpen size={11} style={{ opacity: 0.65, flexShrink: 0 }} />
-                  </button>
-                )}
-                {issue.loadingPath && issue.workshopPath && (
-                  <ArrowLeftRight
-                    size={12}
-                    style={{
-                      color: 'var(--md-sys-color-on-surface-variant)',
-                      flexShrink: 0,
-                    }}
-                  />
-                )}
-                {issue.workshopPath && (
-                  <button
-                    type="button"
-                    className="l4a-path-chip l4a-path-chip-btn"
-                    data-tooltip={t('common.openInExplorer')}
-                    onClick={() => onOpenInFileManager(issue.workshopPath!)}
-                  >
-                    <Store
-                      size={12}
-                      style={{ color: 'var(--md-sys-color-tertiary)', flexShrink: 0 }}
-                    />
-                    <span className="md-mono l4a-truncate">
-                      {formatSafePathLabel(issue.workshopPath, issue)}
-                    </span>
-                    <FolderOpen size={11} style={{ opacity: 0.65, flexShrink: 0 }} />
-                  </button>
-                )}
-              </div>
-            )}
+            <ReconcilePathChips
+              issue={issue}
+              formatSafePathLabel={formatSafePathLabel}
+              onOpenInFileManager={onOpenInFileManager}
+            />
 
             <div className="l4a-reconcile-actions">
               {issue.availableActions.map((act) => {

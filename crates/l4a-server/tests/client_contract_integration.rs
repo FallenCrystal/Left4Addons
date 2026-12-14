@@ -1,14 +1,14 @@
 mod common;
 
-use common::{sample_item, spawn_test_server};
+use common::{found_obs, item_with, sample_item, search::insert_page, spawn_test_server};
 use l4a_core::mirror::MirrorRouter;
 use l4a_core::workshop::{CatalogBackendProvider, WorkshopProvider};
-use l4a_protocol::{MetadataSource, WorkshopFetchOutcome, WorkshopFileType, WorkshopId};
+use l4a_protocol::{MetadataSource, SearchQuery, SearchSource, WorkshopFileType, WorkshopId};
 use l4a_server::{
     build_router,
     upstream::{
-        MockWorkshopUpstream, SteamSearchRequest, SteamSearchTarget, WorkshopObservation,
-        WorkshopQueryPage, MATCHING_FILE_TYPE_COLLECTIONS, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+        MockWorkshopUpstream, SteamSearchRequest, SteamSearchTarget,
+        MATCHING_FILE_TYPE_COLLECTIONS, QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
     },
     ServerState,
 };
@@ -17,9 +17,11 @@ use std::sync::Arc;
 #[tokio::test]
 async fn collection_auto_hydration_and_catalog_backend_provider_roundtrip() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let mut col = sample_item(5000, "Friday Coop Collection", 3000, None);
-    col.file_type = WorkshopFileType::Collection;
-    col.collection_children = vec![WorkshopId(5001), WorkshopId(5002)];
+    let col = item_with(5000, "Friday Coop Collection", |i| {
+        i.time_updated = Some(3000);
+        i.file_type = WorkshopFileType::Collection;
+        i.collection_children = vec![WorkshopId(5001), WorkshopId(5002)];
+    });
     upstream.insert_item(col);
     upstream.insert_item(sample_item(
         5001,
@@ -36,10 +38,8 @@ async fn collection_auto_hydration_and_catalog_backend_provider_roundtrip() {
 
     let state = ServerState::in_memory_with_upstream("admin-key-123", upstream).unwrap();
     let (base_url, _task) = spawn_test_server(build_router(state)).await;
-
     let provider = CatalogBackendProvider::new(base_url, Arc::new(MirrorRouter::empty()));
 
-    // Fetching collection automatically read-through fetches both the collection and its child items
     let fetched_col = provider.fetch_collection(WorkshopId(5000)).await.unwrap();
     assert_eq!(fetched_col.title.as_deref(), Some("Friday Coop Collection"));
     assert_eq!(
@@ -56,17 +56,19 @@ async fn collection_auto_hydration_and_catalog_backend_provider_roundtrip() {
         Some("https://cdn.steamusercontent.com/ugc/5001.vpk")
     );
 
-    // Fetching normal item via /collections/{id} returns 404
     assert!(provider.fetch_collection(WorkshopId(5001)).await.is_err());
 }
 
 #[tokio::test]
 async fn catalog_backend_provider_search_forwards_language_target_file_type_and_source() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let mut col = sample_item(7701, "Coop Collection", 300, None);
-    col.file_type = WorkshopFileType::Collection;
-    col.collection_children = vec![WorkshopId(7702)];
-    upstream.insert_search_page(
+    let col = item_with(7701, "Coop Collection", |i| {
+        i.time_updated = Some(300);
+        i.file_type = WorkshopFileType::Collection;
+        i.collection_children = vec![WorkshopId(7702)];
+    });
+    insert_page(
+        &upstream,
         SteamSearchRequest {
             query_type: QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
             file_type: MATCHING_FILE_TYPE_COLLECTIONS,
@@ -78,40 +80,35 @@ async fn catalog_backend_provider_search_forwards_language_target_file_type_and_
             days: None,
             search_text_target: Some(SteamSearchTarget::Title),
         },
-        WorkshopQueryPage {
-            total: 1,
-            next_cursor: None,
-            outcomes: vec![WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                item: col,
-            })],
-        },
+        1,
+        None,
+        vec![found_obs(col)],
     );
 
     let state = ServerState::in_memory_with_upstream("admin-key-123", upstream.clone()).unwrap();
-    let mut local_col = sample_item(7799, "Local Coop Collection", 200, None);
-    local_col.file_type = WorkshopFileType::Collection;
-    local_col.tags = vec!["Campaigns".into()];
+    let local_col = item_with(7799, "Local Coop Collection", |i| {
+        i.time_updated = Some(200);
+        i.file_type = WorkshopFileType::Collection;
+        i.tags = vec!["Campaigns".into()];
+    });
     state.repo.upsert_item(&local_col, false, true).unwrap();
 
     let (base_url, _task) = spawn_test_server(build_router(state)).await;
-
     let provider = CatalogBackendProvider::new(base_url, Arc::new(MirrorRouter::empty()));
-    let resp = provider
-        .search(&l4a_protocol::SearchQuery {
-            query: Some("Coop".into()),
-            tag: Some("Campaigns".into()),
-            status: None,
-            sort: None,
-            page: 1,
-            page_size: 24,
-            language: Some("zh-CN".into()),
-            search_target: Some("title".into()),
-            file_type: Some(WorkshopFileType::Collection),
-            search_source: Some(l4a_protocol::SearchSource::Steam),
-        })
-        .await
-        .unwrap();
+    let base_query = SearchQuery {
+        query: Some("Coop".into()),
+        tag: Some("Campaigns".into()),
+        status: None,
+        sort: None,
+        page: 1,
+        page_size: 24,
+        language: Some("zh-CN".into()),
+        search_target: Some("title".into()),
+        file_type: Some(WorkshopFileType::Collection),
+        search_source: Some(SearchSource::Steam),
+    };
 
+    let resp = provider.search(&base_query).await.unwrap();
     assert_eq!(resp.total, 1);
     assert_eq!(resp.items[0].workshop_id, WorkshopId(7701));
     assert_eq!(resp.items[0].file_type, WorkshopFileType::Collection);
@@ -124,19 +121,10 @@ async fn catalog_backend_provider_search_forwards_language_target_file_type_and_
         Some(SteamSearchTarget::Title)
     );
 
-    // Explicit Catalog source returns local collection with zero extra Steam RPCs
     let cat_resp = provider
-        .search(&l4a_protocol::SearchQuery {
-            query: Some("Coop".into()),
-            tag: Some("Campaigns".into()),
-            status: None,
-            sort: None,
-            page: 1,
-            page_size: 24,
-            language: Some("zh-CN".into()),
-            search_target: Some("title".into()),
-            file_type: Some(WorkshopFileType::Collection),
-            search_source: Some(l4a_protocol::SearchSource::Catalog),
+        .search(&SearchQuery {
+            search_source: Some(SearchSource::Catalog),
+            ..base_query
         })
         .await
         .unwrap();

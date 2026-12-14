@@ -78,6 +78,28 @@ impl EvaluationPolicy {
         }
         Ok(())
     }
+
+    fn still_valid_for_target(
+        &self,
+        engine: &L4aEngine,
+        live: &AppConfig,
+        target: &FilterEvaluationTarget,
+        has_local_addon: bool,
+        expected_addon_sig: Option<&str>,
+    ) -> bool {
+        (!self.automatic || is_automatic_target_enabled(&live.filter, target))
+            && local_addon_still_matches(engine, target, has_local_addon, expected_addon_sig)
+    }
+
+    fn emit_verdicts(&self, engine: &L4aEngine, verdicts: Vec<FilterItemVerdict>) {
+        if !verdicts.is_empty() {
+            engine.emit_event(CoreEvent::FilterVerdictsUpdated {
+                verdicts,
+                policy_signature: Some(self.signature.clone()),
+                cache_generation: self.cache_generation,
+            });
+        }
+    }
 }
 
 pub async fn evaluate_targets(
@@ -93,7 +115,7 @@ pub async fn evaluate_targets(
     let policy = EvaluationPolicy {
         signature: app_cfg.filter.canonical_policy_signature(),
         cache_generation: generation,
-        max_images: effective_max_images(&app_cfg.filter),
+        max_images: app_cfg.filter.max_images.clamp(1, 8) as usize,
         automatic,
     };
     let items = evaluate_on_policy(engine, &app_cfg, &targets, &policy).await?;
@@ -412,24 +434,17 @@ fn emit_cached_verdicts_if_still_valid(
     let verdicts: Vec<FilterItemVerdict> = cached_hits
         .into_iter()
         .filter(|hit| {
-            (!policy.automatic || is_automatic_target_enabled(&live.filter, hit.target))
-                && local_addon_still_matches(
-                    engine,
-                    hit.target,
-                    hit.has_local_addon,
-                    hit.expected_addon_sig.as_deref(),
-                )
-                && seen_keys.insert(hit.target.target_key.clone())
+            policy.still_valid_for_target(
+                engine,
+                &live,
+                hit.target,
+                hit.has_local_addon,
+                hit.expected_addon_sig.as_deref(),
+            ) && seen_keys.insert(hit.target.target_key.clone())
         })
         .map(|hit| hit.verdict)
         .collect();
-    if !verdicts.is_empty() {
-        engine.emit_event(CoreEvent::FilterVerdictsUpdated {
-            verdicts,
-            policy_signature: Some(policy.signature.clone()),
-            cache_generation: policy.cache_generation,
-        });
-    }
+    policy.emit_verdicts(engine, verdicts);
 }
 
 fn persist_and_emit_verdict_if_still_valid(
@@ -441,11 +456,9 @@ fn persist_and_emit_verdict_if_still_valid(
     let Ok((_cache, live)) = policy.lock_current(engine) else {
         return;
     };
-    if policy.automatic && !is_automatic_target_enabled(&live.filter, &group.target) {
-        return;
-    }
-    if !local_addon_still_matches(
+    if !policy.still_valid_for_target(
         engine,
+        &live,
         &group.target,
         group.has_local_addon,
         group.expected_addon_sig.as_deref(),
@@ -470,13 +483,5 @@ fn persist_and_emit_verdict_if_still_valid(
         }
     }
 
-    engine.emit_event(CoreEvent::FilterVerdictsUpdated {
-        verdicts: vec![verdict.clone()],
-        policy_signature: Some(policy.signature.clone()),
-        cache_generation: policy.cache_generation,
-    });
-}
-
-fn effective_max_images(cfg: &ClientFilterConfig) -> usize {
-    cfg.max_images.clamp(1, 8) as usize
+    policy.emit_verdicts(engine, vec![verdict.clone()]);
 }

@@ -1,20 +1,19 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useCallback, useState, type FormEvent } from 'react';
 import { FileText, KeyRound, RefreshCw, Server } from 'lucide-react';
 import {
   changeAdminPassword,
-  formatErrorMessage,
   formatTimestamp,
   getAuditLogs,
-  type AuditLogEntry,
   type CatalogOverviewResponse,
 } from '../api';
 import { Button, KvGrid, TextField } from '../../src/components/m3/primitives';
-import { CatalogPageHeader } from './shared/CatalogPageHeader';
+import { CatalogPageHeader, SectionCard, StatusPill } from './shared/ui';
+import { useBusyAction, useReloadableQuery, type NotifyFn } from './shared/hooks';
 
 export interface SettingsAuditPanelProps {
   overview: CatalogOverviewResponse;
   onInspectItem: (workshopId: string) => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export function SettingsAuditPanel({
@@ -24,33 +23,14 @@ export function SettingsAuditPanel({
 }: SettingsAuditPanelProps) {
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
-  const [savingPw, setSavingPw] = useState(false);
+  const { busy: savingPw, run } = useBusyAction(onNotify);
 
-  const [logs, setLogs] = useState<AuditLogEntry[]>([]);
-  const [loadingLogs, setLoadingLogs] = useState(true);
-  const [reloadTick, setReloadTick] = useState(0);
-
-  const reloadLogs = () => {
-    setLoadingLogs(true);
-    setReloadTick((n) => n + 1);
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    void getAuditLogs(200)
-      .then((list) => {
-        if (!cancelled) setLogs(list);
-      })
-      .catch((err) => {
-        if (!cancelled) onNotify(formatErrorMessage(err), 'error');
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingLogs(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [onNotify, reloadTick]);
+  const fetchLogs = useCallback(() => getAuditLogs(200), []);
+  const { data: loadedLogs, loading: loadingLogs, reload: reloadLogs } = useReloadableQuery(
+    fetchLogs,
+    onNotify,
+  );
+  const logs = loadedLogs ?? [];
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -58,18 +38,12 @@ export function SettingsAuditPanel({
       onNotify('新密码长度至少需要 8 个字符', 'error');
       return;
     }
-    setSavingPw(true);
-    try {
+    await run(async () => {
       await changeAdminPassword(currentPassword, newPassword);
       setCurrentPassword('');
       setNewPassword('');
       reloadLogs();
-      onNotify('管理员密码已更新并同步写入 catalog.toml');
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setSavingPw(false);
-    }
+    }, '管理员密码已更新并同步写入 catalog.toml');
   };
 
   return (
@@ -93,11 +67,7 @@ export function SettingsAuditPanel({
       />
 
       <div className="cat-grid-2">
-        <section className="l4a-section-card">
-          <h3 className="md-title-medium l4a-row-wrap">
-            <Server size={16} />
-            <span>实例运行路径</span>
-          </h3>
+        <SectionCard title="实例运行路径" icon={<Server size={16} />}>
           <KvGrid
             style={{ gridTemplateColumns: '1fr' }}
             items={[
@@ -116,13 +86,9 @@ export function SettingsAuditPanel({
               },
             ]}
           />
-        </section>
+        </SectionCard>
 
-        <section className="l4a-section-card">
-          <h3 className="md-title-medium l4a-row-wrap">
-            <KeyRound size={16} />
-            <span>修改控制台管理员密码</span>
-          </h3>
+        <SectionCard title="修改控制台管理员密码" icon={<KeyRound size={16} />}>
           <form onSubmit={(e) => void handlePasswordSubmit(e)} className="cat-stack">
             <TextField
               label="当前密码"
@@ -152,14 +118,10 @@ export function SettingsAuditPanel({
               </Button>
             </div>
           </form>
-        </section>
+        </SectionCard>
       </div>
 
-      <section className="l4a-section-card">
-        <h3 className="md-title-medium l4a-row-wrap">
-          <FileText size={16} />
-          <span>审计事件记录 ({logs.length})</span>
-        </h3>
+      <SectionCard title={`审计事件记录 (${logs.length})`} icon={<FileText size={16} />}>
         <div className="cat-table-wrap">
           <table className="cat-table">
             <thead>
@@ -188,9 +150,7 @@ export function SettingsAuditPanel({
                       </td>
                       <td className="md-mono md-body-small">{entry.actor}</td>
                       <td>
-                        <span className="md-pill" data-tone="secondary">
-                          {entry.action}
-                        </span>
+                        <StatusPill tone="secondary">{entry.action}</StatusPill>
                       </td>
                       <td className="md-mono">
                         {wid ? (
@@ -209,7 +169,7 @@ export function SettingsAuditPanel({
             </tbody>
           </table>
         </div>
-      </section>
+      </SectionCard>
     </>
   );
 }

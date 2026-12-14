@@ -19,11 +19,7 @@ import type {
 import { IconButton } from '../../m3/primitives';
 import { FolderTreeBranch } from './FolderTreeBranch';
 import { getVisibleCollectionWorkshopIds } from './helpers';
-import type {
-  FolderTreeIndex,
-  FolderTreeNode,
-  OrganizeSelection,
-} from './treeHelpers';
+import type { FolderTreeIndex, FolderTreeNode, OrganizeSelection } from './treeHelpers';
 import { CollapsibleTreeSection, TreeNavRow } from './TreeSectionRows';
 import type { useOrganizeDragDrop } from './useOrganizeDragDrop';
 
@@ -78,53 +74,49 @@ export function OrganizeTreeSidebar({
   const [presetsOpen, setPresetsOpen] = useState(true);
   const [collectionsOpen, setCollectionsOpen] = useState(true);
 
+  const iconStyle = { flexShrink: 0 };
+  const topNavItems = [
+    { kind: 'all' as const, icon: <Package size={15} style={iconStyle} />, label: t('organize.viewAll'), count: tree.totalItemCount },
+    {
+      kind: 'unorganized' as const,
+      icon: <Inbox size={15} style={iconStyle} />,
+      label: t('organize.viewUnorganized'),
+      count: tree.unorganizedItemCount,
+      dropZoneAttrs: dnd.getDropZoneAttrs({
+        zoneKey: 'tree:unorganized',
+        kind: 'unorganized',
+        label: t('organize.viewUnorganized'),
+      }),
+    },
+    { kind: 'bundles' as const, icon: <Layers size={15} style={iconStyle} />, label: t('organize.bundles'), count: bundlesCount },
+    {
+      kind: 'priority' as const,
+      icon: <ArrowUpDown size={15} style={iconStyle} />,
+      label: t('priority.navTitle'),
+      count: enabledAddonsCount,
+      statusDot: loadPriority?.addonlistOutOfSync
+        ? ('conflict' as const)
+        : loadPriority?.customOrderActive
+          ? ('all' as const)
+          : undefined,
+    },
+  ];
+
   return (
-    <nav
-      className="l4a-tree-sidebar"
-      data-organize-scroll-container="true"
-      aria-label={t('organize.treeNavLabel')}
-    >
+    <nav className="l4a-tree-sidebar" data-organize-scroll-container="true" aria-label={t('organize.treeNavLabel')}>
       <div className="l4a-tree-section">
-        <TreeNavRow
-          active={selection.kind === 'all'}
-          icon={<Package size={15} style={{ flexShrink: 0 }} />}
-          label={t('organize.viewAll')}
-          count={tree.totalItemCount}
-          onClick={() => onSelect({ kind: 'all' })}
-        />
-        <TreeNavRow
-          active={selection.kind === 'unorganized'}
-          icon={<Inbox size={15} style={{ flexShrink: 0 }} />}
-          label={t('organize.viewUnorganized')}
-          count={tree.unorganizedItemCount}
-          dropZoneAttrs={dnd.getDropZoneAttrs({
-            zoneKey: 'tree:unorganized',
-            kind: 'unorganized',
-            label: t('organize.viewUnorganized'),
-          })}
-          onClick={() => onSelect({ kind: 'unorganized' })}
-        />
-        <TreeNavRow
-          active={selection.kind === 'bundles'}
-          icon={<Layers size={15} style={{ flexShrink: 0 }} />}
-          label={t('organize.bundles')}
-          count={bundlesCount}
-          onClick={() => onSelect({ kind: 'bundles' })}
-        />
-        <TreeNavRow
-          active={selection.kind === 'priority'}
-          icon={<ArrowUpDown size={15} style={{ flexShrink: 0 }} />}
-          label={t('priority.navTitle')}
-          count={enabledAddonsCount}
-          statusDot={
-            loadPriority?.addonlistOutOfSync
-              ? 'conflict'
-              : loadPriority?.customOrderActive
-                ? 'all'
-                : undefined
-          }
-          onClick={() => onSelect({ kind: 'priority' })}
-        />
+        {topNavItems.map((item) => (
+          <TreeNavRow
+            key={item.kind}
+            active={selection.kind === item.kind}
+            icon={item.icon}
+            label={item.label}
+            count={item.count}
+            statusDot={item.statusDot}
+            dropZoneAttrs={item.dropZoneAttrs}
+            onClick={() => onSelect({ kind: item.kind })}
+          />
+        ))}
       </div>
 
       <div className="l4a-divider" />
@@ -132,19 +124,10 @@ export function OrganizeTreeSidebar({
       <div className="l4a-tree-section" onContextMenu={onRootFoldersContextMenu}>
         <div
           className="l4a-tree-section-head"
-          {...dnd.getDropZoneAttrs({
-            zoneKey: 'tree:root-head',
-            kind: 'root',
-            label: t('organize.rootLevel'),
-          })}
+          {...dnd.getDropZoneAttrs({ zoneKey: 'tree:root-head', kind: 'root', label: t('organize.rootLevel') })}
         >
           <span className="md-label-medium l4a-tree-section-title">{t('organize.folders')}</span>
-          <IconButton
-            size="sm"
-            label={t('organize.newFolder')}
-            disabled={busy}
-            onClick={() => onCreateFolder(null)}
-          >
+          <IconButton size="sm" label={t('organize.newFolder')} disabled={busy} onClick={() => onCreateFolder(null)}>
             <Plus size={14} />
           </IconButton>
         </div>
@@ -152,11 +135,7 @@ export function OrganizeTreeSidebar({
         {dnd.isDraggingNestedFolder && (
           <div
             className="l4a-tree-root-drop"
-            {...dnd.getDropZoneAttrs({
-              zoneKey: 'tree:root-banner',
-              kind: 'root',
-              label: t('organize.rootLevel'),
-            })}
+            {...dnd.getDropZoneAttrs({ zoneKey: 'tree:root-banner', kind: 'root', label: t('organize.rootLevel') })}
           >
             <CornerLeftUp size={13} />
             <span className="l4a-truncate">{t('organize.dropToRoot')}</span>
@@ -200,7 +179,7 @@ export function OrganizeTreeSidebar({
           <TreeNavRow
             key={profile.id}
             active={selection.kind === 'preset' && selection.id === profile.id}
-            icon={<SlidersHorizontal size={14} style={{ flexShrink: 0 }} />}
+            icon={<SlidersHorizontal size={14} style={iconStyle} />}
             label={profile.name}
             count={profile.enabledAddonIds.length}
             onContextMenu={(e) => onPresetContextMenu(e, profile)}
@@ -223,11 +202,7 @@ export function OrganizeTreeSidebar({
         emptyLabel={t('common.empty')}
       >
         {collections.map((col) => {
-          const visibleWids = getVisibleCollectionWorkshopIds(
-            col,
-            addonsByWorkshopId,
-            hiddenAddonIds,
-          );
+          const visibleWids = getVisibleCollectionWorkshopIds(col, addonsByWorkshopId, hiddenAddonIds);
           const installed = visibleWids.filter(
             (wid) => addonsByWorkshopId.get(wid)?.installState === 'installed',
           ).length;
@@ -235,7 +210,7 @@ export function OrganizeTreeSidebar({
             <TreeNavRow
               key={col.collectionId}
               active={selection.kind === 'collection' && selection.id === col.collectionId}
-              icon={<Bookmark size={14} style={{ flexShrink: 0 }} />}
+              icon={<Bookmark size={14} style={iconStyle} />}
               label={col.title}
               statusDot={col.removedUpstreamIds.length > 0 ? 'conflict' : undefined}
               count={`${installed}/${visibleWids.length}`}

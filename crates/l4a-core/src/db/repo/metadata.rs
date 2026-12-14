@@ -106,6 +106,12 @@ pub(crate) fn assemble_installed_addon_summary(
     }
 }
 
+fn is_workshop_placeholder(lower: &str) -> bool {
+    lower
+        .strip_prefix("workshop #")
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub fn clean_addon_title(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
     if trimmed.is_empty() {
@@ -124,29 +130,17 @@ pub fn clean_addon_title(raw: Option<&str>) -> Option<String> {
             | "untitled"
             | "none"
             | "n/a"
-    ) {
+    ) || is_workshop_placeholder(&lower)
+    {
         return None;
-    }
-    if let Some(rest) = lower.strip_prefix("workshop #") {
-        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
     }
     Some(trimmed.to_string())
 }
 
 pub fn clean_workshop_title(raw: Option<&str>) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(rest) = lower.strip_prefix("workshop #") {
-        if !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()) {
-            return None;
-        }
-    }
-    Some(trimmed.to_string())
+    (!trimmed.is_empty() && !is_workshop_placeholder(&trimmed.to_ascii_lowercase()))
+        .then(|| trimmed.to_string())
 }
 
 pub fn clean_author_name(raw: Option<&str>) -> Option<String> {
@@ -164,46 +158,38 @@ pub fn clean_author_name(raw: Option<&str>) -> Option<String> {
 }
 
 pub fn derive_categories_from_info(addon_info: &BTreeMap<String, String>) -> Vec<String> {
-    let flag = |keys: &[&str]| -> bool {
-        keys.iter().any(|k| {
-            addon_info
-                .get(&k.to_ascii_lowercase())
-                .is_some_and(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+    const TABLE: &[(&[&str], &str)] = &[
+        (&["addoncontent_campaign"], "Campaign"),
+        (&["addoncontent_map"], "Map"),
+        (&["addoncontent_survivor"], "Survivor"),
+        (
+            &[
+                "addoncontent_weaponmodel",
+                "content_weaponmodel",
+                "content_weapon",
+            ],
+            "Weapon",
+        ),
+        (&["addoncontent_skin"], "Skin"),
+        (&["addoncontent_script"], "Script"),
+        (&["addoncontent_music", "addoncontent_sound"], "Audio"),
+        (
+            &["addoncontent_bossinfected", "addoncontent_commoninfected"],
+            "Infected",
+        ),
+        (&["addoncontent_ui"], "UI"),
+    ];
+    TABLE
+        .iter()
+        .filter(|(keys, _)| {
+            keys.iter().any(|k| {
+                addon_info
+                    .get(&k.to_ascii_lowercase())
+                    .is_some_and(|v| v.trim() == "1" || v.eq_ignore_ascii_case("true"))
+            })
         })
-    };
-    let mut cats = Vec::new();
-    if flag(&["addoncontent_campaign"]) {
-        cats.push("Campaign".into());
-    }
-    if flag(&["addoncontent_map"]) {
-        cats.push("Map".into());
-    }
-    if flag(&["addoncontent_survivor"]) {
-        cats.push("Survivor".into());
-    }
-    if flag(&[
-        "addoncontent_weaponmodel",
-        "content_weaponmodel",
-        "content_weapon",
-    ]) {
-        cats.push("Weapon".into());
-    }
-    if flag(&["addoncontent_skin"]) {
-        cats.push("Skin".into());
-    }
-    if flag(&["addoncontent_script"]) {
-        cats.push("Script".into());
-    }
-    if flag(&["addoncontent_music", "addoncontent_sound"]) {
-        cats.push("Audio".into());
-    }
-    if flag(&["addoncontent_bossinfected", "addoncontent_commoninfected"]) {
-        cats.push("Infected".into());
-    }
-    if flag(&["addoncontent_ui"]) {
-        cats.push("UI".into());
-    }
-    cats
+        .map(|(_, cat)| (*cat).to_string())
+        .collect()
 }
 
 fn push_categories_from_content_tags(content_tags: &[String], mut push: impl FnMut(&str)) {

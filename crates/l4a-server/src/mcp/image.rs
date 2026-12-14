@@ -19,24 +19,25 @@ pub(crate) struct McpImageFetcher {
     allow_loopback_for_testing: AtomicBool,
 }
 
+fn build_image_client(no_proxy: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(IMAGE_FETCH_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none());
+    if no_proxy {
+        builder.no_proxy()
+    } else {
+        builder
+    }
+    .build()
+    .expect("failed to build MCP image HTTP client")
+}
+
 impl McpImageFetcher {
     pub(crate) fn new() -> Self {
-        let image_client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(IMAGE_FETCH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("failed to build MCP image HTTP client");
-        let loopback_image_client = reqwest::Client::builder()
-            .no_proxy()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(IMAGE_FETCH_TIMEOUT)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .expect("failed to build loopback MCP image HTTP client");
         Self {
-            image_client,
-            loopback_image_client,
+            image_client: build_image_client(false),
+            loopback_image_client: build_image_client(true),
             allow_loopback_for_testing: AtomicBool::new(false),
         }
     }
@@ -289,22 +290,13 @@ mod tests {
                 .scheme(),
             "https"
         );
-        assert!(validate_allowed_image_url(
+        for ok in [
             "https://steamuserimages-a.akamaihd.net/ugc/123/img.png",
-            false
-        )
-        .is_ok());
-        assert!(validate_allowed_image_url(
             "https://cloud-4.steampowered.com/ugc/123/img.jpg",
-            false
-        )
-        .is_ok());
-        assert!(validate_allowed_image_url(
             "https://cloud2.steampowered.com/ugc/123/img.jpg",
-            false
-        )
-        .is_ok());
-
+        ] {
+            assert!(validate_allowed_image_url(ok, false).is_ok(), "{ok}");
+        }
         for rejected in [
             "http://127.0.0.1:8080/secret.png",
             "http://[::1]/secret.png",
@@ -320,7 +312,6 @@ mod tests {
                 "expected rejection for {rejected}"
             );
         }
-
         assert!(validate_allowed_image_url("http://127.0.0.1:18080/a.jpg", true).is_ok());
         assert!(validate_allowed_image_url("http://[::1]:18080/a.jpg", true).is_ok());
         assert!(super::super::config::is_loopback_host(
@@ -340,15 +331,18 @@ mod tests {
         !crc
     }
 
+    fn encode_rgba(w: u32, h: u32, fmt: ImageFormat) -> Vec<u8> {
+        let mut buf = Vec::new();
+        image::RgbaImage::from_pixel(w, h, image::Rgba([20, 140, 220, 255]))
+            .write_to(&mut Cursor::new(&mut buf), fmt)
+            .unwrap();
+        buf
+    }
+
     #[test]
     fn preview_mime_enforces_header_and_dimension_bounds() {
-        let mut png = Vec::new();
-        image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 140, 220, 255]))
-            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-            .unwrap();
+        let mut png = encode_rgba(16, 16, ImageFormat::Png);
         assert_eq!(preview_mime(&png), Some("image/png"));
-
-        // Oversized 8192x8192 PNG must be rejected without decoding.
         png[16..20].copy_from_slice(&8_192u32.to_be_bytes());
         png[20..24].copy_from_slice(&8_192u32.to_be_bytes());
         let crc = png_crc32(&png[12..29]);
@@ -360,14 +354,10 @@ mod tests {
             .write_to(&mut Cursor::new(&mut jpeg), ImageFormat::Jpeg)
             .unwrap();
         assert_eq!(preview_mime(&jpeg), Some("image/jpeg"));
-
-        let mut webp = Vec::new();
-        image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]))
-            .write_to(&mut Cursor::new(&mut webp), ImageFormat::WebP)
-            .unwrap();
-        assert_eq!(preview_mime(&webp), Some("image/webp"));
-
-        // Truncated header and non-image payloads must be rejected.
+        assert_eq!(
+            preview_mime(&encode_rgba(4, 4, ImageFormat::WebP)),
+            Some("image/webp")
+        );
         assert_eq!(
             preview_mime(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x10\x00\x00\x00\x10"),
             None
@@ -377,10 +367,7 @@ mod tests {
 
     #[test]
     fn preview_mime_comes_from_a_bounded_image_header() {
-        let mut gif = Vec::new();
-        image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 20, 30, 255]))
-            .write_to(&mut Cursor::new(&mut gif), ImageFormat::Gif)
-            .unwrap();
+        let mut gif = encode_rgba(1, 1, ImageFormat::Gif);
         assert_eq!(preview_mime(&gif), Some("image/gif"));
         gif[6..8].copy_from_slice(&5000u16.to_le_bytes());
         assert_eq!(preview_mime(&gif), None);

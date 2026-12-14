@@ -1,6 +1,5 @@
 use super::metadata::serialize_enum;
-use super::LocalDb;
-use super::RowExt;
+use super::{query_all, to_json_array, LocalDb, RowExt};
 use crate::error::CoreError;
 use chrono::Utc;
 use l4a_protocol::{
@@ -22,10 +21,12 @@ impl LocalDb {
         tx: &Connection,
         detected: &[(ReconcileIssue, String)],
     ) -> Result<(), CoreError> {
-        let resolved_fps: HashMap<String, String> = tx
-            .prepare("SELECT id, state_fingerprint FROM reconcile_issues WHERE resolved = 1")?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let resolved_fps: HashMap<String, String> = query_all(
+            tx,
+            "SELECT id, state_fingerprint FROM reconcile_issues WHERE resolved = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
 
         let mut current_ids: HashSet<&str> = HashSet::with_capacity(detected.len());
         tx.execute("DELETE FROM reconcile_issues WHERE resolved = 0", [])?;
@@ -53,7 +54,7 @@ impl LocalDb {
                     issue.workshop_path,
                     issue.summary,
                     serialize_enum(&issue.recommended_action),
-                    serde_json::to_string(&issue.available_actions).unwrap_or_else(|_| "[]".into()),
+                    to_json_array(&issue.available_actions),
                     if issue.resolved { 1 } else { 0 },
                     issue.detected_at.to_rfc3339(),
                     fp,
@@ -75,13 +76,13 @@ impl LocalDb {
 
     pub fn list_open_reconcile_issues(&self) -> Result<Vec<ReconcileIssue>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        query_all(
+            &conn,
             "SELECT id, kind, workshop_id, addon_id, loading_path, workshop_path, summary,
                     recommended_action, available_actions_json, resolved, detected_at, state_fingerprint
              FROM reconcile_issues WHERE resolved = 0 ORDER BY detected_at DESC, id ASC",
-        )?;
-        let out = stmt
-            .query_map([], |r| {
+            [],
+            |r| {
                 Ok(ReconcileIssue {
                     id: IssueId(format!(
                         "{}@{}",
@@ -95,13 +96,12 @@ impl LocalDb {
                     workshop_path: r.get(5)?,
                     summary: r.get(6)?,
                     recommended_action: r.get_enum(7, ReconcileAction::Ignore)?,
-                    available_actions: r.get_json(8, Vec::new)?,
+                    available_actions: r.get_json_or_default(8)?,
                     resolved: r.get_bool(9)?,
                     detected_at: r.get_rfc3339(10)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(out)
+            },
+        )
     }
 
     pub fn mark_issue_resolved(&self, id: &IssueId) -> Result<(), CoreError> {
@@ -162,12 +162,12 @@ impl LocalDb {
 
     pub fn list_tasks(&self) -> Result<Vec<TaskRecord>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        query_all(
+            &conn,
             "SELECT id, kind, status, target_id, target_title, progress_percent, message, error, created_at, updated_at
              FROM tasks ORDER BY created_at DESC LIMIT 500",
-        )?;
-        let out = stmt
-            .query_map([], |r| {
+            [],
+            |r| {
                 Ok(TaskRecord {
                     id: TaskId(r.get(0)?),
                     kind: r.get_enum(1, TaskKind::Scan)?,
@@ -180,9 +180,8 @@ impl LocalDb {
                     created_at: r.get_rfc3339(8)?,
                     updated_at: r.get_rfc3339(9)?,
                 })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(out)
+            },
+        )
     }
 
     pub fn delete_task(&self, id: &TaskId) -> Result<bool, CoreError> {

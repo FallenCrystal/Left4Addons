@@ -55,44 +55,33 @@ pub struct AdminChangePasswordRequest {
     pub new_password: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum SteamAuthMode {
-    #[default]
-    Anonymous,
-    Account,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum SteamConnectionState {
-    #[default]
-    Disconnected,
-    Connecting,
-    Connected,
-    Reconnecting,
-    Error,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum SteamAuthFlowKind {
-    Qr,
-    Credentials,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum SteamAuthFlowState {
-    WaitingForScan,
-    WaitingForCode,
-    Authenticating,
-    Succeeded,
-    Failed,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum SteamAuthMode {
+        #[default]
+        Anonymous,
+        Account,
+    }
+    #[derive(Default)]
+    pub enum SteamConnectionState {
+        #[default]
+        Disconnected,
+        Connecting,
+        Connected,
+        Reconnecting,
+        Error,
+    }
+    pub enum SteamAuthFlowKind {
+        Qr,
+        Credentials,
+    }
+    pub enum SteamAuthFlowState {
+        WaitingForScan,
+        WaitingForCode,
+        Authenticating,
+        Succeeded,
+        Failed,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

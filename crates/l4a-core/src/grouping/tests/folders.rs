@@ -3,7 +3,7 @@ use crate::db::LocalDb;
 use crate::error::CoreError;
 use crate::grouping::{
     create_manual_bundle, execute_folder_toggle_plan, plan_roll_random_folder,
-    plan_toggle_addons_in_folder, plan_toggle_folder, rebuild_auto_bundles,
+    plan_toggle_addons_in_folder, plan_toggle_folder, rebuild_auto_bundles, FolderTogglePlan,
 };
 use crate::scanner::scan_workspace;
 use l4a_protocol::AddonDirType::{Loading, Workshop};
@@ -18,18 +18,19 @@ use std::slice::from_ref;
 use tempfile::tempdir;
 
 fn make_ws_addon(wid_num: u64, dir: AddonDirType, enabled: bool) -> AddonSummary {
-    let mut addon = make_addon(
-        &format!("ws:{wid_num}"),
+    let id = format!("ws:{wid_num}");
+    let mut a = make_addon(
+        &id,
         Some(wid_num),
         &format!("{wid_num}.vpk"),
-        Some(&format!("ws:{wid_num}")),
+        Some(&id),
         None,
         &[],
         &[],
     );
-    addon.primary_dir = Some(dir);
-    addon.enabled = enabled;
-    addon
+    a.primary_dir = Some(dir);
+    a.enabled = enabled;
+    a
 }
 
 fn seed_addons<const N: usize>(
@@ -72,6 +73,10 @@ fn mk_bundle(id: &str, members: Vec<AddonId>) -> BundleRecord {
     }
 }
 
+fn tog(db: &LocalDb, f: &FolderId, ids: &[AddonId], en: bool) -> FolderTogglePlan {
+    plan_toggle_addons_in_folder(db, f, ids, en).unwrap()
+}
+
 #[test]
 fn folder_tree_crud_cycle_rejection_sort_rebasing_and_delete_cleanup() {
     let db = LocalDb::open_in_memory().unwrap();
@@ -92,24 +97,18 @@ fn folder_tree_crud_cycle_rejection_sort_rebasing_and_delete_cleanup() {
     db.delete_folder(&child.id, FolderDeletePolicy::PromoteChildren)
         .unwrap();
     let folders = db.list_folders().unwrap();
-    let sib_after = folders.iter().find(|f| f.id == sib.id).unwrap();
-    let g1_after = folders.iter().find(|f| f.id == grand1.id).unwrap();
-    let g2_after = folders.iter().find(|f| f.id == grand2.id).unwrap();
+    let find_f = |id: &FolderId| folders.iter().find(|f| &f.id == id).unwrap();
+    let (sib_after, g1_after, g2_after) = (find_f(&sib.id), find_f(&grand1.id), find_f(&grand2.id));
     assert_eq!(g1_after.parent_id.as_ref(), Some(&root.id));
     assert!(g1_after.sort_order > sib_after.sort_order);
     assert_eq!(g2_after.sort_order, g1_after.sort_order + 1);
 
     db.set_folder_last_enabled(&root.id, from_ref(&a1)).unwrap();
-    db.save_bundle(&BundleRecord {
-        id: BundleId::new("manual_solo").unwrap(),
-        name: "Solo Manual".into(),
-        kind: BundleKind::Manual,
-        locked: true,
-        member_addon_ids: vec![a1.clone()],
-        maps: vec![],
-        cover_image: None,
-    })
-    .unwrap();
+    let mut manual = mk_bundle("manual_solo", vec![a1.clone()]);
+    manual.name = "Solo Manual".into();
+    manual.kind = BundleKind::Manual;
+    manual.locked = true;
+    db.save_bundle(&manual).unwrap();
     db.delete_addon_record(&a1).unwrap();
     assert!(!folder_addons(&db, &root.id).contains(&a1));
     assert!(db.list_bundles().unwrap().is_empty());
@@ -154,7 +153,7 @@ fn single_and_random_modes_treat_bundles_atomically_and_guard_workshop_targets()
         .unwrap();
     assert!(folder_addons(&db, &folder.id).contains(&b2));
 
-    let ws_plan = plan_toggle_addons_in_folder(&db, &folder.id, from_ref(&ws_only), true).unwrap();
+    let ws_plan = tog(&db, &folder.id, from_ref(&ws_only), true);
     assert!(ws_plan.to_enable.is_empty() && ws_plan.to_disable.is_empty());
     assert_eq!(ws_plan.skipped_workshop_only, vec![ws_only]);
 
@@ -176,19 +175,17 @@ fn single_and_random_modes_treat_bundles_atomically_and_guard_workshop_targets()
 
     // Passing multiple items or outsider IDs to a Single folder must never violate mutual exclusion
     let [outsider] = seed_addons(&db, [(909, Loading, false)]);
-    let multi_plan = plan_toggle_addons_in_folder(
+    let multi_plan = tog(
         &db,
         &folder.id,
         &[outsider.clone(), b1.clone(), solo.clone()],
         true,
-    )
-    .unwrap();
+    );
     assert_eq!(multi_plan.to_enable, vec![b1.clone(), b2.clone()]);
     assert_eq!(multi_plan.to_disable, vec![solo.clone()]);
     assert!(!multi_plan.selected_addon_ids.contains(&outsider));
 
-    let outsider_only =
-        plan_toggle_addons_in_folder(&db, &folder.id, from_ref(&outsider), true).unwrap();
+    let outsider_only = tog(&db, &folder.id, from_ref(&outsider), true);
     assert!(outsider_only.to_enable.is_empty() && outsider_only.to_disable.is_empty());
 
     let normal = mk_folder(&db, None, "Plain", Normal);
@@ -242,14 +239,14 @@ fn lockstep_parent_with_single_and_normal_descendants_preserves_rules_and_rememb
     db.set_folder_addons(&slot_norm.id, &[n1.clone(), n2.clone()])
         .unwrap();
 
-    let off_a = plan_toggle_addons_in_folder(&db, &pack_a.id, from_ref(&a1), false).unwrap();
+    let off_a = tog(&db, &pack_a.id, from_ref(&a1), false);
     assert_eq!(
         off_a.remember_updates,
         vec![(parent.id.clone(), vec![a1.clone()])]
     );
 
     // Toggling via Lockstep root ID or child Normal ID switches Single branch to n1 without force-enabling n2
-    let pick_n1 = plan_toggle_addons_in_folder(&db, &pack_b.id, from_ref(&n1), true).unwrap();
+    let pick_n1 = tog(&db, &pack_b.id, from_ref(&n1), true);
     assert_eq!(pick_n1.to_enable, vec![theme.clone(), n1.clone()]);
     assert!(!pick_n1.selected_addon_ids.contains(&n2));
     assert_eq!(pick_n1.to_disable, vec![a1.clone()]);
@@ -265,7 +262,7 @@ fn lockstep_parent_with_single_and_normal_descendants_preserves_rules_and_rememb
         &db,
         [(1, Loading, false), (2, Loading, true), (4, Loading, true)],
     );
-    let switch_to_a = plan_toggle_addons_in_folder(&db, &pack_a.id, from_ref(&a1), true).unwrap();
+    let switch_to_a = tog(&db, &pack_a.id, from_ref(&a1), true);
     assert!(switch_to_a
         .remember_updates
         .contains(&(slot.id.clone(), vec![skin_b.clone()])));
@@ -316,7 +313,7 @@ fn execute_plan_disables_before_enabling_and_skips_remember_on_failure() {
     db.set_folder_last_enabled(&slot.id, from_ref(&old_id))
         .unwrap();
 
-    let plan = plan_toggle_addons_in_folder(&db, &slot.id, from_ref(&new_id), true).unwrap();
+    let plan = tog(&db, &slot.id, from_ref(&new_id), true);
     let report = execute_folder_toggle_plan(&db, &cfg, &cache, plan, |id| {
         (id != &old_id)
             .then_some(())

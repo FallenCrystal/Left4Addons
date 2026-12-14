@@ -15,14 +15,15 @@ import { useCopyToClipboard } from '../../src/shared/useCopyToClipboard';
 import { ItemMetadataSection } from './inspector/ItemMetadataSection';
 import { ItemOverrideForm } from './inspector/ItemOverrideForm';
 import { ItemRevisionsTable } from './inspector/ItemRevisionsTable';
-import { itemStatusTone } from './shared/statusTone';
+import { StatusPill } from './shared/ui';
+import { itemStatusTone, useBusyAction, type NotifyFn } from './shared/hooks';
 
 export interface ItemInspectorDrawerProps {
   workshopId: string | null;
   onClose: () => void;
   onSelectWorkshopId: (nextId: string) => void;
   onUpdated: () => void;
-  onNotify: (msg: string, tone?: 'default' | 'error') => void;
+  onNotify: NotifyFn;
 }
 
 export function ItemInspectorDrawer({
@@ -34,7 +35,7 @@ export function ItemInspectorDrawer({
 }: ItemInspectorDrawerProps) {
   const [detail, setDetail] = useState<AdminItemDetailResponse | null>(null);
   const [draftGeneration, setDraftGeneration] = useState(0);
-  const [busy, setBusy] = useState(false);
+  const { busy, run } = useBusyAction(onNotify);
   const { copiedKey, copyText } = useCopyToClipboard(onNotify, {
     successMessage: '已复制到剪贴板',
     errorMessage: '复制失败，请手动选中文本复制',
@@ -57,8 +58,7 @@ export function ItemInspectorDrawer({
     let cancelled = false;
     void getAdminItemDetail(workshopId)
       .then((res) => {
-        if (cancelled) return;
-        loadDraft(res);
+        if (!cancelled) loadDraft(res);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -66,7 +66,6 @@ export function ItemInspectorDrawer({
           onCloseRef.current();
         }
       });
-
     return () => {
       cancelled = true;
     };
@@ -76,50 +75,26 @@ export function ItemInspectorDrawer({
   const loading = Boolean(workshopId) && activeDetail === null;
   const item = activeDetail?.item;
 
-  const handleForceRefresh = async () => {
-    if (!workshopId) return;
-    setBusy(true);
-    try {
-      const next = await refreshAdminItem(workshopId);
-      loadDraft(next);
+  const reloadDetailAndNotify = (
+    action: (id: string) => Promise<AdminItemDetailResponse>,
+    message: (id: string) => string,
+  ) => {
+    if (!workshopId) return Promise.resolve();
+    const id = workshopId;
+    return run(async () => {
+      loadDraft(await action(id));
       onUpdated();
-      onNotify(`已从 Steam CM 刷新 #${workshopId}`);
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setBusy(false);
-    }
+    }, message(id));
   };
 
   const handleApplyOverride = async (payload: AdminItemOverrideRequest) => {
     if (!workshopId) return;
-    setBusy(true);
-    try {
-      await overrideCatalogItem(workshopId, payload);
-      const refreshed = await getAdminItemDetail(workshopId);
-      setDetail(refreshed);
+    const id = workshopId;
+    await run(async () => {
+      await overrideCatalogItem(id, payload);
+      setDetail(await getAdminItemDetail(id));
       onUpdated();
-      onNotify(`已应用并锁定 #${workshopId} 的管理员覆写`);
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const handleClearOverride = async () => {
-    if (!workshopId) return;
-    setBusy(true);
-    try {
-      const next = await clearItemOverride(workshopId);
-      loadDraft(next);
-      onUpdated();
-      onNotify(`已解除 #${workshopId} 的覆写锁定并恢复自动同步`);
-    } catch (err) {
-      onNotify(formatErrorMessage(err), 'error');
-    } finally {
-      setBusy(false);
-    }
+    }, `已应用并锁定 #${id} 的管理员覆写`);
   };
 
   return (
@@ -149,15 +124,9 @@ export function ItemInspectorDrawer({
         {workshopId && (
           <div className="l4a-row-wrap" style={{ gap: 8 }}>
             <span className="md-body-small md-mono cat-muted">#{workshopId}</span>
-            {item && (
-              <span className="md-pill" data-tone={itemStatusTone(item.status)}>
-                {item.status}
-              </span>
-            )}
+            {item && <StatusPill tone={itemStatusTone(item.status)}>{item.status}</StatusPill>}
             {activeDetail?.isAdminOverride && (
-              <span className="md-pill" data-tone="tertiary">
-                管理员覆写锁定
-              </span>
+              <StatusPill tone="tertiary">管理员覆写锁定</StatusPill>
             )}
           </div>
         )}
@@ -181,7 +150,9 @@ export function ItemInspectorDrawer({
                     : '立即向 Steam CM 请求最新元数据与直链'
                 }
                 icon={<RefreshCw size={13} className={busy ? 'md-spin' : undefined} />}
-                onClick={() => void handleForceRefresh()}
+                onClick={() =>
+                  void reloadDetailAndNotify(refreshAdminItem, (id) => `已从 Steam CM 刷新 #${id}`)
+                }
               >
                 从 Steam CM 强制重刷
               </Button>
@@ -192,7 +163,12 @@ export function ItemInspectorDrawer({
                   size="sm"
                   disabled={busy}
                   icon={<Unlock size={13} />}
-                  onClick={() => void handleClearOverride()}
+                  onClick={() =>
+                    void reloadDetailAndNotify(
+                      clearItemOverride,
+                      (id) => `已解除 #${id} 的覆写锁定并恢复自动同步`,
+                    )
+                  }
                 >
                   解除覆写锁定
                 </Button>

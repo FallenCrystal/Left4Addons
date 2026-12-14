@@ -3,8 +3,21 @@ use crate::ops::{strip_leading_bracket_prefixes, strip_vpk_stem};
 use regex::Regex;
 use std::sync::OnceLock;
 
+macro_rules! lazy_regex {
+    ($pat:expr) => {{
+        static RE: OnceLock<Regex> = OnceLock::new();
+        RE.get_or_init(|| Regex::new($pat).unwrap())
+    }};
+}
+
 pub(super) fn root_key_len_valid(key: &str) -> bool {
     key.chars().count() >= 3 || key.chars().filter(|c| !c.is_ascii()).count() >= 2
+}
+
+pub(super) fn clean_root_pair(raw: &str) -> Option<(String, String)> {
+    let display = clean_root_title(&strip_trailing_version(raw));
+    let key = normalize_comparison_text(&display);
+    root_key_len_valid(&key).then_some((display, key))
 }
 
 pub(super) fn parse_part_from_title(raw: &str, allow_bare_numeric: bool) -> Option<PartParse> {
@@ -26,9 +39,7 @@ pub(super) fn parse_part_from_title(raw: &str, allow_bare_numeric: bool) -> Opti
 
     // 5. 仅限本地文件名的裸序号尾缀：`yinghua_1` / `yinghua_2`、`樱花_1` / `樱花_2` 或 `campaign (1)`
     if allow_bare_numeric {
-        static RE_BARE_NUM: OnceLock<Regex> = OnceLock::new();
-        let re_num = RE_BARE_NUM
-            .get_or_init(|| Regex::new(r"^(.*?)(?:[\-_]+|\s+\()0*([1-9]\d?)\)?$").unwrap());
+        let re_num = lazy_regex!(r"^(.*?)(?:[\-_]+|\s+\()0*([1-9]\d?)\)?$");
         if let Some(caps) = re_num.captures(trimmed) {
             let raw_root = caps.get(1).map_or("", |m| m.as_str());
             // 排除如 `campaign_v1` / `mod_v2` 的版本号前缀
@@ -62,32 +73,23 @@ pub(super) const CN_SEP_PAT: &str = "&|/|、|与|及";
 pub(super) const MIXED_SEP_PAT: &str = r"&|and|/|\+|、|与|及";
 
 fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
-    static RE_BRACKET_PART: OnceLock<Regex> = OnceLock::new();
-    static RE_WORD_PART: OnceLock<Regex> = OnceLock::new();
-    static RE_CN_PART: OnceLock<Regex> = OnceLock::new();
-    static RE_ASSET_PART: OnceLock<Regex> = OnceLock::new();
-
     // 1. 括号/方括号包裹的分包后缀：`Yama (Part 1 - Maps)`、`Yama (Models & Materials)`、`Campaign [1/3]`、`战役 (第1部分)`
-    let re_bracket = RE_BRACKET_PART.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?i)^(.*?)[\s\-_#:]*[\(\[\{{]\s*(?:(?:{PART_WORDS_PAT})\s*(\d+|[ivx]+|{NUM_WORDS_EN_PAT})(?:\s*[/\-]\s*\d+)?(?:\s*[-:–]\s*[^\)\]\}}]*)?|(\d+)\s*/\s*\d+|(?:{ASSET_FULL_PAT})(?:\s*(?:{MIXED_SEP_PAT})\s*(?:{ASSET_FULL_PAT}))*|分[包卷]\s*(\d*)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|(?:{CN_ASSET_OPT_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_OPT_PACK_PAT}))*)\s*[\)\]\}}]\s*$"
-        ))
-        .unwrap()
-    });
+    let re_bracket = lazy_regex!(&format!(
+        r"(?i)^(.*?)[\s\-_#:]*[\(\[\{{]\s*(?:(?:{PART_WORDS_PAT})\s*(\d+|[ivx]+|{NUM_WORDS_EN_PAT})(?:\s*[/\-]\s*\d+)?(?:\s*[-:–]\s*[^\)\]\}}]*)?|(\d+)\s*/\s*\d+|(?:{ASSET_FULL_PAT})(?:\s*(?:{MIXED_SEP_PAT})\s*(?:{ASSET_FULL_PAT}))*|分[包卷]\s*(\d*)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|(?:{CN_ASSET_OPT_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_OPT_PACK_PAT}))*)\s*[\)\]\}}]\s*$"
+    ));
     if let Some(caps) = re_bracket.captures(trimmed) {
         let raw_root = caps.get(1).map_or("", |m| m.as_str());
-        let idx_str = caps
-            .get(2)
-            .or_else(|| caps.get(3))
-            .or_else(|| caps.get(4))
-            .or_else(|| caps.get(5))
+        let idx_str = [2, 3, 4, 5]
+            .into_iter()
+            .find_map(|i| caps.get(i))
             .map(|m| m.as_str());
-        let full_suffix = caps.get(0).map_or("", |m| &m.as_str()[raw_root.len()..]);
-        let lower_suffix = full_suffix.to_lowercase();
-        let fallback_rank = if lower_suffix.contains("map")
-            || lower_suffix.contains("main")
-            || lower_suffix.contains("主包")
-            || lower_suffix.contains("地图")
+        let lower_suffix = caps
+            .get(0)
+            .map_or("", |m| &m.as_str()[raw_root.len()..])
+            .to_lowercase();
+        let fallback_rank = if ["map", "main", "主包", "地图"]
+            .iter()
+            .any(|k| lower_suffix.contains(k))
         {
             0
         } else {
@@ -100,12 +102,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
     }
 
     // 2. 显式英文分包词：`Part 1`、`Pt. II`、`Chapter One`、`Part 2 - Models & Materials`
-    let re_word = RE_WORD_PART.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?i)^(.*?)(?:[\s\-_#/:,]+|\s+)(?:{PART_WORDS_PAT})\.?\s*(\d+|[ivx]+|{NUM_WORDS_EN_PAT})(?:\s*/\s*\d+)?(?:\s*[-:–(]\s*(?:(?:{ASSET_SHORT_PAT})(?:\s*(?:{EN_SEP_PAT})\s*(?:{ASSET_SHORT_PAT}))*)[\)\s]*)?$"
-        ))
-        .unwrap()
-    });
+    let re_word = lazy_regex!(&format!(
+        r"(?i)^(.*?)(?:[\s\-_#/:,]+|\s+)(?:{PART_WORDS_PAT})\.?\s*(\d+|[ivx]+|{NUM_WORDS_EN_PAT})(?:\s*/\s*\d+)?(?:\s*[-:–(]\s*(?:(?:{ASSET_SHORT_PAT})(?:\s*(?:{EN_SEP_PAT})\s*(?:{ASSET_SHORT_PAT}))*)[\)\s]*)?$"
+    ));
     if let Some(caps) = re_word.captures(trimmed) {
         let raw_root = caps.get(1).map_or("", |m| m.as_str());
         let rank = caps
@@ -118,12 +117,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
     }
 
     // 3. 中文分包词：`分包1`、`第1部分`、`材质包`、`模型包`、`音效包`、`主包`
-    let re_cn = RE_CN_PART.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?i)^(.*?)[\s\-_#:：]*(?:分[包卷]\s*(\d+|[一二三四五六七八九十]+)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|((?:{CN_ASSET_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_PACK_PAT}))*))$"
-        ))
-        .unwrap()
-    });
+    let re_cn = lazy_regex!(&format!(
+        r"(?i)^(.*?)[\s\-_#:：]*(?:分[包卷]\s*(\d+|[一二三四五六七八九十]+)|第\s*(\d+|[一二三四五六七八九十]+)\s*(?:部分|[部章分卷包])|((?:{CN_ASSET_PACK_PAT})(?:\s*(?:{CN_SEP_PAT})\s*(?:{CN_ASSET_PACK_PAT}))*))$"
+    ));
     if let Some(caps) = re_cn.captures(trimmed) {
         let raw_root = caps.get(1).map_or("", |m| m.as_str());
         let rank = caps
@@ -140,12 +136,9 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
     }
 
     // 4. 英文资源角色后缀：`Northshore Textures`、`Chernobyl Assets Pack`、`Yama - Materials and Models`
-    let re_asset = RE_ASSET_PART.get_or_init(|| {
-        Regex::new(&format!(
-            r"(?i)^(.*?)(?:[\s\-_:]+)((?:{ASSET_ROLE_PAT})(?:\s*(?:{EN_SEP_PAT})\s*(?:{ASSET_ROLE_PAT}))*)(?:[\s\-_]*(\d+))?$"
-        ))
-        .unwrap()
-    });
+    let re_asset = lazy_regex!(&format!(
+        r"(?i)^(.*?)(?:[\s\-_:]+)((?:{ASSET_ROLE_PAT})(?:\s*(?:{EN_SEP_PAT})\s*(?:{ASSET_ROLE_PAT}))*)(?:[\s\-_]*(\d+))?$"
+    ));
     if let Some(caps) = re_asset.captures(trimmed) {
         let raw_root = caps.get(1).map_or("", |m| m.as_str());
         let base_rank: u32 = match caps
@@ -172,12 +165,7 @@ fn parse_explicit_part_from_str(trimmed: &str) -> Option<PartParse> {
 }
 
 fn finalize_part_parse(raw_root: &str, order_rank: u32, bare_numeric: bool) -> Option<PartParse> {
-    let without_ver = strip_trailing_version(&clean_root_title(raw_root));
-    let root_display = clean_root_title(&without_ver);
-    let root_key = normalize_comparison_text(&root_display);
-    if !root_key_len_valid(&root_key) {
-        return None;
-    }
+    let (root_display, root_key) = clean_root_pair(&clean_root_title(raw_root))?;
     Some(PartParse {
         root_display,
         root_key,
@@ -230,9 +218,7 @@ fn parse_roman_part_number(raw: &str) -> Option<u32> {
 }
 
 pub(super) fn extract_explicit_release_key(raw: &str) -> Option<String> {
-    static RE_REL: OnceLock<Regex> = OnceLock::new();
-    let re = RE_REL
-        .get_or_init(|| Regex::new(r"(?i)(?:v|ver|version)\.?\s*(\d+(?:\.\d+)*[a-z]?)").unwrap());
+    let re = lazy_regex!(r"(?i)(?:v|ver|version)\.?\s*(\d+(?:\.\d+)*[a-z]?)");
     let mut last_ver = None;
     for caps in re.captures_iter(raw) {
         let (Some(full), Some(ver_match)) = (caps.get(0), caps.get(1)) else {
@@ -272,13 +258,9 @@ pub(super) fn normalize_version_token(ver: &str) -> String {
 }
 
 pub(super) fn strip_trailing_version(raw: &str) -> String {
-    static RE_VER: OnceLock<Regex> = OnceLock::new();
-    let re = RE_VER.get_or_init(|| {
-        Regex::new(r"(?i)[\s\-_]*(?:\(\s*)?(?:v|ver|version)\.?\s*\d+(?:\.\d+)*[a-z]?(?:\s*\))?$")
-            .unwrap()
-    });
-    let stripped = re.replace(raw.trim(), "");
-    stripped.into_owned()
+    let re =
+        lazy_regex!(r"(?i)[\s\-_]*(?:\(\s*)?(?:v|ver|version)\.?\s*\d+(?:\.\d+)*[a-z]?(?:\s*\))?$");
+    re.replace(raw.trim(), "").into_owned()
 }
 
 pub(super) fn strip_filename_decorations(file_name: &str) -> String {
@@ -408,14 +390,11 @@ const CN_FIX_MARKERS: &[&str] = &[
 const EN_FIX_MARKERS_PAT: &str = r"missing\s+textures?|missing\s+materials?|nav\s*fix|skybox\s+fix|hotfix|bugfix|fixes|fixed|fix|patched|patch|translation|localization|subtitles?";
 
 pub(super) fn contains_fix_marker(text: &str) -> bool {
-    static RE_FIX_EN: OnceLock<Regex> = OnceLock::new();
     let norm = normalize_comparison_text(text);
     if CN_FIX_MARKERS.iter().any(|kw| norm.contains(kw)) {
         return true;
     }
-    let re = RE_FIX_EN
-        .get_or_init(|| Regex::new(&format!(r"(?i)\b(?:{EN_FIX_MARKERS_PAT})\b")).unwrap());
-    re.is_match(&norm)
+    lazy_regex!(&format!(r"(?i)\b(?:{EN_FIX_MARKERS_PAT})\b")).is_match(&norm)
 }
 
 /// 判断标题是否本身就是一个独立的通用修复补丁名称（如 `地图缺失材质修复`、`Missing Texture Fix`），而非带有 `(汉化修复版)` / `(Fixed)` 的真实战役名。
@@ -423,14 +402,10 @@ pub(super) fn is_standalone_fix_title(raw: &str) -> bool {
     if !contains_fix_marker(raw) {
         return false;
     }
-    static RE_STRIP_FIX: OnceLock<Regex> = OnceLock::new();
-    let re = RE_STRIP_FIX.get_or_init(|| {
-        let cn_joined = CN_FIX_MARKERS.join("|");
-        Regex::new(&format!(
-            r"(?i)(?:{cn_joined}|\b(?:{EN_FIX_MARKERS_PAT}|maps?|campaign|addon|mod|for|of|the|版)\b|地图|战役|模组)"
-        ))
-        .unwrap()
-    });
+    let re = lazy_regex!(&format!(
+        r"(?i)(?:{}|\b(?:{EN_FIX_MARKERS_PAT}|maps?|campaign|addon|mod|for|of|the|版)\b|地图|战役|模组)",
+        CN_FIX_MARKERS.join("|")
+    ));
     let normalized = normalize_comparison_text(raw);
     let stripped = re.replace_all(&normalized, " ");
     let meaningful_chars = stripped.chars().filter(|c| c.is_alphanumeric()).count();

@@ -56,24 +56,29 @@ export function LibraryBatchBar({
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
 
-  const loadingToggleTargets = visibleSelectedAddons
+  const loadingTargets = visibleSelectedAddons
     .filter((a) => a.installState === 'installed' && a.primaryDir === 'loading')
     .map((a) => a.id);
-  const workshopToLoadingTargets = visibleSelectedAddons
+  const workshopTargets = visibleSelectedAddons
     .filter((a) => a.installState === 'installed' && a.primaryDir === 'workshop')
     .map((a) => a.id);
-  const loadingToWorkshopTargets = loadingToggleTargets;
-  const renameTargets = loadingToggleTargets;
   const installableTargets = visibleSelectedAddons.filter(
     (a) => a.workshopId && a.installState !== 'installed' && !isRemoteUnavailable(a),
   );
   const updatableTargets = visibleSelectedAddons.filter(
-    (a) =>
-      a.workshopId &&
-      a.installState === 'installed' &&
-      a.updateAvailable &&
-      !isRemoteUnavailable(a),
+    (a) => a.workshopId && a.installState === 'installed' && a.updateAvailable && !isRemoteUnavailable(a),
   );
+
+  const runWorkshopBatch = (
+    targets: AddonSummary[],
+    fn: (workshopId: string, title?: string) => void,
+  ) => {
+    for (const item of targets) {
+      if (item.workshopId) {
+        fn(item.workshopId, resolveLibraryMetadataTitle(item, namePreference, filterCtx));
+      }
+    }
+  };
 
   return (
     <div className="l4a-batch-bar">
@@ -95,39 +100,39 @@ export function LibraryBatchBar({
       <Button
         variant="text"
         size="sm"
-        disabled={busy || loadingToggleTargets.length === 0}
+        disabled={busy || loadingTargets.length === 0}
         icon={<Power size={14} />}
-        onClick={() => onBatchToggle(loadingToggleTargets, true)}
+        onClick={() => onBatchToggle(loadingTargets, true)}
       >
         {t('common.enable')}
       </Button>
       <Button
         variant="text"
         size="sm"
-        disabled={busy || loadingToggleTargets.length === 0}
+        disabled={busy || loadingTargets.length === 0}
         icon={<PowerOff size={14} />}
-        onClick={() => onBatchToggle(loadingToggleTargets, false)}
+        onClick={() => onBatchToggle(loadingTargets, false)}
       >
         {t('common.disable')}
       </Button>
-      {workshopToLoadingTargets.length > 0 && (
+      {workshopTargets.length > 0 && (
         <Button
           variant="text"
           size="sm"
           disabled={busy}
           icon={<ArrowRightLeft size={14} />}
-          onClick={() => onBatchMove(workshopToLoadingTargets, 'loading')}
+          onClick={() => onBatchMove(workshopTargets, 'loading')}
         >
           {t('library.moveToLoading')}
         </Button>
       )}
-      {loadingToWorkshopTargets.length > 0 && (
+      {loadingTargets.length > 0 && (
         <Button
           variant="text"
           size="sm"
           disabled={busy}
           icon={<ArrowRightLeft size={14} />}
-          onClick={() => onBatchMove(loadingToWorkshopTargets, 'workshop')}
+          onClick={() => onBatchMove(loadingTargets, 'workshop')}
         >
           {t('library.moveToWorkshop')}
         </Button>
@@ -135,9 +140,9 @@ export function LibraryBatchBar({
       <Button
         variant="text"
         size="sm"
-        disabled={busy || renameTargets.length === 0}
+        disabled={busy || loadingTargets.length === 0}
         icon={<Pencil size={14} />}
-        onClick={() => onBatchRename(renameTargets)}
+        onClick={() => onBatchRename(loadingTargets)}
       >
         {t('library.autoRename')}
       </Button>
@@ -165,16 +170,7 @@ export function LibraryBatchBar({
           size="sm"
           disabled={busy}
           icon={<Download size={14} />}
-          onClick={() => {
-            for (const item of installableTargets) {
-              if (item.workshopId) {
-                onDownloadItem(
-                  item.workshopId,
-                  resolveLibraryMetadataTitle(item, namePreference, filterCtx),
-                );
-              }
-            }
-          }}
+          onClick={() => runWorkshopBatch(installableTargets, onDownloadItem)}
         >
           {t('common.download')} ({installableTargets.length})
         </Button>
@@ -185,16 +181,7 @@ export function LibraryBatchBar({
           size="sm"
           disabled={busy}
           icon={<ArrowUpCircle size={14} />}
-          onClick={() => {
-            for (const item of updatableTargets) {
-              if (item.workshopId) {
-                onUpdateItem(
-                  item.workshopId,
-                  resolveLibraryMetadataTitle(item, namePreference, filterCtx),
-                );
-              }
-            }
-          }}
+          onClick={() => runWorkshopBatch(updatableTargets, onUpdateItem)}
         >
           {t('common.update')} ({updatableTargets.length})
         </Button>

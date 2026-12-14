@@ -1,41 +1,29 @@
 mod workshop_support;
 
-use l4a_core::mirror::MirrorRouter;
 use l4a_core::workshop::{
-    CatalogBackendProvider, DownloadRequest, ResilientDownloader, SteamWebApiProvider,
-    WorkshopError, WorkshopProvider,
+    CatalogBackendProvider, ResilientDownloader, SteamWebApiProvider, WorkshopError,
+    WorkshopProvider,
 };
 use l4a_protocol::{SearchQuery, WorkshopId};
 use serde_json::json;
-use std::collections::HashSet;
 use std::sync::Arc;
 use tempfile::tempdir;
 use tokio_util::sync::CancellationToken;
 use workshop_support::{
-    seed_partial_with_etag_raw, settle_keep_alive_pool, start_counting_keep_alive_server,
+    assert_unique_conns, catalog_item_json, catalog_search_json, download_req, seed_partial,
+    settle_keep_alive_pool, start_counting_keep_alive_server, steam_collections_json,
+    steam_details_json, test_downloader, test_mirror,
 };
 
 #[tokio::test]
 async fn catalog_backend_reuses_tcp_keep_alive_connections() {
-    let mirror = Arc::new(MirrorRouter::empty());
-    mirror.set_no_proxy_for_testing(true);
-
     let (catalog_url, catalog_served) =
         start_counting_keep_alive_server(|method, path| match (method, path) {
             ("POST", "/api/v1/items/batch") => (
                 200,
                 "application/json",
                 serde_json::to_vec(&json!({
-                    "items": [{
-                        "workshopId": "101",
-                        "fileType": "item",
-                        "status": "active",
-                        "title": "Pooled Map",
-                        "tags": [],
-                        "dependencies": [],
-                        "source": "catalog_server",
-                        "fetchedAt": "2026-11-24T00:00:00Z"
-                    }],
+                    "items": [catalog_item_json("101", "Pooled Map", None, "catalog_server")],
                     "missingIds": []
                 }))
                 .unwrap(),
@@ -57,20 +45,13 @@ async fn catalog_backend_reuses_tcp_keep_alive_connections() {
             ("GET", p) if p.starts_with("/api/v1/items/search") => (
                 200,
                 "application/json",
-                serde_json::to_vec(&json!({
-                    "items": [],
-                    "total": 0,
-                    "page": 1,
-                    "pageSize": 30,
-                    "source": "catalog_server"
-                }))
-                .unwrap(),
+                serde_json::to_vec(&catalog_search_json(vec![], 30)).unwrap(),
             ),
             _ => (404, "text/plain", b"not found".to_vec()),
         })
         .await;
 
-    let catalog = CatalogBackendProvider::new(catalog_url, mirror);
+    let catalog = CatalogBackendProvider::new(catalog_url, test_mirror());
     assert_eq!(
         catalog.fetch_items(&[WorkshopId(101)]).await.unwrap().len(),
         1
@@ -90,54 +71,40 @@ async fn catalog_backend_reuses_tcp_keep_alive_connections() {
         0
     );
 
-    let conns = catalog_served.lock().unwrap();
-    assert_eq!(conns.len(), 3);
-    let unique: HashSet<usize> = conns.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        1,
-        "CatalogBackendProvider should reuse one serving TCP connection across batch, collection, and search"
+    assert_unique_conns(
+        &catalog_served,
+        3,
+        "CatalogBackendProvider should reuse one serving TCP connection across batch, collection, and search",
     );
 }
 
 #[tokio::test]
 async fn steam_web_api_reuses_tcp_keep_alive_connections() {
-    let mirror = Arc::new(MirrorRouter::empty());
-    mirror.set_no_proxy_for_testing(true);
-
     let (steam_url, steam_served) = start_counting_keep_alive_server(|_, path| match path {
         "/ISteamRemoteStorage/GetCollectionDetails/v1/" => (
             200,
             "application/json",
-            serde_json::to_vec(&json!({
-                "response": {
-                    "collectiondetails": [{
-                        "publishedfileid": "300",
-                        "result": 1,
-                        "children": [{"publishedfileid": "301"}]
-                    }]
-                }
-            }))
+            serde_json::to_vec(&steam_collections_json(vec![json!({
+                "publishedfileid": "300",
+                "result": 1,
+                "children": [{"publishedfileid": "301"}]
+            })]))
             .unwrap(),
         ),
         "/ISteamRemoteStorage/GetPublishedFileDetails/v1/" => (
             200,
             "application/json",
-            serde_json::to_vec(&json!({
-                "response": {
-                    "publishedfiledetails": [
-                        {"publishedfileid": "300", "result": 1, "title": "Collection 300"},
-                        {"publishedfileid": "301", "result": 1, "title": "Item 301"}
-                    ]
-                }
-            }))
+            serde_json::to_vec(&steam_details_json(vec![
+                json!({"publishedfileid": "300", "result": 1, "title": "Collection 300"}),
+                json!({"publishedfileid": "301", "result": 1, "title": "Item 301"}),
+            ]))
             .unwrap(),
         ),
         _ => (404, "text/plain", b"not found".to_vec()),
     })
     .await;
 
-    let steam = SteamWebApiProvider::with_base_url(steam_url, mirror);
+    let steam = SteamWebApiProvider::with_base_url(steam_url, test_mirror());
     let col = steam.fetch_collection(WorkshopId(300)).await.unwrap();
     assert_eq!(col.items.len(), 1);
     settle_keep_alive_pool().await;
@@ -146,37 +113,30 @@ async fn steam_web_api_reuses_tcp_keep_alive_connections() {
         2
     );
 
-    let conns = steam_served.lock().unwrap();
-    assert_eq!(conns.len(), 3);
-    let unique: HashSet<usize> = conns.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        1,
-        "SteamWebApiProvider should reuse one serving TCP connection across collection and item calls"
+    assert_unique_conns(
+        &steam_served,
+        3,
+        "SteamWebApiProvider should reuse one serving TCP connection across collection and item calls",
     );
 }
 
 #[tokio::test]
 async fn downloader_reuses_tcp_keep_alive_connections() {
-    let mirror = Arc::new(MirrorRouter::empty());
-    mirror.set_no_proxy_for_testing(true);
-
     let (cdn_url, cdn_served) = start_counting_keep_alive_server(|_, _| {
         (200, "application/octet-stream", b"vpk-bytes".to_vec())
     })
     .await;
     let dir = tempdir().unwrap();
-    let downloader = ResilientDownloader::new(dir.path().join("cache"), mirror);
+    let downloader = test_downloader(&dir.path().join("cache"));
     for id in [401u64, 402u64] {
-        let dest = dir.path().join(format!("{id}.vpk"));
         let res = downloader
             .download(
-                &DownloadRequest {
-                    workshop_id: WorkshopId(id),
-                    url: format!("{cdn_url}/ugc/{id}.vpk"),
-                    dest_path: dest,
-                    max_retries: 0,
-                },
+                &download_req(
+                    id,
+                    format!("{cdn_url}/ugc/{id}.vpk"),
+                    dir.path().join(format!("{id}.vpk")),
+                    0,
+                ),
                 CancellationToken::new(),
                 None,
             )
@@ -186,23 +146,18 @@ async fn downloader_reuses_tcp_keep_alive_connections() {
         settle_keep_alive_pool().await;
     }
 
-    let conns = cdn_served.lock().unwrap();
-    assert_eq!(conns.len(), 2);
-    let unique: HashSet<usize> = conns.iter().copied().collect();
-    assert_eq!(
-        unique.len(),
-        1,
-        "ResilientDownloader should reuse one serving TCP connection across sequential downloads"
+    assert_unique_conns(
+        &cdn_served,
+        2,
+        "ResilientDownloader should reuse one serving TCP connection across sequential downloads",
     );
 }
 
 #[tokio::test]
 async fn downloader_416_restart_respects_live_https_only_toggle() {
-    let dl_mirror = Arc::new(MirrorRouter::empty());
-    dl_mirror.set_no_proxy_for_testing(true);
+    let dl_mirror = test_mirror();
     let dl_mirror_flip = Arc::clone(&dl_mirror);
     let (dl_url, dl_served) = start_counting_keep_alive_server(move |_, _| {
-        // Simulate save_config enabling https_only while the resume GET is in flight.
         dl_mirror_flip.set_https_only(true);
         (416, "text/plain", b"range not satisfiable".to_vec())
     })
@@ -210,30 +165,22 @@ async fn downloader_416_restart_respects_live_https_only_toggle() {
 
     let dir = tempdir().unwrap();
     let cache_dir = dir.path().join("cache");
-    let wid = WorkshopId(555);
-    let req_url = format!("{dl_url}/ugc/555.vpk");
-    seed_partial_with_etag_raw(
+    let req = download_req(
+        555,
+        format!("{dl_url}/ugc/555.vpk"),
+        dir.path().join("555.vpk"),
+        0,
+    );
+    seed_partial(
         &cache_dir,
-        wid,
-        &req_url,
-        "555.vpk",
+        &req,
         b"stale-partial",
         Some(100),
         Some("\"v1\""),
     );
 
-    let downloader = ResilientDownloader::new(&cache_dir, dl_mirror);
-    let dl_err = downloader
-        .download(
-            &DownloadRequest {
-                workshop_id: wid,
-                url: req_url,
-                dest_path: dir.path().join("555.vpk"),
-                max_retries: 0,
-            },
-            CancellationToken::new(),
-            None,
-        )
+    let dl_err = ResilientDownloader::new(&cache_dir, dl_mirror)
+        .download(&req, CancellationToken::new(), None)
         .await
         .expect_err("416 restart must fail after https_only is enabled mid-flight");
     assert!(matches!(dl_err, WorkshopError::Network(_)));
@@ -246,18 +193,14 @@ async fn downloader_416_restart_respects_live_https_only_toggle() {
 
 #[tokio::test]
 async fn steam_web_api_batches_respect_live_https_only_toggle() {
-    let api_mirror = Arc::new(MirrorRouter::empty());
-    api_mirror.set_no_proxy_for_testing(true);
+    let api_mirror = test_mirror();
     let api_mirror_flip = Arc::clone(&api_mirror);
     let (api_url, api_served) = start_counting_keep_alive_server(move |_, _| {
         api_mirror_flip.set_https_only(true);
         (
             200,
             "application/json",
-            serde_json::to_vec(&json!({
-                "response": { "publishedfiledetails": [] }
-            }))
-            .unwrap(),
+            serde_json::to_vec(&steam_details_json(vec![])).unwrap(),
         )
     })
     .await;

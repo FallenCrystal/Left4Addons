@@ -14,6 +14,13 @@ use crate::search_service::{is_direct_exact_query, SearchSort, SearchTarget};
 use l4a_protocol::{MetadataSource, SearchQuery, SearchResponse, WorkshopFileType, WorkshopId};
 use rusqlite::{params_from_iter, types::Value, Connection};
 
+fn check_cancel(cancel: &QueryCancelToken) -> anyhow::Result<()> {
+    if cancel.is_cancelled() {
+        return Err(QueryAbortedError::Cancelled.into());
+    }
+    Ok(())
+}
+
 impl ServerRepo {
     pub fn search(&self, query: &SearchQuery, public_only: bool) -> anyhow::Result<SearchResponse> {
         self.search_cancellable(query, public_only, &QueryCancelToken::new())
@@ -48,13 +55,9 @@ impl ServerRepo {
                 page_size,
                 cancel,
             )?;
-            if cancel.is_cancelled() {
-                return Err(QueryAbortedError::Cancelled.into());
-            }
+            check_cancel(cancel)?;
             let mut by_id = Self::get_items_with_conn(conn, &ids)?;
-            if cancel.is_cancelled() {
-                return Err(QueryAbortedError::Cancelled.into());
-            }
+            check_cancel(cancel)?;
             let items = ids
                 .into_iter()
                 .filter_map(|id| by_id.remove(&id).map(|meta| meta.record))
@@ -80,9 +83,7 @@ impl ServerRepo {
         limit: u32,
         cancel: &QueryCancelToken,
     ) -> anyhow::Result<MatchedIdPage> {
-        if cancel.is_cancelled() {
-            return Err(QueryAbortedError::Cancelled.into());
-        }
+        check_cancel(cancel)?;
         let filters = SearchFilters::new(query, public_only, exact_untyped_id);
         let sort = SearchSort::parse_lenient(query.sort.as_deref());
         let target = SearchTarget::parse_lenient(query.search_target.as_deref());
@@ -195,9 +196,7 @@ impl ServerRepo {
             }
         }
         drop(rows);
-        if cancel.is_cancelled() {
-            return Err(QueryAbortedError::Cancelled.into());
-        }
+        check_cancel(cancel)?;
         let total = if let Some(fast_total) = snapshot_verified_total {
             fast_total
         } else {
@@ -302,9 +301,7 @@ impl ServerRepo {
                     )
                 };
 
-                let mut stmt = conn.prepare_cached(&sql)?;
-                let rows = stmt.query(params_from_iter(params.iter()))?;
-                page.collect(rows, cancel, |row, id| {
+                page.query_and_collect(conn, &sql, &params, cancel, |row, id| {
                     let title = row.get_ref(1)?.as_str()?;
                     let creator = row.get_ref(5)?.as_str_or_null()?;
                     Ok(match target {
@@ -318,9 +315,7 @@ impl ServerRepo {
             }
         }
 
-        if cancel.is_cancelled() {
-            return Err(QueryAbortedError::Cancelled.into());
-        }
+        check_cancel(cancel)?;
 
         if target == SearchTarget::Description || (target == SearchTarget::All && page.total == 0) {
             if let Some(desc_query) = search::build_desc_fts_query(parsed) {
@@ -328,12 +323,11 @@ impl ServerRepo {
                 let where_clause = filters.build_where(&mut params);
                 params.push(Value::Text(desc_query));
                 let fts_idx = params.len();
-                let mut stmt = conn.prepare_cached(&format!(
+                let sql = format!(
                     "SELECT {SEARCH_ORDER_COLUMNS}, w.description {fts_source}
                      WHERE workshop_items_fts MATCH ?{fts_idx} AND {where_clause}"
-                ))?;
-                let rows = stmt.query(params_from_iter(params.iter()))?;
-                page.collect(rows, cancel, |row, _| {
+                );
+                page.query_and_collect(conn, &sql, &params, cancel, |row, _| {
                     let description = row.get_ref(5)?.as_str_or_null()?;
                     Ok(description.and_then(|desc| search::score_desc_candidate(parsed, desc)))
                 })?;
@@ -354,29 +348,24 @@ impl ServerRepo {
         if target != SearchTarget::Description {
             let mut params = Vec::new();
             let where_clause = filters.build_where(&mut params);
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT {SEARCH_ORDER_COLUMNS} FROM workshop_items w WHERE {where_clause}"
-            ))?;
-            let rows = stmt.query(params_from_iter(params.iter()))?;
-            page.collect(rows, cancel, |row, _| {
+            let sql =
+                format!("SELECT {SEARCH_ORDER_COLUMNS} FROM workshop_items w WHERE {where_clause}");
+            page.query_and_collect(conn, &sql, &params, cancel, |row, _| {
                 let title = row.get_ref(1)?.as_str()?;
                 Ok(search::score_symbol_only_title(parsed, title))
             })?;
         }
 
-        if cancel.is_cancelled() {
-            return Err(QueryAbortedError::Cancelled.into());
-        }
+        check_cancel(cancel)?;
 
         if target == SearchTarget::Description || (target == SearchTarget::All && page.total == 0) {
             let mut params = Vec::new();
             let where_clause = filters.build_where(&mut params);
-            let mut stmt = conn.prepare_cached(&format!(
+            let sql = format!(
                 "SELECT {SEARCH_ORDER_COLUMNS}, w.description FROM workshop_items w
                  WHERE {where_clause} AND w.description IS NOT NULL"
-            ))?;
-            let rows = stmt.query(params_from_iter(params.iter()))?;
-            page.collect(rows, cancel, |row, _| {
+            );
+            page.query_and_collect(conn, &sql, &params, cancel, |row, _| {
                 let description = row.get_ref(5)?.as_str()?;
                 Ok(search::score_symbol_only_desc(parsed, description))
             })?;

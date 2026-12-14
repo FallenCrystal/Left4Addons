@@ -5,6 +5,7 @@ use l4a_protocol::{
     HotplugApplyOptions, HotplugMapState, HotplugReloadHints, HotplugSyncReport,
     HOOK_PROTOCOL_VERSION,
 };
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -56,6 +57,7 @@ struct Inner {
     after_next_unmount: Option<Box<dyn FnOnce() + Send>>,
     before_next_apply: Option<Box<dyn FnOnce() + Send>>,
     unmount_error: Option<CoreError>,
+    apply_errors: VecDeque<CoreError>,
     detach_error: Option<String>,
 }
 
@@ -108,6 +110,7 @@ impl MockGameHookBridge {
                 after_next_unmount: None,
                 before_next_apply: None,
                 unmount_error: None,
+                apply_errors: VecDeque::new(),
                 detach_error: None,
             }),
         }
@@ -194,15 +197,8 @@ impl MockGameHookBridge {
                     guard.snapshot.mounted_vpks.insert(0, p.clone());
                 }
             }
-            if guard.hold_real_os_locks
-                && !guard
-                    .held_vpk_handles
-                    .iter()
-                    .any(|(existing, _)| paths_eq(existing, p))
-            {
-                if let Ok(file) = open_without_share_delete(Path::new(p)) {
-                    guard.held_vpk_handles.push((p.clone(), file));
-                }
+            if guard.hold_real_os_locks {
+                lock_vpk_handle(&mut guard, p);
             }
         }
     }
@@ -233,6 +229,14 @@ impl MockGameHookBridge {
         self.inner.lock().unwrap().unmount_error = Some(error);
     }
 
+    pub fn push_apply_error(&self, error: CoreError) {
+        self.inner.lock().unwrap().apply_errors.push_back(error);
+    }
+
+    pub fn set_mod_dir(&self, mod_dir: impl Into<String>) {
+        self.inner.lock().unwrap().snapshot.mod_dir = mod_dir.into();
+    }
+
     pub fn set_steam_exe(&self, path: Option<PathBuf>) {
         self.inner.lock().unwrap().steam_exe = path;
     }
@@ -247,6 +251,19 @@ impl MockGameHookBridge {
 
     pub fn calls(&self) -> Vec<MockHookCall> {
         self.inner.lock().unwrap().calls.clone()
+    }
+
+    pub fn take_apply_call_count(&self) -> usize {
+        let mut guard = self.inner.lock().unwrap();
+        let count = guard
+            .calls
+            .iter()
+            .filter(|c| matches!(c, MockHookCall::ApplyHotplug { .. }))
+            .count();
+        guard
+            .calls
+            .retain(|c| !matches!(c, MockHookCall::ApplyHotplug { .. }));
+        count
     }
 
     pub fn query_count(&self) -> usize {
@@ -264,6 +281,71 @@ impl MockGameHookBridge {
 
 fn paths_eq(a: &str, b: &str) -> bool {
     win_vpk_paths_eq(a, b)
+}
+
+fn push_unique_vpk(list: &mut Vec<String>, path: &str) {
+    if !list.iter().any(|existing| paths_eq(existing, path)) {
+        list.push(path.to_owned());
+    }
+}
+
+fn lock_vpk_handle(guard: &mut Inner, path: &str) {
+    if !guard
+        .held_vpk_handles
+        .iter()
+        .any(|(locked, _)| paths_eq(locked, path))
+    {
+        if let Ok(file) = open_without_share_delete(Path::new(path)) {
+            guard.held_vpk_handles.push((path.to_owned(), file));
+        }
+    }
+}
+
+fn remove_mounted_vpk(guard: &mut Inner, target: &str) -> bool {
+    let before = guard.snapshot.mounted_vpks.len();
+    guard
+        .snapshot
+        .mounted_vpks
+        .retain(|mounted| !paths_eq(mounted, target));
+    guard
+        .held_vpk_handles
+        .retain(|(locked, _)| !paths_eq(locked, target));
+    guard.snapshot.mounted_vpks.len() != before
+}
+
+fn require_attached(guard: &Inner, pid: u32) -> Result<(), CoreError> {
+    if !guard.attached || guard.snapshot.pid != pid {
+        return Err(CoreError::Conflict("Game hook is not attached".into()));
+    }
+    Ok(())
+}
+
+fn map_matches(snapshot: &HookRuntimeSnapshot, map: &HotplugMapState) -> bool {
+    map.matches(
+        snapshot.session_phase(),
+        &snapshot.level_name_short,
+        &snapshot.game_mode,
+    )
+}
+
+fn record_launched_process(
+    guard: &mut Inner,
+    pid: u32,
+    exe_path: Option<String>,
+    has_insecure: bool,
+) {
+    guard.process = if has_insecure {
+        DiscoveredGameProcess::InsecureInstance {
+            pid,
+            exe_path,
+            engine_ready: true,
+        }
+    } else {
+        DiscoveredGameProcess::SecuredInstance { pid, exe_path }
+    };
+    guard.snapshot.pid = pid;
+    guard.snapshot.insecure_verified = has_insecure;
+    guard.attached = false;
 }
 
 fn open_without_share_delete(path: &Path) -> std::io::Result<File> {
@@ -345,14 +427,8 @@ impl GameHookBridge for MockGameHookBridge {
         expected_map: &HotplugMapState,
     ) -> Result<(Vec<String>, HookRuntimeSnapshot), CoreError> {
         let mut guard = self.inner.lock().unwrap();
-        if !guard.attached || guard.snapshot.pid != pid {
-            return Err(CoreError::Conflict("Game hook is not attached".into()));
-        }
-        if !expected_map.matches(
-            guard.snapshot.session_phase(),
-            &guard.snapshot.level_name_short,
-            &guard.snapshot.game_mode,
-        ) {
+        require_attached(&guard, pid)?;
+        if !map_matches(&guard.snapshot, expected_map) {
             return Err(CoreError::Conflict(
                 "game.errors.mapChangedDuringHotplug".into(),
             ));
@@ -365,20 +441,11 @@ impl GameHookBridge for MockGameHookBridge {
             return Err(error);
         }
 
-        let mut removed = Vec::new();
-        for target in paths {
-            let before = guard.snapshot.mounted_vpks.len();
-            guard
-                .snapshot
-                .mounted_vpks
-                .retain(|mounted| !paths_eq(mounted, target));
-            guard
-                .held_vpk_handles
-                .retain(|(locked, _)| !paths_eq(locked, target));
-            if guard.snapshot.mounted_vpks.len() != before {
-                removed.push(target.clone());
-            }
-        }
+        let removed: Vec<String> = paths
+            .iter()
+            .filter(|target| remove_mounted_vpk(&mut guard, target))
+            .cloned()
+            .collect();
         let snapshot = guard.snapshot.clone();
         let action = guard.after_next_unmount.take();
         drop(guard);
@@ -402,18 +469,15 @@ impl GameHookBridge for MockGameHookBridge {
             action();
         }
         let mut guard = self.inner.lock().unwrap();
-        if !guard.attached || guard.snapshot.pid != pid {
-            return Err(CoreError::Conflict("Game hook is not attached".into()));
-        }
-        if options.expected_map.as_ref().is_some_and(|map| {
-            !map.matches(
-                guard.snapshot.session_phase(),
-                &guard.snapshot.level_name_short,
-                &guard.snapshot.game_mode,
-            )
-        }) || (!unmount_vpks.is_empty()
-            && guard.snapshot.is_connected
-            && (!guard.snapshot.is_in_game || guard.snapshot.level_name_short.trim().is_empty()))
+        require_attached(&guard, pid)?;
+        if options
+            .expected_map
+            .as_ref()
+            .is_some_and(|map| !map_matches(&guard.snapshot, map))
+            || (!unmount_vpks.is_empty()
+                && guard.snapshot.is_connected
+                && (!guard.snapshot.is_in_game
+                    || guard.snapshot.level_name_short.trim().is_empty()))
         {
             return Err(CoreError::Conflict(
                 "game.errors.mapChangedDuringHotplug".into(),
@@ -427,6 +491,9 @@ impl GameHookBridge for MockGameHookBridge {
             hints: hints.clone(),
             options: options.clone(),
         });
+        if let Some(error) = guard.apply_errors.pop_front() {
+            return Err(error);
+        }
 
         let restricted = guard.snapshot.addons_restricted_by_server();
         let head_before = head_mounted_vpks(&guard.snapshot.mounted_vpks);
@@ -441,17 +508,12 @@ impl GameHookBridge for MockGameHookBridge {
         };
 
         for u in unmount_vpks {
-            guard.snapshot.mounted_vpks.retain(|m| !paths_eq(m, u));
-            guard
-                .held_vpk_handles
-                .retain(|(locked, _)| !paths_eq(locked, u));
+            remove_mounted_vpk(&mut guard, u);
         }
 
         let mut mounted_now: Vec<String> = Vec::new();
         for m in &effective_mounts {
-            if !mounted_now.iter().any(|existing| paths_eq(existing, m)) {
-                mounted_now.push(m.clone());
-            }
+            push_unique_vpk(&mut mounted_now, m);
         }
 
         if guard.snapshot.is_connected {
@@ -464,25 +526,20 @@ impl GameHookBridge for MockGameHookBridge {
                 for desired in desired_enabled_addon_vpks {
                     let eligible = effective_mounts.iter().any(|m| paths_eq(m, desired))
                         || current_head.iter().any(|h| paths_eq(h, desired));
-                    if eligible && !new_head.iter().any(|existing| paths_eq(existing, desired)) {
-                        new_head.push(desired.clone());
+                    if eligible {
+                        push_unique_vpk(&mut new_head, desired);
                     }
                 }
             }
             for m in &effective_mounts {
-                if !new_head.iter().any(|existing| paths_eq(existing, m)) {
-                    new_head.push(m.clone());
-                }
+                push_unique_vpk(&mut new_head, m);
             }
             for h in &current_head {
-                if !new_head.iter().any(|existing| paths_eq(existing, h)) {
-                    new_head.push(h.clone());
-                }
+                push_unique_vpk(&mut new_head, h);
             }
 
-            let mut rebuilt = new_head;
-            rebuilt.extend(tail_from_pak01);
-            guard.snapshot.mounted_vpks = rebuilt;
+            new_head.extend(tail_from_pak01);
+            guard.snapshot.mounted_vpks = new_head;
         } else {
             let official_tail: Vec<String> = guard
                 .snapshot
@@ -515,15 +572,7 @@ impl GameHookBridge for MockGameHookBridge {
                 .cloned()
                 .collect();
             for m in to_lock {
-                if !guard
-                    .held_vpk_handles
-                    .iter()
-                    .any(|(locked, _)| paths_eq(locked, &m))
-                {
-                    if let Ok(file) = open_without_share_delete(Path::new(&m)) {
-                        guard.held_vpk_handles.push((m, file));
-                    }
-                }
+                lock_vpk_handle(&mut guard, &m);
             }
         }
 
@@ -606,21 +655,12 @@ impl GameHookBridge for MockGameHookBridge {
             exe_path: exe_path.to_string_lossy().into_owned(),
             args: args.to_vec(),
         });
-        guard.process = if has_insecure {
-            DiscoveredGameProcess::InsecureInstance {
-                pid,
-                exe_path: Some(exe_path.to_string_lossy().into_owned()),
-                engine_ready: true,
-            }
-        } else {
-            DiscoveredGameProcess::SecuredInstance {
-                pid,
-                exe_path: Some(exe_path.to_string_lossy().into_owned()),
-            }
-        };
-        guard.snapshot.pid = pid;
-        guard.snapshot.insecure_verified = has_insecure;
-        guard.attached = false;
+        record_launched_process(
+            &mut guard,
+            pid,
+            Some(exe_path.to_string_lossy().into_owned()),
+            has_insecure,
+        );
         Ok(pid)
     }
 
@@ -638,18 +678,7 @@ impl GameHookBridge for MockGameHookBridge {
             .steam_game_exe
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        guard.process = if has_insecure {
-            DiscoveredGameProcess::InsecureInstance {
-                pid,
-                exe_path,
-                engine_ready: true,
-            }
-        } else {
-            DiscoveredGameProcess::SecuredInstance { pid, exe_path }
-        };
-        guard.snapshot.pid = pid;
-        guard.snapshot.insecure_verified = has_insecure;
-        guard.attached = false;
+        record_launched_process(&mut guard, pid, exe_path, has_insecure);
         Ok(())
     }
 

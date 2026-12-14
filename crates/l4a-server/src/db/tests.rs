@@ -3,10 +3,13 @@ use super::*;
 use chrono::Utc;
 use l4a_protocol::{WorkshopId, WorkshopItemRecord, WorkshopItemStatus};
 use rusqlite::Connection;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    mpsc, Arc,
+};
 use std::time::{Duration, Instant};
+
+const RECURSIVE_COUNT_SQL: &str = "WITH RECURSIVE cnt(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM cnt WHERE x < 100000000) SELECT COUNT(*) FROM cnt";
 
 #[test]
 fn item_and_dependency_reads_share_a_wal_snapshot() {
@@ -14,22 +17,16 @@ fn item_and_dependency_reads_share_a_wal_snapshot() {
     let repo = ServerRepo::open(&dir.path().join("catalog.db")).unwrap();
     repo.with_transaction(|tx| {
         tx.execute_batch(
-            "INSERT INTO workshop_items
-                (workshop_id, file_type, status, title, file_url, source, fetched_at, last_verified_at)
+            "INSERT INTO workshop_items (workshop_id, file_type, status, title, file_url, source, fetched_at, last_verified_at)
              VALUES (1, 'item', 'active', 'Map', 'old-link', 'steam_kit', datetime('now'), datetime('now'));
-             INSERT INTO workshop_item_dependencies
-                (parent_workshop_id, dep_workshop_id, updated_at) VALUES (1, 10, datetime('now'));",
+             INSERT INTO workshop_item_dependencies (parent_workshop_id, dep_workshop_id, updated_at) VALUES (1, 10, datetime('now'));",
         )?;
         Ok(())
     })
     .unwrap();
 
     repo.with_read_snapshot(|snapshot| {
-        let url: String = snapshot.query_row(
-            "SELECT file_url FROM workshop_items WHERE workshop_id = 1",
-            [],
-            |r| r.get(0),
-        )?;
+        let url: String = snapshot.query_row("SELECT file_url FROM workshop_items WHERE workshop_id = 1", [], |r| r.get(0))?;
         assert_eq!(url, "old-link");
         repo.with_transaction(|tx| {
             tx.execute_batch(
@@ -38,9 +35,7 @@ fn item_and_dependency_reads_share_a_wal_snapshot() {
             )?;
             Ok(())
         })?;
-        let item = ServerRepo::get_item_with_conn(snapshot, WorkshopId(1))?
-            .unwrap()
-            .record;
+        let item = ServerRepo::get_item_with_conn(snapshot, WorkshopId(1))?.unwrap().record;
         assert_eq!(item.file_url.as_deref(), Some("old-link"));
         assert_eq!(item.dependencies[0].workshop_id, WorkshopId(10));
         Ok(())
@@ -56,15 +51,11 @@ fn reader_pool_isolates_slow_query_and_interrupt_recovers_connection() {
     let dir = tempfile::tempdir().unwrap();
     let repo = Arc::new(ServerRepo::open(&dir.path().join("catalog.db")).unwrap());
     assert_eq!(repo.reader_pool_size(), DEFAULT_READER_POOL_SIZE);
-    repo.with_transaction(|tx| {
-        tx.execute(
-            "INSERT INTO workshop_items
-                (workshop_id, file_type, status, title, source, fetched_at, last_verified_at, catalog_indexed, is_listed)
-             VALUES (42, 'item', 'active', 'Fast Item', 'steam_kit', datetime('now'), datetime('now'), 1, 1)",
-            [],
-        )?;
-        Ok(())
-    })
+    repo.upsert_item(
+        &crate::test_sample_item(42, WorkshopItemStatus::Active, "Fast Item"),
+        false,
+        true,
+    )
     .unwrap();
 
     let slow_readers = DEFAULT_READER_POOL_SIZE - 1;
@@ -73,24 +64,16 @@ fn reader_pool_isolates_slow_query_and_interrupt_recovers_connection() {
     let mut handles = Vec::new();
 
     for _ in 0..slow_readers {
-        let repo = Arc::clone(&repo);
-        let started = Arc::clone(&started);
-        let token = QueryCancelToken::new();
+        let (repo, started, token) = (
+            Arc::clone(&repo),
+            Arc::clone(&started),
+            QueryCancelToken::new(),
+        );
         tokens.push(token.clone());
         handles.push(std::thread::spawn(move || {
             repo.with_cancellable_read_snapshot(&token, |snapshot| {
                 started.fetch_add(1, Ordering::Release);
-                let count: i64 = snapshot.query_row(
-                    "WITH RECURSIVE cnt(x) AS (
-                         SELECT 1
-                         UNION ALL
-                         SELECT x + 1 FROM cnt WHERE x < 100000000
-                     )
-                     SELECT COUNT(*) FROM cnt",
-                    [],
-                    |r| r.get(0),
-                )?;
-                Ok(count)
+                Ok(snapshot.query_row(RECURSIVE_COUNT_SQL, [], |r| r.get::<_, i64>(0))?)
             })
         }));
     }
@@ -104,21 +87,20 @@ fn reader_pool_isolates_slow_query_and_interrupt_recovers_connection() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // Fast reads must run immediately on the remaining idle readers in the pool.
     let probe_start = Instant::now();
     assert_eq!(repo.total_items_count().unwrap(), 1);
-    let item = repo.get_item(WorkshopId(42)).unwrap().unwrap().record;
-    assert_eq!(item.title, "Fast Item");
+    assert_eq!(
+        repo.get_item(WorkshopId(42)).unwrap().unwrap().record.title,
+        "Fast Item"
+    );
     let stats = repo.stats().unwrap();
-    assert_eq!(stats.total_items, 1);
-    assert_eq!(stats.active_items, 1);
+    assert_eq!((stats.total_items, stats.active_items), (1, 1));
     assert!(
         probe_start.elapsed() < Duration::from_secs(2),
         "fast reads stalled behind slow readers: {:?}",
         probe_start.elapsed()
     );
 
-    // Cancel all long-running queries and confirm immediate sqlite3_interrupt unwinding.
     let cancel_start = Instant::now();
     for token in &tokens {
         token.cancel();
@@ -139,7 +121,6 @@ fn reader_pool_isolates_slow_query_and_interrupt_recovers_connection() {
         cancel_start.elapsed()
     );
 
-    // Reuse every reader in the pool to confirm no lingering interrupt or transaction state.
     for _ in 0..(DEFAULT_READER_POOL_SIZE * 2) {
         assert_eq!(repo.total_items_count().unwrap(), 1);
         assert_eq!(
@@ -171,15 +152,10 @@ fn cancellable_search_and_unbounded_sort_match_bounded_results() {
     for sort_name in ["subscriptions", "updated", "newest", "relevance", "title"] {
         let query = l4a_protocol::SearchQuery {
             query: Some("BroadKeyword".to_string()),
-            tag: None,
-            status: None,
             sort: Some(sort_name.to_string()),
             page: 1,
             page_size: 20,
-            language: None,
-            search_target: None,
-            file_type: None,
-            search_source: None,
+            ..Default::default()
         };
 
         let cancelled = QueryCancelToken::new();
@@ -192,15 +168,26 @@ fn cancellable_search_and_unbounded_sort_match_bounded_results() {
             Some(&QueryAbortedError::Cancelled)
         );
 
-        let bounded = repo.search(&query, true).unwrap();
-        let bounded_ids: Vec<_> = bounded.items.iter().map(|it| it.workshop_id).collect();
+        let bounded_ids: Vec<_> = repo
+            .search(&query, true)
+            .unwrap()
+            .items
+            .into_iter()
+            .map(|it| it.workshop_id)
+            .collect();
         assert_eq!(bounded_ids.len(), 20, "sort={sort_name}");
 
-        let mut page2_query = query.clone();
-        page2_query.page = 2;
-        page2_query.page_size = 5;
-        let page2 = repo.search(&page2_query, true).unwrap();
-        let page2_ids: Vec<_> = page2.items.iter().map(|it| it.workshop_id).collect();
+        let page2 = repo
+            .search(
+                &l4a_protocol::SearchQuery {
+                    page: 2,
+                    page_size: 5,
+                    ..query
+                },
+                true,
+            )
+            .unwrap();
+        let page2_ids: Vec<_> = page2.items.into_iter().map(|it| it.workshop_id).collect();
         assert_eq!(page2.total, 20, "sort={sort_name}");
         assert_eq!(page2_ids, bounded_ids[5..10], "sort={sort_name} page 2");
     }
@@ -213,21 +200,8 @@ fn progress_handler_aborts_statement_started_after_cancel_signal() {
     let started = Instant::now();
     let err = repo
         .with_cancellable_read_snapshot(&token, |snapshot| {
-            // Cancel AFTER snapshot binding and BEFORE starting the SQLite statement:
-            // SQLite clears `sqlite3_interrupt` when a new statement starts, so this
-            // directly verifies `sqlite3_progress_handler` catches the cancellation.
             token.cancel();
-            let count: i64 = snapshot.query_row(
-                "WITH RECURSIVE cnt(x) AS (
-                     SELECT 1
-                     UNION ALL
-                     SELECT x + 1 FROM cnt WHERE x < 100000000
-                 )
-                 SELECT COUNT(*) FROM cnt",
-                [],
-                |r| r.get(0),
-            )?;
-            Ok(count)
+            Ok(snapshot.query_row(RECURSIVE_COUNT_SQL, [], |r| r.get::<_, i64>(0))?)
         })
         .expect_err("progress handler must abort statement started after cancel");
 
@@ -240,7 +214,6 @@ fn progress_handler_aborts_statement_started_after_cancel_signal() {
         "progress handler took too long to abort: {:?}",
         started.elapsed()
     );
-    // Verify the progress handler was uninstalled and subsequent reads succeed cleanly.
     assert_eq!(repo.total_items_count().unwrap(), 0);
 }
 
@@ -251,27 +224,28 @@ fn poisoned_writer_does_not_hang_external_data_version_or_reader_stats() {
     assert_eq!(repo.stats().unwrap().total_items, 0);
 
     let poison_repo = Arc::clone(&repo);
-    let handle = std::thread::spawn(move || {
+    assert!(std::thread::spawn(move || {
         let _ = poison_repo.with_transaction(|_| -> anyhow::Result<()> {
-            panic!("simulated panic while holding writer mutex");
+            panic!("simulated panic while holding writer mutex")
         });
-    });
-    assert!(handle.join().is_err());
+    })
+    .join()
+    .is_err());
 
     let (tx, rx) = mpsc::channel();
     let check_repo = Arc::clone(&repo);
     std::thread::spawn(move || {
-        let ext = check_repo.external_data_version();
-        let cached = check_repo.try_cached_stats();
-        let stats = check_repo.stats().unwrap();
-        let _ = tx.send((ext, cached, stats));
+        let _ = tx.send((
+            check_repo.external_data_version(),
+            check_repo.try_cached_stats(),
+            check_repo.stats().unwrap(),
+        ));
     });
 
     let (ext, cached, stats) = rx
         .recv_timeout(Duration::from_secs(5))
         .expect("reader probe hung on poisoned writer mutex");
-    assert!(ext.is_none());
-    assert!(cached.is_none());
+    assert!(ext.is_none() && cached.is_none());
     assert_eq!(stats.total_items, 0);
 }
 
@@ -319,8 +293,7 @@ fn wal_setup_retries_an_immediate_busy_error() {
 #[test]
 fn file_backed_connections_use_file_temp_store_and_restore_full_sync() {
     let dir = tempfile::tempdir().unwrap();
-    let db_path = dir.path().join("catalog.db");
-    let repo = ServerRepo::open(&db_path).unwrap();
+    let repo = ServerRepo::open(&dir.path().join("catalog.db")).unwrap();
 
     let writer = repo.writer.lock().unwrap();
     let writer_sync: i64 = writer
@@ -336,13 +309,11 @@ fn file_backed_connections_use_file_temp_store_and_restore_full_sync() {
             writer_temp_store, 1,
             "writer must use temp_store=FILE (1) when a writable temp dir exists"
         );
-    }
-
-    let reader = repo.lock_reader().unwrap();
-    let reader_temp_store: i64 = reader
-        .query_row("PRAGMA temp_store", [], |r| r.get(0))
-        .unwrap();
-    if has_writable_sqlite_temp_dir() {
+        let reader_temp_store: i64 = repo
+            .lock_reader()
+            .unwrap()
+            .query_row("PRAGMA temp_store", [], |r| r.get(0))
+            .unwrap();
         assert_eq!(
             reader_temp_store, 1,
             "reader must use temp_store=FILE (1) when a writable temp dir exists"

@@ -1,6 +1,4 @@
-use super::group_rows_by_parent;
-use super::LocalDb;
-use super::RowExt;
+use super::{group_rows_by_parent, query_all, to_json_array, LocalDb, RowExt};
 use crate::error::CoreError;
 use l4a_protocol::{TrackedCollectionRecord, WorkshopId};
 use rusqlite::{params, Connection, Row};
@@ -13,7 +11,7 @@ fn map_tracked_collection_row(r: &Row<'_>) -> rusqlite::Result<TrackedCollection
         description: r.get(2)?,
         auto_sync: r.get_bool(3)?,
         member_workshop_ids: Vec::new(),
-        removed_upstream_ids: r.get_json(4, Vec::new)?,
+        removed_upstream_ids: r.get_json_or_default(4)?,
         last_synced_at: r.get_opt_rfc3339(5)?,
     })
 }
@@ -24,14 +22,14 @@ impl LocalDb {
         only_id: Option<WorkshopId>,
     ) -> Result<Vec<TrackedCollectionRecord>, CoreError> {
         let filter_id = only_id.map(|w| w.as_u64() as i64);
-        let mut list = conn
-            .prepare(
-                "SELECT collection_id, title, description, auto_sync, removed_upstream_json, last_synced_at
-                 FROM tracked_collections WHERE (?1 IS NULL OR collection_id = ?1)
-                 ORDER BY title COLLATE NOCASE ASC",
-            )?
-            .query_map(params![filter_id], map_tracked_collection_row)?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut list: Vec<TrackedCollectionRecord> = query_all(
+            conn,
+            "SELECT collection_id, title, description, auto_sync, removed_upstream_json, last_synced_at
+             FROM tracked_collections WHERE (?1 IS NULL OR collection_id = ?1)
+             ORDER BY title COLLATE NOCASE ASC",
+            params![filter_id],
+            map_tracked_collection_row,
+        )?;
         if list.is_empty() {
             return Ok(list);
         }
@@ -84,7 +82,7 @@ impl LocalDb {
                 col.title,
                 col.description,
                 i64::from(col.auto_sync),
-                serde_json::to_string(&col.removed_upstream_ids).unwrap_or_else(|_| "[]".into()),
+                to_json_array(&col.removed_upstream_ids),
                 col.last_synced_at.map(|d| d.to_rfc3339()),
             ],
         )?;

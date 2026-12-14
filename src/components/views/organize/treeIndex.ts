@@ -1,12 +1,6 @@
 import type { AddonFolder, AddonSummary, BundleRecord, FolderMode } from '../../../api/ipc';
-import {
-  canCollapseCampaignBundle,
-  getInstalledBundleMembers,
-} from '../library/helpers';
-import {
-  buildCohesiveFolderLookup,
-  type CohesiveFolderLookup,
-} from './bundleCohesion';
+import { canCollapseCampaignBundle, getInstalledBundleMembers } from '../library/helpers';
+import { buildCohesiveFolderLookup, type CohesiveFolderLookup } from './bundleCohesion';
 
 export type OrganizeSelection =
   | { kind: 'all' }
@@ -76,10 +70,7 @@ export interface FolderTreeIndex extends CohesiveFolderLookup {
 }
 
 export function sortFolders(folders: readonly AddonFolder[]): AddonFolder[] {
-  return [...folders].sort((a, b) => {
-    if (a.sortOrder !== b.sortOrder) return a.sortOrder - b.sortOrder;
-    return a.name.localeCompare(b.name);
-  });
+  return [...folders].sort((a, b) => a.sortOrder - b.sortOrder || a.name.localeCompare(b.name));
 }
 
 function groupFoldersByValidParent(
@@ -113,30 +104,22 @@ function groupFoldersByValidParent(
   return childrenMap;
 }
 
-function makeFlattenedOption(
-  folder: AddonFolder,
-  depth: number,
-  pathLabel: string,
-): FlattenedFolderOption {
-  const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
-  return {
-    id: folder.id,
-    folder,
-    depth,
-    label: `${prefix}${folder.name}`,
-    pathLabel,
-  };
-}
-
 function flattenChildrenMap(
   childrenMap: ReadonlyMap<string | null, AddonFolder[]>,
 ): FlattenedFolderOption[] {
   const out: FlattenedFolderOption[] = [];
   const walk = (parentId: string | null, depth: number, ancestors: string[]) => {
-    for (const f of childrenMap.get(parentId) ?? []) {
-      const nextAncestors = [...ancestors, f.name];
-      out.push(makeFlattenedOption(f, depth, nextAncestors.join(' / ')));
-      walk(f.id, depth + 1, nextAncestors);
+    for (const folder of childrenMap.get(parentId) ?? []) {
+      const nextAncestors = [...ancestors, folder.name];
+      const prefix = depth > 0 ? `${'  '.repeat(depth - 1)}└ ` : '';
+      out.push({
+        id: folder.id,
+        folder,
+        depth,
+        label: `${prefix}${folder.name}`,
+        pathLabel: nextAncestors.join(' / '),
+      });
+      walk(folder.id, depth + 1, nextAncestors);
     }
   };
   walk(null, 0, []);
@@ -154,16 +137,10 @@ export function getFolderBadgeFromTree(
   tree: FolderTreeIndex,
   folderId: string | null | undefined,
 ): FolderBadgeInfo | null {
-  if (!folderId) return null;
-  const node = tree.byId.get(folderId);
+  const node = folderId ? tree.byId.get(folderId) : undefined;
   if (!node) return null;
-  return {
-    id: node.folder.id,
-    name: node.folder.name,
-    color: node.folder.color,
-    mode: node.folder.mode,
-    pathLabel: node.pathLabel,
-  };
+  const { folder, pathLabel } = node;
+  return { id: folder.id, name: folder.name, color: folder.color, mode: folder.mode, pathLabel };
 }
 
 export function buildFolderTree(
@@ -174,9 +151,7 @@ export function buildFolderTree(
   collapseBundles: boolean,
   hiddenAddonIds?: ReadonlySet<string>,
 ): FolderTreeIndex {
-  const folderById = new Map<string, AddonFolder>();
-  for (const f of folders) folderById.set(f.id, f);
-
+  const folderById = new Map(folders.map((f) => [f.id, f]));
   const { addonToFolderId, cohesiveAddonFolder, bundleToFolderId } = buildCohesiveFolderLookup(
     folders,
     bundles,
@@ -185,21 +160,17 @@ export function buildFolderTree(
   const collapsibleBundles = collapseBundles
     ? bundles.filter((b) => canCollapseCampaignBundle(getInstalledBundleMembers(b, addonsById)))
     : [];
-
   const childrenMap = groupFoldersByValidParent(folders);
 
-  const directAddonsByFolder = new Map<string, string[]>();
-  for (const f of folders) {
-    const validIds = f.addonIds.filter(
-      (id) => addonsById.has(id) && !hiddenAddonIds?.has(id),
-    );
-    directAddonsByFolder.set(f.id, [...validIds]);
-  }
+  const directAddonsByFolder = new Map<string, string[]>(
+    folders.map((f) => [
+      f.id,
+      f.addonIds.filter((id) => addonsById.has(id) && !hiddenAddonIds?.has(id)),
+    ]),
+  );
   for (const b of bundles) {
     if (b.memberAddonIds.length < 2) continue;
-    const targetFid = bundleToFolderId.get(b.id);
-    if (!targetFid) continue;
-    const list = directAddonsByFolder.get(targetFid);
+    const list = directAddonsByFolder.get(bundleToFolderId.get(b.id) ?? '');
     if (!list) continue;
     for (const m of getInstalledBundleMembers(b, addonsById)) {
       if (!hiddenAddonIds?.has(m.id) && !addonToFolderId.has(m.id) && !list.includes(m.id)) {
@@ -218,7 +189,7 @@ export function buildFolderTree(
     for (const b of collapsibleBundles) {
       const members = b.memberAddonIds.filter((id) => idSet.has(id) && !claimed.has(id));
       if (members.length >= 2) {
-        for (const m of members) claimed.add(m);
+        members.forEach((m) => claimed.add(m));
         count += 1;
       }
     }
@@ -228,81 +199,46 @@ export function buildFolderTree(
     return count;
   };
 
-  const inspectActiveLogicalUnits = (
-    directLoadingIds: string[],
-    childNodes: FolderTreeNode[],
-  ): { count: number; singleUnit: ActiveSingleUnit | null } => {
+  const inspectActiveLogicalUnits = (directLoadingIds: string[], childNodes: FolderTreeNode[]) => {
     const idSet = new Set(directLoadingIds);
     const claimed = new Set<string>();
     const activeUnits: ActiveSingleUnit[] = [];
     for (const b of bundles) {
       const memberIds = b.memberAddonIds.filter((id) => idSet.has(id) && !claimed.has(id));
       if (memberIds.length >= 2) {
-        for (const m of memberIds) claimed.add(m);
-        const members = memberIds
-          .map((id) => addonsById.get(id))
-          .filter((a): a is AddonSummary => Boolean(a));
-        if (members.some((a) => a.enabled)) {
-          activeUnits.push({ kind: 'bundle', bundle: b, members });
-        }
+        memberIds.forEach((m) => claimed.add(m));
+        const members = memberIds.map((id) => addonsById.get(id)).filter((a): a is AddonSummary => Boolean(a));
+        if (members.some((a) => a.enabled)) activeUnits.push({ kind: 'bundle', bundle: b, members });
       }
     }
     for (const id of directLoadingIds) {
       if (!claimed.has(id)) {
         const addon = addonsById.get(id);
-        if (addon?.enabled) {
-          activeUnits.push({ kind: 'addon', addon });
-        }
+        if (addon?.enabled) activeUnits.push({ kind: 'addon', addon });
       }
     }
     for (const child of childNodes) {
-      if (child.subtreeEnabledLoading.length > 0) {
-        activeUnits.push({ kind: 'subfolder', node: child });
-      }
+      if (child.subtreeEnabledLoading.length > 0) activeUnits.push({ kind: 'subfolder', node: child });
     }
-    return {
-      count: activeUnits.length,
-      singleUnit: activeUnits.length === 1 ? activeUnits[0] : null,
-    };
+    return { count: activeUnits.length, singleUnit: activeUnits.length === 1 ? activeUnits[0] : null };
   };
 
-  const buildNode = (
-    folder: AddonFolder,
-    depth: number,
-    ancestors: AddonFolder[],
-  ): FolderTreeNode => {
+  const buildNode = (folder: AddonFolder, depth: number, ancestors: AddonFolder[]): FolderTreeNode => {
     const path = [...ancestors, folder];
-    const pathLabel = path.map((p) => p.name).join(' / ');
-    const childFolders = childrenMap.get(folder.id) ?? [];
-    const children = childFolders.map((child) => buildNode(child, depth + 1, path));
-
+    const children = (childrenMap.get(folder.id) ?? []).map((child) => buildNode(child, depth + 1, path));
     const directAddonIds = directAddonsByFolder.get(folder.id) ?? [];
-    const subtreeSet = new Set<string>(directAddonIds);
-    for (const child of children) {
-      for (const aid of child.subtreeAddonIds) {
-        subtreeSet.add(aid);
-      }
-    }
-    const subtreeAddonIds = Array.from(subtreeSet);
+    const subtreeAddonIds = Array.from(
+      new Set([...directAddonIds, ...children.flatMap((c) => c.subtreeAddonIds)]),
+    );
 
-    const directLoading = directAddonIds
-      .map((id) => addonsById.get(id))
-      .filter(
-        (a): a is AddonSummary =>
-          a !== undefined && a.installState === 'installed' && a.primaryDir === 'loading',
-      );
-
-    const subtreeAddons = subtreeAddonIds
-      .map((id) => addonsById.get(id))
-      .filter((a): a is AddonSummary => Boolean(a));
-    const subtreeInstalled = subtreeAddons.filter((a) => a.installState === 'installed');
+    const resolveAddons = (ids: readonly string[]) =>
+      ids.map((id) => addonsById.get(id)).filter((a): a is AddonSummary => Boolean(a));
+    const directLoading = resolveAddons(directAddonIds).filter(
+      (a) => a.installState === 'installed' && a.primaryDir === 'loading',
+    );
+    const subtreeInstalled = resolveAddons(subtreeAddonIds).filter((a) => a.installState === 'installed');
     const subtreeLoading = subtreeInstalled.filter((a) => a.primaryDir === 'loading');
     const subtreeEnabledLoading = subtreeLoading.filter((a) => a.enabled);
-    const totalSize = subtreeInstalled.reduce((sum, a) => sum + a.fileSize, 0);
-
-    const recursiveItemCount =
-      countVisibleLogicalItems(directAddonIds) +
-      children.reduce((sum, c) => sum + c.recursiveItemCount, 0);
 
     const { count: activeLogicalUnits, singleUnit: rawSingleUnit } = inspectActiveLogicalUnits(
       directLoading.map((a) => a.id),
@@ -312,21 +248,19 @@ export function buildFolderTree(
     const isSingleMode = folder.mode === 'single' || folder.mode === 'single_random';
     const activeSingleUnit = isSingleMode ? rawSingleUnit : null;
     const hasAnyEnabled = subtreeEnabledLoading.length > 0;
-    const hasOwnConflict = isSingleMode && activeLogicalUnits > 1;
-    const hasSubtreeConflict = hasOwnConflict || children.some((c) => c.hasSubtreeConflict);
+    const hasSubtreeConflict =
+      (isSingleMode && activeLogicalUnits > 1) || children.some((c) => c.hasSubtreeConflict);
 
     let canEnableMore = false;
-    if (isSingleMode) {
-      if (activeLogicalUnits === 0) {
-        canEnableMore = subtreeLoading.length > 0;
-      } else if (activeSingleUnit?.kind === 'bundle') {
-        canEnableMore = activeSingleUnit.members.some((m) => !m.enabled);
-      } else if (activeSingleUnit?.kind === 'subfolder') {
-        canEnableMore = activeSingleUnit.node.canEnableMore;
-      }
-    } else {
+    if (!isSingleMode) {
       canEnableMore =
         directLoading.some((a) => !a.enabled) || children.some((c) => c.canEnableMore);
+    } else if (activeLogicalUnits === 0) {
+      canEnableMore = subtreeLoading.length > 0;
+    } else if (activeSingleUnit?.kind === 'bundle') {
+      canEnableMore = activeSingleUnit.members.some((m) => !m.enabled);
+    } else if (activeSingleUnit?.kind === 'subfolder') {
+      canEnableMore = activeSingleUnit.node.canEnableMore;
     }
 
     const isEffectivelyActive = isSingleMode
@@ -338,14 +272,16 @@ export function buildFolderTree(
       depth,
       children,
       path,
-      pathLabel,
+      pathLabel: path.map((p) => p.name).join(' / '),
       directAddonIds,
       subtreeAddonIds,
       subtreeLoading,
       subtreeEnabledLoading,
       subtreeInstalledCount: subtreeInstalled.length,
-      recursiveItemCount,
-      totalSize,
+      recursiveItemCount:
+        countVisibleLogicalItems(directAddonIds) +
+        children.reduce((sum, c) => sum + c.recursiveItemCount, 0),
+      totalSize: subtreeInstalled.reduce((sum, a) => sum + a.fileSize, 0),
       activeLogicalUnits,
       activeSingleUnit,
       hasAnyEnabled,
@@ -358,11 +294,7 @@ export function buildFolderTree(
   };
 
   const roots = (childrenMap.get(null) ?? []).map((f) => buildNode(f, 0, []));
-  const flattenedOptions = flattenChildrenMap(childrenMap);
-
-  const visibleAddonIds = addons
-    .filter((a) => !hiddenAddonIds?.has(a.id))
-    .map((a) => a.id);
+  const visibleAddonIds = addons.filter((a) => !hiddenAddonIds?.has(a.id)).map((a) => a.id);
   const unorganizedAddonIds = visibleAddonIds.filter((id) => !cohesiveAddonFolder.has(id));
 
   return {
@@ -375,7 +307,7 @@ export function buildFolderTree(
     unorganizedAddonIds,
     totalItemCount: countVisibleLogicalItems(visibleAddonIds),
     unorganizedItemCount: countVisibleLogicalItems(unorganizedAddonIds),
-    flattenedOptions,
+    flattenedOptions: flattenChildrenMap(childrenMap),
   };
 }
 
@@ -410,8 +342,7 @@ export function collectAncestorIds(
   folders: readonly AddonFolder[],
   folderId: string | null | undefined,
 ): Set<string> {
-  const chain = walkFolderAncestors(folderId, folders);
-  return new Set(chain.slice(0, -1).map((f) => f.id));
+  return new Set(walkFolderAncestors(folderId, folders).slice(0, -1).map((f) => f.id));
 }
 
 export function collectDescendantFolderIds(

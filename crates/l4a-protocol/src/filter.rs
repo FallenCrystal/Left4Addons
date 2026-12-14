@@ -200,48 +200,39 @@ pub struct RawFilterPredictRequest {
 // Desktop Client Filter Configuration, Local Stdio Worker & Exclusions
 // ============================================================================
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FilterScoreTarget {
-    #[default]
-    Overall,
-    Gore,
-    Nsfw,
-    MaxCategory,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FlaggedItemAction {
-    MarkOnly,
-    HideImage,
-    #[default]
-    BlurCard,
-    HideCard,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FilterFailureDisplay {
-    #[default]
-    Notice,
-    AsFlagged,
-}
-
-/// Progressive display levels for Library Exclusions (`排除项展示页面等级`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum ExclusionDisplayLevel {
-    Normal,
-    #[default]
-    LazyLoad,
-    BlurImage,
-    HideImage,
-    HideText,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum FilterScoreTarget {
+        #[default]
+        Overall,
+        Gore,
+        Nsfw,
+        MaxCategory,
+    }
+    #[derive(Default)]
+    pub enum FlaggedItemAction {
+        MarkOnly,
+        HideImage,
+        #[default]
+        BlurCard,
+        HideCard,
+    }
+    #[derive(Default)]
+    pub enum FilterFailureDisplay {
+        #[default]
+        Notice,
+        AsFlagged,
+    }
+    /// Progressive display levels for Library Exclusions (`排除项展示页面等级`).
+    #[derive(PartialOrd, Ord, Default)]
+    pub enum ExclusionDisplayLevel {
+        Normal,
+        #[default]
+        LazyLoad,
+        BlurImage,
+        HideImage,
+        HideText,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -300,15 +291,15 @@ pub struct FilterCacheClearResult {
     pub cache_generation: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum LocalFilterServiceState {
-    #[default]
-    Stopped,
-    Starting,
-    Running,
-    Error,
+crate::snake_enum! {
+    #[derive(Default)]
+    pub enum LocalFilterServiceState {
+        #[default]
+        Stopped,
+        Starting,
+        Running,
+        Error,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -364,12 +355,11 @@ pub struct UpsertFilterExclusionRequest {
     pub note: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[serde(rename_all = "snake_case")]
-pub enum FilterDecisionSource {
-    ModelSafe,
-    ModelDirectFlag,
+crate::snake_enum! {
+    pub enum FilterDecisionSource {
+        ModelSafe,
+        ModelDirectFlag,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

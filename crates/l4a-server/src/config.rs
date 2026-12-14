@@ -279,21 +279,13 @@ impl CatalogConfig {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, thiserror::Error)]
 pub enum ConfigUpdateError {
+    #[error("{0}")]
     Invalid(anyhow::Error),
+    #[error("{0}")]
     Persist(anyhow::Error),
 }
-
-impl std::fmt::Display for ConfigUpdateError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Invalid(err) | Self::Persist(err) => err.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for ConfigUpdateError {}
 
 pub struct CatalogConfigStore {
     path: Option<PathBuf>,
@@ -487,7 +479,7 @@ mod tests {
 
         let (loaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
         assert_eq!(loaded.search.default_source, SearchSource::Catalog);
-        assert!(loaded.mcp.enabled);
+        assert!(loaded.mcp.enabled && !loaded.mcp.allow_images);
         assert_eq!(
             loaded.mcp.origin.as_deref(),
             Some("https://catalog.example.com")
@@ -497,7 +489,6 @@ mod tests {
             loaded.mcp.instructions.as_deref(),
             Some("Prefer newer mods.")
         );
-        assert!(!loaded.mcp.allow_images);
 
         let store = CatalogConfigStore::new(Some(legacy_path.clone()), loaded);
         let mut dto = store.get().mcp.to_admin_dto();
@@ -510,19 +501,8 @@ mod tests {
         assert_eq!(reloaded.search.default_source, SearchSource::Catalog);
         assert!(reloaded.mcp.allow_images);
 
-        // Explicit default_source wins over legacy enable_hybrid_search = false
         let override_path = dir.path().join("explicit.toml");
-        fs::write(
-            &override_path,
-            r#"
-            [admin]
-            password = "fixture-password"
-            [search]
-            enable_hybrid_search = false
-            default_source = "steam"
-            "#,
-        )
-        .unwrap();
+        fs::write(&override_path, "[admin]\npassword = 'fixture-password'\n[search]\nenable_hybrid_search = false\ndefault_source = 'steam'\n").unwrap();
         let (explicit, _) = CatalogConfig::load_or_init(&override_path).unwrap();
         assert_eq!(explicit.search.default_source, SearchSource::Steam);
     }

@@ -42,6 +42,7 @@ export {
   resolveLibraryAddonCardFilter,
   resolveLibraryAddonDetailFilter,
   resolveLookupVerdict,
+  resolveWorkshopCardFilter,
   resolveWorkshopVerdict,
   shouldRedactAddonContentTags,
   type FilterLookupSource,

@@ -1,94 +1,67 @@
 use l4a_protocol::{
     HookRpcRequest, HookRpcResponse, HotplugApplyOptions, HotplugReloadHints, HotplugVpkScope,
-    HotplugVpkScopeEntry,
 };
 
-use super::{addon_path, global_vpk_scopes, pak01_path, MockEngineBackend};
+use super::{addon_path, pak01_path, scopes, to_strings, MockEngineBackend};
 use crate::engine_ops::{vpk_paths_equivalent, HookStateMachine, IN_GAME_SOUNDSCRIPT_RELOAD_CMD};
 
 #[test]
 fn in_game_unmount_plus_desired_reorder_reapplies_on_transition() {
     let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
     backend.server_vanilla_mode = true;
+    let (first_vpk, second_vpk, stale_override, pak01) = (
+        addon_path("first_skin.vpk"),
+        addon_path("second_skin.vpk"),
+        addon_path("stale_override.vpk"),
+        pak01_path(),
+    );
 
-    let first_vpk = addon_path("first_skin.vpk");
-    let second_vpk = addon_path("second_skin.vpk");
-    let stale_override = addon_path("stale_override.vpk");
-    let pak01 = pak01_path();
-
-    backend.add_disk_file(&first_vpk);
-    backend.add_disk_file(&second_vpk);
-    backend.add_disk_file(&stale_override);
-    backend.mounted_vpks = vec![
-        stale_override.clone(),
-        first_vpk.clone(),
-        second_vpk.clone(),
-        pak01.clone(),
-    ];
+    backend.add_disk_files(&[&first_vpk, &second_vpk, &stale_override]);
+    backend.mounted_vpks = to_strings(&[&stale_override, &first_vpk, &second_vpk, &pak01]);
 
     let mut machine = HookStateMachine::new(backend, true);
 
     // On a restricted server, unmounting stale_override enters the `has_vpk_mutations` branch
     // with empty `effective_mounts` while updating `desired_enabled_addon_vpks` to [second, first].
-    let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
-        unmount_vpks: vec![stale_override],
-        mount_vpks: vec![],
-        desired_enabled_addon_vpks: vec![second_vpk.clone(), first_vpk.clone()],
-        hints: HotplugReloadHints::default(),
-        options: HotplugApplyOptions::default(),
-    });
+    let _ = machine.apply(
+        &[&stale_override],
+        &[],
+        &[&second_vpk, &first_vpk],
+        HotplugReloadHints::default(),
+        HotplugApplyOptions::default(),
+    );
 
     // Transitioning directly to an unrestricted co-op chapter must reconcile head order to [second, first].
-    {
-        let b = machine.backend_mut();
-        b.server_vanilla_mode = false;
-        b.set_map("c1m2_streets");
-        b.mounted_vpks = vec![first_vpk.clone(), second_vpk.clone(), pak01.clone()];
-    }
-
+    machine.backend_mut().server_vanilla_mode = false;
+    machine
+        .backend_mut()
+        .set_map_vpks("c1m2_streets", &[&first_vpk, &second_vpk, &pak01]);
     machine.tick_reconcile();
-    assert_eq!(machine.backend().mounted_vpks.len(), 3);
-    assert!(vpk_paths_equivalent(
-        &machine.backend().mounted_vpks[0],
-        &second_vpk
-    ));
-    assert!(vpk_paths_equivalent(
-        &machine.backend().mounted_vpks[1],
-        &first_vpk
-    ));
-    assert_eq!(machine.backend().mounted_vpks[2], pak01);
+    machine.assert_mounted(&[&second_vpk, &first_vpk, &pak01]);
 }
 
 #[test]
 fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu_and_heals_next_map(
 ) {
-    let backend = MockEngineBackend::new_main_menu();
-    let mut machine = HookStateMachine::new(backend, true);
-
+    let mut backend = MockEngineBackend::new_main_menu();
     let wave_pack = addon_path("hometown_sound_part2.vpk");
     let script_pack = addon_path("custom_weapon_soundscripts.vpk");
-    machine.backend_mut().add_disk_file(&wave_pack);
-    machine.backend_mut().add_disk_file(&script_pack);
+    backend.add_disk_files(&[&wave_pack, &script_pack]);
+    let mut machine = HookStateMachine::new(backend, true);
 
     // 1. Main Menu download/enable of a pure `.wav`/`.mp3` pack (`has_sounds = true`, `has_soundscripts = false`):
     //    must NEVER execute `cl_soundemitter_reload` at Main Menu OR on subsequent map entry!
-    let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
-        unmount_vpks: vec![],
-        mount_vpks: vec![wave_pack.clone()],
-        desired_enabled_addon_vpks: vec![wave_pack.clone()],
-        hints: HotplugReloadHints {
+    let _ = machine.apply(
+        &[],
+        &[&wave_pack],
+        &[&wave_pack],
+        HotplugReloadHints {
             has_sounds: true,
             ..Default::default()
         },
-        options: HotplugApplyOptions::default(),
-    });
-    {
-        let b = machine.backend_mut();
-        b.executed_cmds.clear();
-        b.is_connected = true;
-        b.is_in_game = true;
-        b.set_map("ch01_jupiter");
-    }
+        HotplugApplyOptions::default(),
+    );
+    machine.backend_mut().enter_game("ch01_jupiter");
     machine.tick_reconcile();
     assert!(
         machine.backend().executed_cmds.is_empty(),
@@ -100,23 +73,21 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
     //    are mounted), deferring `IN_GAME_SOUNDSCRIPT_RELOAD_CMD` until the player enters `ch01_jupiter`!
     machine.backend_mut().disconnect_to_menu();
     machine.tick_reconcile();
-    let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
-        unmount_vpks: vec![],
-        mount_vpks: vec![script_pack.clone()],
-        desired_enabled_addon_vpks: vec![script_pack.clone(), wave_pack.clone()],
-        hints: HotplugReloadHints {
+    let _ = machine.apply(
+        &[],
+        &[&script_pack],
+        &[&script_pack, &wave_pack],
+        HotplugReloadHints {
             has_soundscripts: true,
             has_scripts_or_hud: true,
             ..Default::default()
         },
-        options: HotplugApplyOptions::default(),
-    });
+        HotplugApplyOptions::default(),
+    );
     {
         let b = machine.backend_mut();
-        b.executed_cmds.clear();
-        b.is_connected = true;
+        b.enter_game("ch01_jupiter");
         b.is_in_game = false; // Still loading (`m_nSignonState < 6`)
-        b.set_map("ch01_jupiter");
     }
     machine.tick_reconcile();
     assert!(
@@ -134,13 +105,13 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
     //    returning to Main Menu and entering Chernobyl (`ch01_jupiter`) automatically self-heals
     //    `soundemittersystem.dll` via `IN_GAME_SOUNDSCRIPT_RELOAD_CMD`!
     machine.backend_mut().executed_cmds.clear();
-    let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
-        unmount_vpks: vec![],
-        mount_vpks: vec![],
-        desired_enabled_addon_vpks: vec![script_pack, wave_pack],
-        hints: HotplugReloadHints::full(),
-        options: HotplugApplyOptions::default(),
-    });
+    let _ = machine.apply(
+        &[],
+        &[],
+        &[&script_pack, &wave_pack],
+        HotplugReloadHints::full(),
+        HotplugApplyOptions::default(),
+    );
     assert!(machine
         .backend()
         .executed_cmds
@@ -149,13 +120,7 @@ fn sound_wave_hotplug_skips_soundemitter_while_soundscript_defers_past_main_menu
     machine.backend_mut().disconnect_to_menu();
     machine.tick_reconcile(); // Main Menu return: must NOT run cl_soundemitter_reload here!
 
-    {
-        let b = machine.backend_mut();
-        b.executed_cmds.clear();
-        b.is_connected = true;
-        b.is_in_game = true;
-        b.set_map("ch01_jupiter");
-    }
+    machine.backend_mut().enter_game("ch01_jupiter");
     machine.tick_reconcile();
     assert_eq!(
         machine.backend().executed_cmds,
@@ -173,27 +138,17 @@ fn temporary_mode_restore_stays_behind_the_base_pak_after_a_map_change() {
     backend.mounted_vpks = vec![pak.clone()];
     let mut machine = HookStateMachine::new(backend, true);
 
-    machine.handle_request(HookRpcRequest::ApplyHotplug {
-        unmount_vpks: Vec::new(),
-        mount_vpks: vec![mode.clone()],
-        desired_enabled_addon_vpks: vec![mode.clone()],
-        hints: HotplugReloadHints::default(),
-        options: HotplugApplyOptions {
-            temporary_restore: true,
-            vpk_scopes: vec![HotplugVpkScopeEntry {
-                path: mode.clone(),
-                scope: HotplugVpkScope::Mode,
-            }],
-            ..Default::default()
-        },
-    });
+    let mut opts = scopes(&[(&mode, HotplugVpkScope::Mode)]);
+    opts.temporary_restore = true;
+    let _ = machine.apply_ok(&[], &[&mode], &[&mode], HotplugReloadHints::default(), opts);
     assert!(vpk_paths_equivalent(
         &machine.backend().mounted_vpks[0],
         &mode
     ));
 
-    machine.backend_mut().level_name_short = "c2m1_highway".into();
-    machine.backend_mut().mounted_vpks = vec![pak.clone(), mode.clone()];
+    machine
+        .backend_mut()
+        .set_map_vpks("c2m1_highway", &[&pak, &mode]);
     machine.tick_reconcile();
     assert_eq!(machine.backend().mounted_vpks, vec![pak, mode]);
 }
@@ -204,8 +159,8 @@ fn deferred_baseline_captures_restriction_state_on_first_main_thread_tick() {
     backend.server_vanilla_mode = true;
     let mut machine = HookStateMachine::new_deferred(backend, true);
     machine.tick_reconcile();
-    let resp = machine.handle_request(HookRpcRequest::GetStatus);
-    let HookRpcResponse::Status { snapshot } = resp else {
+    let HookRpcResponse::Status { snapshot } = machine.handle_request(HookRpcRequest::GetStatus)
+    else {
         panic!("expected status snapshot");
     };
     assert!(snapshot.addons_restricted_by_server());
@@ -215,35 +170,36 @@ fn deferred_baseline_captures_restriction_state_on_first_main_thread_tick() {
 #[test]
 fn in_game_same_map_restart_and_disabled_unknown_or_selective_unmounts_converge() {
     let mut backend = MockEngineBackend::new_in_game("c1m1_hotel");
-    let old_unknown = addon_path("old_mod.vpk");
-    let campaign = addon_path("camp_a.vpk");
-    let new_skin = addon_path("new_skin.vpk");
-    let pak01 = pak01_path();
+    let (old_unknown, campaign, new_skin, pak01) = (
+        addon_path("old_mod.vpk"),
+        addon_path("camp_a.vpk"),
+        addon_path("new_skin.vpk"),
+        pak01_path(),
+    );
     backend.add_disk_file(&campaign);
-    backend.mounted_vpks = vec![old_unknown.clone(), campaign.clone(), pak01.clone()];
+    backend.mounted_vpks = to_strings(&[&old_unknown, &campaign, &pak01]);
     let mut machine = HookStateMachine::new(backend, true);
 
-    let mut opts = global_vpk_scopes(&[&new_skin]);
-    opts.vpk_scopes.push(HotplugVpkScopeEntry {
-        path: old_unknown.clone(),
-        scope: HotplugVpkScope::Unknown,
-    });
-    opts.vpk_scopes.push(HotplugVpkScopeEntry {
-        path: campaign.clone(),
-        scope: HotplugVpkScope::Selective {
-            maps: vec!["c1m1_hotel".into()],
-        },
-    });
-    let _ = machine.handle_request(HookRpcRequest::ApplyHotplug {
-        unmount_vpks: vec![old_unknown.clone(), campaign.clone()],
-        mount_vpks: vec![new_skin.clone()],
-        desired_enabled_addon_vpks: vec![new_skin.clone()],
-        hints: HotplugReloadHints {
+    let opts = scopes(&[
+        (&new_skin, HotplugVpkScope::Global),
+        (&old_unknown, HotplugVpkScope::Unknown),
+        (
+            &campaign,
+            HotplugVpkScope::Selective {
+                maps: vec!["c1m1_hotel".into()],
+            },
+        ),
+    ]);
+    let _ = machine.apply_ok(
+        &[&old_unknown, &campaign],
+        &[&new_skin],
+        &[&new_skin],
+        HotplugReloadHints {
             has_models: true,
             ..Default::default()
         },
-        options: opts,
-    });
+        opts,
+    );
 
     // Simulate same-map restart (`c1m1_hotel -> LoadingMap -> c1m1_hotel`) resetting `m_VPKFiles`!
     machine.backend_mut().is_in_game = false;
@@ -251,15 +207,10 @@ fn in_game_same_map_restart_and_disabled_unknown_or_selective_unmounts_converge(
     {
         let b = machine.backend_mut();
         b.is_in_game = true;
-        b.mounted_vpks = vec![old_unknown, campaign, pak01.clone()];
+        b.mounted_vpks = to_strings(&[&old_unknown, &campaign, &pak01]);
     }
     machine.tick_reconcile();
-    assert_eq!(machine.backend().mounted_vpks.len(), 2);
-    assert!(vpk_paths_equivalent(
-        &machine.backend().mounted_vpks[0],
-        &new_skin
-    ));
-    assert_eq!(machine.backend().mounted_vpks[1], pak01);
+    machine.assert_mounted(&[&new_skin, &pak01]);
 
     // Return to Main Menu then immediately reconnect on next tick: unmount happens synchronously!
     machine.backend_mut().is_connected = false;

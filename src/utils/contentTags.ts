@@ -2,11 +2,10 @@ import type { TFunction } from 'i18next';
 import { en } from '../i18n/en';
 import { zh } from '../i18n/zh';
 
-export type ContentTagKind = 'survivor' | 'infected' | 'weapon' | 'item' | 'content' | 'other';
+type ContentTagKind = 'survivor' | 'infected' | 'weapon' | 'item' | 'content' | 'other';
+type ContentTagTone = 'primary' | 'tertiary' | 'secondary' | 'surface';
 
-export type ContentTagTone = 'primary' | 'tertiary' | 'secondary' | 'surface';
-
-export const INVARIANT_ENTITY_LABELS: Readonly<Record<string, string>> = {
+const INVARIANT_ENTITY_LABELS: Readonly<Record<string, string>> = {
   'survivor:nick': 'Nick',
   'survivor:rochelle': 'Rochelle',
   'survivor:coach': 'Coach',
@@ -69,7 +68,7 @@ export const ZH_IDIOMATIC_LABELS: Readonly<Record<string, string>> = {
 };
 
 // Extra internal codenames and community slang not already covered by en/zh UI labels.
-const EXTRA_SLANG_ALIASES: Record<string, readonly string[]> = {
+const EXTRA_SLANG_ALIASES: Readonly<Record<string, readonly string[]>> = {
   'survivor:nick': ['gambler'],
   'survivor:rochelle': ['producer'],
   'survivor:ellis': ['mechanic'],
@@ -124,6 +123,10 @@ const EXTRA_SLANG_ALIASES: Record<string, readonly string[]> = {
   'content:localization': ['汉化', 'localization'],
 };
 
+function ownValue<T>(record: Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(record, key) ? record[key] : undefined;
+}
+
 export const CANONICAL_CONTENT_TAGS: readonly string[] = [
   ...Object.keys(INVARIANT_ENTITY_LABELS),
   'infected:common',
@@ -136,6 +139,8 @@ const TAG_ORDER_INDEX = new Map<string, number>(
   CANONICAL_CONTENT_TAGS.map((tag, index) => [tag, index]),
 );
 
+const KNOWN_KINDS = new Set<ContentTagKind>(['survivor', 'infected', 'weapon', 'item', 'content']);
+
 const SEARCH_TOKENS_BY_TAG: ReadonlyMap<string, readonly string[]> = (() => {
   const map = new Map<string, readonly string[]>();
 
@@ -147,22 +152,13 @@ const SEARCH_TOKENS_BY_TAG: ReadonlyMap<string, readonly string[]> = (() => {
     };
     const { kind, key } = parseContentTag(tag);
     add(key);
-    add(INVARIANT_ENTITY_LABELS[tag]);
-    add(ZH_IDIOMATIC_LABELS[tag]);
-    if (kind === 'infected' && key === 'common') {
-      add(en.contentTags.infected.common);
-      add(zh.contentTags.infected.common);
-    } else if (kind === 'weapon') {
-      add((en.contentTags.weapon as Record<string, string | undefined>)[key]);
-      add((zh.contentTags.weapon as Record<string, string | undefined>)[key]);
-    } else if (kind === 'item') {
-      add((en.contentTags.item as Record<string, string | undefined>)[key]);
-      add((zh.contentTags.item as Record<string, string | undefined>)[key]);
-    } else if (kind === 'content') {
-      add((en.contentTags.content as Record<string, string | undefined>)[key]);
-      add((zh.contentTags.content as Record<string, string | undefined>)[key]);
+    add(ownValue(INVARIANT_ENTITY_LABELS, tag));
+    add(ownValue(ZH_IDIOMATIC_LABELS, tag));
+    if (kind === 'infected' || kind === 'weapon' || kind === 'item' || kind === 'content') {
+      add(ownValue(en.contentTags[kind] as Record<string, string | undefined>, key));
+      add(ownValue(zh.contentTags[kind] as Record<string, string | undefined>, key));
     }
-    for (const alias of EXTRA_SLANG_ALIASES[tag] ?? []) {
+    for (const alias of ownValue(EXTRA_SLANG_ALIASES, tag) ?? []) {
       add(alias);
     }
     map.set(tag, Array.from(tokens));
@@ -172,21 +168,9 @@ const SEARCH_TOKENS_BY_TAG: ReadonlyMap<string, readonly string[]> = (() => {
 
 export function parseContentTag(tag: string): { kind: ContentTagKind; key: string } {
   const idx = tag.indexOf(':');
-  if (idx <= 0) {
-    return { kind: 'other', key: tag };
-  }
-  const ns = tag.slice(0, idx);
-  const key = tag.slice(idx + 1);
-  if (
-    ns === 'survivor' ||
-    ns === 'infected' ||
-    ns === 'weapon' ||
-    ns === 'item' ||
-    ns === 'content'
-  ) {
-    return { kind: ns, key };
-  }
-  return { kind: 'other', key: tag };
+  if (idx <= 0) return { kind: 'other', key: tag };
+  const ns = tag.slice(0, idx) as ContentTagKind;
+  return KNOWN_KINDS.has(ns) ? { kind: ns, key: tag.slice(idx + 1) } : { kind: 'other', key: tag };
 }
 
 export function isEntityContentTag(tag: string): boolean {
@@ -201,8 +185,7 @@ export function compareContentTags(a: string, b: string): number {
   if (rankA !== undefined) return -1;
   if (rankB !== undefined) return 1;
   const entityDiff = Number(isEntityContentTag(b)) - Number(isEntityContentTag(a));
-  if (entityDiff !== 0) return entityDiff;
-  return a.localeCompare(b);
+  return entityDiff !== 0 ? entityDiff : a.localeCompare(b);
 }
 
 export function getContentTagTone(tag: string): ContentTagTone {
@@ -224,28 +207,27 @@ export function getContentTagTone(tag: string): ContentTagTone {
 export function formatContentTag(
   tag: string,
   t: TFunction,
-  useIdiomaticWeaponNames: boolean = true,
+  useIdiomaticWeaponNames = true,
 ): string {
-  const invariant = INVARIANT_ENTITY_LABELS[tag];
+  const invariant = ownValue(INVARIANT_ENTITY_LABELS, tag);
   if (invariant) return invariant;
   const { kind, key } = parseContentTag(tag);
-  if (kind === 'weapon' || kind === 'item') {
-    if (useIdiomaticWeaponNames && t('contentTags.infected.common') === zh.contentTags.infected.common) {
-      const idiomatic = ZH_IDIOMATIC_LABELS[tag];
-      if (idiomatic) return idiomatic;
-    }
-    return t(`contentTags.${kind}.${key}`, { defaultValue: key });
+  if (
+    (kind === 'weapon' || kind === 'item') &&
+    useIdiomaticWeaponNames &&
+    t('contentTags.infected.common') === zh.contentTags.infected.common
+  ) {
+    const idiomatic = ownValue(ZH_IDIOMATIC_LABELS, tag);
+    if (idiomatic) return idiomatic;
   }
-  if (kind === 'infected' || kind === 'content') {
+  if (kind === 'weapon' || kind === 'item' || kind === 'infected' || kind === 'content') {
     return t(`contentTags.${kind}.${key}`, { defaultValue: key });
   }
   return key;
 }
 
-export function getContentTagSearchTokens(tag: string): readonly string[] {
-  const known = SEARCH_TOKENS_BY_TAG.get(tag);
-  if (known) return known;
-  return [parseContentTag(tag).key.toLowerCase()];
+function getContentTagSearchTokens(tag: string): readonly string[] {
+  return SEARCH_TOKENS_BY_TAG.get(tag) ?? [parseContentTag(tag).key.toLowerCase()];
 }
 
 export function matchesContentTagSearch(
@@ -254,12 +236,9 @@ export function matchesContentTagSearch(
 ): boolean {
   if (!tags || tags.length === 0) return false;
   const includeNamespace = queryLower.includes(':');
-  for (const tag of tags) {
-    if (includeNamespace && tag.toLowerCase().includes(queryLower)) return true;
-    const tokens = getContentTagSearchTokens(tag);
-    if (tokens.some((token) => token.includes(queryLower))) {
-      return true;
-    }
-  }
-  return false;
+  return tags.some(
+    (tag) =>
+      (includeNamespace && tag.toLowerCase().includes(queryLower)) ||
+      getContentTagSearchTokens(tag).some((token) => token.includes(queryLower)),
+  );
 }

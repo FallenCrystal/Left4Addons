@@ -1,8 +1,7 @@
 use super::metadata::{parse_enum, serialize_enum};
-use super::LocalDb;
-use super::RowExt;
+use super::{query_all, LocalDb, RowExt};
 use crate::error::CoreError;
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use l4a_protocol::{
     AddonId, ExclusionDisplayLevel, FilterExclusionRecord, FilterItemVerdict, InstallState,
     UpsertFilterExclusionRequest,
@@ -43,21 +42,17 @@ impl LocalDb {
         conn: &Connection,
         only_addon_id: Option<&AddonId>,
     ) -> Result<Vec<FilterExclusionRecord>, CoreError> {
-        let mut stmt = conn.prepare_cached(
+        query_all(
+            conn,
             "SELECT fe.addon_id, fe.display_level, fe.bind_fingerprint, fe.bound_fingerprint,
                     fe.note, fe.created_at, fe.updated_at, a.install_state, a.content_hash
              FROM filter_exclusions fe
              LEFT JOIN addons a ON a.id = fe.addon_id
              WHERE (?1 IS NULL OR fe.addon_id = ?1)
              ORDER BY fe.updated_at DESC, fe.addon_id ASC",
-        )?;
-        let out = stmt
-            .query_map(
-                params![only_addon_id.map(AddonId::as_str)],
-                map_exclusion_row,
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(out)
+            params![only_addon_id.map(AddonId::as_str)],
+            map_exclusion_row,
+        )
     }
 
     pub fn list_filter_exclusions(&self) -> Result<Vec<FilterExclusionRecord>, CoreError> {
@@ -208,21 +203,11 @@ impl LocalDb {
         let Some((addon_state_sig, json_str)) = row else {
             return Ok(None);
         };
-        let Ok(verdict) = serde_json::from_str::<FilterItemVerdict>(&json_str) else {
+        let Some(verdict) = parse_usable_verdict(&json_str, Utc::now(), max_age) else {
             return Ok(None);
         };
-        if !verdict.complete {
+        if addon_state_sig.as_deref() != expected_addon_state_sig {
             return Ok(None);
-        }
-        if let Some(limit) = max_age {
-            if Utc::now() - verdict.evaluated_at >= limit {
-                return Ok(None);
-            }
-        }
-        match expected_addon_state_sig {
-            Some(expected) if addon_state_sig.as_deref() != Some(expected) => return Ok(None),
-            None if addon_state_sig.is_some() => return Ok(None),
-            _ => {}
         }
         Ok(Some(verdict))
     }
@@ -233,39 +218,24 @@ impl LocalDb {
         max_age: Option<chrono::TimeDelta>,
     ) -> Result<Vec<CachedFilterVerdictRow>, CoreError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn.prepare(
+        let rows: Vec<(String, Option<String>, String)> = query_all(
+            &conn,
             "SELECT content_sig, addon_state_sig, verdict_json FROM filter_verdicts
-             WHERE policy_sig = ?1
-             ORDER BY target_key ASC",
+             WHERE policy_sig = ?1 ORDER BY target_key ASC",
+            params![policy_sig],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        let rows = stmt.query_map(params![policy_sig], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, Option<String>>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        })?;
         let now = Utc::now();
-        let mut out = Vec::new();
-        for row in rows {
-            let (content_sig, addon_state_sig, raw) = row?;
-            if let Ok(verdict) = serde_json::from_str::<FilterItemVerdict>(&raw) {
-                if !verdict.complete {
-                    continue;
-                }
-                if let Some(limit) = max_age {
-                    if now - verdict.evaluated_at >= limit {
-                        continue;
-                    }
-                }
-                out.push(CachedFilterVerdictRow {
+        Ok(rows
+            .into_iter()
+            .filter_map(|(content_sig, addon_state_sig, raw)| {
+                parse_usable_verdict(&raw, now, max_age).map(|verdict| CachedFilterVerdictRow {
                     content_sig,
                     addon_state_sig,
                     verdict,
-                });
-            }
-        }
-        Ok(out)
+                })
+            })
+            .collect())
     }
 
     pub fn put_cached_filter_verdict(
@@ -329,4 +299,14 @@ pub struct CachedFilterVerdictRow {
     pub content_sig: String,
     pub addon_state_sig: Option<String>,
     pub verdict: FilterItemVerdict,
+}
+
+fn parse_usable_verdict(
+    raw: &str,
+    now: DateTime<Utc>,
+    max_age: Option<chrono::TimeDelta>,
+) -> Option<FilterItemVerdict> {
+    let verdict = serde_json::from_str::<FilterItemVerdict>(raw).ok()?;
+    (verdict.complete && max_age.is_none_or(|limit| now - verdict.evaluated_at < limit))
+        .then_some(verdict)
 }

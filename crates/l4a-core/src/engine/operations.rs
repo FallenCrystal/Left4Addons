@@ -101,99 +101,89 @@ impl L4aEngine {
         issue_id: &IssueId,
         action: ReconcileAction,
     ) -> Result<DashboardSnapshot, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        self.suppress_watcher();
-        let target = if is_non_mutating_reconcile_action(action) {
-            VpkMutationTarget::default()
-        } else {
-            self.target_for_issues_with_actions(&[(issue_id.clone(), Some(action))])
-        };
-        let result = self.run_with_vpk_hotplug(&cfg, target, || {
-            resolve_reconcile_issue(
-                &self.db,
-                &cfg,
-                &self.paths.image_cache_dir,
-                issue_id,
-                action,
-            )
-        });
-        if result.is_err() {
-            self.refresh_after_error(&cfg);
-        } else {
-            self.refresh_bundles_logged();
-        }
-        let snapshot = result.and_then(|()| self.snapshot_locked());
-        drop(workspace);
-        self.emit_workspace_update();
-        snapshot
+        self.mutate_workspace(|e| {
+            let cfg = e.config();
+            e.suppress_watcher();
+            let target = if is_non_mutating_reconcile_action(action) {
+                VpkMutationTarget::default()
+            } else {
+                e.target_for_issues_with_actions(&[(issue_id.clone(), Some(action))])
+            };
+            let result = e.run_with_vpk_hotplug(&cfg, target, || {
+                resolve_reconcile_issue(&e.db, &cfg, &e.paths.image_cache_dir, issue_id, action)
+            });
+            if result.is_err() {
+                e.refresh_after_error(&cfg);
+            } else {
+                e.refresh_bundles_logged();
+            }
+            result.and_then(|()| e.snapshot_locked())
+        })
     }
 
     pub fn resolve_issues_batch(
         &self,
         items: &[ReconcileBatchItem],
     ) -> Result<ReconcileBatchReport, CoreError> {
-        let workspace = self.lock_workspace()?;
-        let cfg = self.config();
-        self.suppress_watcher();
+        self.mutate_workspace(|e| {
+            let cfg = e.config();
+            e.suppress_watcher();
 
-        let mutating_items: Vec<(IssueId, Option<ReconcileAction>)> = items
-            .iter()
-            .filter(|i| !is_non_mutating_reconcile_action(i.action))
-            .map(|i| (i.issue_id.clone(), Some(i.action)))
-            .collect();
-        let target = self.target_for_issues_with_actions(&mutating_items);
-        let (results, any_ok) = self.run_with_vpk_hotplug_issues_if(
-            &cfg,
-            target,
-            |check| {
-                let mut results = Vec::with_capacity(items.len());
-                let mut any_ok = false;
-                for item in items {
-                    let check_res = if is_non_mutating_reconcile_action(item.action) {
-                        Ok(())
-                    } else {
-                        check(&item.issue_id)
-                    };
-                    let error = check_res
-                        .and_then(|()| {
-                            resolve_reconcile_issue(
-                                &self.db,
-                                &cfg,
-                                &self.paths.image_cache_dir,
-                                &item.issue_id,
-                                item.action,
-                            )
-                        })
-                        .err()
-                        .map(|err| {
-                            self.refresh_after_error(&cfg);
-                            err.into()
+            let mutating_items: Vec<(IssueId, Option<ReconcileAction>)> = items
+                .iter()
+                .filter(|i| !is_non_mutating_reconcile_action(i.action))
+                .map(|i| (i.issue_id.clone(), Some(i.action)))
+                .collect();
+            let target = e.target_for_issues_with_actions(&mutating_items);
+            let (results, any_ok) = e.run_with_vpk_hotplug_issues_if(
+                &cfg,
+                target,
+                |check| {
+                    let mut results = Vec::with_capacity(items.len());
+                    let mut any_ok = false;
+                    for item in items {
+                        let check_res = if is_non_mutating_reconcile_action(item.action) {
+                            Ok(())
+                        } else {
+                            check(&item.issue_id)
+                        };
+                        let error = check_res
+                            .and_then(|()| {
+                                resolve_reconcile_issue(
+                                    &e.db,
+                                    &cfg,
+                                    &e.paths.image_cache_dir,
+                                    &item.issue_id,
+                                    item.action,
+                                )
+                            })
+                            .err()
+                            .map(|err| {
+                                e.refresh_after_error(&cfg);
+                                err.into()
+                            });
+                        if error.is_none() {
+                            any_ok = true;
+                        }
+                        results.push(ReconcileItemResult {
+                            issue_id: item.issue_id.clone(),
+                            action: item.action,
+                            ok: error.is_none(),
+                            error,
                         });
-                    if error.is_none() {
-                        any_ok = true;
                     }
-                    results.push(ReconcileItemResult {
-                        issue_id: item.issue_id.clone(),
-                        action: item.action,
-                        ok: error.is_none(),
-                        error,
-                    });
-                }
-                Ok((results, any_ok))
-            },
-            |(_, any_ok)| *any_ok,
-        )?;
-        if any_ok {
-            self.refresh_bundles_logged();
-        }
+                    Ok((results, any_ok))
+                },
+                |(_, any_ok)| *any_ok,
+            )?;
+            if any_ok {
+                e.refresh_bundles_logged();
+            }
 
-        let snapshot = self.snapshot_locked();
-        drop(workspace);
-        self.emit_workspace_update();
-        Ok(ReconcileBatchReport {
-            items: results,
-            snapshot: snapshot?,
+            Ok(ReconcileBatchReport {
+                items: results,
+                snapshot: e.snapshot_locked()?,
+            })
         })
     }
 

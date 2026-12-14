@@ -37,6 +37,22 @@ impl AnsiCodec for TestAnsiCodec {
     }
 }
 
+fn codec(encoding: &'static encoding_rs::Encoding, single_byte: bool) -> TestAnsiCodec {
+    TestAnsiCodec {
+        encoding,
+        non_utf8: encoding != encoding_rs::UTF_8,
+        single_byte,
+    }
+}
+
+fn strs(items: &[&str]) -> Vec<String> {
+    items.iter().map(|s| (*s).to_string()).collect()
+}
+
+fn entries(items: &[(&str, bool)]) -> Vec<(String, bool)> {
+    items.iter().map(|&(k, v)| (k.to_string(), v)).collect()
+}
+
 #[cfg(windows)]
 #[test]
 fn addonlist_keeps_a_durable_backup_when_write_and_restore_fail() {
@@ -136,17 +152,19 @@ fn win32_acp_addonlist_roundtrip_and_locked_write() {
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("addonlist.txt");
-    let mut initial = Vec::new();
-    initial.extend_from_slice(b"\"AddonList\"\n{\n\t\"");
-    initial.extend_from_slice(&encoded);
-    initial.extend_from_slice(b"\"\t\t\"0\"\n}\n");
+    let initial = [
+        b"\"AddonList\"\n{\n\t\"".as_slice(),
+        &encoded,
+        b"\"\t\t\"0\"\n}\n",
+    ]
+    .concat();
     fs::write(&path, &initial).unwrap();
 
     let source = AddonListFile::read_source(&path).unwrap().unwrap();
     let mut list = AddonListFile::parse(&source.text);
-    assert_eq!(list.entries, vec![(sample.to_string(), false)]);
+    assert_eq!(list.entries, entries(&[(sample, false)]));
 
-    list.reconcile_vpks(&[sample.to_string(), "extra.vpk".to_string()], &[]);
+    list.reconcile_vpks(&strs(&[sample, "extra.vpk"]), &[]);
     list.write_if_unchanged(&path, Some(&source.raw_bytes))
         .unwrap();
 
@@ -160,7 +178,7 @@ fn win32_acp_addonlist_roundtrip_and_locked_write() {
     let reloaded = AddonListFile::read(&path).unwrap();
     assert_eq!(
         reloaded.entries,
-        vec![(sample.to_string(), false), ("extra.vpk".to_string(), true),]
+        entries(&[(sample, false), ("extra.vpk", true)])
     );
 }
 
@@ -168,21 +186,16 @@ fn win32_acp_addonlist_roundtrip_and_locked_write() {
 fn syncing_non_utf8_addonlist_preserves_the_original_file() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("addonlist.txt");
-    let original = b"\"AddonList\"\n{\n\t\"corrupt\x00.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
-    fs::write(&path, original).unwrap();
-
-    let result = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]);
-    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
-    assert_eq!(fs::read(&path).unwrap(), original);
-
+    let on_disk = strs(&["unchecked.vpk"]);
     for invalid in [
+        b"\"AddonList\"\n{\n\t\"corrupt\x00.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n".as_slice(),
         b"\xff".as_slice(),
         b"\xff\xfe".as_slice(),
         b"\xff\xfe\x00".as_slice(),
         b"\xff\xfe\x00\xd8".as_slice(),
     ] {
         fs::write(&path, invalid).unwrap();
-        let err = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]).unwrap_err();
+        let err = AddonListFile::sync_file(&path, &on_disk).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read(&path).unwrap(), invalid);
     }
@@ -196,50 +209,45 @@ fn syncing_unverified_legacy_bytes_without_disk_match_fails_closed() {
     let original = b"\"AddonList\"\n{\n\t\"accent\xe9.vpk\" \"0\"\n\t\"unchecked.vpk\" \"0\"\n}\n";
     fs::write(&path, original).unwrap();
 
-    let result = AddonListFile::sync_file(&path, &["unchecked.vpk".to_string()]);
+    let result = AddonListFile::sync_file(&path, &strs(&["unchecked.vpk"]));
     assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidData);
     assert_eq!(fs::read(&path).unwrap(), original);
 }
 
 #[test]
 fn gbk_acp_roundtrip_handles_cjk_accidental_utf8_mixed_lines_and_unmappable_fallback() {
-    let gbk_codec = TestAnsiCodec {
-        encoding: encoding_rs::GBK,
-        non_utf8: true,
-        single_byte: false,
-    };
+    let gbk_codec = codec(encoding_rs::GBK, false);
     let (gbk_raw, _, had_unmappable) = encoding_rs::GBK.encode(
         "\"AddonList\"\n{\n\t\"求生之路.vpk\"\t\t\"1\"\n\t\"中文皮肤.vpk\"\t\t\"0\"\n\t\"猫.vpk\"\t\t\"0\"\n\t\"未解包目录\"\t\t\"0\"\n}\n",
     );
     assert!(!had_unmappable);
     assert!(std::str::from_utf8(&gbk_raw).is_err());
 
+    let disk_keys = [
+        "求生之路.vpk",
+        "中文皮肤.vpk",
+        "猫.vpk",
+        "未解包目录",
+        "🔥.vpk",
+    ];
     let decoded = decode_addonlist_bytes_with_codec(&gbk_raw, &gbk_codec, &|key| {
-        matches!(
-            key,
-            "求生之路.vpk" | "中文皮肤.vpk" | "猫.vpk" | "未解包目录"
-        )
+        disk_keys[..4].contains(&key)
     })
     .unwrap();
     let mut parsed = AddonListFile::parse(&decoded);
     assert_eq!(
         parsed.entries,
-        vec![
-            ("求生之路.vpk".to_string(), true),
-            ("中文皮肤.vpk".to_string(), false),
-            ("猫.vpk".to_string(), false),
-            ("未解包目录".to_string(), false),
-        ]
+        entries(&[
+            ("求生之路.vpk", true),
+            ("中文皮肤.vpk", false),
+            ("猫.vpk", false),
+            ("未解包目录", false),
+        ])
     );
 
     // Add an emoji filename not representable in GBK: GBK keys stay GBK, emoji falls back to UTF-8.
     parsed.reconcile_vpks(
-        &[
-            "求生之路.vpk".to_string(),
-            "中文皮肤.vpk".to_string(),
-            "猫.vpk".to_string(),
-            "🔥.vpk".to_string(),
-        ],
+        &strs(&["求生之路.vpk", "中文皮肤.vpk", "猫.vpk", "🔥.vpk"]),
         &[],
     );
     let serialized = parsed.serialize_with_codec(&gbk_codec);
@@ -256,13 +264,9 @@ fn gbk_acp_roundtrip_handles_cjk_accidental_utf8_mixed_lines_and_unmappable_fall
             .any(|w| w == "🔥.vpk".as_bytes()),
         "Unmappable Unicode characters must fall back to UTF-8 instead of '?' placeholders"
     );
-    let round_trip = decode_addonlist_bytes_with_codec(&serialized, &gbk_codec, &|key| {
-        matches!(
-            key,
-            "求生之路.vpk" | "中文皮肤.vpk" | "猫.vpk" | "未解包目录" | "🔥.vpk"
-        )
-    })
-    .unwrap();
+    let round_trip =
+        decode_addonlist_bytes_with_codec(&serialized, &gbk_codec, &|key| disk_keys.contains(&key))
+            .unwrap();
     assert_eq!(AddonListFile::parse(&round_trip), parsed);
 
     // GBK `猫.vpk` alone (`C3 A8 2E 76 70 6B`) is accidentally valid UTF-8 (`è.vpk`):
@@ -275,33 +279,28 @@ fn gbk_acp_roundtrip_handles_cjk_accidental_utf8_mixed_lines_and_unmappable_fall
             .unwrap();
     assert_eq!(
         AddonListFile::parse(&cat_decoded).entries,
-        vec![("猫.vpk".to_string(), false)]
+        entries(&[("猫.vpk", false)])
     );
 
     // Mixed UTF-8 odd-length CJK line (`中.vpk`, invalid in GBK!) + GBK line (`求生之路.vpk`).
-    let mut mixed = Vec::new();
-    mixed.extend_from_slice(b"\"AddonList\"\n{\n\t\"");
-    mixed.extend_from_slice("中.vpk".as_bytes());
-    mixed.extend_from_slice(b"\"\t\t\"1\"\n\t\"");
-    mixed.extend_from_slice(&expected_gbk_key);
-    mixed.extend_from_slice(b"\"\t\t\"0\"\n}\n");
+    let mixed = [
+        b"\"AddonList\"\n{\n\t\"".as_slice(),
+        "中.vpk".as_bytes(),
+        b"\"\t\t\"1\"\n\t\"",
+        &expected_gbk_key,
+        b"\"\t\t\"0\"\n}\n",
+    ]
+    .concat();
     let mixed_decoded = decode_addonlist_bytes_with_codec(&mixed, &gbk_codec, &|_| false).unwrap();
     assert_eq!(
         AddonListFile::parse(&mixed_decoded).entries,
-        vec![
-            ("中.vpk".to_string(), true),
-            ("求生之路.vpk".to_string(), false),
-        ]
+        entries(&[("中.vpk", true), ("求生之路.vpk", false)])
     );
 }
 
 #[test]
 fn shift_jis_trail_backslash_and_cp1252_legacy_decoding_work_without_corruption() {
-    let sjis_codec = TestAnsiCodec {
-        encoding: encoding_rs::SHIFT_JIS,
-        non_utf8: true,
-        single_byte: false,
-    };
+    let sjis_codec = codec(encoding_rs::SHIFT_JIS, false);
     // `表` in Shift_JIS is `0x95 0x5C` (trail byte is ASCII `\`).
     let (sjis_raw, _, had_unmappable) =
         encoding_rs::SHIFT_JIS.encode("\"AddonList\"\n{\n\t\"workshop\\表.vpk\"\t\t\"0\"\n}\n");
@@ -309,20 +308,15 @@ fn shift_jis_trail_backslash_and_cp1252_legacy_decoding_work_without_corruption(
     let sjis_decoded =
         decode_addonlist_bytes_with_codec(&sjis_raw, &sjis_codec, &|_| false).unwrap();
     let sjis_parsed = AddonListFile::parse(&sjis_decoded);
+    assert_eq!(sjis_parsed.entries, entries(&[("workshop\\表.vpk", false)]));
     assert_eq!(
-        sjis_parsed.entries,
-        vec![("workshop\\表.vpk".to_string(), false)]
+        sjis_parsed.serialize_with_codec(&sjis_codec),
+        sjis_raw.as_ref()
     );
-    let sjis_out = sjis_parsed.serialize_with_codec(&sjis_codec);
-    assert_eq!(sjis_out, sjis_raw.as_ref());
 
     // Single-byte CP1252 codec: `accent\xe9.vpk` decodes cleanly, `b"\xff"` still fails closed,
     // and a GBK file on a CP1252 machine resolves via disk-verified legacy fallback.
-    let cp1252_codec = TestAnsiCodec {
-        encoding: encoding_rs::WINDOWS_1252,
-        non_utf8: true,
-        single_byte: true,
-    };
+    let cp1252_codec = codec(encoding_rs::WINDOWS_1252, true);
     let cp1252_raw =
         b"\"AddonList\"\n{\n\t\"accent\xe9.vpk\"\t\t\"0\"\n\t\"unchecked.vpk\"\t\t\"0\"\n}\n";
     let cp1252_decoded =
@@ -330,10 +324,7 @@ fn shift_jis_trail_backslash_and_cp1252_legacy_decoding_work_without_corruption(
     let cp1252_parsed = AddonListFile::parse(&cp1252_decoded);
     assert_eq!(
         cp1252_parsed.entries,
-        vec![
-            ("accenté.vpk".to_string(), false),
-            ("unchecked.vpk".to_string(), false),
-        ]
+        entries(&[("accenté.vpk", false), ("unchecked.vpk", false)])
     );
     assert_eq!(
         cp1252_parsed.serialize_with_codec(&cp1252_codec),
@@ -354,10 +345,7 @@ fn shift_jis_trail_backslash_and_cp1252_legacy_decoding_work_without_corruption(
     .unwrap();
     assert_eq!(
         AddonListFile::parse(&recovered).entries,
-        vec![
-            ("求生之路.vpk".to_string(), false),
-            ("旧模组.vpk".to_string(), true),
-        ]
+        entries(&[("求生之路.vpk", false), ("旧模组.vpk", true)])
     );
 
     // UTF-16LE with BOM decodes cleanly when well-formed.
@@ -366,16 +354,12 @@ fn shift_jis_trail_backslash_and_cp1252_legacy_decoding_work_without_corruption(
     for unit in utf16_text.encode_utf16() {
         utf16le.extend_from_slice(&unit.to_le_bytes());
     }
-    let utf8_codec = TestAnsiCodec {
-        encoding: encoding_rs::UTF_8,
-        non_utf8: false,
-        single_byte: false,
-    };
+    let utf8_codec = codec(encoding_rs::UTF_8, false);
     let utf16_decoded =
         decode_addonlist_bytes_with_codec(&utf16le, &utf8_codec, &|_| false).unwrap();
     assert_eq!(
         AddonListFile::parse(&utf16_decoded).entries,
-        vec![("求生之路.vpk".to_string(), false)]
+        entries(&[("求生之路.vpk", false)])
     );
 }
 
@@ -387,26 +371,26 @@ fn addonlist_preserves_order_casing_and_unpacked_state_with_single_backslash_for
     let raw = "\"AddonList\"\n{\n\t\"MyCustomSkin.vpk\"\t\t\"1\"\n\t\"OldDisabled.vpk\"\t\t\"1\"\n\t\"workshop\\\\123456.vpk\"\t\t\"0\"\n\t\"workshop\\999.vpk\"\t\t\"0\"\n\t\"unpacked_enabled\"\t\t\"1\"\n\t\"unpacked_disabled\"\t\t\"0\"\n\t\"trailing_slash_dir\\\"\t\t\"1\"\n}\n";
     let mut parsed = AddonListFile::parse(raw);
     parsed.reconcile_vpks(
-        &[
-            "mycustomskin.vpk".to_string(),
-            "workshop/123456.vpk".to_string(),
-            r"workshop\999.vpk".to_string(),
-            "NewlyAdded.vpk".to_string(),
-        ],
-        &["workshop/123456.vpk".to_string()],
+        &strs(&[
+            "mycustomskin.vpk",
+            "workshop/123456.vpk",
+            r"workshop\999.vpk",
+            "NewlyAdded.vpk",
+        ]),
+        &strs(&["workshop/123456.vpk"]),
     );
 
     assert_eq!(
         parsed.entries,
-        vec![
-            ("MyCustomSkin.vpk".to_string(), true),
-            (r"workshop\123456.vpk".to_string(), true),
-            (r"workshop\999.vpk".to_string(), false),
-            ("unpacked_enabled".to_string(), true),
-            ("unpacked_disabled".to_string(), false),
-            ("trailing_slash_dir\\".to_string(), true),
-            ("NewlyAdded.vpk".to_string(), true),
-        ]
+        entries(&[
+            ("MyCustomSkin.vpk", true),
+            (r"workshop\123456.vpk", true),
+            (r"workshop\999.vpk", false),
+            ("unpacked_enabled", true),
+            ("unpacked_disabled", false),
+            ("trailing_slash_dir\\", true),
+            ("NewlyAdded.vpk", true),
+        ])
     );
 
     let serialized = parsed.serialize();
@@ -423,60 +407,51 @@ fn addonlist_preserves_order_casing_and_unpacked_state_with_single_backslash_for
         "must preserve disabled state of non-.vpk unpacked folders: {serialized}"
     );
 
-    let round_trip = AddonListFile::parse(&serialized);
-    assert_eq!(round_trip, parsed);
+    assert_eq!(AddonListFile::parse(&serialized), parsed);
 
     let inline = AddonListFile::parse(
         "\"AddonList\" { \"a.vpk\" \"1\" \"nested\" { \"sub\" \"0\" } \"b.vpk\" \"0\" }",
     );
     assert_eq!(
         inline.entries,
-        vec![("a.vpk".to_string(), true), ("b.vpk".to_string(), false)]
+        entries(&[("a.vpk", true), ("b.vpk", false)])
     );
 }
 
 #[test]
 fn reorder_by_priority_preserves_flags_casing_unpacked_dirs_and_sinks_dummies() {
     let mut list = AddonListFile {
-        entries: vec![
-            ("workshop\\111.vpk".into(), true), // dummy
-            ("LowSkin.vpk".into(), true),
-            ("unpacked_dev_mod".into(), true),
-            ("workshop\\999.vpk".into(), false), // unchecked in-game
-            ("extra_unmanaged.vpk".into(), true),
-            ("HighSkin.vpk".into(), true),
-        ],
+        entries: entries(&[
+            ("workshop\\111.vpk", true), // dummy
+            ("LowSkin.vpk", true),
+            ("unpacked_dev_mod", true),
+            ("workshop\\999.vpk", false), // unchecked in-game
+            ("extra_unmanaged.vpk", true),
+            ("HighSkin.vpk", true),
+        ]),
     };
 
     list.reorder_by_priority(
-        &[
-            "highskin.vpk".into(),
-            "workshop/999.vpk".into(),
-            "lowskin.vpk".into(),
-        ],
-        &["workshop\\111.vpk".into()],
+        &strs(&["highskin.vpk", "workshop/999.vpk", "lowskin.vpk"]),
+        &strs(&["workshop\\111.vpk"]),
     );
 
     assert_eq!(
         list.entries,
-        vec![
-            ("HighSkin.vpk".into(), true),
-            ("workshop\\999.vpk".into(), false),
-            ("LowSkin.vpk".into(), true),
-            ("extra_unmanaged.vpk".into(), true),
-            ("unpacked_dev_mod".into(), true),
-            ("workshop\\111.vpk".into(), true),
-        ]
+        entries(&[
+            ("HighSkin.vpk", true),
+            ("workshop\\999.vpk", false),
+            ("LowSkin.vpk", true),
+            ("extra_unmanaged.vpk", true),
+            ("unpacked_dev_mod", true),
+            ("workshop\\111.vpk", true),
+        ])
     );
 }
 
 #[test]
 fn reorder_by_priority_noop_when_empty() {
-    let orig = vec![
-        ("b.vpk".into(), true),
-        ("a.vpk".into(), false),
-        ("dir_mod".into(), true),
-    ];
+    let orig = entries(&[("b.vpk", true), ("a.vpk", false), ("dir_mod", true)]);
     let mut list = AddonListFile {
         entries: orig.clone(),
     };

@@ -40,6 +40,10 @@ impl MockWorkshopUpstream {
         Self::default()
     }
 
+    fn state(&self) -> std::sync::MutexGuard<'_, MockUpstreamState> {
+        self.inner.lock().unwrap()
+    }
+
     pub fn insert_item(&self, mut item: WorkshopItemRecord) {
         item.source = MetadataSource::SteamKit;
         let wid = item.workshop_id;
@@ -47,11 +51,7 @@ impl MockWorkshopUpstream {
     }
 
     pub fn insert_outcome(&self, wid: WorkshopId, outcome: impl Into<WorkshopObservation>) {
-        self.inner
-            .lock()
-            .unwrap()
-            .outcomes
-            .insert(wid, outcome.into());
+        self.state().outcomes.insert(wid, outcome.into());
     }
 
     pub fn insert_query_page(
@@ -61,38 +61,34 @@ impl MockWorkshopUpstream {
         cursor: impl Into<String>,
         page: WorkshopQueryPage,
     ) {
-        self.inner
-            .lock()
-            .unwrap()
+        self.state()
             .query_pages
             .insert((query_type, file_type, cursor.into()), page);
     }
 
     pub fn insert_search_page(&self, req: SteamSearchRequest, page: WorkshopQueryPage) {
-        self.inner.lock().unwrap().search_pages.insert(req, page);
+        self.state().search_pages.insert(req, page);
     }
 
     pub fn recorded_searches(&self) -> Vec<SteamSearchRequest> {
-        self.inner.lock().unwrap().recorded_searches.clone()
+        self.state().recorded_searches.clone()
     }
 
     pub fn set_fail_fetches(&self, fail: bool) {
-        self.inner.lock().unwrap().fail_fetches = fail;
+        self.state().fail_fetches = fail;
     }
 
     pub fn set_fail_searches(&self, fail: bool) {
-        self.inner.lock().unwrap().fail_searches = fail;
+        self.state().fail_searches = fail;
     }
 
     pub fn set_search_delay(&self, delay: Option<Duration>) {
-        self.inner.lock().unwrap().search_delay = delay;
+        self.state().search_delay = delay;
     }
 
     pub fn notify_on_search_page_start(&self, page: u32) -> Arc<tokio::sync::Notify> {
         let notify = Arc::new(tokio::sync::Notify::new());
-        self.inner
-            .lock()
-            .unwrap()
+        self.state()
             .search_page_start_notifiers
             .insert(page, Arc::clone(&notify));
         notify
@@ -104,33 +100,33 @@ impl MockWorkshopUpstream {
     ) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        self.inner
-            .lock()
-            .unwrap()
+        self.state()
             .search_keyword_gates
             .insert(keyword.into(), (Arc::clone(&entered), Arc::clone(&release)));
         (entered, release)
     }
 
     pub fn fail_details_containing(&self, wid: WorkshopId) {
-        self.inner.lock().unwrap().failed_details.insert(wid);
+        self.state().failed_details.insert(wid);
     }
 
     pub fn fetch_count(&self, wid: WorkshopId) -> u64 {
-        self.inner
-            .lock()
-            .unwrap()
-            .fetch_counts
-            .get(&wid)
-            .copied()
-            .unwrap_or(0)
+        self.state().fetch_counts.get(&wid).copied().unwrap_or(0)
+    }
+}
+
+fn empty_query_page() -> WorkshopQueryPage {
+    WorkshopQueryPage {
+        total: 0,
+        next_cursor: None,
+        outcomes: Vec::new(),
     }
 }
 
 #[async_trait]
 impl WorkshopUpstream for MockWorkshopUpstream {
     async fn fetch_details(&self, ids: &[WorkshopId]) -> anyhow::Result<Vec<WorkshopObservation>> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.state();
         guard.total_requests += 1;
         if guard.fail_fetches || ids.iter().any(|id| guard.failed_details.contains(id)) {
             anyhow::bail!("Simulated Steam CM network failure");
@@ -167,7 +163,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
         cursor: &str,
         _num_per_page: u32,
     ) -> anyhow::Result<WorkshopQueryPage> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.state();
         guard.total_requests += 1;
         if guard.fail_fetches {
             anyhow::bail!("Simulated Steam CM query_files failure");
@@ -177,31 +173,23 @@ impl WorkshopUpstream for MockWorkshopUpstream {
             .query_pages
             .get(&key)
             .cloned()
-            .unwrap_or(WorkshopQueryPage {
-                total: 0,
-                next_cursor: None,
-                outcomes: Vec::new(),
-            }))
+            .unwrap_or_else(empty_query_page))
     }
 
     async fn search_files(
         &self,
         request: &SteamSearchRequest,
     ) -> anyhow::Result<WorkshopQueryPage> {
-        let gate = request.search_text.as_deref().and_then(|kw| {
-            self.inner
-                .lock()
-                .unwrap()
-                .search_keyword_gates
-                .get(kw)
-                .cloned()
-        });
+        let gate = request
+            .search_text
+            .as_deref()
+            .and_then(|kw| self.state().search_keyword_gates.get(kw).cloned());
         if let Some((entered, release)) = gate {
             entered.notify_one();
             release.notified().await;
         }
         let (delay, start_notify) = {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.state();
             guard.total_requests += 1;
             guard.recorded_searches.push(request.clone());
             if guard.fail_fetches || guard.fail_searches {
@@ -221,20 +209,16 @@ impl WorkshopUpstream for MockWorkshopUpstream {
         if let Some(delay) = delay {
             tokio::time::sleep(delay).await;
         }
-        let guard = self.inner.lock().unwrap();
-        Ok(guard
+        Ok(self
+            .state()
             .search_pages
             .get(request)
             .cloned()
-            .unwrap_or(WorkshopQueryPage {
-                total: 0,
-                next_cursor: None,
-                outcomes: Vec::new(),
-            }))
+            .unwrap_or_else(empty_query_page))
     }
 
     async fn status(&self) -> CatalogSteamStatus {
-        let guard = self.inner.lock().unwrap();
+        let guard = self.state();
         CatalogSteamStatus {
             provider_name: "mock-steamkit-cm".to_string(),
             mode: guard.mode,
@@ -272,7 +256,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
             error: None,
             updated_at: Utc::now(),
         };
-        self.inner.lock().unwrap().active_flow = Some(flow.clone());
+        self.state().active_flow = Some(flow.clone());
         Ok(flow)
     }
 
@@ -292,7 +276,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
             error: None,
             updated_at: Utc::now(),
         };
-        self.inner.lock().unwrap().active_flow = Some(flow.clone());
+        self.state().active_flow = Some(flow.clone());
         Ok(flow)
     }
 
@@ -301,7 +285,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
         flow_id: &str,
         code: &str,
     ) -> anyhow::Result<SteamAuthFlowStatus> {
-        let mut guard = self.inner.lock().unwrap();
+        let mut guard = self.state();
         let Some(ref mut flow) = guard.active_flow else {
             anyhow::bail!("No active auth flow");
         };
@@ -329,7 +313,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
             anyhow::bail!("accountName and refreshToken required");
         }
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.state();
             guard.mode = SteamAuthMode::Account;
             guard.account_name = Some(account_name.trim().to_string());
             guard.active_flow = None;
@@ -339,7 +323,7 @@ impl WorkshopUpstream for MockWorkshopUpstream {
 
     async fn switch_anonymous(&self) -> anyhow::Result<CatalogSteamStatus> {
         {
-            let mut guard = self.inner.lock().unwrap();
+            let mut guard = self.state();
             guard.mode = SteamAuthMode::Anonymous;
             guard.account_name = None;
             guard.active_flow = None;

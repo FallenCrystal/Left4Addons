@@ -37,26 +37,22 @@ export function App() {
     flushGameDraftRef.current = fn;
   }, []);
 
-  const handleTitleBarLaunch = useCallback(async () => {
+  const runAfterFlushGameDraft = useCallback(async (action: () => Promise<unknown>) => {
     if (flushGameDraftRef.current && !(await flushGameDraftRef.current())) return;
-    await ctrl.launchGame();
-  }, [ctrl]);
-
-  const handleTitleBarAttach = useCallback(async () => {
-    if (flushGameDraftRef.current && !(await flushGameDraftRef.current())) return;
-    await ctrl.attachGameHook();
-  }, [ctrl]);
+    await action();
+  }, []);
 
   const addons = useMemo(() => ctrl.snapshot?.addons ?? [], [ctrl.snapshot]);
   const folders = useMemo(() => ctrl.snapshot?.folders ?? [], [ctrl.snapshot]);
   const bundles = useMemo(() => ctrl.snapshot?.bundles ?? [], [ctrl.snapshot]);
-  const addonsById = useMemo(() => new Map(addons.map((a) => [a.id, a])), [addons]);
-  const addonsByWid = useMemo(() => {
-    const map = new Map<string, AddonSummary>();
+  const { addonsById, addonsByWid } = useMemo(() => {
+    const byId = new Map<string, AddonSummary>();
+    const byWid = new Map<string, AddonSummary>();
     for (const a of addons) {
-      if (a.workshopId) map.set(a.workshopId, a);
+      byId.set(a.id, a);
+      if (a.workshopId) byWid.set(a.workshopId, a);
     }
-    return map;
+    return { addonsById: byId, addonsByWid: byWid };
   }, [addons]);
 
   const { cohesiveAddonFolder } = useMemo(
@@ -65,20 +61,15 @@ export function App() {
   );
   const language: 'zh' | 'en' = i18n.language?.startsWith('en') ? 'en' : 'zh';
 
-  const notifyClipboard = useCallback(
+  const notifyWithTone = useCallback(
     (msg: string, tone?: 'default' | 'error') => ctrl.notify(msg, { tone }),
     [ctrl],
   );
-  const { copyText } = useCopyToClipboard(notifyClipboard, {
+  const { copyText } = useCopyToClipboard(notifyWithTone, {
     successMessage: t('common.copied'),
     errorMessage: t('common.copyFailed'),
   });
-  const handleCopy = useCallback(
-    (text: string) => {
-      void copyText(text);
-    },
-    [copyText],
-  );
+  const handleCopy = useCallback((text: string) => void copyText(text), [copyText]);
 
   const handleToggleSingle = useCallback(
     (addon: AddonSummary, enabled: boolean) => {
@@ -129,9 +120,7 @@ export function App() {
   );
 
   const handleOpenInFileManager = useCallback(
-    (path: string) => {
-      void ctrl.openInFileManager(path);
-    },
+    (path: string) => void ctrl.openInFileManager(path),
     [ctrl],
   );
 
@@ -236,6 +225,26 @@ export function App() {
         ? t('window.loading')
         : null;
 
+  const snap = ctrl.snapshot;
+  const sharedCollectionProps = snap
+    ? {
+        addons: snap.addons,
+        bundles: snap.bundles,
+        folders: snap.folders,
+        loadPriority: snap.loadPriority,
+        namePreference: snap.config.addonNamePreference ?? 'workshop_title',
+        useIdiomaticWeaponNames: snap.config.useIdiomaticWeaponNames ?? true,
+        collapseBundles: snap.config.collapseCampaignBundles ?? true,
+        onToggleCollapseBundles: handleToggleCollapseBundles,
+        liveDownloads: ctrl.liveDownloads,
+        busy: ctrl.busy,
+        onToggleSingle: handleToggleSingle,
+        onSelectAddon: (addon: AddonSummary) => overlays.setDetailAddonId(addon.id),
+        onOpenInFileManager: handleOpenInFileManager,
+        onCopy: handleCopy,
+      }
+    : null;
+
   return (
     <ContentFilterContext.Provider value={filterContextValue}>
       <div className="l4a-shell">
@@ -244,8 +253,8 @@ export function App() {
           isPreview={!ctrl.isTauri}
           gameStatus={ctrl.gameStatus}
           gameBusy={ctrl.gameBusy}
-          onLaunchGame={() => void handleTitleBarLaunch()}
-          onAttachGameHook={() => void handleTitleBarAttach()}
+          onLaunchGame={() => void runAfterFlushGameDraft(ctrl.launchGame)}
+          onAttachGameHook={() => void runAfterFlushGameDraft(ctrl.attachGameHook)}
           onOpenGameSettings={nav.openGameSettings}
         />
 
@@ -254,7 +263,7 @@ export function App() {
           onSelect={nav.selectDestination}
           onScan={() => void ctrl.scan()}
           scanning={ctrl.scanning}
-          openIssuesCount={ctrl.snapshot?.openIssues.length ?? 0}
+          openIssuesCount={snap?.openIssues.length ?? 0}
           activeTasksCount={runningTasksCount}
           onOpenTasks={() => overlays.openTasks('queue')}
           resolvedTheme={resolvedTheme}
@@ -265,13 +274,13 @@ export function App() {
         />
 
         <main className="l4a-workspace">
-          {!ctrl.snapshot && ctrl.loading && !ctrl.initError && (
+          {!snap && ctrl.loading && !ctrl.initError && (
             <div className="l4a-loading-center">
               <LoadingIndicator size="lg" contained label={t('window.loading')} />
             </div>
           )}
 
-          {!ctrl.snapshot && ctrl.initError && (
+          {!snap && ctrl.initError && (
             <EmptyState
               icon={<AlertCircle size={28} style={{ color: 'var(--md-sys-color-error)' }} />}
               title={t('common.loadFailed')}
@@ -287,65 +296,43 @@ export function App() {
             />
           )}
 
-          {ctrl.snapshot && nav.destination === 'library' && (
+          {sharedCollectionProps && nav.destination === 'library' && (
             <LibraryView
-              addons={ctrl.snapshot.addons}
-              bundles={ctrl.snapshot.bundles}
-              folders={ctrl.snapshot.folders}
-              loadPriority={ctrl.snapshot.loadPriority}
-              namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
-              useIdiomaticWeaponNames={ctrl.snapshot.config.useIdiomaticWeaponNames ?? true}
+              {...sharedCollectionProps}
               requestedContentTag={nav.libraryContentTagReq}
-              collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
-              onToggleCollapseBundles={handleToggleCollapseBundles}
-              liveDownloads={ctrl.liveDownloads}
               externalFilter={nav.externalFilter}
               onClearExternalFilter={nav.clearExternalFilter}
-              busy={ctrl.busy}
               syncing={ctrl.syncing}
               onSync={() => void handleSyncAndNotify()}
               onScan={() => void ctrl.scan()}
-              onSelectAddon={(addon) => overlays.setDetailAddonId(addon.id)}
-              onToggleSingle={handleToggleSingle}
               onBatchToggle={handleBatchToggle}
               onBatchMove={(ids, dir) => void ctrl.moveAddons(ids, dir)}
-              onBatchRename={(ids) => overlays.setBatchRenameIds(ids)}
-              onBatchMoveToFolder={(ids) => overlays.setMoveToFolderIds(ids)}
+              onBatchRename={overlays.setBatchRenameIds}
+              onBatchMoveToFolder={overlays.setMoveToFolderIds}
               onBatchRemoveFromFolder={(ids) => void ctrl.moveAddonsToFolder(ids, null)}
-              onBatchCreateBundle={(ids) => overlays.setBundleDialogIds(ids)}
-              onBatchDelete={(items) => overlays.setDeleteTargets(items)}
+              onBatchCreateBundle={overlays.setBundleDialogIds}
+              onBatchDelete={overlays.setDeleteTargets}
               onDownloadItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
               onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
-              onOpenInFileManager={handleOpenInFileManager}
               onOpenFolderInOrganize={nav.openFolderInOrganize}
-              onCopy={(text) => void handleCopy(text)}
             />
           )}
 
-          {ctrl.snapshot && nav.destination === 'organize' && (
+          {sharedCollectionProps && snap && nav.destination === 'organize' && (
             <OrganizeView
-              addons={ctrl.snapshot.addons}
-              namePreference={ctrl.snapshot.config.addonNamePreference ?? 'workshop_title'}
-              useIdiomaticWeaponNames={ctrl.snapshot.config.useIdiomaticWeaponNames ?? true}
-              collapseBundles={ctrl.snapshot.config.collapseCampaignBundles ?? true}
-              onToggleCollapseBundles={handleToggleCollapseBundles}
-              bundles={ctrl.snapshot.bundles}
-              collections={ctrl.snapshot.collections}
-              folders={ctrl.snapshot.folders}
-              profiles={ctrl.snapshot.profiles}
-              loadPriority={ctrl.snapshot.loadPriority}
+              {...sharedCollectionProps}
+              collections={snap.collections}
+              profiles={snap.profiles}
               gameStatus={ctrl.gameStatus}
               initialSelection={nav.organizeSelectionReq.selection}
               selectionNonce={nav.organizeSelectionReq.nonce}
-              liveDownloads={ctrl.liveDownloads}
-              busy={ctrl.busy}
               onRebuildBundles={() => void ctrl.rebuildBundles()}
               onCreateBundle={(ids) => overlays.setBundleDialogIds(ids ?? [])}
               onDeleteBundle={(id) => void ctrl.deleteBundle(id)}
               onToggleBundleLock={(id, locked) => void ctrl.setBundleLocked(id, locked)}
               onTrackCollection={() => overlays.setTrackDialogOpen(true)}
               onUntrackCollection={(id) => void ctrl.untrackCollection(id)}
-              onImportCollectionToFolder={(id) => ctrl.importCollectionToFolder(id)}
+              onImportCollectionToFolder={ctrl.importCollectionToFolder}
               onDownloadWorkshopItem={(wid, title) => void ctrl.downloadWorkshopItem(wid, title)}
               onCreateFolder={(parentId) =>
                 overlays.setFolderDialogState({ open: true, initial: null, defaultParentId: parentId })
@@ -357,15 +344,15 @@ export function App() {
                   defaultParentId: folder.parentId,
                 })
               }
-              onDeleteFolder={(folder) => overlays.setDeleteFolderTarget(folder)}
-              onManageFolderMembers={(folder) => overlays.setManageMembersFolder(folder)}
+              onDeleteFolder={overlays.setDeleteFolderTarget}
+              onManageFolderMembers={overlays.setManageMembersFolder}
               onMoveFolder={(folderId, newParentId) => void ctrl.moveFolder(folderId, newParentId)}
               onMoveAddonsToFolder={(ids, targetFolderId) =>
                 void ctrl.moveAddonsToFolder(ids, targetFolderId)
               }
-              onOpenMoveToFolderDialog={(ids) => overlays.setMoveToFolderIds(ids)}
+              onOpenMoveToFolderDialog={overlays.setMoveToFolderIds}
               onToggleFolder={(folderId, enabled) => void ctrl.toggleFolder(folderId, enabled)}
-              onRollRandomFolder={(folderId) => ctrl.rollRandomFolder(folderId)}
+              onRollRandomFolder={ctrl.rollRandomFolder}
               onRollAllRandomFolders={(folderIds) => void ctrl.rollAllRandomFolders(folderIds)}
               onCreateProfile={() => overlays.setProfileDialogState({ open: true, initial: null })}
               onEditProfile={(profile) =>
@@ -376,34 +363,30 @@ export function App() {
               onSaveLoadOrder={handleSaveLoadOrder}
               onResetLoadOrder={handleResetLoadOrder}
               onBulkToggle={handleBatchToggle}
-              onToggleSingle={handleToggleSingle}
-              onSelectAddon={(addon) => overlays.setDetailAddonId(addon.id)}
               onSelectContentTag={nav.filterByContentTag}
-              onOpenInFileManager={handleOpenInFileManager}
               onOpenFilterInLibrary={nav.openFilterInLibrary}
-              onCopy={(text) => void handleCopy(text)}
             />
           )}
 
-          {ctrl.snapshot && nav.destination === 'reconcile' && (
+          {snap && nav.destination === 'reconcile' && (
             <ReconcileView
-              issues={ctrl.snapshot.openIssues}
-              addons={ctrl.snapshot.addons}
-              config={ctrl.snapshot.config}
+              issues={snap.openIssues}
+              addons={snap.addons}
+              config={snap.config}
               busy={ctrl.busy}
               scanning={ctrl.scanning}
               onScan={() => void ctrl.scan()}
-              onResolve={(id, action) => ctrl.resolveIssue(id, action)}
+              onResolve={ctrl.resolveIssue}
               onResolveBatch={ctrl.resolveIssuesBatch}
               onOpenInFileManager={handleOpenInFileManager}
               onOpenBypassSettings={nav.openBypassSettings}
             />
           )}
 
-          {ctrl.snapshot && nav.destination === 'workshop' && (
+          {snap && nav.destination === 'workshop' && (
             <WorkshopView
-              addons={ctrl.snapshot.addons}
-              collections={ctrl.snapshot.collections}
+              addons={snap.addons}
+              collections={snap.collections}
               liveDownloads={ctrl.liveDownloads}
               busy={ctrl.busy}
               onSearch={ctrl.searchWorkshop}
@@ -414,15 +397,15 @@ export function App() {
               onCancelDownload={(wid) => void ctrl.cancelDownload(wid)}
               onTrackCollection={ctrl.trackCollection}
               onOpenSourcesSettings={nav.openSourcesSettings}
-              onOpenExternal={(url) => overlays.setExternalUrl(url)}
+              onOpenExternal={overlays.setExternalUrl}
               onNotify={(msg) => ctrl.notify(msg)}
             />
           )}
 
-          {ctrl.snapshot && nav.destination === 'settings' && (
+          {snap && nav.destination === 'settings' && (
             <SettingsView
-              config={ctrl.snapshot.config}
-              hostOs={ctrl.snapshot.hostOs}
+              config={snap.config}
+              hostOs={snap.hostOs}
               section={nav.settingsSection}
               onSectionChange={nav.setSettingsSection}
               steamCaps={ctrl.steamCaps}
@@ -430,8 +413,8 @@ export function App() {
               busy={ctrl.busy}
               themePref={themePref}
               language={language}
-              addons={ctrl.snapshot.addons}
-              exclusions={ctrl.snapshot.filterExclusions}
+              addons={snap.addons}
+              exclusions={snap.filterExclusions}
               localFilterStatus={ctrl.localFilterStatus}
               filterStatusBusy={ctrl.filterStatusBusy}
               filterEvaluationLog={ctrl.filterEvaluationLog}
@@ -441,7 +424,7 @@ export function App() {
               onRefreshSteamCaps={() => void ctrl.refreshSteamCapabilities()}
               onChangeTheme={handleChangeTheme}
               onChangeLanguage={setAppLanguage}
-              onNotify={(msg, tone) => ctrl.notify(msg, { tone })}
+              onNotify={notifyWithTone}
               onRefreshLocalFilterStatus={ctrl.refreshLocalFilterStatus}
               onTestLocalFilterCommand={ctrl.testLocalFilterCommand}
               onStartLocalFilterService={ctrl.startLocalFilterService}
@@ -481,7 +464,7 @@ export function App() {
           onSaveLoadOrder={handleSaveLoadOrder}
           onOpenLoadPriority={nav.openLoadPriority}
           onOpenInFileManager={handleOpenInFileManager}
-          onCopy={(text) => void handleCopy(text)}
+          onCopy={handleCopy}
         />
 
         <AppToastStack

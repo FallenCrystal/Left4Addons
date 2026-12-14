@@ -8,6 +8,25 @@ use l4a_protocol::{
     FilterProbabilities, FilterScoreTarget, RawFilterPredictRequest,
 };
 
+fn clamp_finite(value: f32, min: f32, max: f32, default: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+fn pick_sensitivity_pair(first: f32, second: f32, prefer_second_on_tie: bool) -> (bool, bool) {
+    if first >= 0.15 || second >= 0.15 {
+        (first >= 0.15, second >= 0.15)
+    } else if (prefer_second_on_tie && second >= first) || (!prefer_second_on_tie && second > first)
+    {
+        (false, true)
+    } else {
+        (true, false)
+    }
+}
+
 pub(super) async fn evaluate_single_target(
     engine: &L4aEngine,
     app_cfg: &AppConfig,
@@ -16,41 +35,49 @@ pub(super) async fn evaluate_single_target(
 ) -> Result<FilterItemVerdict, CoreError> {
     policy.check_target(engine, target)?;
     let cfg = &app_cfg.filter;
-    let max_images = policy.max_images;
-
-    let (imgs, had_load_error) = resolve_target_images(engine, target, max_images).await;
+    let (imgs, had_load_error) = resolve_target_images(engine, target, policy.max_images).await;
     let submitted_slot_indices: Vec<usize> = imgs.iter().map(|(idx, _)| *idx).collect();
     let images_b64: Vec<String> = imgs.into_iter().map(|(_, b64)| b64).collect();
     policy.check_target(engine, target)?;
-    let (mut probs, auto_start) = fetch_probabilities(engine, app_cfg, target, &images_b64).await?;
+    let mut probs = engine
+        .local_filter()
+        .predict_local(
+            &target.title,
+            target.description.as_deref(),
+            &target.tags,
+            &images_b64,
+            cfg.auto_start_local_service,
+        )
+        .await?;
 
     let evaluated_score = probs.score_for(cfg.score_target);
     let direct_flag_score = match cfg.score_target {
         FilterScoreTarget::Overall => probs.fusion_score(),
         _ => evaluated_score,
     };
-    let flag_threshold = if cfg.flag_threshold.is_finite() {
-        cfg.flag_threshold.clamp(0.0, 1.0)
-    } else {
-        0.72
-    };
-
-    let direct_flag = cfg.enable_direct_flag && direct_flag_score >= flag_threshold;
-    let (flagged, decision_source) = if direct_flag {
-        (true, FilterDecisionSource::ModelDirectFlag)
-    } else {
-        (false, FilterDecisionSource::ModelSafe)
-    };
+    let flag_threshold = clamp_finite(cfg.flag_threshold, 0.0, 1.0, 0.72);
+    let (flagged, decision_source) =
+        if cfg.enable_direct_flag && direct_flag_score >= flag_threshold {
+            (true, FilterDecisionSource::ModelDirectFlag)
+        } else {
+            (false, FilterDecisionSource::ModelSafe)
+        };
 
     // If the backend returned raw Left4Filters output without unimodal breakdown,
     // issue follow-up unimodal predict calls when flagged & subdivide_modalities is true.
     if flagged && cfg.subdivide_modalities {
         policy.check_target(engine, target)?;
-        populate_missing_unimodal_scores(engine, auto_start, target, &images_b64, &mut probs).await;
+        populate_missing_unimodal_scores(
+            engine,
+            cfg.auto_start_local_service,
+            target,
+            &images_b64,
+            &mut probs,
+        )
+        .await;
     }
 
     let evaluated_image_indices = compute_evaluated_image_indices(&submitted_slot_indices, &probs);
-
     let (
         text_sensitive,
         title_sensitive,
@@ -90,51 +117,19 @@ fn compute_evaluated_image_indices(
             .min(submitted_slot_indices.len());
         submitted_slot_indices[..count].to_vec()
     } else if probs.text_prob.is_some() && probs.image_prob.is_none() {
-        // If the backend returned unimodal text breakdown with `image_prob == None` and empty
-        // `per_image_probs`, server-side image evaluation was disabled.
+        // Server-side image evaluation was disabled when unimodal text breakdown omits image scores.
         Vec::new()
     } else {
         submitted_slot_indices.to_vec()
     }
 }
 
-async fn fetch_probabilities(
-    engine: &L4aEngine,
-    app_cfg: &AppConfig,
-    target: &FilterEvaluationTarget,
-    images_b64: &[String],
-) -> Result<(FilterProbabilities, bool), CoreError> {
-    let cfg = &app_cfg.filter;
-    let probs = engine
-        .local_filter()
-        .predict_local(
-            &target.title,
-            target.description.as_deref(),
-            &target.tags,
-            images_b64,
-            cfg.auto_start_local_service,
-        )
-        .await?;
-    Ok((probs, cfg.auto_start_local_service))
-}
-
-async fn post_unimodal_predict(
+async fn predict_raw(
     engine: &L4aEngine,
     auto_start: bool,
     req: RawFilterPredictRequest,
 ) -> Result<FilterProbabilities, CoreError> {
     engine.local_filter().predict_raw(&req, auto_start).await
-}
-
-async fn predict_unimodal_score(
-    engine: &L4aEngine,
-    auto_start: bool,
-    req: RawFilterPredictRequest,
-) -> Option<f32> {
-    post_unimodal_predict(engine, auto_start, req)
-        .await
-        .ok()
-        .map(|resp| resp.prob)
 }
 
 async fn populate_missing_unimodal_scores(
@@ -150,26 +145,20 @@ async fn populate_missing_unimodal_scores(
         .as_deref()
         .is_some_and(|d| !d.trim().is_empty());
     let has_text = has_title || has_desc;
+    let has_any_text_prob =
+        probs.text_prob.is_some() || probs.title_prob.is_some() || probs.description_prob.is_some();
+    let has_any_img_prob = probs.image_prob.is_some() || !probs.per_image_probs.is_empty();
 
-    let server_omitted_text_scores = (probs.image_prob.is_some()
-        || !probs.per_image_probs.is_empty())
-        && probs.text_prob.is_none()
-        && probs.title_prob.is_none()
-        && probs.description_prob.is_none();
-    let server_omitted_image_scores = (probs.text_prob.is_some()
-        || probs.title_prob.is_some()
-        || probs.description_prob.is_some())
-        && probs.image_prob.is_none()
-        && probs.per_image_probs.is_empty();
-    let image_only_zero_response = !has_text
+    let server_omitted_text = has_any_img_prob && !has_any_text_prob;
+    let server_omitted_img = has_any_text_prob && !has_any_img_prob;
+    let image_only_zero = !has_text
         && probs.prob == 0.0
         && probs.gore_prob == 0.0
         && probs.nsfw_prob == 0.0
-        && probs.image_prob.is_none()
-        && probs.per_image_probs.is_empty();
+        && !has_any_img_prob;
 
-    if has_text && probs.text_prob.is_none() && !server_omitted_text_scores {
-        if let Ok(tp) = post_unimodal_predict(
+    if has_text && probs.text_prob.is_none() && !server_omitted_text {
+        if let Ok(tp) = predict_raw(
             engine,
             auto_start,
             RawFilterPredictRequest {
@@ -190,7 +179,7 @@ async fn populate_missing_unimodal_scores(
             probs.title_prob = if !has_desc {
                 probs.text_prob
             } else {
-                predict_unimodal_score(
+                predict_raw(
                     engine,
                     auto_start,
                     RawFilterPredictRequest {
@@ -200,6 +189,8 @@ async fn populate_missing_unimodal_scores(
                     },
                 )
                 .await
+                .ok()
+                .map(|r| r.prob)
             };
         }
 
@@ -207,7 +198,7 @@ async fn populate_missing_unimodal_scores(
             probs.description_prob = if !has_title {
                 probs.text_prob
             } else {
-                predict_unimodal_score(
+                predict_raw(
                     engine,
                     auto_start,
                     RawFilterPredictRequest {
@@ -216,23 +207,22 @@ async fn populate_missing_unimodal_scores(
                     },
                 )
                 .await
+                .ok()
+                .map(|r| r.prob)
             };
         }
     }
 
     if !images_b64.is_empty()
         && (probs.image_prob.is_none() || probs.per_image_probs.is_empty())
-        && !server_omitted_image_scores
-        && !image_only_zero_response
+        && !server_omitted_img
+        && !image_only_zero
     {
         let mut per_img = Vec::with_capacity(images_b64.len());
-        let mut max_ov = 0.0_f32;
-        let mut max_gore = 0.0_f32;
-        let mut max_nsfw = 0.0_f32;
+        let (mut max_ov, mut max_gore, mut max_nsfw) = (0.0_f32, 0.0_f32, 0.0_f32);
         let mut corpse_indices = Vec::new();
-        let mut all_ok = true;
         for (index, b64) in images_b64.iter().enumerate() {
-            match post_unimodal_predict(
+            let Ok(ir) = predict_raw(
                 engine,
                 auto_start,
                 RawFilterPredictRequest {
@@ -241,24 +231,19 @@ async fn populate_missing_unimodal_scores(
                 },
             )
             .await
-            {
-                Ok(ir) => {
-                    let score = ir.fusion_score();
-                    per_img.push(score);
-                    max_ov = max_ov.max(score);
-                    max_gore = max_gore.max(ir.gore_prob);
-                    max_nsfw = max_nsfw.max(ir.nsfw_prob);
-                    if ir.corpse_review_floor.is_some() {
-                        corpse_indices.push(index);
-                    }
-                }
-                Err(_) => {
-                    all_ok = false;
-                    break;
-                }
+            else {
+                return;
+            };
+            let score = ir.fusion_score();
+            per_img.push(score);
+            max_ov = max_ov.max(score);
+            max_gore = max_gore.max(ir.gore_prob);
+            max_nsfw = max_nsfw.max(ir.nsfw_prob);
+            if ir.corpse_review_floor.is_some() {
+                corpse_indices.push(index);
             }
         }
-        if all_ok && !per_img.is_empty() {
+        if !per_img.is_empty() {
             if probs.image_prob.is_none() {
                 probs.image_prob = Some(max_ov);
                 probs.image_gore_prob = Some(max_gore);
@@ -294,15 +279,10 @@ pub fn compute_modality_subdivision(
         || probs.description_prob.is_some();
     let has_text = has_title || has_desc;
     let n_imgs = evaluated_slot_indices.len();
-    let map_slot = |submitted_idx: usize| -> Option<usize> {
-        evaluated_slot_indices.get(submitted_idx).copied()
-    };
+    let map_slot = |idx: usize| evaluated_slot_indices.get(idx).copied();
 
     if !cfg.subdivide_modalities {
         let text_sensitive = has_text || n_imgs == 0;
-        let title_sensitive = has_title || (!has_desc && text_sensitive);
-        let description_sensitive = has_desc;
-        let image_sensitive = n_imgs > 0 || !target.image_sources.is_empty();
         let sensitive_image_indices = if !target.image_sources.is_empty() {
             (0..target.image_sources.len()).collect()
         } else {
@@ -310,19 +290,14 @@ pub fn compute_modality_subdivision(
         };
         return (
             text_sensitive,
-            title_sensitive,
-            description_sensitive,
-            image_sensitive,
+            has_title || (!has_desc && text_sensitive),
+            has_desc,
+            n_imgs > 0 || !target.image_sources.is_empty(),
             sensitive_image_indices,
         );
     }
 
-    let m_t = if cfg.modality_threshold.is_finite() {
-        cfg.modality_threshold.clamp(0.05, 0.95)
-    } else {
-        0.30
-    };
-
+    let m_t = clamp_finite(cfg.modality_threshold, 0.05, 0.95, 0.30);
     let mut title_sensitive = has_title && probs.title_prob.is_some_and(|p| p >= m_t);
     let mut description_sensitive = has_desc && probs.description_prob.is_some_and(|p| p >= m_t);
     let mut text_sensitive = has_text
@@ -348,19 +323,14 @@ pub fn compute_modality_subdivision(
     let mut image_sensitive = n_imgs > 0
         && (probs.image_prob.is_some_and(|p| p >= m_t) || !sensitive_image_indices.is_empty());
 
-    // Ensure a flagged item always identifies at least one sensitive modality
+    // Ensure a flagged item always identifies at least one sensitive modality.
     if !text_sensitive && !image_sensitive {
         let has_any_unimodal = probs.text_prob.is_some()
             || probs.image_prob.is_some()
             || !probs.per_image_probs.is_empty();
-
         if !has_any_unimodal {
             text_sensitive = has_text || n_imgs == 0;
             image_sensitive = n_imgs > 0;
-        } else if has_text && n_imgs == 0 {
-            text_sensitive = true;
-        } else if !has_text && n_imgs > 0 {
-            image_sensitive = true;
         } else if has_text && n_imgs > 0 {
             let tp = probs
                 .text_prob
@@ -373,47 +343,25 @@ pub fn compute_modality_subdivision(
                     .copied()
                     .fold(0.0_f32, f32::max)
             });
-
-            if tp >= 0.15 || ip >= 0.15 {
-                if tp >= 0.15 {
-                    text_sensitive = true;
-                }
-                if ip >= 0.15 {
-                    image_sensitive = true;
-                }
-            } else if ip >= tp {
-                image_sensitive = true;
-            } else {
-                text_sensitive = true;
-            }
+            (text_sensitive, image_sensitive) = pick_sensitivity_pair(tp, ip, true);
         } else {
-            text_sensitive = true;
+            text_sensitive = has_text || n_imgs == 0;
+            image_sensitive = !has_text && n_imgs > 0;
         }
     }
 
     if text_sensitive && !title_sensitive && !description_sensitive {
         match (has_title, has_desc) {
-            (true, false) => title_sensitive = true,
-            (false, true) => description_sensitive = true,
             (true, true) => match (probs.title_prob, probs.description_prob) {
                 (Some(tp), Some(dp)) => {
-                    if tp >= 0.15 || dp >= 0.15 {
-                        title_sensitive = tp >= 0.15;
-                        description_sensitive = dp >= 0.15;
-                    } else if tp >= dp {
-                        title_sensitive = true;
-                    } else {
-                        description_sensitive = true;
-                    }
+                    (title_sensitive, description_sensitive) = pick_sensitivity_pair(tp, dp, false);
                 }
                 (Some(_), None) => title_sensitive = true,
                 (None, Some(_)) => description_sensitive = true,
-                (None, None) => {
-                    title_sensitive = true;
-                    description_sensitive = true;
-                }
+                (None, None) => (title_sensitive, description_sensitive) = (true, true),
             },
-            (false, false) => title_sensitive = true,
+            (false, true) => description_sensitive = true,
+            _ => title_sensitive = true,
         }
     }
 
@@ -426,14 +374,13 @@ pub fn compute_modality_subdivision(
                 .collect();
             if !over_floor.is_empty() {
                 sensitive_image_indices = over_floor;
-            } else if let Some((best_idx, _)) = probs.per_image_probs[..scored_len]
+            } else if let Some(orig) = probs.per_image_probs[..scored_len]
                 .iter()
                 .enumerate()
                 .max_by(|a, b| a.1.total_cmp(b.1))
+                .and_then(|(best_idx, _)| map_slot(best_idx))
             {
-                if let Some(orig) = map_slot(best_idx) {
-                    sensitive_image_indices.push(orig);
-                }
+                sensitive_image_indices.push(orig);
             }
         } else {
             sensitive_image_indices = evaluated_slot_indices.to_vec();

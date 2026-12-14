@@ -160,21 +160,22 @@ impl WindowsGameHookBridge {
         creation_time: u64,
         has_known_valve_window: bool,
     ) -> bool {
-        let already_cached = creation_time != 0
+        let cached = creation_time != 0
             && self
                 .probe_cache
                 .lock()
                 .unwrap()
                 .cached_modules_ready
                 .is_some_and(|(c_pid, c_time)| c_pid == pid && c_time == creation_time);
-        if already_cached {
-            return has_known_valve_window || has_valve001_window(pid);
+        if !cached {
+            if !are_prerequisite_modules_loaded(pid) {
+                return false;
+            }
+            if creation_time != 0 {
+                self.probe_cache.lock().unwrap().cached_modules_ready = Some((pid, creation_time));
+            }
         }
-        let modules_ok = are_prerequisite_modules_loaded(pid);
-        if modules_ok && creation_time != 0 {
-            self.probe_cache.lock().unwrap().cached_modules_ready = Some((pid, creation_time));
-        }
-        modules_ok && (has_known_valve_window || has_valve001_window(pid))
+        has_known_valve_window || has_valve001_window(pid)
     }
 
     fn record_last_seen_pid(&self, pid: u32, exe_path: Option<String>, creation_time: u64) {
@@ -656,29 +657,27 @@ fn snapshot_modules_32(pid: u32) -> Option<Vec<(String, usize, u32)>> {
     None
 }
 
-fn query_module_presence(pid: u32, module_name: &str) -> ModulePresence {
+fn find_module_32(pid: u32, pred: impl Fn(&str) -> bool) -> ModulePresence {
     let Some(modules) = snapshot_modules_32(pid) else {
         return ModulePresence::Unknown;
     };
-    for (name, base, size) in modules {
-        if name.eq_ignore_ascii_case(module_name) {
-            return ModulePresence::Present { base, size };
-        }
-    }
-    ModulePresence::Absent
+    modules
+        .into_iter()
+        .find(|(name, _, _)| pred(name))
+        .map_or(ModulePresence::Absent, |(_, base, size)| {
+            ModulePresence::Present { base, size }
+        })
+}
+
+fn query_module_presence(pid: u32, module_name: &str) -> ModulePresence {
+    find_module_32(pid, |name| name.eq_ignore_ascii_case(module_name))
 }
 
 fn query_any_hook_module(pid: u32) -> ModulePresence {
-    let Some(modules) = snapshot_modules_32(pid) else {
-        return ModulePresence::Unknown;
-    };
-    for (name, base, size) in modules {
+    find_module_32(pid, |name| {
         let lower = name.to_ascii_lowercase();
-        if lower.starts_with("l4a_game_hook") || lower.starts_with("l4a-game-hook") {
-            return ModulePresence::Present { base, size };
-        }
-    }
-    ModulePresence::Absent
+        lower.starts_with("l4a_game_hook") || lower.starts_with("l4a-game-hook")
+    })
 }
 
 struct ValveWindowSearch {
@@ -784,6 +783,15 @@ unsafe fn cancel_and_drain_client_overlapped(pipe: HANDLE, ov: &mut OVERLAPPED) 
         let _ = CancelIoEx(pipe, ov);
         let mut dummy = 0u32;
         let _ = GetOverlappedResult(pipe, ov, &mut dummy, 1);
+    }
+}
+
+unsafe fn reset_overlapped(io_event: HANDLE) -> OVERLAPPED {
+    unsafe {
+        let _ = ResetEvent(io_event);
+        let mut ov: OVERLAPPED = zeroed();
+        ov.hEvent = io_event;
+        ov
     }
 }
 
@@ -924,11 +932,7 @@ fn send_pipe_rpc_internal(
 
     let mut total_written = 0usize;
     while total_written < payload.len() {
-        unsafe {
-            let _ = ResetEvent(io_event.0);
-        }
-        let mut ov: OVERLAPPED = unsafe { zeroed() };
-        ov.hEvent = io_event.0;
+        let mut ov = unsafe { reset_overlapped(io_event.0) };
         let mut written = 0u32;
         let ok = unsafe {
             WriteFile(
@@ -962,11 +966,7 @@ fn send_pipe_rpc_internal(
     let mut response_bytes = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
     loop {
-        unsafe {
-            let _ = ResetEvent(io_event.0);
-        }
-        let mut ov: OVERLAPPED = unsafe { zeroed() };
-        ov.hEvent = io_event.0;
+        let mut ov = unsafe { reset_overlapped(io_event.0) };
         let mut read = 0u32;
         let ok = unsafe {
             ReadFile(
@@ -1084,6 +1084,44 @@ fn probe_verified_hook_status(pid: u32, connect_timeout_ms: u32) -> Option<HookR
         && snapshot.protocol_version == HOOK_PROTOCOL_VERSION
         && snapshot.insecure_verified)
         .then_some(snapshot)
+}
+
+fn attach_fail(pid: u32, os_err: Option<u32>, msg: &str) -> CoreError {
+    match os_err {
+        Some(os_error) => tracing::error!(pid, os_error, "{msg}"),
+        None => tracing::error!(pid, "{msg}"),
+    }
+    CoreError::Conflict("game.errors.hookAttachFailed".into())
+}
+
+fn map_pipe_rpc_unexpected(op: &str, resp: HookRpcResponse) -> CoreError {
+    match resp {
+        HookRpcResponse::MapChanged => {
+            CoreError::Conflict("game.errors.mapChangedDuringHotplug".into())
+        }
+        other => CoreError::InvalidInput(format!("Unexpected response for {op}: {other:?}")),
+    }
+}
+
+fn spawn_audited_game(
+    mut cmd: std::process::Command,
+    audit_name: &'static str,
+    path: &Path,
+    err_msg: &'static str,
+) -> Result<u32, CoreError> {
+    let audit = CommandAudit::start(audit_name, &cmd);
+    match cmd.spawn() {
+        Ok(child) => {
+            let pid = child.id();
+            audit.finish_spawned(Some(pid));
+            Ok(pid)
+        }
+        Err(err) => {
+            audit.finish_error(&err);
+            tracing::error!(path = %path.display(), error = %err, "{err_msg}");
+            Err(CoreError::Conflict("game.errors.launchFailed".into()))
+        }
+    }
 }
 
 impl GameHookBridge for WindowsGameHookBridge {
@@ -1212,14 +1250,12 @@ impl GameHookBridge for WindowsGameHookBridge {
                 }
             }
             ModulePresence::Absent => {
-                if let Some(ref fg) = failed_event_guard {
+                for guard in [&failed_event_guard, &ready_event_guard]
+                    .into_iter()
+                    .flatten()
+                {
                     unsafe {
-                        let _ = ResetEvent(fg.0);
-                    }
-                }
-                if let Some(ref rg) = ready_event_guard {
-                    unsafe {
-                        let _ = ResetEvent(rg.0);
+                        let _ = ResetEvent(guard.0);
                     }
                 }
                 reset_named_event(&unhook_name);
@@ -1239,11 +1275,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                     size: kernel32_size,
                 } = query_module_presence(pid, "kernel32.dll")
                 else {
-                    tracing::error!(
+                    return Err(attach_fail(
                         pid,
-                        "Failed to locate 32-bit kernel32.dll in target process"
-                    );
-                    return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
+                        None,
+                        "Failed to locate 32-bit kernel32.dll in target process",
+                    ));
                 };
 
                 unsafe {
@@ -1257,13 +1293,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                         pid,
                     );
                     if h_proc.is_null() {
-                        let err = GetLastError();
-                        tracing::error!(
+                        return Err(attach_fail(
                             pid,
-                            os_error = err,
-                            "OpenProcess failed while attaching game hook"
-                        );
-                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
+                            Some(GetLastError()),
+                            "OpenProcess failed while attaching game hook",
+                        ));
                     }
                     let _proc_guard = HandleGuard(h_proc);
                     if !verify_target_l4d2_process_handle(h_proc, expected_creation_time, true) {
@@ -1281,11 +1315,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                         "LoadLibraryW",
                     )
                     .ok_or_else(|| {
-                        tracing::error!(
+                        attach_fail(
                             pid,
-                            "Failed to resolve 32-bit kernel32!LoadLibraryW export"
-                        );
-                        CoreError::Conflict("game.errors.hookAttachFailed".into())
+                            None,
+                            "Failed to resolve 32-bit kernel32!LoadLibraryW export",
+                        )
                     })?;
 
                     let dll_wide = to_wide_nul(&runtime_dll.to_string_lossy());
@@ -1298,13 +1332,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                         PAGE_READWRITE,
                     );
                     if remote_buf.is_null() {
-                        let err = GetLastError();
-                        tracing::error!(
+                        return Err(attach_fail(
                             pid,
-                            os_error = err,
-                            "VirtualAllocEx failed in target process"
-                        );
-                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
+                            Some(GetLastError()),
+                            "VirtualAllocEx failed in target process",
+                        ));
                     }
 
                     let mut written = 0usize;
@@ -1319,12 +1351,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                     {
                         let err = GetLastError();
                         let _ = VirtualFreeEx(h_proc, remote_buf, 0, MEM_RELEASE);
-                        tracing::error!(
+                        return Err(attach_fail(
                             pid,
-                            os_error = err,
-                            "WriteProcessMemory failed in target process"
-                        );
-                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
+                            Some(err),
+                            "WriteProcessMemory failed in target process",
+                        ));
                     }
 
                     let start_routine: unsafe extern "system" fn(*mut c_void) -> u32 =
@@ -1341,12 +1372,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                     if h_thread.is_null() {
                         let err = GetLastError();
                         let _ = VirtualFreeEx(h_proc, remote_buf, 0, MEM_RELEASE);
-                        tracing::error!(
+                        return Err(attach_fail(
                             pid,
-                            os_error = err,
-                            "CreateRemoteThread failed in target process"
-                        );
-                        return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
+                            Some(err),
+                            "CreateRemoteThread failed in target process",
+                        ));
                     }
                     let _thread_guard = HandleGuard(h_thread);
 
@@ -1355,11 +1385,11 @@ impl GameHookBridge for WindowsGameHookBridge {
                         let _ = VirtualFreeEx(h_proc, remote_buf, 0, MEM_RELEASE);
                         let mut exit_code = 0u32;
                         if GetExitCodeThread(h_thread, &mut exit_code) != 0 && exit_code == 0 {
-                            tracing::error!(
+                            return Err(attach_fail(
                                 pid,
-                                "Remote LoadLibraryW returned NULL while loading 32-bit hook DLL"
-                            );
-                            return Err(CoreError::Conflict("game.errors.hookAttachFailed".into()));
+                                None,
+                                "Remote LoadLibraryW returned NULL while loading 32-bit hook DLL",
+                            ));
                         }
                     } else {
                         tracing::warn!(
@@ -1429,12 +1459,7 @@ impl GameHookBridge for WindowsGameHookBridge {
                 unmounted_vpks,
                 snapshot,
             } => Ok((unmounted_vpks, snapshot)),
-            HookRpcResponse::MapChanged => Err(CoreError::Conflict(
-                "game.errors.mapChangedDuringHotplug".into(),
-            )),
-            other => Err(CoreError::InvalidInput(format!(
-                "Unexpected response for UnmountVpks: {other:?}"
-            ))),
+            other => Err(map_pipe_rpc_unexpected("UnmountVpks", other)),
         }
     }
 
@@ -1460,12 +1485,7 @@ impl GameHookBridge for WindowsGameHookBridge {
             PIPE_MUTATION_IO_TIMEOUT_MS,
         )? {
             HookRpcResponse::HotplugApplied { report, snapshot } => Ok((report, snapshot)),
-            HookRpcResponse::MapChanged => Err(CoreError::Conflict(
-                "game.errors.mapChangedDuringHotplug".into(),
-            )),
-            other => Err(CoreError::InvalidInput(format!(
-                "Unexpected response for ApplyHotplug: {other:?}"
-            ))),
+            other => Err(map_pipe_rpc_unexpected("ApplyHotplug", other)),
         }
     }
 
@@ -1473,17 +1493,15 @@ impl GameHookBridge for WindowsGameHookBridge {
         // Fast path: if process already exited, remove staged DLL and return cleanly without waiting.
         unsafe {
             let h_check = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, 0, pid);
-            if h_check.is_null() {
-                if GetLastError() == ERROR_INVALID_PARAMETER {
-                    let _ = fs::remove_file(self.runtime_dll_path(pid));
-                    return Ok(());
-                }
+            let already_exited = if h_check.is_null() {
+                GetLastError() == ERROR_INVALID_PARAMETER
             } else {
                 let _guard = HandleGuard(h_check);
-                if WaitForSingleObject(h_check, 0) == WAIT_OBJECT_0 {
-                    let _ = fs::remove_file(self.runtime_dll_path(pid));
-                    return Ok(());
-                }
+                WaitForSingleObject(h_check, 0) == WAIT_OBJECT_0
+            };
+            if already_exited {
+                let _ = fs::remove_file(self.runtime_dll_path(pid));
+                return Ok(());
             }
         }
 
@@ -1570,19 +1588,12 @@ impl GameHookBridge for WindowsGameHookBridge {
     ) -> Result<u32, CoreError> {
         let mut cmd = std::process::Command::new(exe_path);
         cmd.current_dir(game_root).args(args);
-        let audit = CommandAudit::start("game.launch.direct", &cmd);
-        match cmd.spawn() {
-            Ok(child) => {
-                let pid = child.id();
-                audit.finish_spawned(Some(pid));
-                Ok(pid)
-            }
-            Err(err) => {
-                audit.finish_error(&err);
-                tracing::error!(exe = %exe_path.display(), error = %err, "Failed to spawn Left 4 Dead 2 executable");
-                Err(CoreError::Conflict("game.errors.launchFailed".into()))
-            }
-        }
+        spawn_audited_game(
+            cmd,
+            "game.launch.direct",
+            exe_path,
+            "Failed to spawn Left 4 Dead 2 executable",
+        )
     }
 
     fn launch_via_steam(&self, steam_exe: &Path, extra_args: &[String]) -> Result<(), CoreError> {
@@ -1591,18 +1602,13 @@ impl GameHookBridge for WindowsGameHookBridge {
         if let Some(parent) = steam_exe.parent() {
             cmd.current_dir(parent);
         }
-        let audit = CommandAudit::start("game.launch.steam", &cmd);
-        match cmd.spawn() {
-            Ok(child) => {
-                audit.finish_spawned(Some(child.id()));
-                Ok(())
-            }
-            Err(err) => {
-                audit.finish_error(&err);
-                tracing::error!(steam_exe = %steam_exe.display(), error = %err, "Failed to launch Left 4 Dead 2 via Steam");
-                Err(CoreError::Conflict("game.errors.launchFailed".into()))
-            }
-        }
+        spawn_audited_game(
+            cmd,
+            "game.launch.steam",
+            steam_exe,
+            "Failed to launch Left 4 Dead 2 via Steam",
+        )?;
+        Ok(())
     }
 }
 
@@ -1618,16 +1624,18 @@ mod tests {
 
     static TEST_PIPE_NONCE: AtomicU32 = AtomicU32::new(1);
 
-    #[test]
-    fn overlapped_pipe_client_times_out_when_server_accepts_but_never_responds() {
+    fn next_test_pipe_name(label: &str) -> (u32, String) {
         let pid = unsafe { GetCurrentProcessId() };
         let nonce = TEST_PIPE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = format!(r"\\.\pipe\Left4AddonsHook_ClientTimeoutTest_{pid}_{nonce}");
-        let pipe_wide = to_wide_nul(&pipe_name);
+        (
+            pid,
+            format!(r"\\.\pipe\Left4AddonsHook_{label}_{pid}_{nonce}"),
+        )
+    }
 
-        // Pre-create a listening pipe instance that accepts CreateFileW in npfs.sys
-        // without ever reading or writing (simulating a stalled/paused game process).
-        let server_handle = unsafe {
+    fn create_test_pipe_instance(pipe_name: &str) -> HANDLE {
+        let pipe_wide = to_wide_nul(pipe_name);
+        let handle = unsafe {
             CreateNamedPipeW(
                 pipe_wide.as_ptr(),
                 PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
@@ -1640,10 +1648,18 @@ mod tests {
             )
         };
         assert!(
-            server_handle != INVALID_HANDLE_VALUE && !server_handle.is_null(),
+            handle != INVALID_HANDLE_VALUE && !handle.is_null(),
             "CreateNamedPipeW failed"
         );
-        let _server_guard = HandleGuard(server_handle);
+        handle
+    }
+
+    #[test]
+    fn overlapped_pipe_client_times_out_when_server_accepts_but_never_responds() {
+        let (_, pipe_name) = next_test_pipe_name("ClientTimeoutTest");
+        // Pre-create a listening pipe instance that accepts CreateFileW in npfs.sys
+        // without ever reading or writing (simulating a stalled/paused game process).
+        let _server_guard = HandleGuard(create_test_pipe_instance(&pipe_name));
 
         let started = Instant::now();
         let result = send_pipe_rpc_to_name(&pipe_name, &HookRpcRequest::GetStatus, 200, 120);
@@ -1663,28 +1679,10 @@ mod tests {
 
     #[test]
     fn pipe_client_handles_empty_eof_and_rejects_mismatched_server_pid() {
-        let pid = unsafe { GetCurrentProcessId() };
-        let nonce = TEST_PIPE_NONCE.fetch_add(1, Ordering::Relaxed);
-        let pipe_name = format!(r"\\.\pipe\Left4AddonsHook_EofPidTest_{pid}_{nonce}");
-        let pipe_wide = to_wide_nul(&pipe_name);
-
-        let create_server = || unsafe {
-            CreateNamedPipeW(
-                pipe_wide.as_ptr(),
-                PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                2,
-                65_536,
-                65_536,
-                0,
-                null(),
-            )
-        };
+        let (pid, pipe_name) = next_test_pipe_name("EofPidTest");
 
         // Case 1: server accepts and disconnects immediately without writing -> UnexpectedEof.
-        let srv_eof = create_server();
-        assert!(srv_eof != INVALID_HANDLE_VALUE && !srv_eof.is_null());
-        let srv_eof_raw = srv_eof as usize;
+        let srv_eof_raw = create_test_pipe_instance(&pipe_name) as usize;
         let name_eof = pipe_name.clone();
         let t = thread::spawn(move || {
             let srv_eof = srv_eof_raw as HANDLE;
@@ -1701,9 +1699,7 @@ mod tests {
         ));
 
         // Case 2: server PID does not match expected_server_pid -> PermissionDenied.
-        let srv_pid = create_server();
-        assert!(srv_pid != INVALID_HANDLE_VALUE && !srv_pid.is_null());
-        let _guard = HandleGuard(srv_pid);
+        let _guard = HandleGuard(create_test_pipe_instance(&pipe_name));
         let mismatch_res = send_pipe_rpc_internal(
             &pipe_name,
             Some(pid.saturating_add(1)),

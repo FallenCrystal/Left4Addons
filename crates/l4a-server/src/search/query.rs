@@ -62,29 +62,21 @@ pub fn parse_query(raw: &str) -> Option<ParsedQuery> {
     let compact_all = query_terms_compact_all(&terms);
 
     let all_words = !terms.is_empty() && terms.iter().all(|t| matches!(t, QueryTerm::Word { .. }));
-    let any_exact_literal = !literal_substrings.is_empty();
-    let whole_compact = if all_words && !any_exact_literal && terms.len() >= 2 {
-        let all_ascii_alpha = terms.iter().all(|t| match t {
-            QueryTerm::Word { compact, .. } => is_pure_ascii_alpha(compact),
-            QueryTerm::Cjk(_) => false,
-        });
-        let max_span = if all_ascii_alpha {
-            MAX_PINYIN_SPAN
-        } else {
-            MAX_COMPACT_SPAN
-        };
-        if terms.len() <= max_span {
-            if compact_all.len() <= MAX_COMPACT_LEN {
-                Some(compact_all.clone())
+    let whole_compact = (all_words && literal_substrings.is_empty() && terms.len() >= 2)
+        .then(|| {
+            let all_ascii_alpha = terms.iter().all(|t| match t {
+                QueryTerm::Word { compact, .. } => is_pure_ascii_alpha(compact),
+                QueryTerm::Cjk(_) => false,
+            });
+            let max_span = if all_ascii_alpha {
+                MAX_PINYIN_SPAN
             } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+                MAX_COMPACT_SPAN
+            };
+            (terms.len() <= max_span && compact_all.len() <= MAX_COMPACT_LEN)
+                .then(|| compact_all.clone())
+        })
+        .flatten();
 
     let can_match_pinyin = literal_substrings.is_empty()
         && (whole_compact
@@ -124,22 +116,36 @@ pub fn build_title_only_fts_query(query: &ParsedQuery) -> Option<String> {
 
 const MAX_FTS_QUERY_TERMS: usize = 64;
 
+fn fts_term_clause(col: &str, quoted: &str, prefix: bool) -> String {
+    if prefix {
+        format!("{col} : {quoted}*")
+    } else {
+        format!("{col} : {quoted}")
+    }
+}
+
 fn build_primary_fts_query_inner(query: &ParsedQuery, include_creator: bool) -> Option<String> {
     if query.terms.is_empty() {
         return None;
     }
+
+    let cjk_cols = if include_creator {
+        "{title_tokens creator_tokens}"
+    } else {
+        "title_tokens"
+    };
+    let exact_cols = if include_creator {
+        "{title_tokens title_compact creator_tokens}"
+    } else {
+        "{title_tokens title_compact}"
+    };
 
     let fts_terms = &query.terms[..query.terms.len().min(MAX_FTS_QUERY_TERMS)];
     let mut term_clauses = Vec::with_capacity(fts_terms.len());
     for term in fts_terms {
         match term {
             QueryTerm::Cjk(chars) => {
-                let phrase = cjk_phrase(chars);
-                if include_creator {
-                    term_clauses.push(format!("{{title_tokens creator_tokens}} : {phrase}"));
-                } else {
-                    term_clauses.push(format!("title_tokens : {phrase}"));
-                }
+                term_clauses.push(format!("{cjk_cols} : {}", cjk_phrase(chars)));
             }
             QueryTerm::Word {
                 compact,
@@ -150,36 +156,26 @@ fn build_primary_fts_query_inner(query: &ParsedQuery, include_creator: bool) -> 
                 let char_len = compact.chars().count();
                 let q = fts_quote(compact);
                 if *exact_only || char_len < MIN_PREFIX_LEN {
-                    if include_creator {
-                        branches.push(format!(
-                            "{{title_tokens title_compact creator_tokens}} : {q}"
-                        ));
-                    } else {
-                        branches.push(format!("{{title_tokens title_compact}} : {q}"));
-                    }
+                    branches.push(format!("{exact_cols} : {q}"));
                 } else {
                     branches.push(format!("title_tokens : {q}*"));
-                    if char_len >= MIN_COMPACT_PREFIX_LEN {
-                        branches.push(format!("title_compact : {q}*"));
-                    } else {
-                        branches.push(format!("title_compact : {q}"));
-                    }
+                    branches.push(fts_term_clause(
+                        "title_compact",
+                        &q,
+                        char_len >= MIN_COMPACT_PREFIX_LEN,
+                    ));
                     if include_creator {
-                        if char_len >= MIN_CREATOR_PREFIX_LEN {
-                            branches.push(format!("creator_tokens : {q}*"));
-                        } else {
-                            branches.push(format!("creator_tokens : {q}"));
-                        }
+                        branches.push(fts_term_clause(
+                            "creator_tokens",
+                            &q,
+                            char_len >= MIN_CREATOR_PREFIX_LEN,
+                        ));
                     }
                 }
 
                 if sub_tokens.len() >= 2 {
                     let sub_expr = format_sub_tokens_fts_clause(sub_tokens, *exact_only);
-                    if include_creator {
-                        branches.push(format!("{{title_tokens creator_tokens}} : ({sub_expr})"));
-                    } else {
-                        branches.push(format!("title_tokens : ({sub_expr})"));
-                    }
+                    branches.push(format!("{cjk_cols} : ({sub_expr})"));
                 }
 
                 if !*exact_only {
@@ -196,11 +192,11 @@ fn build_primary_fts_query_inner(query: &ParsedQuery, include_creator: bool) -> 
         let wq = fts_quote(wc);
         let mut wc_branches = vec![format!("{{title_tokens title_compact}} : {wq}*")];
         if include_creator {
-            if wc.chars().count() >= MIN_CREATOR_PREFIX_LEN {
-                wc_branches.push(format!("creator_tokens : {wq}*"));
-            } else {
-                wc_branches.push(format!("creator_tokens : {wq}"));
-            }
+            wc_branches.push(fts_term_clause(
+                "creator_tokens",
+                &wq,
+                wc.chars().count() >= MIN_CREATOR_PREFIX_LEN,
+            ));
         }
         wc_branches.extend(pinyin_fts_clause(wc));
         Some(format!("({and_expr}) OR ({})", wc_branches.join(" OR ")))

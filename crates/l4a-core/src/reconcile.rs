@@ -41,12 +41,75 @@ fn issue_fingerprint(
     hex::encode(Sha256::digest(raw.as_bytes()))
 }
 
+struct IssueCollector {
+    now: chrono::DateTime<Utc>,
+    detected: Vec<(ReconcileIssue, String)>,
+}
+
+impl IssueCollector {
+    #[allow(clippy::too_many_arguments)]
+    fn add(
+        &mut self,
+        kind: ReconcileIssueKind,
+        id: String,
+        workshop_id: Option<WorkshopId>,
+        addon_id: Option<AddonId>,
+        rows: (Option<&PhysicalFileRow>, Option<&PhysicalFileRow>),
+        summary: String,
+        recommended_action: ReconcileAction,
+        actions: &[ReconcileAction],
+    ) {
+        let fp = issue_fingerprint(kind, rows.0, rows.1);
+        let mut available_actions = actions.to_vec();
+        available_actions.push(ReconcileAction::Ignore);
+        self.detected.push((
+            ReconcileIssue {
+                id: IssueId(id),
+                kind,
+                workshop_id,
+                addon_id,
+                loading_path: rows.0.map(|r| r.record.path.clone()),
+                workshop_path: rows.1.map(|r| r.record.path.clone()),
+                summary,
+                recommended_action,
+                available_actions,
+                resolved: false,
+                detected_at: self.now,
+            },
+            fp,
+        ));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ws(
+        &mut self,
+        kind: ReconcileIssueKind,
+        prefix: &str,
+        wid: WorkshopId,
+        rows: (Option<&PhysicalFileRow>, Option<&PhysicalFileRow>),
+        summary: String,
+        rec: Option<ReconcileAction>,
+        actions: &[ReconcileAction],
+    ) {
+        self.add(
+            kind,
+            format!("{prefix}_{wid}"),
+            Some(wid),
+            Some(AddonId::from_workshop_id(wid)),
+            rows,
+            summary,
+            rec.unwrap_or(actions[0]),
+            actions,
+        );
+    }
+}
+
 pub(crate) fn collect_issues(
     files: &[PhysicalFileRow],
     config: &AppConfig,
 ) -> Vec<(ReconcileIssue, String)> {
-    let now = Utc::now();
-    let mut detected: Vec<(ReconcileIssue, String)> = Vec::new();
+    use ReconcileAction::*;
+    use ReconcileIssueKind::*;
 
     #[derive(Default)]
     struct Bucket<'a> {
@@ -58,240 +121,143 @@ pub(crate) fn collect_issues(
 
     let mut by_workshop: HashMap<WorkshopId, Bucket<'_>> = HashMap::new();
     let mut disabled_workshop_files = Vec::new();
-
     for row in files {
         let f = &row.record;
         if f.dir_type == AddonDirType::Workshop && !f.enabled {
             disabled_workshop_files.push(row);
         }
-        let Some(wid) = f.workshop_id else {
-            continue;
-        };
-        let bucket = by_workshop.entry(wid).or_default();
+        let Some(wid) = f.workshop_id else { continue };
+        let b = by_workshop.entry(wid).or_default();
         match (f.dir_type, f.role) {
-            (AddonDirType::Loading, FileRole::RealAddon) => bucket.loading_real.push(row),
-            (AddonDirType::Workshop, FileRole::RealAddon) => bucket.workshop_real.push(row),
+            (AddonDirType::Loading, FileRole::RealAddon) => b.loading_real.push(row),
+            (AddonDirType::Workshop, FileRole::RealAddon) => b.workshop_real.push(row),
             (AddonDirType::Workshop, FileRole::DummyV1 | FileRole::DummyV2) => {
-                bucket.workshop_dummies.push(row)
+                b.workshop_dummies.push(row)
             }
             (AddonDirType::Loading, FileRole::DummyV1 | FileRole::DummyV2) => {
-                bucket.loading_dummies.push(row)
+                b.loading_dummies.push(row)
             }
             _ => {}
         }
     }
 
-    for (wid, bucket) in by_workshop {
-        let addon_id = Some(AddonId::from_workshop_id(wid));
-        let loading_first = bucket.loading_real.first().copied();
-        let workshop_first = bucket.workshop_real.first().copied();
-        let dummy_first = bucket.workshop_dummies.first().copied();
+    let mut c = IssueCollector {
+        now: Utc::now(),
+        detected: Vec::new(),
+    };
 
-        match (loading_first, workshop_first, dummy_first) {
+    for (wid, bucket) in by_workshop {
+        let l = bucket.loading_real.first().copied();
+        let w = bucket.workshop_real.first().copied();
+        let d = bucket.workshop_dummies.first().copied();
+
+        match (l, w, d) {
             // 情况 1：`loading/` 有托管真实 VPK，`workshop/` 却出现真实 VPK -> 极可能是游戏更新覆写了 Dummy！
-            (Some(l_row), Some(w_row), _) => {
-                let same_hash = l_row.record.content_hash.is_some()
-                    && l_row.record.content_hash == w_row.record.content_hash;
+            (Some(lr), Some(wr), _) => {
+                let same_hash = lr.record.content_hash.is_some()
+                    && lr.record.content_hash == wr.record.content_hash;
                 if same_hash {
-                    let kind = ReconcileIssueKind::DuplicateIdenticalVpk;
-                    let fp = issue_fingerprint(kind, Some(l_row), Some(w_row));
-                    detected.push((
-                        ReconcileIssue {
-                            id: IssueId(format!("dup_{wid}")),
-                            kind,
-                            workshop_id: Some(wid),
-                            addon_id: addon_id.clone(),
-                            loading_path: Some(l_row.record.path.clone()),
-                            workshop_path: Some(w_row.record.path.clone()),
-                            summary: format!(
-                                "Workshop {wid} 在 loading 与 workshop 目录存在相同指纹的重复 VPK"
-                            ),
-                            recommended_action: ReconcileAction::KeepLocalAndRegenerateDummy,
-                            available_actions: vec![
-                                ReconcileAction::KeepLocalAndRegenerateDummy,
-                                ReconcileAction::KeepWorkshopDeleteLoading,
-                                ReconcileAction::Ignore,
-                            ],
-                            resolved: false,
-                            detected_at: now,
-                        },
-                        fp,
-                    ));
+                    c.ws(
+                        DuplicateIdenticalVpk,
+                        "dup",
+                        wid,
+                        (Some(lr), Some(wr)),
+                        format!("Workshop {wid} 在 loading 与 workshop 目录存在相同指纹的重复 VPK"),
+                        None,
+                        &[KeepLocalAndRegenerateDummy, KeepWorkshopDeleteLoading],
+                    );
                 } else {
-                    let kind = ReconcileIssueKind::DummyOverwrittenByGameUpdate;
-                    let fp = issue_fingerprint(kind, Some(l_row), Some(w_row));
-                    let recommended = match config.game_update_dummy_policy {
+                    let rec = match config.game_update_dummy_policy {
                         GameUpdateDummyPolicy::AutoKeepLocalRegenerateDummy => {
-                            ReconcileAction::KeepLocalAndRegenerateDummy
+                            KeepLocalAndRegenerateDummy
                         }
-                        _ => ReconcileAction::AdoptWorkshopUpdate,
+                        _ => AdoptWorkshopUpdate,
                     };
-                    detected.push((
-                        ReconcileIssue {
-                            id: IssueId(format!("overwritten_{wid}")),
-                            kind,
-                            workshop_id: Some(wid),
-                            addon_id: addon_id.clone(),
-                            loading_path: Some(l_row.record.path.clone()),
-                            workshop_path: Some(w_row.record.path.clone()),
-                            summary: format!(
-                                "Workshop {wid} 的 Dummy 已被游戏下载的新版真实 VPK 覆写，建议合并更新至 loading/ 并保留自定义命名与分组"
-                            ),
-                            recommended_action: recommended,
-                            available_actions: vec![
-                                ReconcileAction::AdoptWorkshopUpdate,
-                                ReconcileAction::KeepLocalAndRegenerateDummy,
-                                ReconcileAction::KeepWorkshopDeleteLoading,
-                                ReconcileAction::Ignore,
-                            ],
-                            resolved: false,
-                            detected_at: now,
-                        },
-                        fp,
-                    ));
+                    c.ws(
+                        DummyOverwrittenByGameUpdate,
+                        "overwritten",
+                        wid,
+                        (Some(lr), Some(wr)),
+                        format!("Workshop {wid} 的 Dummy 已被游戏下载的新版真实 VPK 覆写，建议合并更新至 loading/ 并保留自定义命名与分组"),
+                        Some(rec),
+                        &[AdoptWorkshopUpdate, KeepLocalAndRegenerateDummy, KeepWorkshopDeleteLoading],
+                    );
                 }
             }
             // 情况 2：仅 `workshop/` 出现真实 VPK 且启用了 Dummy Bypass -> 游戏自动下载了新组件！
-            (None, Some(w_row), None) if config.enable_dummy_bypass => {
-                let kind = ReconcileIssueKind::NewWorkshopAutoDownload;
-                let fp = issue_fingerprint(kind, None, Some(w_row));
-                detected.push((
-                    ReconcileIssue {
-                        id: IssueId(format!("new_ws_{wid}")),
-                        kind,
-                        workshop_id: Some(wid),
-                        addon_id: addon_id.clone(),
-                        loading_path: None,
-                        workshop_path: Some(w_row.record.path.clone()),
-                        summary: format!(
-                            "检测到 workshop/ 中存在未托管的组件 {wid}（可能是游戏自动下载的新增组件）"
-                        ),
-                        recommended_action: ReconcileAction::ImportToLoadingAndCreateDummy,
-                        available_actions: vec![
-                            ReconcileAction::ImportToLoadingAndCreateDummy,
-                            ReconcileAction::LeaveInWorkshop,
-                            ReconcileAction::Ignore,
-                        ],
-                        resolved: false,
-                        detected_at: now,
-                    },
-                    fp,
-                ));
-            }
+            (None, Some(wr), None) if config.enable_dummy_bypass => c.ws(
+                NewWorkshopAutoDownload,
+                "new_ws",
+                wid,
+                (None, Some(wr)),
+                format!(
+                    "检测到 workshop/ 中存在未托管的组件 {wid}（可能是游戏自动下载的新增组件）"
+                ),
+                None,
+                &[ImportToLoadingAndCreateDummy, LeaveInWorkshop],
+            ),
             // 情况 3：`loading/` 已不存在真实 VPK，但 `workshop/` 还残留孤儿 Dummy
-            (None, None, Some(d_row)) => {
-                let kind = ReconcileIssueKind::OrphanDummy;
-                let fp = issue_fingerprint(kind, None, Some(d_row));
-                detected.push((
-                    ReconcileIssue {
-                        id: IssueId(format!("orphan_dummy_{wid}")),
-                        kind,
-                        workshop_id: Some(wid),
-                        addon_id: addon_id.clone(),
-                        loading_path: None,
-                        workshop_path: Some(d_row.record.path.clone()),
-                        summary: format!(
-                            "workshop/ 存在孤儿 Dummy ({wid})，对应 loading/ 模组已被移除"
-                        ),
-                        recommended_action: ReconcileAction::RemoveOrphanDummy,
-                        available_actions: vec![
-                            ReconcileAction::RemoveOrphanDummy,
-                            ReconcileAction::Ignore,
-                        ],
-                        resolved: false,
-                        detected_at: now,
-                    },
-                    fp,
-                ));
-            }
+            (None, None, Some(dr)) => c.ws(
+                OrphanDummy,
+                "orphan_dummy",
+                wid,
+                (None, Some(dr)),
+                format!("workshop/ 存在孤儿 Dummy ({wid})，对应 loading/ 模组已被移除"),
+                None,
+                &[RemoveOrphanDummy],
+            ),
             // 情况 4：Dummy 存在且 `loading/` 也存在真实 VPK，但 Dummy 仍是 v1 或指纹已过期
-            (Some(l_row), None, Some(d_row)) => {
-                let stale = d_row.record.role == FileRole::DummyV1
-                    || d_row.record.dummy_original_hash != l_row.record.content_hash;
-                if stale {
-                    let kind = ReconcileIssueKind::StaleDummyMetadata;
-                    let fp = issue_fingerprint(kind, Some(l_row), Some(d_row));
-                    detected.push((
-                        ReconcileIssue {
-                            id: IssueId(format!("stale_dummy_{wid}")),
-                            kind,
-                            workshop_id: Some(wid),
-                            addon_id: addon_id.clone(),
-                            loading_path: Some(l_row.record.path.clone()),
-                            workshop_path: Some(d_row.record.path.clone()),
-                            summary: format!("Workshop {wid} 的 Dummy 元信息已过期或为旧版 v1，建议刷新为 v2 Dummy"),
-                            recommended_action: ReconcileAction::RefreshDummy,
-                            available_actions: vec![
-                                ReconcileAction::RefreshDummy,
-                                ReconcileAction::Ignore,
-                            ],
-                            resolved: false,
-                            detected_at: now,
-                        },
-                        fp,
-                    ));
-                }
+            (Some(lr), None, Some(dr))
+                if dr.record.role == FileRole::DummyV1
+                    || dr.record.dummy_original_hash != lr.record.content_hash =>
+            {
+                c.ws(
+                    StaleDummyMetadata,
+                    "stale_dummy",
+                    wid,
+                    (Some(lr), Some(dr)),
+                    format!("Workshop {wid} 的 Dummy 元信息已过期或为旧版 v1，建议刷新为 v2 Dummy"),
+                    None,
+                    &[RefreshDummy],
+                );
             }
             _ => {}
         }
 
         // 不应该出现在 loading/ 里的 Dummy 也算孤儿清理对象
         for ld in bucket.loading_dummies {
-            let kind = ReconcileIssueKind::OrphanDummy;
-            let fp = issue_fingerprint(kind, Some(ld), None);
-            detected.push((
-                ReconcileIssue {
-                    id: IssueId(format!("orphan_loading_dummy_{wid}")),
-                    kind,
-                    workshop_id: Some(wid),
-                    addon_id: addon_id.clone(),
-                    loading_path: Some(ld.record.path.clone()),
-                    workshop_path: None,
-                    summary: format!(
-                        "loading/ 目录内意外存在 Dummy 文件 ({})",
-                        ld.record.file_name
-                    ),
-                    recommended_action: ReconcileAction::RemoveOrphanDummy,
-                    available_actions: vec![
-                        ReconcileAction::RemoveOrphanDummy,
-                        ReconcileAction::Ignore,
-                    ],
-                    resolved: false,
-                    detected_at: now,
-                },
-                fp,
-            ));
+            c.ws(
+                OrphanDummy,
+                "orphan_loading_dummy",
+                wid,
+                (Some(ld), None),
+                format!(
+                    "loading/ 目录内意外存在 Dummy 文件 ({})",
+                    ld.record.file_name
+                ),
+                None,
+                &[RemoveOrphanDummy],
+            );
         }
     }
 
     for row in disabled_workshop_files {
-        let kind = ReconcileIssueKind::DisabledWorkshopConflict;
-        let fp = issue_fingerprint(kind, None, Some(row));
-        detected.push((
-            ReconcileIssue {
-                id: IssueId(format!("disabled_ws_{}", row.record.file_name)),
-                kind,
-                workshop_id: row.record.workshop_id,
-                addon_id: row.addon_id.clone(),
-                loading_path: None,
-                workshop_path: Some(row.record.path.clone()),
-                summary: format!(
-                    "workshop/ 目录中的 {} 被标记为 .disabled，Steam 可能将其视为损坏并重新下载",
-                    row.record.file_name
-                ),
-                recommended_action: ReconcileAction::EnableWorkshopFile,
-                available_actions: vec![
-                    ReconcileAction::EnableWorkshopFile,
-                    ReconcileAction::Ignore,
-                ],
-                resolved: false,
-                detected_at: now,
-            },
-            fp,
-        ));
+        c.add(
+            DisabledWorkshopConflict,
+            format!("disabled_ws_{}", row.record.file_name),
+            row.record.workshop_id,
+            row.addon_id.clone(),
+            (None, Some(row)),
+            format!(
+                "workshop/ 目录中的 {} 被标记为 .disabled，Steam 可能将其视为损坏并重新下载",
+                row.record.file_name
+            ),
+            EnableWorkshopFile,
+            &[EnableWorkshopFile],
+        );
     }
 
-    detected
+    c.detected
 }
 
 pub fn select_auto_policy_action(
@@ -404,6 +370,12 @@ pub fn resolve_reconcile_issue(
             .ok_or_else(|| CoreError::InvalidInput("缺少 workshop_id".into()))
     };
 
+    let remote_ts = |wid: WorkshopId| -> Result<Option<i64>, CoreError> {
+        Ok(db
+            .get_workshop_snapshot(wid)?
+            .and_then(|item| item.time_updated))
+    };
+
     FileChanges::run(|changes| {
         let mut seed = None;
         let mut expected = None;
@@ -442,9 +414,7 @@ pub fn resolve_reconcile_issue(
                     }
                     dest
                 };
-                let remote_ts = db
-                    .get_workshop_snapshot(wid)?
-                    .and_then(|item| item.time_updated);
+                let remote_ts = remote_ts(wid)?;
                 let backup = take_row(changes, &workshop)?;
                 let staged = StagedFile::prepare(&backup, &dest)?;
                 if let Some(loading) = loading.filter(|_| adoption) {
@@ -486,9 +456,7 @@ pub fn resolve_reconcile_issue(
                     .content_hash
                     .as_deref()
                     .ok_or_else(|| stale_file(src))?;
-                let remote_ts = db
-                    .get_workshop_snapshot(wid)?
-                    .and_then(|item| item.time_updated);
+                let remote_ts = remote_ts(wid)?;
                 take_row(changes, &require_row(workshop)?)?;
                 publish_reconcile_dummy(
                     changes,

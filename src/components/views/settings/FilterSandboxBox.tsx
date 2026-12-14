@@ -1,11 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { FlaskConical, Play, ShieldAlert } from 'lucide-react';
-import type {
-  AppConfig,
-  FilterEvaluationTarget,
-  FilterItemVerdict,
-} from '../../../api/ipc';
+import type { AppConfig, FilterEvaluationTarget, FilterItemVerdict } from '../../../api/ipc';
 import { Button, Callout, TextAreaField, TextField } from '../../m3/primitives';
 
 export interface FilterSandboxBoxProps {
@@ -30,29 +26,40 @@ export function FilterSandboxBox({
   const [sandboxBusy, setSandboxBusy] = useState(false);
   const [sandboxResult, setSandboxResult] = useState<FilterItemVerdict | null>(null);
 
+  const hasInput = Boolean(sandboxTitle.trim() || sandboxDesc.trim() || sandboxImage.trim());
+
   const handleRunSandbox = async () => {
-    if (!sandboxTitle.trim() && !sandboxDesc.trim() && !sandboxImage.trim()) {
-      return;
-    }
+    if (!hasInput) return;
     setSandboxBusy(true);
     try {
-      if (dirty) {
-        const saved = await onSaveDraftFirst();
-        if (!saved) return;
-      }
-      const verdict = await onEvaluateSandbox({
-        targetKey: `sandbox:${Date.now()}`,
-        title: sandboxTitle.trim(),
-        description: sandboxDesc.trim() || undefined,
-        tags: [],
-        imageSources: sandboxImage.trim() ? [sandboxImage.trim()] : [],
-        bypassCache: true,
-      });
-      setSandboxResult(verdict);
+      if (dirty && !(await onSaveDraftFirst())) return;
+      setSandboxResult(
+        await onEvaluateSandbox({
+          targetKey: `sandbox:${Date.now()}`,
+          title: sandboxTitle.trim(),
+          description: sandboxDesc.trim() || undefined,
+          tags: [],
+          imageSources: sandboxImage.trim() ? [sandboxImage.trim()] : [],
+          bypassCache: true,
+        }),
+      );
     } finally {
       setSandboxBusy(false);
     }
   };
+
+  const probFields: Array<[string, number | undefined]> = sandboxResult
+    ? [
+        ['score', sandboxResult.evaluatedScore],
+        ['prob', sandboxResult.probabilities.prob],
+        ['nsfw', sandboxResult.probabilities.nsfwProb],
+        ['gore', sandboxResult.probabilities.goreProb],
+        ['corpse', sandboxResult.probabilities.corpseProb],
+        ['corpsePile', sandboxResult.probabilities.corpsePileProb],
+        ['text', sandboxResult.probabilities.textProb],
+        ['image', sandboxResult.probabilities.imageProb],
+      ]
+    : [];
 
   return (
     <div className="l4a-filter-box">
@@ -86,20 +93,17 @@ export function FilterSandboxBox({
         <Button
           variant="tonal"
           size="sm"
-          disabled={
-            busy ||
-            filterStatusBusy ||
-            sandboxBusy ||
-            (!sandboxTitle.trim() && !sandboxDesc.trim() && !sandboxImage.trim())
-          }
+          disabled={busy || filterStatusBusy || sandboxBusy || !hasInput}
           icon={<Play size={14} />}
           onClick={() => void handleRunSandbox()}
         >
-          {sandboxBusy
-            ? t('filter.settings.sandboxRunning')
-            : dirty
-              ? t('filter.settings.sandboxSaveAndRunBtn')
-              : t('filter.settings.sandboxRunBtn')}
+          {t(
+            sandboxBusy
+              ? 'filter.settings.sandboxRunning'
+              : dirty
+                ? 'filter.settings.sandboxSaveAndRunBtn'
+                : 'filter.settings.sandboxRunBtn',
+          )}
         </Button>
       </div>
 
@@ -109,9 +113,7 @@ export function FilterSandboxBox({
             <ShieldAlert
               size={15}
               style={{
-                color: sandboxResult.flagged
-                  ? 'var(--md-sys-color-error)'
-                  : 'var(--md-sys-color-primary)',
+                color: sandboxResult.flagged ? 'var(--md-sys-color-error)' : 'var(--md-sys-color-primary)',
                 flexShrink: 0,
                 marginTop: 2,
               }}
@@ -120,13 +122,8 @@ export function FilterSandboxBox({
         >
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1 }}>
             <div className="l4a-row-wrap" style={{ gap: 6 }}>
-              <span
-                className="md-pill"
-                data-tone={sandboxResult.flagged ? 'error' : 'primary'}
-              >
-                {sandboxResult.flagged
-                  ? t('filter.settings.sandboxVerdictFlagged')
-                  : t('filter.settings.sandboxVerdictSafe')}
+              <span className="md-pill" data-tone={sandboxResult.flagged ? 'error' : 'primary'}>
+                {t(sandboxResult.flagged ? 'filter.settings.sandboxVerdictFlagged' : 'filter.settings.sandboxVerdictSafe')}
               </span>
               <span className="md-pill" data-tone="secondary">
                 {t(`filter.decisionSource.${sandboxResult.decisionSource}`)}
@@ -143,25 +140,9 @@ export function FilterSandboxBox({
               )}
             </div>
             <div className="md-body-small md-mono selectable">
-              {[
-                `score=${sandboxResult.evaluatedScore.toFixed(3)}`,
-                `prob=${sandboxResult.probabilities.prob.toFixed(3)}`,
-                `nsfw=${sandboxResult.probabilities.nsfwProb.toFixed(3)}`,
-                `gore=${sandboxResult.probabilities.goreProb.toFixed(3)}`,
-                sandboxResult.probabilities.corpseProb !== undefined
-                  ? `corpse=${sandboxResult.probabilities.corpseProb.toFixed(3)}`
-                  : null,
-                sandboxResult.probabilities.corpsePileProb !== undefined
-                  ? `corpsePile=${sandboxResult.probabilities.corpsePileProb.toFixed(3)}`
-                  : null,
-                sandboxResult.probabilities.textProb !== undefined
-                  ? `text=${sandboxResult.probabilities.textProb.toFixed(3)}`
-                  : null,
-                sandboxResult.probabilities.imageProb !== undefined
-                  ? `image=${sandboxResult.probabilities.imageProb.toFixed(3)}`
-                  : null,
-              ]
-                .filter(Boolean)
+              {probFields
+                .filter(([, val]) => val !== undefined)
+                .map(([key, val]) => `${key}=${val!.toFixed(3)}`)
                 .join(' · ')}
             </div>
           </div>

@@ -76,11 +76,7 @@ export function BundlesTab({
 }: BundlesTabProps) {
   const { t } = useTranslation();
   const filterCtx = useContentFilterContext();
-
-  const visibleAddons = useMemo(
-    () => visibleEntries.flatMap((e) => e.visibleMembers),
-    [visibleEntries],
-  );
+  const visibleAddons = useMemo(() => visibleEntries.flatMap((e) => e.visibleMembers), [visibleEntries]);
   usePrioritizeFilterKeys(visibleAddons, 'organize-bundles-tab');
 
   return (
@@ -91,36 +87,22 @@ export function BundlesTab({
         countLabel={t('common.items', { count: visibleEntries.length })}
         subtitle={t('organize.bundlesHint')}
         actions={
-          <Button
-            variant="filled"
-            size="sm"
-            disabled={busy}
-            icon={<Plus size={15} />}
-            onClick={() => onCreateBundle([])}
-          >
+          <Button variant="filled" size="sm" disabled={busy} icon={<Plus size={15} />} onClick={() => onCreateBundle([])}>
             {t('organize.newBundle')}
           </Button>
         }
       />
 
       <div className="l4a-organize-subtoolbar">
-        <OrganizeSearchField
-          value={query}
-          placeholder={t('organize.searchBundles')}
-          onChange={onQueryChange}
-        />
+        <OrganizeSearchField value={query} placeholder={t('organize.searchBundles')} onChange={onQueryChange} />
       </div>
 
       {visibleEntries.length === 0 ? (
-        <EmptyState
-          icon={<Layers size={26} />}
-          title={bundles.length === 0 ? t('common.empty') : t('common.noResults')}
-        />
+        <EmptyState icon={<Layers size={26} />} title={t(bundles.length === 0 ? 'common.empty' : 'common.noResults')} />
       ) : (
         <div className="l4a-card-grid-wide">
           {visibleEntries.map((entry) => {
             const { bundle, allMembers, visibleMembers } = entry;
-            const visibleMemberIds = visibleMembers.map((m) => m.id);
             const summary = summarizeBundle(visibleMembers);
             const toggleableIds = summary.loading.map((a) => a.id);
             const { coverPres, displayName, visibleMapsCount, revealAll } = resolveBundleCardState(
@@ -154,11 +136,7 @@ export function BundlesTab({
                   aria-hidden={coverPres.blurWholeCard || undefined}
                 >
                   <div className="l4a-addon-cover-wrap">
-                    <div
-                      className="l4a-card-trigger"
-                      style={{ height: '100%' }}
-                      onClick={() => onInspectBundle(bundle.id)}
-                    >
+                    <div className="l4a-card-trigger" style={{ height: '100%' }} onClick={() => onInspectBundle(bundle.id)}>
                       <AddonCover
                         src={coverPres.src}
                         fallbackSrc={coverPres.fallbackSrc}
@@ -180,11 +158,7 @@ export function BundlesTab({
                   </div>
 
                   <div className="l4a-addon-card-body">
-                    <button
-                      type="button"
-                      className="l4a-card-trigger"
-                      onClick={() => onInspectBundle(bundle.id)}
-                    >
+                    <button type="button" className="l4a-card-trigger" onClick={() => onInspectBundle(bundle.id)}>
                       <div className="md-title-medium l4a-truncate">{displayName}</div>
                       <div className="l4a-addon-meta" style={{ marginTop: 4 }}>
                         <span>{t('common.items', { count: visibleMembers.length })}</span>
@@ -208,14 +182,7 @@ export function BundlesTab({
                         <div className="l4a-member-preview">
                           {visibleMembers.slice(0, 3).map((m) => (
                             <span key={m.id} className="l4a-member-chip l4a-truncate">
-                              {formatFilteredBundleMemberLabel(
-                                m,
-                                visibleMembers,
-                                namePreference,
-                                displayName,
-                                filterCtx,
-                                t,
-                              )}
+                              {formatFilteredBundleMemberLabel(m, visibleMembers, namePreference, displayName, filterCtx, t)}
                             </span>
                           ))}
                           {visibleMembers.length > 3 && (
@@ -251,7 +218,7 @@ export function BundlesTab({
                         <IconButton
                           size="sm"
                           active={bundle.locked}
-                          label={bundle.locked ? t('organize.unlock') : t('organize.lock')}
+                          label={t(bundle.locked ? 'organize.unlock' : 'organize.lock')}
                           disabled={busy}
                           onClick={() => onToggleBundleLock(bundle.id, !bundle.locked)}
                         >
@@ -294,7 +261,7 @@ export function BundlesTab({
                         onClick={() =>
                           onOpenFilterInLibrary({
                             label: displayName,
-                            addonIds: visibleMemberIds,
+                            addonIds: visibleMembers.map((m) => m.id),
                           })
                         }
                       >

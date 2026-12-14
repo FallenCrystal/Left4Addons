@@ -1,8 +1,8 @@
 import { useTranslation } from 'react-i18next';
 import { AlertCircle, ArrowDown, ArrowUp, RefreshCw } from 'lucide-react';
 import type { AppConfig, SteamCapabilities } from '../../../api/ipc';
-import { Button, IconButton, Switch, TextField } from '../../m3/primitives';
-import { SettingRow } from './SettingPrimitives';
+import { Button, IconButton, TextField } from '../../m3/primitives';
+import { SettingRow, SettingSwitchRow } from './SettingPrimitives';
 
 export interface SourcesSettingsSectionProps {
   effectiveConfig: AppConfig;
@@ -35,31 +35,19 @@ export function SourcesSettingsSection({
   return (
     <>
       <section className="l4a-section-card">
-        <span
-          className="md-label-medium"
-          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-        >
+        <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
           {t('settings.sourceOrder')}
         </span>
         <div className="l4a-list">
           {effectiveConfig.sourceOrder.map((src, idx) => (
-            <div
-              key={src}
-              className="l4a-list-row"
-              style={{ minHeight: 50, cursor: 'default' }}
-            >
+            <div key={src} className="l4a-list-row" style={{ minHeight: 50, cursor: 'default' }}>
               <span className="md-pill md-mono" data-tone="secondary">
                 {idx + 1}
               </span>
               <span className="md-title-small" style={{ flex: 1 }}>
                 {t(`settings.provider.${src}`, { defaultValue: src })}
               </span>
-              <IconButton
-                size="sm"
-                label={t('common.moveUp')}
-                disabled={idx === 0}
-                onClick={() => moveProvider(idx, -1)}
-              >
+              <IconButton size="sm" label={t('common.moveUp')} disabled={idx === 0} onClick={() => moveProvider(idx, -1)}>
                 <ArrowUp size={15} />
               </IconButton>
               <IconButton
@@ -76,25 +64,16 @@ export function SourcesSettingsSection({
       </section>
 
       <section className="l4a-section-card">
-        <SettingRow label={t('settings.httpsOnly')}>
-          <Switch
-            checked={effectiveConfig.httpsOnly}
-            label={t('settings.httpsOnly')}
-            onChange={(v) => onUpdateDraft((d) => ({ ...d, httpsOnly: v }))}
-          />
-        </SettingRow>
+        <SettingSwitchRow
+          label={t('settings.httpsOnly')}
+          checked={effectiveConfig.httpsOnly}
+          onChange={(httpsOnly) => onUpdateDraft((d) => ({ ...d, httpsOnly }))}
+        />
         <TextField
           label={t('settings.catalogUrl')}
-          placeholder={
-            effectiveConfig.httpsOnly ? 'https://catalog.example.com' : 'http://127.0.0.1:8787'
-          }
+          placeholder={effectiveConfig.httpsOnly ? 'https://catalog.example.com' : 'http://127.0.0.1:8787'}
           value={effectiveConfig.catalogServerUrl ?? ''}
-          onChange={(e) =>
-            onUpdateDraft((d) => ({
-              ...d,
-              catalogServerUrl: e.target.value || null,
-            }))
-          }
+          onChange={(e) => onUpdateDraft((d) => ({ ...d, catalogServerUrl: e.target.value || null }))}
         />
       </section>
 
@@ -105,33 +84,17 @@ export function SourcesSettingsSection({
               <span className="md-title-small">{t('settings.sdkStatus')}</span>
               <span
                 className="md-pill"
-                data-tone={
-                  checkingSteamCaps
-                    ? 'tertiary'
-                    : steamCaps?.bridgeInitialized
-                      ? 'primary'
-                      : 'surface'
-                }
+                data-tone={checkingSteamCaps ? 'tertiary' : steamCaps?.bridgeInitialized ? 'primary' : 'surface'}
               >
-                {checkingSteamCaps
-                  ? t('settings.sdkChecking')
-                  : steamCaps?.bridgeInitialized
-                    ? t('settings.sdkReady')
-                    : t('settings.sdkUnavailable')}
+                {t(checkingSteamCaps ? 'settings.sdkChecking' : steamCaps?.bridgeInitialized ? 'settings.sdkReady' : 'settings.sdkUnavailable')}
               </span>
               {steamCaps?.bridgeVersion && (
-                <span
-                  className="md-body-small md-mono"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
+                <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                   v{steamCaps.bridgeVersion}
                 </span>
               )}
               {steamCaps?.currentUserSteamId && (
-                <span
-                  className="md-body-small md-mono"
-                  style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                >
+                <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                   {steamCaps.currentUserSteamId}
                 </span>
               )}
@@ -150,32 +113,23 @@ export function SourcesSettingsSection({
         </SettingRow>
         {steamCaps?.lastError && !steamCaps.bridgeInitialized && (
           <div className="l4a-path-chip">
-            <AlertCircle
-              size={14}
-              style={{ color: 'var(--md-sys-color-error)', flexShrink: 0 }}
-            />
+            <AlertCircle size={14} style={{ color: 'var(--md-sys-color-error)', flexShrink: 0 }} />
             <span className="md-body-small selectable">{steamCaps.lastError}</span>
           </div>
         )}
         <div className="l4a-divider" />
-        <SettingRow label={t('settings.disableSdk')}>
-          <Switch
-            checked={effectiveConfig.disableSteamworksSdk}
-            label={t('settings.disableSdk')}
-            onChange={(v) => onUpdateDraft((d) => ({ ...d, disableSteamworksSdk: v }))}
-          />
-        </SettingRow>
+        <SettingSwitchRow
+          label={t('settings.disableSdk')}
+          checked={effectiveConfig.disableSteamworksSdk}
+          onChange={(disableSteamworksSdk) => onUpdateDraft((d) => ({ ...d, disableSteamworksSdk }))}
+        />
         <div className="l4a-divider" />
-        <SettingRow label={t('settings.forceSdkDownload')}>
-          <Switch
-            checked={effectiveConfig.forceSteamworksSdkDownload}
-            disabled={effectiveConfig.disableSteamworksSdk}
-            label={t('settings.forceSdkDownload')}
-            onChange={(v) =>
-              onUpdateDraft((d) => ({ ...d, forceSteamworksSdkDownload: v }))
-            }
-          />
-        </SettingRow>
+        <SettingSwitchRow
+          label={t('settings.forceSdkDownload')}
+          checked={effectiveConfig.forceSteamworksSdkDownload}
+          disabled={effectiveConfig.disableSteamworksSdk}
+          onChange={(forceSteamworksSdkDownload) => onUpdateDraft((d) => ({ ...d, forceSteamworksSdkDownload }))}
+        />
       </section>
     </>
   );

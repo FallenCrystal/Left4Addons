@@ -1,6 +1,7 @@
 import { RotateCcw, SlidersHorizontal } from 'lucide-react';
 import type { CatalogMcpConfigDto, CatalogMcpStatus } from '../../api';
 import { Button, TextAreaField } from '../../../src/components/m3/primitives';
+import { SectionCard, StatusPill } from '../shared/ui';
 
 interface DefaultableTextareaProps {
   id: string;
@@ -41,9 +42,9 @@ function DefaultableTextarea({
       label={label}
       labelTrailing={
         <div className="l4a-row-wrap" style={{ gap: 6 }}>
-          <span className="md-pill" data-tone={isCustom ? 'secondary' : 'surface'}>
+          <StatusPill tone={isCustom ? 'secondary' : 'surface'}>
             {isCustom ? '已自定义' : defaultBadgeLabel}
-          </span>
+          </StatusPill>
           {defaultValue && (
             <Button variant="outlined" size="sm" onClick={() => onFillDefault(defaultValue)}>
               {fillButtonLabel}
@@ -113,18 +114,16 @@ export function McpToolSpecCard({
     }));
 
   return (
-    <section className="l4a-section-card">
-      <div>
-        <h3 className="md-title-medium l4a-row-wrap">
-          <SlidersHorizontal size={16} />
-          <span>AI 引导与 ToolSpec 自定义</span>
-        </h3>
-        <div className="md-body-small cat-muted" style={{ marginTop: 4 }}>
+    <SectionCard
+      title="AI 引导与 ToolSpec 自定义"
+      icon={<SlidersHorizontal size={16} />}
+      subtitle={
+        <>
           自定义 MCP 全局使用指引（<code className="md-mono">instructions</code>
           ）与工具描述，指导 AI 推荐模组时先构思具体关键词/合集再核验，避开老图分包刷屏与工坊烂标签。留空自动使用内置默认文案；保存后立即热生效（部分客户端需新建对话或刷新连接器）。
-        </div>
-      </div>
-
+        </>
+      }
+    >
       <DefaultableTextarea
         id="mcp-instructions-input"
         label="全局使用指引（MCP instructions，最多 4000 字符）"
@@ -160,6 +159,6 @@ export function McpToolSpecCard({
           />
         ))}
       </div>
-    </section>
+    </SectionCard>
   );
 }

@@ -15,6 +15,7 @@ import {
   stripLeadingBracketPrefixes,
 } from '../../utils/format';
 import { Button, Dialog, FilterChip, LinearProgress, TextField } from '../m3/primitives';
+import { DialogFooter } from './organize/dialogPrimitives';
 
 export interface SingleRenameDialogProps {
   addon: AddonSummary | null;
@@ -34,9 +35,7 @@ export function SingleRenameDialog({
   const { t } = useTranslation();
   const titlePref = namePreference === 'addon_title' ? 'addon_title' : 'workshop_title';
   const [name, setName] = useState(() =>
-    addon
-      ? (addon.currentFileName ?? `${resolveAddonMetadataTitle(addon, titlePref)}.vpk`)
-      : '',
+    addon ? (addon.currentFileName ?? `${resolveAddonMetadataTitle(addon, titlePref)}.vpk`) : '',
   );
 
   if (!addon) return null;
@@ -44,9 +43,7 @@ export function SingleRenameDialog({
   const trimmed = name.trim();
   const cleanTitle = resolveAddonMetadataTitle(addon, titlePref);
   const hasExplicitTitle = Boolean(addon.workshopTitle?.trim() || addon.addonTitle?.trim());
-  const baseTitle = hasExplicitTitle
-    ? cleanTitle
-    : stripLeadingBracketPrefixes(cleanTitle) || cleanTitle;
+  const baseTitle = hasExplicitTitle ? cleanTitle : stripLeadingBracketPrefixes(cleanTitle) || cleanTitle;
 
   return (
     <Dialog
@@ -54,26 +51,15 @@ export function SingleRenameDialog({
       title={t('dialogs.renameTitle')}
       onClose={onClose}
       actions={
-        <>
-          <Button variant="text" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="filled"
-            disabled={busy || !trimmed}
-            onClick={() => void onConfirm(addon.id, trimmed)}
-          >
-            {t('common.apply')}
-          </Button>
-        </>
+        <DialogFooter
+          confirmLabel={t('common.apply')}
+          confirmDisabled={busy || !trimmed}
+          onCancel={onClose}
+          onConfirm={() => void onConfirm(addon.id, trimmed)}
+        />
       }
     >
-      <TextField
-        label={t('dialogs.newFileName')}
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        autoFocus
-      />
+      <TextField label={t('dialogs.newFileName')} value={name} onChange={(e) => setName(e.target.value)} autoFocus />
       <div className="l4a-row-wrap">
         <Button
           variant="tonal"
@@ -113,13 +99,8 @@ export function BatchRenameDialog({
 }: BatchRenameDialogProps) {
   const { t } = useTranslation();
   const isWindows = isWindowsHost(hostOs);
-  const [rules, setRules] = useState<RenameRuleConfig>(() =>
-    normalizeRenameRules(initialRules, hostOs),
-  );
-  const [previewState, setPreviewState] = useState<{
-    reqKey: string;
-    items: RenamePreviewItem[];
-  } | null>(null);
+  const [rules, setRules] = useState<RenameRuleConfig>(() => normalizeRenameRules(initialRules, hostOs));
+  const [previewState, setPreviewState] = useState<{ reqKey: string; items: RenamePreviewItem[] } | null>(null);
 
   const effectiveRules = useMemo(() => normalizeRenameRules(rules, hostOs), [rules, hostOs]);
   const reqKey = open ? `${JSON.stringify(effectiveRules)}|${addonIds.join(',')}` : '';
@@ -128,12 +109,8 @@ export function BatchRenameDialog({
     if (!open) return;
     let active = true;
     void onPreview(effectiveRules, addonIds)
-      .then((res) => {
-        if (active) setPreviewState({ reqKey, items: res });
-      })
-      .catch(() => {
-        if (active) setPreviewState({ reqKey, items: [] });
-      });
+      .then((res) => active && setPreviewState({ reqKey, items: res }))
+      .catch(() => active && setPreviewState({ reqKey, items: [] }));
     return () => {
       active = false;
     };
@@ -141,7 +118,6 @@ export function BatchRenameDialog({
 
   const loading = open && previewState?.reqKey !== reqKey;
   const items = previewState?.reqKey === reqKey ? previewState.items : [];
-
   const validRenames: [string, string][] = items
     .filter((item) => !item.conflict && item.currentFileName !== item.targetFileName)
     .map((item) => [item.addonId, item.targetFileName]);
@@ -153,18 +129,12 @@ export function BatchRenameDialog({
       title={t('dialogs.batchRenameTitle')}
       onClose={onClose}
       actions={
-        <>
-          <Button variant="text" onClick={onClose}>
-            {t('common.cancel')}
-          </Button>
-          <Button
-            variant="filled"
-            disabled={busy || loading || validRenames.length === 0}
-            onClick={() => void onConfirm(effectiveRules, validRenames)}
-          >
-            {t('common.apply')} ({validRenames.length})
-          </Button>
-        </>
+        <DialogFooter
+          confirmLabel={`${t('common.apply')} (${validRenames.length})`}
+          confirmDisabled={busy || loading || validRenames.length === 0}
+          onCancel={onClose}
+          onConfirm={() => void onConfirm(effectiveRules, validRenames)}
+        />
       }
     >
       <div className="md-chip-row">
@@ -180,17 +150,10 @@ export function BatchRenameDialog({
           label={t('settings.measureUtf8PathLimit')}
           selected={effectiveRules.measureUtf8PathLimit}
           disabled={!isWindows}
-          onClick={() => {
-            if (isWindows) {
-              setRules((r) => ({ ...r, measureUtf8PathLimit: !r.measureUtf8PathLimit }));
-            }
-          }}
+          onClick={() => isWindows && setRules((r) => ({ ...r, measureUtf8PathLimit: !r.measureUtf8PathLimit }))}
         />
       </div>
-      <span
-        className="md-body-small"
-        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-      >
+      <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
         {t('settings.pathLimitNote')}
       </span>
 
@@ -205,15 +168,11 @@ export function BatchRenameDialog({
                 <span className="md-body-small md-mono l4a-truncate" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                   {item.currentFileName}
                 </span>
-                {item.conflict ? (
-                  <span className="md-pill" data-tone="error">
-                    {t('dialogs.conflict')}
+                {(item.conflict || unchanged) && (
+                  <span className="md-pill" data-tone={item.conflict ? 'error' : 'surface'}>
+                    {t(item.conflict ? 'dialogs.conflict' : 'dialogs.unchanged')}
                   </span>
-                ) : unchanged ? (
-                  <span className="md-pill" data-tone="surface">
-                    {t('dialogs.unchanged')}
-                  </span>
-                ) : null}
+                )}
               </div>
               <div className="l4a-row-wrap" style={{ gap: 6 }}>
                 <ArrowRight size={13} style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0 }} />

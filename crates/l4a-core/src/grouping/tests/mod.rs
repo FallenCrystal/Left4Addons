@@ -2,14 +2,37 @@ mod campaign_matching;
 mod folders;
 mod partitioning_invariants;
 
+use crate::db::LocalDb;
 use chrono::Utc;
 use l4a_protocol::{
-    AddonDirType, AddonId, AddonSummary, InstallState, MapEntry, MetadataSource,
+    AddonDirType, AddonId, AddonSummary, BundleRecord, InstallState, MapEntry, MetadataSource,
     WorkshopDependency, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
 };
 use std::collections::BTreeMap;
+use std::ops::Deref;
 
-fn make_addon(
+pub(super) const CAMP: &[&str] = &["Campaign"];
+pub(super) const CAMP_MAP: &[&str] = &["Campaign", "Map"];
+pub(super) const NONE: &[&str] = &[];
+pub(super) const CREATOR_1: &str = "76561198000000001";
+
+fn opt_str(s: &str) -> Option<&str> {
+    (!s.is_empty()).then_some(s)
+}
+
+pub(super) fn ids(raw: &[&str]) -> Vec<AddonId> {
+    raw.iter().map(|s| AddonId((*s).into())).collect()
+}
+
+pub(super) fn assert_bundle(bundles: &[BundleRecord], name: &str, expected: &[&str]) {
+    let b = bundles
+        .iter()
+        .find(|b| b.name == name)
+        .unwrap_or_else(|| panic!("missing bundle {name}: {bundles:?}"));
+    assert_eq!(b.member_addon_ids, ids(expected));
+}
+
+pub(super) fn make_addon(
     id: &str,
     wid: Option<u64>,
     file_name: &str,
@@ -66,7 +89,7 @@ fn make_addon(
     }
 }
 
-fn make_ws_snapshot(
+pub(super) fn make_ws_snapshot(
     wid: u64,
     title: &str,
     creator_id: &str,
@@ -104,96 +127,164 @@ fn make_ws_snapshot(
     }
 }
 
-fn seed_ws_addon(
-    db: &crate::db::LocalDb,
-    wid: u64,
-    file_name: &str,
-    addon_title: Option<&str>,
-    author: Option<&str>,
-    categories: &[&str],
-    map_codes: &[&str],
-) {
-    db.upsert_addon(&make_addon(
-        &format!("ws:{wid}"),
-        Some(wid),
-        file_name,
-        addon_title,
-        author,
-        categories,
-        map_codes,
-    ))
-    .unwrap();
+pub(super) struct TestDb(pub LocalDb);
+
+impl Deref for TestDb {
+    type Target = LocalDb;
+    fn deref(&self) -> &LocalDb {
+        &self.0
+    }
 }
 
-fn seed_local_addon(
-    db: &crate::db::LocalDb,
-    id: &str,
-    file_name: &str,
-    addon_title: Option<&str>,
-    author: Option<&str>,
-    categories: &[&str],
-    map_codes: &[&str],
-) {
-    db.upsert_addon(&make_addon(
-        id,
-        None,
-        file_name,
-        addon_title,
-        author,
-        categories,
-        map_codes,
-    ))
-    .unwrap();
-}
+impl TestDb {
+    pub(super) fn new() -> Self {
+        Self(LocalDb::open_in_memory().unwrap())
+    }
 
-#[allow(clippy::too_many_arguments)]
-fn seed_local_desc(
-    db: &crate::db::LocalDb,
-    id: &str,
-    file_name: &str,
-    addon_title: Option<&str>,
-    author: Option<&str>,
-    description: &str,
-    categories: &[&str],
-    map_codes: &[&str],
-) {
-    let mut addon = make_addon(
-        id,
-        None,
-        file_name,
-        addon_title,
-        author,
-        categories,
-        map_codes,
-    );
-    addon
-        .addon_info
-        .insert("addondescription".into(), description.into());
-    db.upsert_addon(&addon).unwrap();
-}
+    pub(super) fn ws(
+        &self,
+        wid: u64,
+        file: &str,
+        title: &str,
+        author: &str,
+        cats: &[&str],
+        maps: &[&str],
+    ) {
+        let a = make_addon(
+            &format!("ws:{wid}"),
+            Some(wid),
+            file,
+            opt_str(title),
+            opt_str(author),
+            cats,
+            maps,
+        );
+        self.0.upsert_addon(&a).unwrap();
+    }
 
-fn seed_ws(
-    db: &crate::db::LocalDb,
-    wid: u64,
-    title: &str,
-    creator_id: &str,
-    tags: &[&str],
-    deps: &[u64],
-) {
-    db.upsert_workshop_snapshot(&make_ws_snapshot(wid, title, creator_id, tags, deps), true)
-        .unwrap();
-}
+    pub(super) fn ws1(
+        &self,
+        wid: u64,
+        file: &str,
+        title: &str,
+        author: &str,
+        cat: &str,
+        map: &str,
+    ) {
+        let cats: &[&str] = if cat.is_empty() { NONE } else { &[cat] };
+        let maps: &[&str] = if map.is_empty() { NONE } else { &[map] };
+        self.ws(wid, file, title, author, cats, maps);
+    }
 
-fn seed_ws_creator(
-    db: &crate::db::LocalDb,
-    wid: u64,
-    title: &str,
-    creator_id: &str,
-    creator_name: &str,
-    tags: &[&str],
-    deps: &[u64],
-) {
-    let mut snap = make_ws_snapshot(wid, title, creator_id, tags, deps);
-    snap.creator_name = Some(creator_name.into());
-    db.upsert_workshop_snapshot(&snap, true).unwrap();
+    pub(super) fn ws_part(&self, wid: u64, file: &str, title: &str, author: &str) {
+        self.ws(wid, file, title, author, NONE, NONE);
+    }
+
+    pub(super) fn ws_camp(&self, wid: u64, file: &str, title: &str, author: &str, map: &str) {
+        self.ws(wid, file, title, author, CAMP_MAP, &[map]);
+    }
+
+    pub(super) fn part(&self, id: &str, file: &str, title: &str, author: &str) {
+        self.local(id, file, title, author, NONE, NONE);
+    }
+
+    pub(super) fn camp(&self, id: &str, file: &str, title: &str, author: &str, map: &str) {
+        self.local(id, file, title, author, CAMP_MAP, &[map]);
+    }
+
+    pub(super) fn desc_part(&self, id: &str, file: &str, title: &str, author: &str, desc: &str) {
+        self.local_desc(id, file, title, author, desc, NONE, NONE);
+    }
+
+    pub(super) fn desc_camp(
+        &self,
+        id: &str,
+        file: &str,
+        title: &str,
+        author: &str,
+        desc: &str,
+        maps: &[&str],
+    ) {
+        self.local_desc(id, file, title, author, desc, CAMP, maps);
+    }
+
+    pub(super) fn local(
+        &self,
+        id: &str,
+        file: &str,
+        title: &str,
+        author: &str,
+        cats: &[&str],
+        maps: &[&str],
+    ) {
+        self.local_ver(id, file, title, author, Some("1.0"), cats, maps);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_ver(
+        &self,
+        id: &str,
+        file: &str,
+        title: &str,
+        author: &str,
+        version: Option<&str>,
+        cats: &[&str],
+        maps: &[&str],
+    ) {
+        let mut a = make_addon(id, None, file, opt_str(title), opt_str(author), cats, maps);
+        a.version = version.map(str::to_string);
+        self.0.upsert_addon(&a).unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn local_desc(
+        &self,
+        id: &str,
+        file: &str,
+        title: &str,
+        author: &str,
+        desc: &str,
+        cats: &[&str],
+        maps: &[&str],
+    ) {
+        let mut a = make_addon(id, None, file, opt_str(title), opt_str(author), cats, maps);
+        a.addon_info.insert("addondescription".into(), desc.into());
+        self.0.upsert_addon(&a).unwrap();
+    }
+
+    pub(super) fn snap(
+        &self,
+        wid: u64,
+        title: &str,
+        creator_id: &str,
+        tags: &[&str],
+        deps: &[u64],
+    ) {
+        self.0
+            .upsert_workshop_snapshot(&make_ws_snapshot(wid, title, creator_id, tags, deps), true)
+            .unwrap();
+    }
+
+    pub(super) fn snap1(&self, wid: u64, title: &str, creator_id: &str, tag: &str, deps: &[u64]) {
+        let tags: &[&str] = if tag.is_empty() { NONE } else { &[tag] };
+        self.snap(wid, title, creator_id, tags, deps);
+    }
+
+    pub(super) fn snap0(&self, wid: u64, title: &str, creator_id: &str) {
+        self.snap(wid, title, creator_id, NONE, &[]);
+    }
+
+    pub(super) fn snap_creator(
+        &self,
+        wid: u64,
+        title: &str,
+        creator_id: &str,
+        creator_name: &str,
+        tags: &[&str],
+        deps: &[u64],
+    ) {
+        let mut snap = make_ws_snapshot(wid, title, creator_id, tags, deps);
+        snap.creator_name = Some(creator_name.into());
+        self.0.upsert_workshop_snapshot(&snap, true).unwrap();
+    }
 }

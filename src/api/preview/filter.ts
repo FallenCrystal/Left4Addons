@@ -19,15 +19,9 @@ export function getLocalFilterStatus(ctx: PreviewContext): LocalFilterStatus {
   });
 }
 
-export function testLocalFilterCommand(
-  ctx: PreviewContext,
-  command: string,
-  workingDir?: string | null,
-): LocalFilterStatus {
+export function testLocalFilterCommand(ctx: PreviewContext, command: string, workingDir?: string | null): LocalFilterStatus {
   const trimmedCmd = command.trim();
-  if (!trimmedCmd) {
-    throw new IpcError('config', '未配置本地过滤启动命令');
-  }
+  if (!trimmedCmd) throw new IpcError('config', '未配置本地过滤启动命令');
   const trimmedCwd = workingDir?.trim() || '';
   const matchesRunning =
     ctx.filterStatus.serviceState === 'running' &&
@@ -42,21 +36,21 @@ export function testLocalFilterCommand(
   };
 }
 
-export function startLocalFilterService(ctx: PreviewContext): LocalFilterStatus {
-  ctx.filterStatus.configured = true;
-  ctx.filterStatus.serviceState = 'running';
-  ctx.filterStatus.runningPid = 48210;
+function setServiceRunning(ctx: PreviewContext, running: boolean): LocalFilterStatus {
+  if (running) ctx.filterStatus.configured = true;
+  ctx.filterStatus.serviceState = running ? 'running' : 'stopped';
+  ctx.filterStatus.runningPid = running ? 48210 : undefined;
   const status = getLocalFilterStatus(ctx);
   ctx.emit({ type: 'local_filter_status_changed', status });
   return status;
 }
 
+export function startLocalFilterService(ctx: PreviewContext): LocalFilterStatus {
+  return setServiceRunning(ctx, true);
+}
+
 export function stopLocalFilterService(ctx: PreviewContext): LocalFilterStatus {
-  ctx.filterStatus.serviceState = 'stopped';
-  ctx.filterStatus.runningPid = undefined;
-  const status = getLocalFilterStatus(ctx);
-  ctx.emit({ type: 'local_filter_status_changed', status });
-  return status;
+  return setServiceRunning(ctx, false);
 }
 
 export function evaluateFilterItems(
@@ -70,24 +64,14 @@ export function evaluateFilterItems(
     policySignature,
     cacheGeneration: ctx.cacheGeneration,
     items: targets.map((target) => ({
-      targetKey: target.targetKey,
-      status: 'completed',
-      complete: true,
+      targetKey: target.targetKey, status: 'completed', complete: true,
       verdict: {
-        targetKey: target.targetKey,
-        revisionHint: target.revisionHint,
-        flagged: false,
-        decisionSource: 'model_safe',
-        evaluatedScore: 0.01,
+        targetKey: target.targetKey, revisionHint: target.revisionHint,
+        flagged: false, decisionSource: 'model_safe', evaluatedScore: 0.01,
         probabilities: { prob: 0.01, goreProb: 0.005, nsfwProb: 0.005 },
-        textSensitive: false,
-        titleSensitive: false,
-        descriptionSensitive: false,
-        imageSensitive: false,
-        evaluatedImageIndices: target.imageSources.map((_, idx) => idx),
-        sensitiveImageIndices: [],
-        complete: true,
-        evaluatedAt: now,
+        textSensitive: false, titleSensitive: false, descriptionSensitive: false, imageSensitive: false,
+        evaluatedImageIndices: target.imageSources.map((_, idx) => idx), sensitiveImageIndices: [],
+        complete: true, evaluatedAt: now,
       },
     })),
   };
@@ -98,10 +82,7 @@ export function clearFilterCache(ctx: PreviewContext): FilterCacheClearResult {
   return { count: 0, cacheGeneration: ctx.cacheGeneration };
 }
 
-export function upsertFilterExclusion(
-  ctx: PreviewContext,
-  request: UpsertFilterExclusionRequest,
-): DashboardSnapshot {
+export function upsertFilterExclusion(ctx: PreviewContext, request: UpsertFilterExclusionRequest): DashboardSnapshot {
   const addon = ctx.state.addons.find((a) => a.id === request.addonId);
   if (!addon) throw new IpcError('not_found', 'Addon not found');
   const now = new Date().toISOString();
@@ -111,29 +92,20 @@ export function upsertFilterExclusion(
   const boundFingerprint =
     request.bindFingerprint === undefined
       ? existing?.boundFingerprint
-      : request.bindFingerprint
-        ? addon.contentHash
-        : undefined;
+      : request.bindFingerprint ? addon.contentHash : undefined;
   const next = {
-    addonId: request.addonId,
-    displayLevel: request.displayLevel,
-    bindFingerprint,
-    boundFingerprint,
+    addonId: request.addonId, displayLevel: request.displayLevel, bindFingerprint, boundFingerprint,
     currentFingerprint: addon.contentHash,
     fingerprintValid: !bindFingerprint || Boolean(boundFingerprint && addon.contentHash === boundFingerprint),
     note: request.note?.trim() || undefined,
-    createdAt: existing?.createdAt ?? now,
-    updatedAt: now,
+    createdAt: existing?.createdAt ?? now, updatedAt: now,
   };
   if (existingIdx >= 0) ctx.state.filterExclusions[existingIdx] = next;
   else ctx.state.filterExclusions.unshift(next);
   return ctx.commitSnapshotUpdate();
 }
 
-export function deleteFilterExclusion(
-  ctx: PreviewContext,
-  addonId: AddonId,
-): DashboardSnapshot {
+export function deleteFilterExclusion(ctx: PreviewContext, addonId: AddonId): DashboardSnapshot {
   ctx.state.filterExclusions = ctx.state.filterExclusions.filter((e) => e.addonId !== addonId);
   return ctx.commitSnapshotUpdate();
 }

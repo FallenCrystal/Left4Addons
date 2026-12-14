@@ -6,197 +6,94 @@ struct WeaponRule {
     exacts: &'static [&'static str],
 }
 
-const fn rule(
-    tag: Tag,
-    prefixes: &'static [&'static str],
-    exacts: &'static [&'static str],
-) -> WeaponRule {
-    WeaponRule {
-        tag,
-        prefixes,
-        exacts,
-    }
+macro_rules! weapon_rules {
+    ($($variant:ident => [$($p:literal),*] $(| [$($e:literal),*])?;)+) => {
+        &[$(WeaponRule {
+            tag: Tag::$variant,
+            prefixes: &[$($p),*],
+            exacts: &[$($($e),*)?],
+        },)+]
+    };
 }
 
 // Ordered from specific variants to generic base names (e.g. `shotgun_chrome` before `shotgun`,
 // `smg_silenced`/`smg_mp5` before `smg`, `rifle_ak47`/`rifle_b` before `rifle`, `cricket_bat` before `bat`).
-const WEAPON_ITEM_RULES: &[WeaponRule] = &[
+const WEAPON_ITEM_RULES: &[WeaponRule] = weapon_rules! {
     // Shotguns
-    rule(
-        Tag::WeaponChromeShotgun,
-        &["shotgun_chrome", "chrome_shotgun", "pumpshotgun_a"],
-        &[],
-    ),
-    rule(
-        Tag::WeaponCombatShotgun,
-        &["shotgun_spas", "auto_shotgun_spas"],
-        &["spas", "spas12"],
-    ),
-    rule(
-        Tag::WeaponAutoShotgun,
-        &["autoshotgun", "auto_shotgun", "autoshot_m4super"],
-        &[],
-    ),
-    rule(
-        Tag::WeaponPumpShotgun,
-        &["pumpshotgun", "pump_shotgun"],
-        &["shotgun"],
-    ),
+    WeaponChromeShotgun => ["shotgun_chrome", "chrome_shotgun", "pumpshotgun_a"];
+    WeaponCombatShotgun => ["shotgun_spas", "auto_shotgun_spas"] | ["spas", "spas12"];
+    WeaponAutoShotgun => ["autoshotgun", "auto_shotgun", "autoshot_m4super"];
+    WeaponPumpShotgun => ["pumpshotgun", "pump_shotgun"] | ["shotgun"];
     // SMGs
-    rule(
-        Tag::WeaponSmgSilenced,
-        &["silenced_smg", "smg_silenced", "smg_a"],
-        &["mac10"],
-    ),
-    rule(
-        Tag::WeaponSmgMp5,
-        &["smg_mp5", "rif_mp5", "mp5navy"],
-        &["mp5"],
-    ),
-    rule(Tag::WeaponSmg, &["smg_uzi"], &["smg", "uzi"]),
+    WeaponSmgSilenced => ["silenced_smg", "smg_silenced", "smg_a"] | ["mac10"];
+    WeaponSmgMp5 => ["smg_mp5", "rif_mp5", "mp5navy"] | ["mp5"];
+    WeaponSmg => ["smg_uzi"] | ["smg", "uzi"];
     // Rifles
-    rule(Tag::WeaponRifleAk47, &["rifle_ak47", "ak47"], &[]),
-    rule(
-        Tag::WeaponRifleDesert,
-        &["desert_rifle", "rifle_desert", "rifle_b"],
-        &["scar"],
-    ),
-    rule(
-        Tag::WeaponRifleSg552,
-        &["rifle_sg552", "rif_sg552", "sg552"],
-        &[],
-    ),
-    rule(
-        Tag::WeaponRifleM60,
-        &["rifle_m60", "machinegun_m60", "m60"],
-        &[],
-    ),
-    rule(
-        Tag::WeaponRifleM16,
-        &["rifle_m16", "rifle_m16a2"],
-        &["rifle", "m16", "m16a2"],
-    ),
+    WeaponRifleAk47 => ["rifle_ak47", "ak47"];
+    WeaponRifleDesert => ["desert_rifle", "rifle_desert", "rifle_b"] | ["scar"];
+    WeaponRifleSg552 => ["rifle_sg552", "rif_sg552", "sg552"];
+    WeaponRifleM60 => ["rifle_m60", "machinegun_m60", "m60"];
+    WeaponRifleM16 => ["rifle_m16", "rifle_m16a2"] | ["rifle", "m16", "m16a2"];
     // Snipers
-    rule(
-        Tag::WeaponHuntingRifle,
-        &["huntingrifle", "hunting_rifle", "sniper_mini14", "sniper_a"],
-        &["mini14"],
-    ),
-    rule(Tag::WeaponSniperMilitary, &["sniper_military"], &[]),
-    rule(
-        Tag::WeaponSniperScout,
-        &["snip_scout", "sniper_scout"],
-        &["scout"],
-    ),
-    rule(Tag::WeaponSniperAwp, &["snip_awp", "sniper_awp"], &["awp"]),
+    WeaponHuntingRifle => ["huntingrifle", "hunting_rifle", "sniper_mini14", "sniper_a"] | ["mini14"];
+    WeaponSniperMilitary => ["sniper_military"];
+    WeaponSniperScout => ["snip_scout", "sniper_scout"] | ["scout"];
+    WeaponSniperAwp => ["snip_awp", "sniper_awp"] | ["awp"];
     // Heavy / Special
-    rule(
-        Tag::WeaponGrenadeLauncher,
-        &["grenade_launcher", "he_grenade"],
-        &[],
-    ),
-    rule(Tag::WeaponChainsaw, &["chainsaw"], &[]),
+    WeaponGrenadeLauncher => ["grenade_launcher", "he_grenade"];
+    WeaponChainsaw => ["chainsaw"];
     // Pistols
-    rule(
-        Tag::WeaponPistolMagnum,
-        &["desert_eagle", "pistol_magnum"],
-        &["magnum", "deagle"],
-    ),
-    rule(
-        Tag::WeaponPistol,
-        &["pistol_a", "pistol_b", "dual_pistol", "dual_pistola"],
-        &["pistol", "pistola", "pistol_dual"],
-    ),
+    WeaponPistolMagnum => ["desert_eagle", "pistol_magnum"] | ["magnum", "deagle"];
+    WeaponPistol => ["pistol_a", "pistol_b", "dual_pistol", "dual_pistola"] | ["pistol", "pistola", "pistol_dual"];
     // Melees
-    rule(Tag::WeaponMeleeFireaxe, &["fireaxe"], &["axe"]),
-    rule(Tag::WeaponMeleeKatana, &["katana"], &[]),
-    rule(Tag::WeaponMeleeMachete, &["machete"], &[]),
-    rule(Tag::WeaponMeleeCrowbar, &["crowbar"], &[]),
-    rule(
-        Tag::WeaponMeleeCricketBat,
-        &["cricket_bat", "cricketbat"],
-        &[],
-    ),
-    rule(Tag::WeaponMeleeBat, &["baseball_bat"], &["bat"]),
-    rule(Tag::WeaponMeleeFryingPan, &["frying_pan"], &["pan"]),
-    rule(Tag::WeaponMeleeGuitar, &["electric_guitar"], &["guitar"]),
-    rule(Tag::WeaponMeleeTonfa, &["tonfa", "nightstick"], &[]),
-    rule(Tag::WeaponMeleeGolfclub, &["golfclub", "golf_club"], &[]),
-    rule(Tag::WeaponMeleeKnife, &["knife_t"], &["knife"]),
-    rule(Tag::WeaponMeleePitchfork, &["pitchfork"], &[]),
-    rule(Tag::WeaponMeleeShovel, &["shovel"], &[]),
-    rule(
-        Tag::WeaponMeleeRiotshield,
-        &["riotshield", "riot_shield"],
-        &[],
-    ),
+    WeaponMeleeFireaxe => ["fireaxe"] | ["axe"];
+    WeaponMeleeKatana => ["katana"];
+    WeaponMeleeMachete => ["machete"];
+    WeaponMeleeCrowbar => ["crowbar"];
+    WeaponMeleeCricketBat => ["cricket_bat", "cricketbat"];
+    WeaponMeleeBat => ["baseball_bat"] | ["bat"];
+    WeaponMeleeFryingPan => ["frying_pan"] | ["pan"];
+    WeaponMeleeGuitar => ["electric_guitar"] | ["guitar"];
+    WeaponMeleeTonfa => ["tonfa", "nightstick"];
+    WeaponMeleeGolfclub => ["golfclub", "golf_club"];
+    WeaponMeleeKnife => ["knife_t"] | ["knife"];
+    WeaponMeleePitchfork => ["pitchfork"];
+    WeaponMeleeShovel => ["shovel"];
+    WeaponMeleeRiotshield => ["riotshield", "riot_shield"];
     // Items
-    rule(Tag::ItemMedkit, &["medkit", "first_aid_kit"], &[]),
-    rule(Tag::ItemDefibrillator, &["defibrillator", "defib"], &[]),
-    rule(Tag::ItemPainPills, &["painpills", "pain_pills"], &[]),
-    rule(Tag::ItemAdrenaline, &["adrenaline"], &[]),
-    rule(Tag::ItemMolotov, &["molotov"], &[]),
-    rule(
-        Tag::ItemPipeBomb,
-        &["pipebomb", "pipe_bomb", "hegrenade"],
-        &[],
-    ),
-    rule(
-        Tag::ItemBileJar,
-        &["bile_flask", "bile_jar", "vomitjar", "ceda_jar"],
-        &[],
-    ),
-    rule(
-        Tag::ItemAmmoUpgrade,
-        &[
-            "incendiary_ammopack",
-            "explosive_ammopack",
-            "upgradepack_incendiary",
-            "upgradepack_explosive",
-            "ammopack",
-        ],
-        &[],
-    ),
-    rule(Tag::ItemCola, &["cola", "cola_bottles"], &[]),
-    rule(Tag::ItemGascan, &["gascan", "gas_can"], &[]),
-    rule(Tag::ItemGnome, &["gnome"], &[]),
-];
+    ItemMedkit => ["medkit", "first_aid_kit"];
+    ItemDefibrillator => ["defibrillator", "defib"];
+    ItemPainPills => ["painpills", "pain_pills"];
+    ItemAdrenaline => ["adrenaline"];
+    ItemMolotov => ["molotov"];
+    ItemPipeBomb => ["pipebomb", "pipe_bomb", "hegrenade"];
+    ItemBileJar => ["bile_flask", "bile_jar", "vomitjar", "ceda_jar"];
+    ItemAmmoUpgrade => [
+        "incendiary_ammopack", "explosive_ammopack", "upgradepack_incendiary",
+        "upgradepack_explosive", "ammopack"
+    ];
+    ItemCola => ["cola", "cola_bottles"];
+    ItemGascan => ["gascan", "gas_can"];
+    ItemGnome => ["gnome"];
+};
 
-struct MeleeMaterialRule {
-    tag: Tag,
-    substrings: &'static [&'static str],
-    tokens: &'static [&'static str],
-}
-
-const fn melee_rule(
-    tag: Tag,
-    substrings: &'static [&'static str],
-    tokens: &'static [&'static str],
-) -> MeleeMaterialRule {
-    MeleeMaterialRule {
-        tag,
-        substrings,
-        tokens,
-    }
-}
-
-const MELEE_MATERIAL_RULES: &[MeleeMaterialRule] = &[
-    melee_rule(Tag::WeaponChainsaw, &["chainsaw"], &[]),
-    melee_rule(Tag::WeaponMeleeFireaxe, &["fireaxe"], &["axe"]),
-    melee_rule(Tag::WeaponMeleeKatana, &["katana"], &[]),
-    melee_rule(Tag::WeaponMeleeMachete, &["machete"], &[]),
-    melee_rule(Tag::WeaponMeleeCrowbar, &["crowbar"], &[]),
-    melee_rule(Tag::WeaponMeleeCricketBat, &["cricket"], &[]),
-    melee_rule(Tag::WeaponMeleeBat, &["baseball"], &["bat"]),
-    melee_rule(Tag::WeaponMeleeFryingPan, &["frying_pan"], &["pan"]),
-    melee_rule(Tag::WeaponMeleeGuitar, &["guitar"], &[]),
-    melee_rule(Tag::WeaponMeleeTonfa, &["tonfa", "nightstick"], &[]),
-    melee_rule(Tag::WeaponMeleeGolfclub, &["golf"], &[]),
-    melee_rule(Tag::WeaponMeleeKnife, &["knife"], &[]),
-    melee_rule(Tag::WeaponMeleePitchfork, &["pitchfork"], &[]),
-    melee_rule(Tag::WeaponMeleeShovel, &["shovel"], &[]),
-    melee_rule(Tag::WeaponMeleeRiotshield, &["riotshield", "shield"], &[]),
-];
+const MELEE_MATERIAL_RULES: &[WeaponRule] = weapon_rules! {
+    WeaponChainsaw => ["chainsaw"];
+    WeaponMeleeFireaxe => ["fireaxe"] | ["axe"];
+    WeaponMeleeKatana => ["katana"];
+    WeaponMeleeMachete => ["machete"];
+    WeaponMeleeCrowbar => ["crowbar"];
+    WeaponMeleeCricketBat => ["cricket"];
+    WeaponMeleeBat => ["baseball"] | ["bat"];
+    WeaponMeleeFryingPan => ["frying_pan"] | ["pan"];
+    WeaponMeleeGuitar => ["guitar"];
+    WeaponMeleeTonfa => ["tonfa", "nightstick"];
+    WeaponMeleeGolfclub => ["golf"];
+    WeaponMeleeKnife => ["knife"];
+    WeaponMeleePitchfork => ["pitchfork"];
+    WeaponMeleeShovel => ["shovel"];
+    WeaponMeleeRiotshield => ["riotshield", "shield"];
+};
 
 pub(super) fn normalize_vpk_path_into(raw: &str, out: &mut String) {
     out.clear();
@@ -383,8 +280,8 @@ pub(super) fn match_weapon_script(dir: &str, stem: &str) -> Option<Tag> {
 
 fn match_melee_or_chainsaw_token(text: &str) -> Option<Tag> {
     MELEE_MATERIAL_RULES.iter().find_map(|rule| {
-        let matched = rule.substrings.iter().any(|s| text.contains(s))
-            || rule.tokens.iter().any(|t| contains_token(text, t));
+        let matched = rule.prefixes.iter().any(|s| text.contains(s))
+            || rule.exacts.iter().any(|t| contains_token(text, t));
         matched.then_some(rule.tag)
     })
 }

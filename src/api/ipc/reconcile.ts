@@ -1,4 +1,4 @@
-import { cmd } from './core';
+import { cmd, cmd1 } from './core';
 import type {
   DashboardSnapshot,
   ReconcileAction,
@@ -19,8 +19,7 @@ export const resolveReconcileIssue = cmd<
   [issueId: string, action: ReconcileAction],
   DashboardSnapshot
 >('resolve_reconcile_issue', (issueId, action) => ({ issueId, action }));
-
-export const resolveReconcileIssuesBatch = cmd<
-  [items: ReconcileBatchItem[]],
-  ReconcileBatchReport
->('resolve_reconcile_issues_batch', (items) => ({ items }));
+export const resolveReconcileIssuesBatch = cmd1<ReconcileBatchItem[], ReconcileBatchReport>(
+  'resolve_reconcile_issues_batch',
+  'items',
+);

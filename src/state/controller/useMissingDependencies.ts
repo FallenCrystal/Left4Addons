@@ -6,59 +6,55 @@ import type { FilterEvalPriority } from './contentFilterQueue';
 import type { LiveDownloadState, MissingDependencyPrompt } from './types';
 import type { MissingDepsDetectedEvent } from './useCoreEventSubscription';
 
-export function pruneMissingPrompts(
+function pruneMissingPrompts(
   prompts: readonly MissingDependencyPrompt[],
   installedWorkshopIds: ReadonlySet<string>,
   liveDownloads: Record<string, LiveDownloadState>,
 ): { next: MissingDependencyPrompt[]; changed: boolean } {
-  if (prompts.length === 0) {
-    return { next: prompts as MissingDependencyPrompt[], changed: false };
-  }
+  if (prompts.length === 0) return { next: prompts as MissingDependencyPrompt[], changed: false };
   let changed = false;
   const next: MissingDependencyPrompt[] = [];
   for (const prompt of prompts) {
     const filtered = prompt.dependencies.filter(
       (dep) => !installedWorkshopIds.has(dep.workshopId) && !(dep.workshopId in liveDownloads),
     );
-    if (filtered.length === 0) {
-      changed = true;
-    } else if (filtered.length === prompt.dependencies.length) {
-      next.push(prompt);
-    } else {
-      changed = true;
-      next.push({ ...prompt, dependencies: filtered });
-    }
+    if (filtered.length === 0) changed = true;
+    else if (filtered.length === prompt.dependencies.length) next.push(prompt);
+    else { changed = true; next.push({ ...prompt, dependencies: filtered }); }
   }
   return { next: changed ? next : (prompts as MissingDependencyPrompt[]), changed };
 }
 
-export interface UseMissingDependenciesParams {
+function filterPromptsDeps(
+  prompts: readonly MissingDependencyPrompt[],
+  keepDep: (prompt: MissingDependencyPrompt, dep: WorkshopDependency) => boolean,
+): MissingDependencyPrompt[] {
+  const next: MissingDependencyPrompt[] = [];
+  for (const prompt of prompts) {
+    const remaining = prompt.dependencies.filter((dep) => keepDep(prompt, dep));
+    if (remaining.length > 0) {
+      next.push(remaining.length === prompt.dependencies.length ? prompt : { ...prompt, dependencies: remaining });
+    }
+  }
+  return next;
+}
+
+export function useMissingDependencies({
+  snapshot, snapshotRef, liveDownloads, liveDownloadsRef, registerWorkshopItems,
+}: {
   snapshot: DashboardSnapshot | null;
   snapshotRef: RefObject<DashboardSnapshot | null>;
   liveDownloads: Record<string, LiveDownloadState>;
   liveDownloadsRef: RefObject<Record<string, LiveDownloadState>>;
-  registerWorkshopItems?: (
-    items: WorkshopItemRecord[],
-    options?: { onlyIfMissing?: boolean; priority?: FilterEvalPriority },
-  ) => void;
-}
-
-export function useMissingDependencies({
-  snapshot,
-  snapshotRef,
-  liveDownloads,
-  liveDownloadsRef,
-  registerWorkshopItems,
-}: UseMissingDependenciesParams) {
+  registerWorkshopItems?: (items: WorkshopItemRecord[], options?: { onlyIfMissing?: boolean; priority?: FilterEvalPriority }) => void;
+}) {
   const [rawMissingDepPrompts, setRawMissingDepPrompts] = useState<MissingDependencyPrompt[]>([]);
   const [missingDepsToastOpen, setMissingDepsToastOpen] = useState(false);
 
   const installedWorkshopIds = useMemo(() => {
     const ids = new Set<string>();
     for (const addon of snapshot?.addons ?? []) {
-      if (addon.workshopId && addon.installState === 'installed') {
-        ids.add(addon.workshopId);
-      }
+      if (addon.workshopId && addon.installState === 'installed') ids.add(addon.workshopId);
     }
     return ids;
   }, [snapshot]);
@@ -69,11 +65,8 @@ export function useMissingDependencies({
   );
 
   if (hasPrunableMissingDeps) {
-    setRawMissingDepPrompts(
-      (prev) => pruneMissingPrompts(prev, installedWorkshopIds, liveDownloads).next,
-    );
+    setRawMissingDepPrompts((prev) => pruneMissingPrompts(prev, installedWorkshopIds, liveDownloads).next);
   }
-
   if (missingDepsToastOpen && missingDependencyPrompts.length === 0) {
     setMissingDepsToastOpen(false);
   }
@@ -81,9 +74,7 @@ export function useMissingDependencies({
   useEffect(() => {
     if (!registerWorkshopItems) return;
     const stubs = buildWorkshopTitleStubs(missingDependencyPrompts);
-    if (stubs.length > 0) {
-      registerWorkshopItems(stubs, { onlyIfMissing: true, priority: 'front' });
-    }
+    if (stubs.length > 0) registerWorkshopItems(stubs, { onlyIfMissing: true, priority: 'front' });
   }, [missingDependencyPrompts, registerWorkshopItems]);
 
   const handleMissingDependenciesDetected = useCallback(
@@ -93,18 +84,10 @@ export function useMissingDependencies({
       const seen = new Set<string>();
       const actionable: WorkshopDependency[] = [];
       for (const dep of ev.dependencies) {
-        if (!dep.workshopId || dep.workshopId === ev.parentWorkshopId || seen.has(dep.workshopId)) {
-          continue;
-        }
+        if (!dep.workshopId || dep.workshopId === ev.parentWorkshopId || seen.has(dep.workshopId)) continue;
         seen.add(dep.workshopId);
-        if (currentLive[dep.workshopId]) continue;
-        const localDep = currentAddons.find((a) => a.workshopId === dep.workshopId);
-        if (localDep?.installState === 'installed') continue;
-        actionable.push({
-          workshopId: dep.workshopId,
-          title: dep.title?.trim() || undefined,
-          required: dep.required ?? true,
-        });
+        if (currentLive[dep.workshopId] || currentAddons.find((a) => a.workshopId === dep.workshopId)?.installState === 'installed') continue;
+        actionable.push({ workshopId: dep.workshopId, title: dep.title?.trim() || undefined, required: dep.required ?? true });
       }
       if (actionable.length === 0) return;
 
@@ -112,15 +95,7 @@ export function useMissingDependencies({
       setRawMissingDepPrompts((prev) => {
         const existingIdx = prev.findIndex((p) => p.parentWorkshopId === ev.parentWorkshopId);
         if (existingIdx < 0) {
-          return [
-            {
-              parentWorkshopId: ev.parentWorkshopId,
-              parentTitle: ev.parentTitle?.trim() || undefined,
-              dependencies: actionable,
-              detectedAt: now,
-            },
-            ...prev,
-          ];
+          return [{ parentWorkshopId: ev.parentWorkshopId, parentTitle: ev.parentTitle?.trim() || undefined, dependencies: actionable, detectedAt: now }, ...prev];
         }
         const existing = prev[existingIdx];
         const mergedDeps = [...existing.dependencies];
@@ -131,18 +106,11 @@ export function useMissingDependencies({
             mergedDeps.push(dep);
           } else {
             const idx = mergedDeps.findIndex((d) => d.workshopId === dep.workshopId);
-            if (idx >= 0 && !mergedDeps[idx].title && dep.title) {
-              mergedDeps[idx] = { ...mergedDeps[idx], title: dep.title };
-            }
+            if (idx >= 0 && !mergedDeps[idx].title && dep.title) mergedDeps[idx] = { ...mergedDeps[idx], title: dep.title };
           }
         }
         const copy = [...prev];
-        copy[existingIdx] = {
-          ...existing,
-          parentTitle: ev.parentTitle?.trim() || existing.parentTitle,
-          dependencies: mergedDeps,
-          detectedAt: now,
-        };
+        copy[existingIdx] = { ...existing, parentTitle: ev.parentTitle?.trim() || existing.parentTitle, dependencies: mergedDeps, detectedAt: now };
         return copy;
       });
       setMissingDepsToastOpen(true);
@@ -152,14 +120,10 @@ export function useMissingDependencies({
 
   const pruneUninstalledParentPrompt = useCallback(
     (workshopId: string) => {
-      const parentInstalled = snapshotRef.current?.addons.some(
-        (a) => a.workshopId === workshopId && a.installState === 'installed',
-      );
+      const parentInstalled = snapshotRef.current?.addons.some((a) => a.workshopId === workshopId && a.installState === 'installed');
       if (!parentInstalled) {
         setRawMissingDepPrompts((prev) =>
-          prev.some((p) => p.parentWorkshopId === workshopId)
-            ? prev.filter((p) => p.parentWorkshopId !== workshopId)
-            : prev,
+          prev.some((p) => p.parentWorkshopId === workshopId) ? prev.filter((p) => p.parentWorkshopId !== workshopId) : prev,
         );
       }
     },
@@ -167,62 +131,26 @@ export function useMissingDependencies({
   );
 
   const removeDepsFromPrompts = useCallback((workshopIds: ReadonlySet<string>) => {
-    setRawMissingDepPrompts((prev) => {
-      const next: MissingDependencyPrompt[] = [];
-      for (const prompt of prev) {
-        const remaining = prompt.dependencies.filter((dep) => !workshopIds.has(dep.workshopId));
-        if (remaining.length > 0) {
-          next.push(
-            remaining.length === prompt.dependencies.length
-              ? prompt
-              : { ...prompt, dependencies: remaining },
-          );
-        }
-      }
-      return next;
-    });
+    setRawMissingDepPrompts((prev) => filterPromptsDeps(prev, (_p, dep) => !workshopIds.has(dep.workshopId)));
   }, []);
 
-  const dismissMissingDepsToast = useCallback(() => {
-    setMissingDepsToastOpen(false);
-  }, []);
+  const dismissMissingDepsToast = useCallback(() => setMissingDepsToastOpen(false), []);
 
-  const ignoreMissingDependencies = useCallback(
-    (parentWorkshopId?: string, depWorkshopId?: string) => {
-      if (!parentWorkshopId) {
-        setRawMissingDepPrompts([]);
-        setMissingDepsToastOpen(false);
-        return;
-      }
-      setRawMissingDepPrompts((prev) => {
-        const next: MissingDependencyPrompt[] = [];
-        for (const prompt of prev) {
-          if (prompt.parentWorkshopId !== parentWorkshopId) {
-            next.push(prompt);
-            continue;
-          }
-          if (depWorkshopId) {
-            const remaining = prompt.dependencies.filter(
-              (dep) => dep.workshopId !== depWorkshopId,
-            );
-            if (remaining.length > 0) {
-              next.push({ ...prompt, dependencies: remaining });
-            }
-          }
-        }
-        return next;
-      });
-    },
-    [],
-  );
+  const ignoreMissingDependencies = useCallback((parentWorkshopId?: string, depWorkshopId?: string) => {
+    if (!parentWorkshopId) {
+      setRawMissingDepPrompts([]);
+      setMissingDepsToastOpen(false);
+      return;
+    }
+    setRawMissingDepPrompts((prev) =>
+      filterPromptsDeps(prev, (p, dep) => p.parentWorkshopId !== parentWorkshopId || (Boolean(depWorkshopId) && dep.workshopId !== depWorkshopId)),
+    );
+  }, []);
 
   return {
     missingDependencyPrompts,
     missingDepsToastOpen: missingDepsToastOpen && missingDependencyPrompts.length > 0,
-    handleMissingDependenciesDetected,
-    pruneUninstalledParentPrompt,
-    removeDepsFromPrompts,
-    dismissMissingDepsToast,
-    ignoreMissingDependencies,
+    handleMissingDependenciesDetected, pruneUninstalledParentPrompt, removeDepsFromPrompts,
+    dismissMissingDepsToast, ignoreMissingDependencies,
   };
 }

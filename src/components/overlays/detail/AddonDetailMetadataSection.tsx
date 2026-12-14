@@ -6,14 +6,6 @@ import type { resolveLibraryAddonDetailFilter } from '../../../utils/contentFilt
 import { formatBytes, formatTimestamp } from '../../../utils/format';
 import { Button, IconButton, KvGrid, type KvGridItem } from '../../m3/primitives';
 
-function isHttpUrl(value: string): boolean {
-  return /^https?:\/\/\S+$/i.test(value.trim());
-}
-
-function isZeroContentFlag(key: string, value: string): boolean {
-  return key.startsWith('addoncontent_') && value.trim() === '0';
-}
-
 export interface AddonDetailKvGridProps {
   addon: AddonSummary;
   displayName: string;
@@ -44,38 +36,15 @@ export function AddonDetailKvGrid({
     { key: 'size', label: t('detail.size'), value: formatBytes(addon.fileSize) },
     { key: 'filesCount', label: t('detail.filesCount'), value: addon.filesCount },
     ...(!redactText && workshopTitle && workshopTitle !== displayName
-      ? [
-          {
-            key: 'workshopTitle',
-            label: t('detail.workshopTitle'),
-            value: workshopTitle,
-            selectable: true,
-            fullWidth: true,
-          },
-        ]
+      ? [{ key: 'workshopTitle', label: t('detail.workshopTitle'), value: workshopTitle, selectable: true, fullWidth: true }]
       : []),
-    ...(!redactText &&
-    addonInfoTitle &&
-    addonInfoTitle !== displayName &&
-    addonInfoTitle !== workshopTitle
-      ? [
-          {
-            key: 'addonTitle',
-            label: t('detail.addonTitle'),
-            value: addonInfoTitle,
-            selectable: true,
-            fullWidth: true,
-          },
-        ]
+    ...(!redactText && addonInfoTitle && addonInfoTitle !== displayName && addonInfoTitle !== workshopTitle
+      ? [{ key: 'addonTitle', label: t('detail.addonTitle'), value: addonInfoTitle, selectable: true, fullWidth: true }]
       : []),
     {
       key: 'fileName',
       label: t('detail.fileName'),
-      value: redactText
-        ? addon.workshopId
-          ? `#${addon.workshopId}`
-          : '—'
-        : addon.currentFileName || '—',
+      value: redactText ? (addon.workshopId ? `#${addon.workshopId}` : '—') : addon.currentFileName || '—',
       mono: true,
       selectable: true,
       fullWidth: true,
@@ -89,11 +58,7 @@ export function AddonDetailKvGrid({
             value: (
               <div className="l4a-row-wrap">
                 <span className="l4a-kv-value md-mono">{activeFingerprint.slice(0, 16)}</span>
-                <IconButton
-                  size="sm"
-                  label={t('common.copy')}
-                  onClick={() => onCopy(activeFingerprint)}
-                >
+                <IconButton size="sm" label={t('common.copy')} onClick={() => onCopy(activeFingerprint)}>
                   <Copy size={14} />
                 </IconButton>
               </div>
@@ -102,25 +67,12 @@ export function AddonDetailKvGrid({
         ]
       : []),
     ...(addon.localTimeUpdated
-      ? [
-          {
-            key: 'localUpdated',
-            label: t('detail.localUpdated'),
-            value: formatTimestamp(addon.localTimeUpdated),
-          },
-        ]
+      ? [{ key: 'localUpdated', label: t('detail.localUpdated'), value: formatTimestamp(addon.localTimeUpdated) }]
       : []),
     ...(addon.remoteTimeUpdated
-      ? [
-          {
-            key: 'remoteUpdated',
-            label: t('detail.remoteUpdated'),
-            value: formatTimestamp(addon.remoteTimeUpdated),
-          },
-        ]
+      ? [{ key: 'remoteUpdated', label: t('detail.remoteUpdated'), value: formatTimestamp(addon.remoteTimeUpdated) }]
       : []),
   ];
-
   return <KvGrid items={items} />;
 }
 
@@ -152,28 +104,25 @@ export function AddonDetailMetadataSection({
     for (const [k, v] of Object.entries(addon.addonInfo)) {
       const trimmed = v.trim();
       if (!trimmed || k === 'addondescription' || k === 'description') continue;
-      if (isZeroContentFlag(k, trimmed)) {
-        zeros.push([k, trimmed]);
-      } else {
-        primary.push([k, trimmed]);
-      }
+      if (k.startsWith('addoncontent_') && trimmed === '0') zeros.push([k, trimmed]);
+      else primary.push([k, trimmed]);
     }
     return { primaryInfoEntries: primary, zeroFlagEntries: zeros };
   }, [addon.addonInfo]);
 
   const description = addon.addonInfo.addondescription ?? addon.addonInfo.description;
-  const visibleInfoEntries = showZeroFlags
-    ? [...primaryInfoEntries, ...zeroFlagEntries]
-    : primaryInfoEntries;
+  const visibleInfoEntries = showZeroFlags ? [...primaryInfoEntries, ...zeroFlagEntries] : primaryInfoEntries;
+  const redactedFallback = detailFilter.pendingEvaluation
+    ? t('filter.evaluatingMedia')
+    : detailFilter.exclusionActive
+      ? t('filter.redactedMeta')
+      : t('filter.redactedDescription');
 
   return (
     <>
       {description && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <span
-            className="md-label-medium"
-            style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-          >
+          <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
             {t('detail.description')}
           </span>
           <div className="md-body-small selectable l4a-description-box">
@@ -187,59 +136,41 @@ export function AddonDetailMetadataSection({
       )}
 
       {detailFilter.redactText ? (
-        <div className="md-body-small l4a-description-box">
-          {detailFilter.pendingEvaluation
-            ? t('filter.evaluatingMedia')
-            : detailFilter.exclusionActive
-              ? t('filter.redactedMeta')
-              : t('filter.redactedDescription')}
-        </div>
+        <div className="md-body-small l4a-description-box">{redactedFallback}</div>
       ) : (
         (visibleInfoEntries.length > 0 || zeroFlagEntries.length > 0) && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
             <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-              <span
-                className="md-label-medium"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
+              <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 {t('detail.metadata')}
               </span>
               {zeroFlagEntries.length > 0 && (
                 <Button variant="text" size="sm" onClick={() => setShowZeroFlags((v) => !v)}>
                   {showZeroFlags
                     ? t('detail.hideZeroFlags')
-                    : t('detail.showAllFields', {
-                        count: primaryInfoEntries.length + zeroFlagEntries.length,
-                      })}
+                    : t('detail.showAllFields', { count: primaryInfoEntries.length + zeroFlagEntries.length })}
                 </Button>
               )}
             </div>
             <div className="l4a-list">
               {visibleInfoEntries.map(([k, v]) => {
-                const urlValue = isHttpUrl(v);
+                const trimmed = v.trim();
+                const urlValue = /^https?:\/\/\S+$/i.test(trimmed);
                 const stacked = urlValue || v.length > 28 || v.includes('\n');
                 return (
-                  <div
-                    key={k}
-                    className="l4a-info-row"
-                    data-stacked={stacked ? 'true' : 'false'}
-                  >
+                  <div key={k} className="l4a-info-row" data-stacked={stacked ? 'true' : 'false'}>
                     <span className="l4a-info-key md-body-small md-mono">{k}</span>
                     {urlValue ? (
                       <div className="l4a-info-url-wrap">
                         <button
                           type="button"
                           className="l4a-info-link md-body-small selectable"
-                          onClick={() => onOpenExternal(v.trim())}
+                          onClick={() => onOpenExternal(trimmed)}
                         >
-                          <span>{v.trim()}</span>
+                          <span>{trimmed}</span>
                           <ExternalLink size={12} style={{ flexShrink: 0 }} />
                         </button>
-                        <IconButton
-                          size="sm"
-                          label={t('common.copy')}
-                          onClick={() => onCopy(v.trim())}
-                        >
+                        <IconButton size="sm" label={t('common.copy')} onClick={() => onCopy(trimmed)}>
                           <Copy size={13} />
                         </IconButton>
                       </div>

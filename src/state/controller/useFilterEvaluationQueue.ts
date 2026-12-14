@@ -1,16 +1,8 @@
 import type { RefObject } from 'react';
 import { useCallback, useEffect, useRef } from 'react';
-import type {
-  ClientFilterConfig,
-  DashboardSnapshot,
-  FilterEvaluationTarget,
-  FilterItemVerdict,
-} from '../../api/ipc';
+import type { ClientFilterConfig, DashboardSnapshot, FilterEvaluationTarget, FilterItemVerdict } from '../../api/ipc';
 import { formatErrorMessage } from '../../shared/format';
-import {
-  buildAddonFilterTarget,
-  isAutomaticFilterTargetEnabled,
-} from '../../utils/contentFilter';
+import { buildAddonFilterTarget, isAutomaticFilterTargetEnabled } from '../../utils/contentFilter';
 import {
   EVAL_DEBOUNCE_MS,
   MAX_CONCURRENT_EVAL_REQUESTS,
@@ -27,7 +19,7 @@ import {
 } from './contentFilterQueue';
 import type { DesktopClient } from './types';
 
-export interface UseFilterEvaluationQueueParams {
+interface UseFilterEvaluationQueueParams {
   client: DesktopClient;
   snapshotRef?: RefObject<DashboardSnapshot | null>;
   latestSnapshotRef: RefObject<DashboardSnapshot | null>;
@@ -38,25 +30,12 @@ export interface UseFilterEvaluationQueueParams {
   targetStillEligible: (targetKey: string, revision?: string) => boolean;
   isCurrentEvaluation: (targetKey: string, revision: string) => boolean;
   mergeVerdicts: (incoming: FilterItemVerdict[]) => void;
-  updateFailedTargets: (
-    sig: string,
-    issues: FilterEvaluationIssue[],
-    completedKeys?: string[],
-  ) => void;
+  updateFailedTargets: (sig: string, issues: FilterEvaluationIssue[], completedKeys?: string[]) => void;
 }
 
 export function useFilterEvaluationQueue({
-  client,
-  snapshotRef,
-  latestSnapshotRef,
-  policySigRef,
-  filterConfigRef,
-  cacheGenerationRef,
-  workshopRegistryRef,
-  targetStillEligible,
-  isCurrentEvaluation,
-  mergeVerdicts,
-  updateFailedTargets,
+  client, snapshotRef, latestSnapshotRef, policySigRef, filterConfigRef, cacheGenerationRef,
+  workshopRegistryRef, targetStillEligible, isCurrentEvaluation, mergeVerdicts, updateFailedTargets,
 }: UseFilterEvaluationQueueParams) {
   const evalEpochRef = useRef(0);
   const activeBatchCountRef = useRef(0);
@@ -69,6 +48,13 @@ export function useFilterEvaluationQueue({
   const failedSigsRef = useRef<Set<string>>(new Set());
   const flushTimerRef = useRef<number | null>(null);
 
+  const clearFlushTimer = useCallback(() => {
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     const inFlightSigs = inFlightSigsRef.current;
     const inFlightTargetRevs = inFlightTargetRevsRef.current;
@@ -77,31 +63,19 @@ export function useFilterEvaluationQueue({
       activeBatchCountRef.current = 0;
       inFlightSigs.clear();
       inFlightTargetRevs.clear();
-      if (flushTimerRef.current !== null) {
-        window.clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
-      }
+      clearFlushTimer();
     };
-  }, []);
+  }, [clearFlushTimer]);
 
-  const isTargetInFlight = useCallback((sigNow: string, targetKey: string, rev: string) => {
-    return (
-      inFlightSigsRef.current.has(targetSigKey(sigNow, targetKey, rev)) ||
-      (inFlightTargetRevsRef.current.get(targetRevKey(targetKey, rev)) ?? 0) > 0
-    );
-  }, []);
+  const isTargetInFlight = useCallback((sigNow: string, targetKey: string, rev: string) =>
+    inFlightSigsRef.current.has(targetSigKey(sigNow, targetKey, rev)) ||
+    (inFlightTargetRevsRef.current.get(targetRevKey(targetKey, rev)) ?? 0) > 0, []);
 
   const canScheduleTarget = useCallback(
     (sigNow: string, target: FilterEvaluationTarget, checkEligibility = true): boolean => {
       const rev = target.revisionHint ?? '';
-      if (checkEligibility && !targetStillEligible(target.targetKey, target.revisionHint)) {
-        return false;
-      }
-      return (
-        !isCurrentEvaluation(target.targetKey, rev) &&
-        !isTargetInFlight(sigNow, target.targetKey, rev) &&
-        !failedSigsRef.current.has(targetSigKey(sigNow, target.targetKey, rev))
-      );
+      if (checkEligibility && !targetStillEligible(target.targetKey, target.revisionHint)) return false;
+      return !isCurrentEvaluation(target.targetKey, rev) && !isTargetInFlight(sigNow, target.targetKey, rev) && !failedSigsRef.current.has(targetSigKey(sigNow, target.targetKey, rev));
     },
     [isCurrentEvaluation, isTargetInFlight, targetStillEligible],
   );
@@ -114,142 +88,86 @@ export function useFilterEvaluationQueue({
     inFlightSigsRef.current.clear();
     inFlightTargetRevsRef.current.clear();
     failedSigsRef.current.clear();
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
-  }, []);
+    clearFlushTimer();
+  }, [clearFlushTimer]);
 
-  const clearFailedSigs = useCallback(() => {
-    failedSigsRef.current.clear();
-  }, []);
-
+  const clearFailedSigs = useCallback(() => { failedSigsRef.current.clear(); }, []);
   const deleteFailedSig = useCallback((sig: string, targetKey: string, rev: string) => {
     failedSigsRef.current.delete(targetSigKey(sig, targetKey, rev));
   }, []);
-
   const deleteFailedSigsForTargetKeys = useCallback((staleKeys: ReadonlySet<string>) => {
     if (staleKeys.size === 0) return;
     for (const sigEntry of Array.from(failedSigsRef.current)) {
-      const parts = sigEntry.split('::');
-      if (parts.length >= 2 && staleKeys.has(parts[1])) {
-        failedSigsRef.current.delete(sigEntry);
-      }
+      const key = sigEntry.split('::')[1];
+      if (key && staleKeys.has(key)) failedSigsRef.current.delete(sigEntry);
     }
   }, []);
-
   const removeQueuedTargetIfRev = useCallback((targetKey: string, rev: string) => {
     for (const queue of [priorityTargetsRef.current, pendingTargetsRef.current]) {
       const queued = queue.get(targetKey);
-      if (queued && (queued.revisionHint ?? '') === rev) {
-        queue.delete(targetKey);
-      }
+      if (queued && (queued.revisionHint ?? '') === rev) queue.delete(targetKey);
     }
   }, []);
 
   const flushEvaluationQueue = useCallback(() => {
-    if (flushTimerRef.current !== null) {
-      window.clearTimeout(flushTimerRef.current);
-      flushTimerRef.current = null;
-    }
+    clearFlushTimer();
 
     const takeNextTarget = (sigNow: string): FilterEvaluationTarget | null => {
       for (const queue of [priorityTargetsRef.current, pendingTargetsRef.current]) {
         for (const [key, target] of queue) {
           queue.delete(key);
-          if (!canScheduleTarget(sigNow, target)) {
-            continue;
-          }
-          return target;
+          if (canScheduleTarget(sigNow, target)) return target;
         }
       }
       return null;
     };
 
     const pump = () => {
-      while (
-        activeBatchCountRef.current < MAX_CONCURRENT_EVAL_REQUESTS &&
-        (priorityTargetsRef.current.size > 0 || pendingTargetsRef.current.size > 0)
-      ) {
+      while (activeBatchCountRef.current < MAX_CONCURRENT_EVAL_REQUESTS && (priorityTargetsRef.current.size > 0 || pendingTargetsRef.current.size > 0)) {
         const dispatchSig = policySigRef.current;
         const target = takeNextTarget(dispatchSig);
-        if (!target) {
-          break;
-        }
+        if (!target) break;
 
-        const chunk = [target];
         const epoch = evalEpochRef.current;
         const reqRev = target.revisionHint ?? '';
         const targetSig = targetSigKey(dispatchSig, target.targetKey, reqRev);
         const revKey = targetRevKey(target.targetKey, reqRev);
         inFlightSigsRef.current.add(targetSig);
-        inFlightTargetRevsRef.current.set(
-          revKey,
-          (inFlightTargetRevsRef.current.get(revKey) ?? 0) + 1,
-        );
+        inFlightTargetRevsRef.current.set(revKey, (inFlightTargetRevsRef.current.get(revKey) ?? 0) + 1);
         activeBatchCountRef.current += 1;
         let requeueUnderCurrentPolicy = false;
 
         void client
-          .evaluateFilterItems(chunk, true)
+          .evaluateFilterItems([target], true)
           .then((response) => {
-            if (
-              evalEpochRef.current !== epoch ||
-              (response.cacheGeneration ?? 0) !== cacheGenerationRef.current
-            ) {
-              return;
-            }
-            if (dispatchSig !== policySigRef.current) {
-              requeueUnderCurrentPolicy = true;
-              return;
-            }
-            if (
-              response.policySignature &&
-              response.policySignature !== policySigRef.current
-            ) {
-              return;
-            }
-            const sig = policySigRef.current;
+            if (evalEpochRef.current !== epoch || (response.cacheGeneration ?? 0) !== cacheGenerationRef.current) return;
+            if (dispatchSig !== policySigRef.current) { requeueUnderCurrentPolicy = true; return; }
+            if (response.policySignature && response.policySignature !== policySigRef.current) return;
 
+            const sig = policySigRef.current;
             const verdicts: FilterItemVerdict[] = [];
             const clearedKeys: string[] = [];
             const issues: FilterEvaluationIssue[] = [];
 
             for (const item of response.items) {
-              if (
-                item.targetKey !== target.targetKey ||
-                !targetStillEligible(item.targetKey, reqRev)
-              ) {
-                continue;
-              }
+              if (item.targetKey !== target.targetKey || !targetStillEligible(item.targetKey, reqRev)) continue;
               const itemSig = targetSigKey(sig, item.targetKey, reqRev);
-              const dispatchItemSig = targetSigKey(dispatchSig, item.targetKey, reqRev);
 
-              if (
-                item.status === 'completed' &&
-                item.complete !== false &&
-                item.verdict.complete !== false
-              ) {
+              if (item.status === 'completed' && item.complete !== false && item.verdict.complete !== false) {
                 verdicts.push(item.verdict);
                 failedSigsRef.current.delete(itemSig);
-                failedSigsRef.current.delete(dispatchItemSig);
+                failedSigsRef.current.delete(targetSigKey(dispatchSig, item.targetKey, reqRev));
                 clearedKeys.push(item.targetKey);
                 continue;
               }
-
               // Never let a late failure/incomplete result overwrite an already-completed card.
-              if (isCurrentEvaluation(item.targetKey, reqRev)) {
-                continue;
-              }
-
+              if (isCurrentEvaluation(item.targetKey, reqRev)) continue;
               failedSigsRef.current.add(itemSig);
               if (item.status === 'failed') {
                 issues.push({ targetKey: item.targetKey, status: 'failed', error: item.error });
               } else {
                 issues.push({ targetKey: item.targetKey, status: 'incomplete' });
-                if (item.verdict.flagged) {
-                  verdicts.push({ ...item.verdict, complete: false });
-                }
+                if (item.verdict.flagged) verdicts.push({ ...item.verdict, complete: false });
               }
             }
 
@@ -263,72 +181,36 @@ export function useFilterEvaluationQueue({
               return;
             }
             const sig = policySigRef.current;
-            const error = formatErrorMessage(err);
-            if (
-              !targetStillEligible(target.targetKey, target.revisionHint) ||
-              isCurrentEvaluation(target.targetKey, reqRev)
-            ) {
-              return;
-            }
+            if (!targetStillEligible(target.targetKey, target.revisionHint) || isCurrentEvaluation(target.targetKey, reqRev)) return;
             failedSigsRef.current.add(targetSigKey(sig, target.targetKey, reqRev));
-            updateFailedTargets(sig, [{ targetKey: target.targetKey, status: 'failed', error }]);
+            updateFailedTargets(sig, [{ targetKey: target.targetKey, status: 'failed', error: formatErrorMessage(err) }]);
           })
           .finally(() => {
-            if (evalEpochRef.current === epoch) {
-              inFlightSigsRef.current.delete(targetSig);
-              const nextCount = (inFlightTargetRevsRef.current.get(revKey) ?? 1) - 1;
-              if (nextCount <= 0) {
-                inFlightTargetRevsRef.current.delete(revKey);
+            if (evalEpochRef.current !== epoch) return;
+            inFlightSigsRef.current.delete(targetSig);
+            const nextCount = (inFlightTargetRevsRef.current.get(revKey) ?? 1) - 1;
+            if (nextCount <= 0) inFlightTargetRevsRef.current.delete(revKey);
+            else inFlightTargetRevsRef.current.set(revKey, nextCount);
+            activeBatchCountRef.current = Math.max(0, activeBatchCountRef.current - 1);
+            if (requeueUnderCurrentPolicy && canScheduleTarget(policySigRef.current, target)) {
+              const { urgentKeys, urgentSet, frontKeys, frontSet } = computeActivePriorityOrder(priorityScopesRef.current);
+              if (urgentSet.has(target.targetKey)) {
+                priorityTargetsRef.current.set(target.targetKey, target);
+                priorityTargetsRef.current = promoteKeyOrderInMap(priorityTargetsRef.current, urgentKeys);
               } else {
-                inFlightTargetRevsRef.current.set(revKey, nextCount);
+                pendingTargetsRef.current.set(target.targetKey, target);
+                if (frontSet.has(target.targetKey)) pendingTargetsRef.current = promoteKeyOrderInMap(pendingTargetsRef.current, frontKeys);
               }
-              activeBatchCountRef.current = Math.max(0, activeBatchCountRef.current - 1);
-              if (requeueUnderCurrentPolicy && canScheduleTarget(policySigRef.current, target)) {
-                const { urgentKeys, urgentSet, frontKeys, frontSet } = computeActivePriorityOrder(
-                  priorityScopesRef.current,
-                );
-                if (urgentSet.has(target.targetKey)) {
-                  priorityTargetsRef.current.set(target.targetKey, target);
-                  priorityTargetsRef.current = promoteKeyOrderInMap(
-                    priorityTargetsRef.current,
-                    urgentKeys,
-                  );
-                } else if (frontSet.has(target.targetKey)) {
-                  pendingTargetsRef.current.set(target.targetKey, target);
-                  pendingTargetsRef.current = promoteKeyOrderInMap(
-                    pendingTargetsRef.current,
-                    frontKeys,
-                  );
-                } else {
-                  pendingTargetsRef.current.set(target.targetKey, target);
-                }
-              }
-              pump();
             }
+            pump();
           });
       }
 
-      if (
-        priorityTargetsRef.current.size === 0 &&
-        pendingTargetsRef.current.size === 0 &&
-        flushTimerRef.current !== null
-      ) {
-        window.clearTimeout(flushTimerRef.current);
-        flushTimerRef.current = null;
-      }
+      if (priorityTargetsRef.current.size === 0 && pendingTargetsRef.current.size === 0) clearFlushTimer();
     };
 
     pump();
-  }, [
-    cacheGenerationRef,
-    canScheduleTarget,
-    client,
-    isCurrentEvaluation,
-    mergeVerdicts,
-    policySigRef,
-    targetStillEligible,
-    updateFailedTargets,
-  ]);
+  }, [cacheGenerationRef, canScheduleTarget, clearFlushTimer, client, isCurrentEvaluation, mergeVerdicts, policySigRef, targetStillEligible, updateFailedTargets]);
 
   const scheduleQueueFlushIfIdle = useCallback(() => {
     if (
@@ -344,9 +226,7 @@ export function useFilterEvaluationQueue({
     (targets: FilterEvaluationTarget[], options?: { priority?: FilterEvalPriority }) => {
       if (targets.length === 0) return;
       const priority = options?.priority ?? 'normal';
-      const { urgentKeys, urgentSet, frontKeys, frontSet } = computeActivePriorityOrder(
-        priorityScopesRef.current,
-      );
+      const { urgentKeys, urgentSet, frontKeys, frontSet } = computeActivePriorityOrder(priorityScopesRef.current);
       const sig = policySigRef.current;
       const explicitUrgent: FilterEvaluationTarget[] = [];
       const explicitFront: FilterEvaluationTarget[] = [];
@@ -355,9 +235,7 @@ export function useFilterEvaluationQueue({
       let added = false;
 
       for (const target of targets) {
-        if (!canScheduleTarget(sig, target, false)) {
-          continue;
-        }
+        if (!canScheduleTarget(sig, target, false)) continue;
         added = true;
         if (priority === 'urgent') {
           pendingTargetsRef.current.delete(target.targetKey);
@@ -370,29 +248,19 @@ export function useFilterEvaluationQueue({
           priorityTargetsRef.current.set(target.targetKey, target);
         } else if (priority === 'front') {
           explicitFront.push(target);
-        } else if (frontSet.has(target.targetKey)) {
-          pendingTargetsRef.current.set(target.targetKey, target);
-          addedFrontScope = true;
         } else {
           pendingTargetsRef.current.set(target.targetKey, target);
+          if (frontSet.has(target.targetKey)) addedFrontScope = true;
         }
       }
 
-      if (explicitUrgent.length > 0) {
-        priorityTargetsRef.current = prependTargetsToMap(priorityTargetsRef.current, explicitUrgent);
-      } else if (addedUrgentScope) {
-        priorityTargetsRef.current = promoteKeyOrderInMap(priorityTargetsRef.current, urgentKeys);
-      }
+      if (explicitUrgent.length > 0) priorityTargetsRef.current = prependTargetsToMap(priorityTargetsRef.current, explicitUrgent);
+      else if (addedUrgentScope) priorityTargetsRef.current = promoteKeyOrderInMap(priorityTargetsRef.current, urgentKeys);
 
-      if (explicitFront.length > 0) {
-        pendingTargetsRef.current = prependTargetsToMap(pendingTargetsRef.current, explicitFront);
-      } else if (addedFrontScope) {
-        pendingTargetsRef.current = promoteKeyOrderInMap(pendingTargetsRef.current, frontKeys);
-      }
+      if (explicitFront.length > 0) pendingTargetsRef.current = prependTargetsToMap(pendingTargetsRef.current, explicitFront);
+      else if (addedFrontScope) pendingTargetsRef.current = promoteKeyOrderInMap(pendingTargetsRef.current, frontKeys);
 
-      if (added) {
-        scheduleQueueFlushIfIdle();
-      }
+      if (added) scheduleQueueFlushIfIdle();
     },
     [canScheduleTarget, policySigRef, scheduleQueueFlushIfIdle],
   );
@@ -404,39 +272,26 @@ export function useFilterEvaluationQueue({
       const { list: dedupedKeys, seen: seenInput } = dedupeKeys(targetKeys);
 
       const prevEntry = priorityScopesRef.current.get(owner);
-      const removedFromUrgent = new Set<string>();
-      if (prevEntry?.urgent) {
-        for (const oldKey of prevEntry.keys) {
-          if (!urgent || !seenInput.has(oldKey)) {
-            removedFromUrgent.add(oldKey);
-          }
-        }
-      }
+      const removedFromUrgent = prevEntry?.urgent
+        ? prevEntry.keys.filter((k) => !urgent || !seenInput.has(k))
+        : [];
 
       if (dedupedKeys.length === 0) {
         priorityScopesRef.current.delete(owner);
       } else {
         priorityScopeSeqRef.current += 1;
-        priorityScopesRef.current.set(owner, {
-          urgent,
-          keys: dedupedKeys,
-          order: priorityScopeSeqRef.current,
-        });
+        priorityScopesRef.current.set(owner, { urgent, keys: dedupedKeys, order: priorityScopeSeqRef.current });
       }
 
-      const { urgentKeys, urgentSet, frontKeys } = computeActivePriorityOrder(
-        priorityScopesRef.current,
-      );
+      const { urgentKeys, urgentSet, frontKeys } = computeActivePriorityOrder(priorityScopesRef.current);
 
       // Demote still-queued targets belonging only to a closed/updated urgent scope.
-      if (removedFromUrgent.size > 0) {
-        for (const key of removedFromUrgent) {
-          if (!urgentSet.has(key)) {
-            const demoted = priorityTargetsRef.current.get(key);
-            if (demoted) {
-              priorityTargetsRef.current.delete(key);
-              pendingTargetsRef.current.set(key, demoted);
-            }
+      for (const key of removedFromUrgent) {
+        if (!urgentSet.has(key)) {
+          const demoted = priorityTargetsRef.current.get(key);
+          if (demoted) {
+            priorityTargetsRef.current.delete(key);
+            pendingTargetsRef.current.set(key, demoted);
           }
         }
       }
@@ -449,26 +304,18 @@ export function useFilterEvaluationQueue({
         const liveFilterCfg = liveSnapshot?.config.filter ?? filterConfigRef.current;
 
         for (const key of dedupedKeys) {
-          if (priorityTargetsRef.current.has(key) || pendingTargetsRef.current.has(key)) {
-            continue;
-          }
+          if (priorityTargetsRef.current.has(key) || pendingTargetsRef.current.has(key)) continue;
           if (key.startsWith('addon:') && liveAddons) {
             const addonId = key.slice('addon:'.length);
             const matched = liveAddons.find((addon) => addon.id === addonId);
-            const excluded = liveSnapshot?.filterExclusions.some(
-              (entry) => entry.fingerprintValid && entry.addonId === addonId,
-            );
+            const excluded = liveSnapshot?.filterExclusions.some((e) => e.fingerprintValid && e.addonId === addonId);
             if (matched && !excluded && isAutomaticFilterTargetEnabled(key, liveFilterCfg)) {
               const candidate = buildAddonFilterTarget(matched);
-              if (canScheduleTarget(sig, candidate, false)) {
-                priorityTargetsRef.current.set(key, candidate);
-              }
+              if (canScheduleTarget(sig, candidate, false)) priorityTargetsRef.current.set(key, candidate);
             }
           } else {
             const registered = workshopRegistryRef.current.get(key);
-            if (registered && canScheduleTarget(sig, registered)) {
-              priorityTargetsRef.current.set(key, registered);
-            }
+            if (registered && canScheduleTarget(sig, registered)) priorityTargetsRef.current.set(key, registered);
           }
         }
       }
@@ -478,36 +325,19 @@ export function useFilterEvaluationQueue({
         const pendingTarget = pendingTargetsRef.current.get(key);
         if (pendingTarget) {
           pendingTargetsRef.current.delete(key);
-          if (!priorityTargetsRef.current.has(key)) {
-            priorityTargetsRef.current.set(key, pendingTarget);
-          }
+          if (!priorityTargetsRef.current.has(key)) priorityTargetsRef.current.set(key, pendingTarget);
         }
       }
       priorityTargetsRef.current = promoteKeyOrderInMap(priorityTargetsRef.current, urgentKeys);
-
       // Reorder front targets to the front of pendingTargetsRef (never demoting urgent items).
       pendingTargetsRef.current = promoteKeyOrderInMap(pendingTargetsRef.current, frontKeys);
-
       scheduleQueueFlushIfIdle();
     },
-    [
-      canScheduleTarget,
-      filterConfigRef,
-      latestSnapshotRef,
-      policySigRef,
-      scheduleQueueFlushIfIdle,
-      snapshotRef,
-      workshopRegistryRef,
-    ],
+    [canScheduleTarget, filterConfigRef, latestSnapshotRef, policySigRef, scheduleQueueFlushIfIdle, snapshotRef, workshopRegistryRef],
   );
 
   return {
-    enqueueTargets,
-    prioritizeFilterTargets,
-    resetQueueState,
-    clearFailedSigs,
-    deleteFailedSig,
-    deleteFailedSigsForTargetKeys,
-    removeQueuedTargetIfRev,
+    enqueueTargets, prioritizeFilterTargets, resetQueueState, clearFailedSigs,
+    deleteFailedSig, deleteFailedSigsForTargetKeys, removeQueuedTargetIfRev,
   };
 }

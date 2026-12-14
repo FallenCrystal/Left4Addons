@@ -13,9 +13,8 @@ import {
 import { useContentFilterContext } from '../../../state/ContentFilterContext';
 import {
   addonFilterKey,
-  hasFilterableWorkshopContent,
   matchesEvaluatedAddonTitle,
-  resolveCardFilterState,
+  resolveWorkshopCardFilter,
   resolveWorkshopVerdict,
   workshopFilterKey,
 } from '../../../utils/contentFilter';
@@ -39,7 +38,7 @@ export const WORKSHOP_TAGS = [
   'UI',
 ] as const;
 
-export interface WorkshopSearchParams {
+interface WorkshopSearchParams {
   query: string;
   fileType: WorkshopFileType;
   searchSource?: SearchSource;
@@ -50,21 +49,20 @@ export interface WorkshopSearchParams {
   retryNonce: number;
 }
 
-export interface WorkshopSearchError {
+interface WorkshopSearchError {
   unsupported: boolean;
   message: string;
 }
 
-export function isUntypedDirectWorkshopQuery(raw: string): boolean {
+function isUntypedDirectWorkshopQuery(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed) return false;
   if (extractWorkshopLinkId(trimmed) !== null) return true;
   const parsedId = extractWorkshopIdInput(trimmed);
-  if (parsedId === null) return false;
-  return trimmed.startsWith('#') || /^\d{6,}$/.test(trimmed);
+  return parsedId !== null && (trimmed.startsWith('#') || /^\d{6,}$/.test(trimmed));
 }
 
-export function isMalformedDirectWorkshopQuery(raw: string): boolean {
+function isMalformedDirectWorkshopQuery(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || extractWorkshopIdInput(trimmed) !== null) return false;
   return (
@@ -73,6 +71,24 @@ export function isMalformedDirectWorkshopQuery(raw: string): boolean {
     /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ||
     /^(?:www\.)?steamcommunity\.com(?:\/|$)/i.test(trimmed)
   );
+}
+
+function pushUniqueKey(keys: string[], seen: Set<string>, key: string): void {
+  if (!seen.has(key)) {
+    seen.add(key);
+    keys.push(key);
+  }
+}
+
+function resolveDepLocalAddon(
+  dep: WorkshopDependency,
+  localByWorkshopId: ReadonlyMap<string, AddonSummary>,
+  applyToLibrary: boolean,
+): AddonSummary | undefined {
+  const depTitle = dep.title?.trim();
+  if (!depTitle || !applyToLibrary) return undefined;
+  const depLocal = localByWorkshopId.get(dep.workshopId);
+  return depLocal && matchesEvaluatedAddonTitle(depLocal, depTitle) ? depLocal : undefined;
 }
 
 export function useWorkshopSearch(onSearch: (query: SearchQuery) => Promise<SearchResponse>) {
@@ -140,12 +156,11 @@ export function useWorkshopSearch(onSearch: (query: SearchQuery) => Promise<Sear
       })
       .catch((err) => {
         if (!active || seq !== searchSeqRef.current) return;
-        const unsupported = err instanceof IpcError && err.code === 'unsupported';
         setSearchResult({
           reqKey,
           response: null,
           error: {
-            unsupported,
+            unsupported: err instanceof IpcError && err.code === 'unsupported',
             message: formatErrorMessage(err),
           },
         });
@@ -189,21 +204,17 @@ export function useWorkshopSearch(onSearch: (query: SearchQuery) => Promise<Sear
 
   const clearQuery = useCallback(() => {
     setDraftQuery('');
-    setSearchParams((prev) => ({
-      ...prev,
-      query: '',
-      untypedDirect: false,
-      page: 1,
-    }));
+    setSearchParams((prev) => ({ ...prev, query: '', untypedDirect: false, page: 1 }));
   }, []);
 
   const retrySearch = useCallback(() => {
     setSearchParams((prev) => ({ ...prev, retryNonce: prev.retryNonce + 1 }));
   }, []);
 
-  const setSort = useCallback((sort: string) => {
-    setSearchParams((prev) => ({ ...prev, sort, page: 1 }));
-  }, []);
+  const setSort = useCallback(
+    (sort: string) => setSearchParams((prev) => ({ ...prev, sort, page: 1 })),
+    [],
+  );
 
   const setFileType = useCallback((next: WorkshopFileType) => {
     setSearchParams((prev) =>
@@ -229,13 +240,15 @@ export function useWorkshopSearch(onSearch: (query: SearchQuery) => Promise<Sear
     });
   }, []);
 
-  const setTag = useCallback((tag: string | undefined) => {
-    setSearchParams((prev) => ({ ...prev, tag, page: 1 }));
-  }, []);
+  const setTag = useCallback(
+    (tag: string | undefined) => setSearchParams((prev) => ({ ...prev, tag, page: 1 })),
+    [],
+  );
 
-  const setPage = useCallback((page: number) => {
-    setSearchParams((prev) => ({ ...prev, page }));
-  }, []);
+  const setPage = useCallback(
+    (page: number) => setSearchParams((prev) => ({ ...prev, page })),
+    [],
+  );
 
   return {
     draftQuery,
@@ -287,32 +300,26 @@ export function useWorkshopFilterSync({
   const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
   if (trackedFilterResetKey !== filterResetKey) {
     setTrackedFilterResetKey(filterResetKey);
-    if (showingFilteredCards) {
-      setShowingFilteredCards(false);
-    }
+    if (showingFilteredCards) setShowingFilteredCards(false);
   }
 
   // Use the fetched detail in the list as well so a visible item has a single scored revision.
   const displayedItems = useMemo(
-    () => (response?.items ?? []).map((item) =>
-      activeItem?.workshopId === item.workshopId ? activeItem : item,
-    ),
+    () =>
+      (response?.items ?? []).map((item) =>
+        activeItem?.workshopId === item.workshopId ? activeItem : item,
+      ),
     [activeItem, response?.items],
   );
 
   const prioritizedVisibleWorkshopKeysSig = useMemo(() => {
     const keys: string[] = [];
     const seen = new Set<string>();
-    const limit = 24;
     for (const item of displayedItems) {
-      if (keys.length >= limit) break;
+      if (keys.length >= 24) break;
       const verdict = resolveWorkshopVerdict(item, filterCtx);
       if (verdict === null || (verdict !== undefined && verdict.complete !== false)) continue;
-      const key = workshopFilterKey(item.workshopId);
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
+      pushUniqueKey(keys, seen, workshopFilterKey(item.workshopId));
     }
     return keys.join('\0');
   }, [displayedItems, filterCtx]);
@@ -321,40 +328,25 @@ export function useWorkshopFilterSync({
     if (!activeItem) return '';
     const keys: string[] = [];
     const seen = new Set<string>();
-    const pushKey = (key: string) => {
-      if (!seen.has(key)) {
-        seen.add(key);
-        keys.push(key);
-      }
-    };
-    pushKey(workshopFilterKey(activeItem.workshopId));
+    pushUniqueKey(keys, seen, workshopFilterKey(activeItem.workshopId));
     for (const dep of effectiveActiveDependencies) {
-      const depTitle = dep.title?.trim();
-      if (!depTitle) continue;
-      const depLocal = localByWorkshopId.get(dep.workshopId);
-      if (
-        filterConfig.applyToLibrary &&
-        depLocal &&
-        matchesEvaluatedAddonTitle(depLocal, depTitle)
-      ) {
-        pushKey(addonFilterKey(depLocal.id));
-      } else {
-        pushKey(workshopFilterKey(dep.workshopId));
-      }
+      if (!dep.title?.trim()) continue;
+      const depLocal = resolveDepLocalAddon(dep, localByWorkshopId, filterConfig.applyToLibrary);
+      pushUniqueKey(
+        keys,
+        seen,
+        depLocal ? addonFilterKey(depLocal.id) : workshopFilterKey(dep.workshopId),
+      );
     }
     return keys.join('\0');
   }, [activeItem, effectiveActiveDependencies, filterConfig.applyToLibrary, localByWorkshopId]);
 
   useEffect(() => {
-    if (activeItem) {
-      registerWorkshopItems([activeItem], { priority: 'urgent' });
-    }
+    if (activeItem) registerWorkshopItems([activeItem], { priority: 'urgent' });
     const visibleBatch = activeItem
       ? displayedItems.filter((item) => item !== activeItem)
       : displayedItems;
-    if (visibleBatch.length > 0) {
-      registerWorkshopItems(visibleBatch, { priority: 'front' });
-    }
+    if (visibleBatch.length > 0) registerWorkshopItems(visibleBatch, { priority: 'front' });
     if (activeItem && effectiveActiveDependencies.length > 0) {
       const covered = new Set<string>(displayedItems.map((item) => item.workshopId));
       covered.add(activeItem.workshopId);
@@ -362,14 +354,7 @@ export function useWorkshopFilterSync({
       for (const dep of effectiveActiveDependencies) {
         const depTitle = dep.title?.trim();
         if (!depTitle || covered.has(dep.workshopId)) continue;
-        const depLocal = localByWorkshopId.get(dep.workshopId);
-        if (
-          filterConfig.applyToLibrary &&
-          depLocal &&
-          matchesEvaluatedAddonTitle(depLocal, depTitle)
-        ) {
-          continue;
-        }
+        if (resolveDepLocalAddon(dep, localByWorkshopId, filterConfig.applyToLibrary)) continue;
         covered.add(dep.workshopId);
         depStubs.push({
           workshopId: dep.workshopId,
@@ -420,20 +405,18 @@ export function useWorkshopFilterSync({
   const { visibleItems, filteredOutCount } = useMemo(() => {
     let hiddenCount = 0;
     const out: WorkshopItemRecord[] = [];
+    const lookup = {
+      filterConfig,
+      verdicts,
+      evaluatedRevisions,
+      exclusionsByAddonId: filterCtx.exclusionsByAddonId,
+      failedTargetKeys,
+    };
     for (const item of displayedItems) {
-      const key = workshopFilterKey(item.workshopId);
-      const state = resolveCardFilterState({
-        config: filterConfig,
-        scope: 'workshop',
-        verdict: resolveWorkshopVerdict(item, { verdicts, evaluatedRevisions }),
-        hasTargetFailed: failedTargetKeys.has(key),
-        hasContent: hasFilterableWorkshopContent(item),
-      });
+      const state = resolveWorkshopCardFilter(item, lookup);
       if (state.hiddenCard) {
         hiddenCount += 1;
-        if (!showingFilteredCards) {
-          continue;
-        }
+        if (!showingFilteredCards) continue;
       }
       out.push(item);
     }
@@ -443,6 +426,7 @@ export function useWorkshopFilterSync({
     filterConfig,
     verdicts,
     evaluatedRevisions,
+    filterCtx.exclusionsByAddonId,
     failedTargetKeys,
     showingFilteredCards,
   ]);

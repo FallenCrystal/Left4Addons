@@ -41,28 +41,26 @@ impl ConnectStateGuard {
     }
 }
 
+fn reset_connecting_state(meta: &mut ConnectionMeta) {
+    if matches!(
+        meta.state,
+        SteamConnectionState::Connecting | SteamConnectionState::Reconnecting
+    ) {
+        meta.state = SteamConnectionState::Disconnected;
+    }
+}
+
 impl Drop for ConnectStateGuard {
     fn drop(&mut self) {
         if self.completed {
             return;
         }
         if let Ok(mut meta) = self.meta.try_write() {
-            if matches!(
-                meta.state,
-                SteamConnectionState::Connecting | SteamConnectionState::Reconnecting
-            ) {
-                meta.state = SteamConnectionState::Disconnected;
-            }
+            reset_connecting_state(&mut meta);
         } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let meta = Arc::clone(&self.meta);
             handle.spawn(async move {
-                let mut m = meta.write().await;
-                if matches!(
-                    m.state,
-                    SteamConnectionState::Connecting | SteamConnectionState::Reconnecting
-                ) {
-                    m.state = SteamConnectionState::Disconnected;
-                }
+                reset_connecting_state(&mut *meta.write().await);
             });
         }
     }
@@ -107,10 +105,7 @@ impl SteamCmInner {
         let server_list = match self.ensure_server_list().await {
             Ok(s) => s,
             Err(err) => {
-                let mut m = self.meta.write().await;
-                m.state = SteamConnectionState::Error;
-                m.last_error = Some(err.to_string());
-                state_guard.disarm();
+                self.set_connect_error(&mut state_guard, &err).await;
                 return Err(err);
             }
         };
@@ -158,13 +153,17 @@ impl SteamCmInner {
                     error = %err,
                     "Failed to establish Steam CM session"
                 );
-                let mut m = self.meta.write().await;
-                m.state = SteamConnectionState::Error;
-                m.last_error = Some(err.to_string());
-                state_guard.disarm();
+                self.set_connect_error(&mut state_guard, &err).await;
                 Err(err)
             }
         }
+    }
+
+    async fn set_connect_error(&self, state_guard: &mut ConnectStateGuard, err: &anyhow::Error) {
+        let mut m = self.meta.write().await;
+        m.state = SteamConnectionState::Error;
+        m.last_error = Some(err.to_string());
+        state_guard.disarm();
     }
 
     async fn record_connected(&self, conn: &Connection) {

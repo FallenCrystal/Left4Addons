@@ -1,7 +1,5 @@
 use super::*;
 use crate::mirror::tests::support::settle_keep_alive_pool;
-use crate::steam::MockSteamBridge;
-use crate::workshop::{SourceRoutingPolicy, WorkshopResolver};
 use l4a_logging::http::AuditedSend;
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -108,37 +106,18 @@ async fn covers_and_routed_requests_reuse_tcp_keep_alive_connections() {
     let dir = tempdir().unwrap();
     let loading = dir.path().join("addons");
     fs::create_dir_all(&loading).unwrap();
-    let mirror = Arc::new(MirrorRouter::from_rules(vec![
-        serde_json::from_value(serde_json::json!({
+    let mirror = make_test_mirror(serde_json::json!([
+        {
             "rules": "images.steamusercontent.com",
             "target": addr.to_string(),
-        }))
-        .unwrap(),
-        serde_json::from_value(serde_json::json!({
+        },
+        {
             "rules": "192.168.0.1",
             "target": addr.to_string(),
             "insecure-tls": true,
-        }))
-        .unwrap(),
+        }
     ]));
-    mirror.set_no_proxy_for_testing(true);
-    let engine = L4aEngine::with_dependencies(
-        AppPaths::from_runtime_dir(dir.path().join("runtime")),
-        Arc::new(LocalDb::open_in_memory().unwrap()),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: false,
-            ..Default::default()
-        },
-        mirror,
-        Arc::new(MockSteamBridge::new(false)),
-        Arc::new(WorkshopResolver::new(
-            Vec::new(),
-            SourceRoutingPolicy::default(),
-        )),
-        Arc::new(NullEventSink),
-    )
-    .unwrap();
+    let engine = make_test_engine(dir.path().join("runtime"), &loading, false, mirror);
 
     // 1. Multiple cover fetches share a single keep-alive TCP connection.
     for idx in 1..=3 {
@@ -207,42 +186,20 @@ async fn shared_mirror_router_does_not_override_engine_https_only_policy() {
     fs::create_dir_all(&loading).unwrap();
 
     let shared_mirror = Arc::new(MirrorRouter::empty());
-    let strict_engine = L4aEngine::with_dependencies(
-        AppPaths::from_runtime_dir(dir.path().join("runtime-strict")),
-        Arc::new(LocalDb::open_in_memory().unwrap()),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: true,
-            ..Default::default()
-        },
+    let strict_engine = make_test_engine(
+        dir.path().join("runtime-strict"),
+        &loading,
+        true,
         Arc::clone(&shared_mirror),
-        Arc::new(MockSteamBridge::new(false)),
-        Arc::new(WorkshopResolver::new(
-            Vec::new(),
-            SourceRoutingPolicy::default(),
-        )),
-        Arc::new(NullEventSink),
-    )
-    .unwrap();
+    );
 
     // Second engine sharing the same MirrorRouter flips shared_mirror to https_only = false.
-    let permissive_engine = L4aEngine::with_dependencies(
-        AppPaths::from_runtime_dir(dir.path().join("runtime-permissive")),
-        Arc::new(LocalDb::open_in_memory().unwrap()),
-        AppConfig {
-            loading_dir: loading.to_string_lossy().into_owned(),
-            https_only: false,
-            ..Default::default()
-        },
+    let permissive_engine = make_test_engine(
+        dir.path().join("runtime-permissive"),
+        &loading,
+        false,
         Arc::clone(&shared_mirror),
-        Arc::new(MockSteamBridge::new(false)),
-        Arc::new(WorkshopResolver::new(
-            Vec::new(),
-            SourceRoutingPolicy::default(),
-        )),
-        Arc::new(NullEventSink),
-    )
-    .unwrap();
+    );
 
     // Strict engine MUST still reject plain HTTP even though shared_mirror was mutated.
     assert!(strict_engine

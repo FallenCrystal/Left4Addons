@@ -1,8 +1,8 @@
 use super::mutations::publish_addon_path_with_chunks;
 use super::naming::{build_target_vpk_name_in_dir, sanitize_vpk_filename_with_options};
 use super::{
-    addon_path, addons_by_id, append_os_suffix, companion_dir_chunks, dir_vpk_chunk_stem,
-    find_addon, refresh_batch, require_free, run_batch, strip_leading_bracket_prefixes,
+    addon_path, addons_by_id, append_os_suffix, companion_dir_chunks, find_addon,
+    map_companion_chunks, refresh_batch, require_free, run_batch, strip_leading_bracket_prefixes,
     target_conflict,
 };
 use crate::db::LocalDb;
@@ -199,24 +199,8 @@ pub(crate) fn apply_renames_checked(
             return Ok(false);
         };
         check(id)?;
-        let companion_pairs = if !companions.is_empty() {
-            let target_dir = plan
-                .target
-                .parent()
-                .ok_or_else(|| CoreError::InvalidInput("无效目标目录".into()))?;
-            let stem = dir_vpk_chunk_stem(&plan.target).ok_or_else(|| {
-                CoreError::InvalidInput("多卷目录包仅支持重命名为 *_dir.vpk".into())
-            })?;
-            companions
-                .into_iter()
-                .map(|(idx_suffix, chunk_src)| {
-                    let chunk_dst = target_dir.join(format!("{stem}_{idx_suffix}.vpk"));
-                    (chunk_src, chunk_dst)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let companion_pairs = map_companion_chunks(companions, &plan.target)
+            .ok_or_else(|| CoreError::InvalidInput("多卷目录包仅支持重命名为 *_dir.vpk".into()))?;
         let mut updated = plan.addon.clone();
         updated.current_file_name = Some(plan.vpk_name);
         updated.current_path = Some(plan.target.to_string_lossy().into_owned());

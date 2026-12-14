@@ -3,23 +3,14 @@ import { useTranslation } from 'react-i18next';
 import { Trash2, X } from 'lucide-react';
 import type { TaskRecord } from '../../../api/ipc';
 import type { LiveDownloadState } from '../../../state/useAppController';
-import {
-  formatBytes,
-  formatSpeed,
-  formatTimestamp,
-  translateBackendMessage,
-} from '../../../utils/format';
+import { formatBytes, formatSpeed, formatTimestamp, translateBackendMessage } from '../../../utils/format';
 import { Button, IconButton, LinearProgress } from '../../m3/primitives';
 
 export interface TaskQueueSectionsProps {
   activeList: LiveDownloadState[];
   activeTasksByWid: ReadonlyMap<string, TaskRecord>;
   historyTasks: TaskRecord[];
-  resolveSafeWidTitle: (
-    wid: string,
-    rawFallback?: string | null,
-    addonId?: string,
-  ) => string | undefined;
+  resolveSafeWidTitle: (wid: string, rawFallback?: string | null, addonId?: string) => string | undefined;
   onCancelDownload: (workshopId: string) => void;
   onClearTask: (taskId: string) => Promise<boolean> | void;
   onClearFinishedTasks: () => Promise<number> | void;
@@ -40,12 +31,7 @@ export function TaskQueueSections({
 
   const handleClearTask = useCallback(
     async (taskId: string) => {
-      setClearingIds((prev) => {
-        if (prev.has(taskId)) return prev;
-        const next = new Set(prev);
-        next.add(taskId);
-        return next;
-      });
+      setClearingIds((prev) => (prev.has(taskId) ? prev : new Set([...prev, taskId])));
       try {
         await onClearTask(taskId);
       } finally {
@@ -93,26 +79,18 @@ export function TaskQueueSections({
               : isQueued
                 ? t('tasks.status.queued')
                 : `${dl.percent}%`;
-            const progressLabel = resolvedTitle ?? `#${dl.workshopId}`;
 
             return (
               <div key={dl.workshopId} className="l4a-section-card" style={{ padding: 14, gap: 8 }}>
                 <div
                   className="l4a-row-wrap"
-                  style={{
-                    justifyContent: 'space-between',
-                    flexWrap: 'nowrap',
-                    alignItems: 'flex-start',
-                  }}
+                  style={{ justifyContent: 'space-between', flexWrap: 'nowrap', alignItems: 'flex-start' }}
                 >
                   <div className="l4a-list-main" style={{ gap: 2 }}>
                     {resolvedTitle ? (
                       <>
                         <span className="md-title-small l4a-truncate">{resolvedTitle}</span>
-                        <span
-                          className="md-body-small md-mono"
-                          style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                        >
+                        <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                           #{dl.workshopId}
                         </span>
                       </>
@@ -135,21 +113,13 @@ export function TaskQueueSections({
                 <LinearProgress
                   value={dl.percent}
                   indeterminate={dl.cancelling || isQueued || dl.percent === 0}
-                  label={progressLabel}
+                  label={resolvedTitle ?? `#${dl.workshopId}`}
                 />
                 <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-                  <span
-                    className="md-body-small"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
-                    {dl.total
-                      ? `${formatBytes(dl.downloaded)} / ${formatBytes(dl.total)}`
-                      : formatBytes(dl.downloaded)}
+                  <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
+                    {dl.total ? `${formatBytes(dl.downloaded)} / ${formatBytes(dl.total)}` : formatBytes(dl.downloaded)}
                   </span>
-                  <span
-                    className="md-body-small md-mono"
-                    style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                  >
+                  <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                     {dl.hasProgress && !isQueued ? formatSpeed(dl.speedBps) : ''}
                   </span>
                 </div>
@@ -162,10 +132,7 @@ export function TaskQueueSections({
       {historyTasks.length > 0 && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
           <div className="l4a-row-wrap" style={{ justifyContent: 'space-between' }}>
-            <span
-              className="md-label-medium"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
+            <span className="md-label-medium" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
               {t('tasks.history')}
             </span>
             {hasClearableTasks && (
@@ -192,31 +159,21 @@ export function TaskQueueSections({
                       : 'surface';
               const canClear = task.status !== 'running' && task.status !== 'queued';
               const resolvedTitle =
-                task.kind === 'download'
-                  ? resolveSafeWidTitle(task.targetId, task.targetTitle)
-                  : undefined;
-              const translatedError = task.error
-                ? translateBackendMessage(task.error, t)
-                : undefined;
-              const detailText = translatedError || task.message || formatTimestamp(task.updatedAt);
+                task.kind === 'download' ? resolveSafeWidTitle(task.targetId, task.targetTitle) : undefined;
+              const detailText =
+                (task.error ? translateBackendMessage(task.error, t) : undefined) ||
+                task.message ||
+                formatTimestamp(task.updatedAt);
+
               return (
-                <div
-                  key={task.id}
-                  className="l4a-list-row"
-                  style={{ minHeight: 56, cursor: 'default' }}
-                >
+                <div key={task.id} className="l4a-list-row" style={{ minHeight: 56, cursor: 'default' }}>
                   <div className="l4a-list-main">
-                    {resolvedTitle && (
-                      <span className="md-title-small l4a-truncate">{resolvedTitle}</span>
-                    )}
+                    {resolvedTitle && <span className="md-title-small l4a-truncate">{resolvedTitle}</span>}
                     <div className="l4a-row-wrap">
                       <span className={resolvedTitle ? 'md-body-small' : 'md-title-small'}>
                         {t(`tasks.kind.${task.kind}`)}
                       </span>
-                      <span
-                        className="md-body-small md-mono"
-                        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-                      >
+                      <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                         {task.kind === 'download' ? `#${task.targetId}` : task.targetId}
                       </span>
                     </div>

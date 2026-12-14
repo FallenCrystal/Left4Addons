@@ -196,6 +196,16 @@ pub(crate) fn decode_set_model_bone_cache_destroy(
     None
 }
 
+#[inline]
+fn match_cmp_dword_zero(code: &[u8], off: usize, expected_disp: usize) -> bool {
+    code.get(off) == Some(&0x83)
+        && code
+            .get(off + 1)
+            .is_some_and(|b| (0xB8..=0xBF).contains(b) && (b & 0x07) != 0x04)
+        && read_u32_le(code, off + 2) == Some(expected_disp as u32)
+        && code.get(off + 6) == Some(&0x00)
+}
+
 /// Decodes `CDynamicProp::m_BoneFollowerManager` (`+0x1598`), `CBoneFollowerManager::DestroyBoneFollowers`,
 /// `CDynamicProp::CreateBoneFollowers`, and optional `CBoneFollower` `FSOLID_NOT_SOLID` sync offsets
 /// by cross-checking `CDynamicProp::UpdateOnRemove` (`slot 115`) against `CDynamicProp::CreateVPhysics` (`slot 163`).
@@ -208,77 +218,56 @@ pub(crate) fn decode_dynamic_prop_bone_followers(
 ) -> Option<DecodedPropBoneFollowers> {
     // 1. `CDynamicProp::UpdateOnRemove`: `lea ecx, [base_reg + mgr_off]; call DestroyBoneFollowers`
     let upd_end = upd_remove_code.len().min(0x28);
-    let mut destroy_match = None;
-    for off in 0..upd_end.saturating_sub(11) {
-        if upd_remove_code[off] != 0x8D {
-            continue;
-        }
-        let modrm = upd_remove_code[off + 1];
-        // `mod == 0b10`, `reg == ECX (1)`, `rm != ESP (4)` -> `(modrm & 0xF8) == 0x88`
-        if (modrm & 0xF8) != 0x88 || (modrm & 0x07) == 0x04 {
-            continue;
-        }
-        let mgr_off = read_u32_le(upd_remove_code, off + 2)? as usize;
-        if !(0x400..=0x4000).contains(&mgr_off) || !mgr_off.is_multiple_of(4) {
-            continue;
-        }
-        if let Some(destroy_va) = decode_e8_rel32(upd_remove_va, upd_remove_code, off + 6, bounds) {
-            destroy_match = Some((mgr_off, destroy_va));
-            break;
-        }
-    }
-    let (bone_follower_mgr_offset, destroy_bone_followers_va) = destroy_match?;
+    let (bone_follower_mgr_offset, destroy_bone_followers_va) = (0..upd_end.saturating_sub(11))
+        .find_map(|off| {
+            let modrm = *upd_remove_code.get(off + 1)?;
+            // `mod == 0b10`, `reg == ECX (1)`, `rm != ESP (4)` -> `(modrm & 0xF8) == 0x88`
+            if upd_remove_code[off] != 0x8D || (modrm & 0xF8) != 0x88 || (modrm & 0x07) == 0x04 {
+                return None;
+            }
+            let mgr_off = read_u32_le(upd_remove_code, off + 2)? as usize;
+            if !(0x400..=0x4000).contains(&mgr_off) || !mgr_off.is_multiple_of(4) {
+                return None;
+            }
+            decode_e8_rel32(upd_remove_va, upd_remove_code, off + 6, bounds)
+                .map(|destroy_va| (mgr_off, destroy_va))
+        })?;
 
     // 2. `CDynamicProp::CreateVPhysics`: `call CreateBoneFollowers; cmp dword ptr [reg + mgr_off], 0`
     let vphys_end = create_vphys_code.len().min(0xE0);
-    let mut create_bone_followers_va = None;
-    let mut after_create_call = 0usize;
-    for off in 0..vphys_end.saturating_sub(12) {
-        let Some(cand_va) = decode_e8_rel32(create_vphys_va, create_vphys_code, off, bounds) else {
-            continue;
-        };
-        let cmp_off = off + 5;
-        if create_vphys_code.get(cmp_off) == Some(&0x83)
-            && (0xB8..=0xBF).contains(create_vphys_code.get(cmp_off + 1)?)
-            && (create_vphys_code[cmp_off + 1] & 0x07) != 0x04
-            && read_u32_le(create_vphys_code, cmp_off + 2)? as usize == bone_follower_mgr_offset
-            && create_vphys_code.get(cmp_off + 6) == Some(&0x00)
-        {
-            create_bone_followers_va = Some(cand_va);
-            after_create_call = cmp_off + 7;
-            break;
-        }
-    }
-    let create_bone_followers_va = create_bone_followers_va?;
+    let (create_bone_followers_va, after_create_call) = (0..vphys_end.saturating_sub(12))
+        .find_map(|off| {
+            let cand_va = decode_e8_rel32(create_vphys_va, create_vphys_code, off, bounds)?;
+            match_cmp_dword_zero(create_vphys_code, off + 5, bone_follower_mgr_offset)
+                .then_some((cand_va, off + 12))
+        })?;
 
     // 3. Optional `CBoneFollower` `FSOLID_NOT_SOLID (0x04)` sync pattern in `CreateVPhysics`:
     //    `0F B7 81 <solid_flags_off> / 81 C1 <collision_off> / 83 C8 04 / 50 / E8 <SetSolidFlags>`
-    let mut solid_sync = None;
-    for off in after_create_call..vphys_end.saturating_sub(22) {
-        if create_vphys_code.get(off..off + 3) == Some(&[0x0F, 0xB7, 0x81])
-            && create_vphys_code.get(off + 7..off + 9) == Some(&[0x81, 0xC1])
-            && create_vphys_code.get(off + 13..off + 17) == Some(&[0x83, 0xC8, 0x04, 0x50])
+    let solid_sync = (after_create_call..vphys_end.saturating_sub(22)).find_map(|off| {
+        if create_vphys_code.get(off..off + 3) != Some(&[0x0F, 0xB7, 0x81])
+            || create_vphys_code.get(off + 7..off + 9) != Some(&[0x81, 0xC1])
+            || create_vphys_code.get(off + 13..off + 17) != Some(&[0x83, 0xC8, 0x04, 0x50])
         {
-            let solid_flags_entity_offset = read_u32_le(create_vphys_code, off + 3)? as usize;
-            let collision_offset = read_u32_le(create_vphys_code, off + 9)? as usize;
-            if (0x80..=0x800).contains(&collision_offset)
-                && collision_offset.is_multiple_of(4)
-                && solid_flags_entity_offset > collision_offset
-                && (solid_flags_entity_offset - collision_offset) <= 0x80
-            {
-                if let Some(set_solid_flags_va) =
-                    decode_e8_rel32(create_vphys_va, create_vphys_code, off + 17, bounds)
-                {
-                    solid_sync = Some(DecodedFollowerSolidSync {
-                        collision_offset,
-                        solid_flags_entity_offset,
-                        set_solid_flags_va,
-                    });
-                    break;
-                }
-            }
+            return None;
         }
-    }
+        let solid_flags_entity_offset = read_u32_le(create_vphys_code, off + 3)? as usize;
+        let collision_offset = read_u32_le(create_vphys_code, off + 9)? as usize;
+        if !(0x80..=0x800).contains(&collision_offset)
+            || !collision_offset.is_multiple_of(4)
+            || solid_flags_entity_offset <= collision_offset
+            || (solid_flags_entity_offset - collision_offset) > 0x80
+        {
+            return None;
+        }
+        let set_solid_flags_va =
+            decode_e8_rel32(create_vphys_va, create_vphys_code, off + 17, bounds)?;
+        Some(DecodedFollowerSolidSync {
+            collision_offset,
+            solid_flags_entity_offset,
+            set_solid_flags_va,
+        })
+    });
 
     Some(DecodedPropBoneFollowers {
         bone_follower_mgr_offset,
@@ -292,17 +281,7 @@ pub(crate) fn decode_dynamic_prop_bone_followers(
 /// in its opening basic block (`server.dll+0x1969D7`).
 pub(crate) fn verify_create_bone_followers_prologue(code: &[u8], expected_mgr_off: usize) -> bool {
     let end = code.len().min(0x20);
-    for off in 0..end.saturating_sub(7) {
-        if code[off] == 0x83
-            && (0xB8..=0xBF).contains(&code[off + 1])
-            && (code[off + 1] & 0x07) != 0x04
-            && read_u32_le(code, off + 2) == Some(expected_mgr_off as u32)
-            && code[off + 6] == 0x00
-        {
-            return true;
-        }
-    }
-    false
+    (0..end.saturating_sub(7)).any(|off| match_cmp_dword_zero(code, off, expected_mgr_off))
 }
 
 #[cfg(test)]

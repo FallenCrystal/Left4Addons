@@ -2,6 +2,30 @@ use crate::ops::strip_vpk_stem;
 use l4a_protocol::{AddonSummary, FilterEvaluationTarget};
 use sha2::{Digest, Sha256};
 
+fn addon_description(addon: &AddonSummary) -> Option<&str> {
+    addon
+        .addon_info
+        .get("addondescription")
+        .or_else(|| addon.addon_info.get("description"))
+        .map(String::as_str)
+}
+
+fn hash_field(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update(bytes);
+    hasher.update(b"\0");
+}
+
+fn hash_opt_str(hasher: &mut Sha256, val: Option<&str>) {
+    hash_field(hasher, val.unwrap_or("").as_bytes());
+}
+
+fn hash_opt_u64(hasher: &mut Sha256, val: Option<u64>) {
+    if let Some(v) = val {
+        hasher.update(v.to_le_bytes());
+    }
+    hasher.update(b"\0");
+}
+
 pub fn collect_addon_image_sources(addon: &AddonSummary) -> Vec<String> {
     let mut urls: Vec<String> = Vec::new();
     let mut push_unique = |val: Option<&str>| {
@@ -57,26 +81,18 @@ fn addon_filter_title(addon: &AddonSummary) -> String {
 }
 
 pub fn build_addon_filter_target(addon: &AddonSummary) -> FilterEvaluationTarget {
-    let image_sources = collect_addon_image_sources(addon);
-    let title = addon_filter_title(addon);
-    let description = addon
-        .addon_info
-        .get("addondescription")
-        .or_else(|| addon.addon_info.get("description"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let revision_hint = build_addon_revision_hint(addon);
-
     FilterEvaluationTarget {
         target_key: format!("addon:{}", addon.id.as_str()),
         addon_id: Some(addon.id.clone()),
         workshop_id: addon.workshop_id,
-        title,
-        description,
+        title: addon_filter_title(addon),
+        description: addon_description(addon)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned),
         tags: addon.categories.clone(),
-        image_sources,
-        revision_hint: Some(revision_hint),
+        image_sources: collect_addon_image_sources(addon),
+        revision_hint: Some(build_addon_revision_hint(addon)),
         bypass_cache: false,
     }
 }
@@ -84,12 +100,7 @@ pub fn build_addon_filter_target(addon: &AddonSummary) -> FilterEvaluationTarget
 pub fn build_addon_revision_hint(addon: &AddonSummary) -> String {
     let image_sources = collect_addon_image_sources(addon);
     let title = addon_filter_title(addon);
-    let description = addon
-        .addon_info
-        .get("addondescription")
-        .or_else(|| addon.addon_info.get("description"))
-        .map(|s| s.trim())
-        .unwrap_or("");
+    let description = addon_description(addon).map(str::trim).unwrap_or("");
     format!(
         "v2:{}:{}:{}:{}:{}:{}:{}",
         addon.content_hash.as_deref().unwrap_or(""),
@@ -105,48 +116,30 @@ pub fn build_addon_revision_hint(addon: &AddonSummary) -> String {
 pub fn compute_addon_state_sig(addon: &AddonSummary) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"l4a-addon-state-v1\0");
-    hasher.update(addon.id.as_str().as_bytes());
-    hasher.update(b"\0");
-    if let Some(wid) = addon.workshop_id {
-        hasher.update(wid.as_u64().to_le_bytes());
-    }
-    hasher.update(b"\0");
-    hasher.update(
+    hash_field(&mut hasher, addon.id.as_str().as_bytes());
+    hash_opt_u64(&mut hasher, addon.workshop_id.map(|w| w.as_u64()));
+    hash_field(
+        &mut hasher,
         serde_json::to_string(&addon.install_state)
             .unwrap_or_default()
             .as_bytes(),
     );
-    hasher.update(b"\0");
-    hasher.update(addon.content_hash.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
+    hash_opt_str(&mut hasher, addon.content_hash.as_deref());
     hasher.update(addon.file_size.to_le_bytes());
     hasher.update(addon.local_time_updated.unwrap_or(-1).to_le_bytes());
     hasher.update(addon.remote_time_updated.unwrap_or(-1).to_le_bytes());
-    hasher.update(addon.title.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(addon.current_file_name.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(addon.addon_title.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(addon.workshop_title.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    let desc = addon
-        .addon_info
-        .get("addondescription")
-        .or_else(|| addon.addon_info.get("description"))
-        .map(String::as_str)
-        .unwrap_or("");
-    hasher.update(desc.as_bytes());
-    hasher.update(b"\0");
+    hash_field(&mut hasher, addon.title.as_bytes());
+    hash_opt_str(&mut hasher, addon.current_file_name.as_deref());
+    hash_opt_str(&mut hasher, addon.addon_title.as_deref());
+    hash_opt_str(&mut hasher, addon.workshop_title.as_deref());
+    hash_opt_str(&mut hasher, addon_description(addon));
     for cat in &addon.categories {
         hasher.update(cat.as_bytes());
         hasher.update(b"\x1f");
     }
     hasher.update(b"\0");
-    hasher.update(addon.cover_image.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
-    hasher.update(addon.local_cover_image.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
+    hash_opt_str(&mut hasher, addon.cover_image.as_deref());
+    hash_opt_str(&mut hasher, addon.local_cover_image.as_deref());
     for map in &addon.maps {
         hasher.update(map.code.as_bytes());
         hasher.update(b"\x1e");
@@ -198,20 +191,11 @@ pub(super) fn indexed_image_sources(
 pub fn compute_content_signature(target: &FilterEvaluationTarget, max_images: usize) -> String {
     let mut hasher = Sha256::new();
     hasher.update(b"l4a-filter-content-v2\0");
-    hasher.update(target.target_key.as_bytes());
-    hasher.update(b"\0");
-    if let Some(ref aid) = target.addon_id {
-        hasher.update(aid.as_str().as_bytes());
-    }
-    hasher.update(b"\0");
-    if let Some(wid) = target.workshop_id {
-        hasher.update(wid.as_u64().to_le_bytes());
-    }
-    hasher.update(b"\0");
-    hasher.update(target.title.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(target.description.as_deref().unwrap_or("").as_bytes());
-    hasher.update(b"\0");
+    hash_field(&mut hasher, target.target_key.as_bytes());
+    hash_opt_str(&mut hasher, target.addon_id.as_ref().map(|a| a.as_str()));
+    hash_opt_u64(&mut hasher, target.workshop_id.map(|w| w.as_u64()));
+    hash_field(&mut hasher, target.title.as_bytes());
+    hash_opt_str(&mut hasher, target.description.as_deref());
     for tag in &target.tags {
         hasher.update(tag.as_bytes());
         hasher.update(b"\x1f");

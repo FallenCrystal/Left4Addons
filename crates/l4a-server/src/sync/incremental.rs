@@ -1,4 +1,4 @@
-use super::CatalogSyncCoordinator;
+use super::{is_terminal_cursor, CatalogSyncCoordinator};
 use crate::db::{STATE_INCREMENTAL_SCAN, STATE_REMOTE_WORKSHOP_TOTAL};
 use crate::upstream::{
     WorkshopObservation, MATCHING_FILE_TYPE_COLLECTIONS, MATCHING_FILE_TYPE_ITEMS,
@@ -134,11 +134,9 @@ impl CatalogSyncCoordinator {
                 .is_some_and(|(oldest, checkpoint)| oldest < checkpoint);
             total_upserted += self.apply_incremental_outcomes(page.outcomes).await?;
 
-            let next = page.next_cursor.filter(|cursor| {
-                !cursor.is_empty()
-                    && !cursor.eq_ignore_ascii_case("done")
-                    && !cursor.eq_ignore_ascii_case("null")
-            });
+            let next = page
+                .next_cursor
+                .filter(|cursor| !is_terminal_cursor(cursor));
             let stalled = !past_boundary
                 && next
                     .as_deref()

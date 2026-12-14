@@ -1,23 +1,14 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  Activity,
-  AlertCircle,
-  Check,
-  ExternalLink,
-  Play,
-  RefreshCw,
-  Square,
-  Terminal,
-} from 'lucide-react';
+import { Activity, AlertCircle, Check, ExternalLink, Play, RefreshCw, Square, Terminal } from 'lucide-react';
 import {
   LEFT4FILTERS_DOCS_URL,
   type AppConfig,
   type ClientFilterConfig,
   type LocalFilterStatus,
 } from '../../../api/ipc';
-import { Button, Callout, Switch, TextField } from '../../m3/primitives';
-import { SettingRow } from './SettingPrimitives';
+import { Button, Callout, TextField } from '../../m3/primitives';
+import { SettingSwitchRow } from './SettingPrimitives';
 
 function formatWorkerModelSummary(status: LocalFilterStatus): string | null {
   const parts = [status.modelName, status.modelVersion, status.visionProvider].filter(Boolean);
@@ -33,10 +24,7 @@ export interface FilterWorkerCardProps {
   onUpdateFilter: (updater: (curr: ClientFilterConfig) => ClientFilterConfig) => void;
   onSaveDraftFirst: () => Promise<AppConfig | null>;
   onRefreshLocalStatus: () => Promise<LocalFilterStatus | null>;
-  onTestLocalCommand: (
-    command: string,
-    workingDir?: string | null,
-  ) => Promise<LocalFilterStatus | null>;
+  onTestLocalCommand: (command: string, workingDir?: string | null) => Promise<LocalFilterStatus | null>;
   onOpenExternalUrl?: (url: string) => unknown;
   onStartLocalService: () => Promise<LocalFilterStatus | null>;
   onStopLocalService: () => Promise<LocalFilterStatus | null>;
@@ -80,30 +68,18 @@ export function FilterWorkerCard({
     const workingDir = filter.localWorkingDir?.trim() || null;
     setLastPing(null);
     const result = await onTestLocalCommand(command, workingDir);
-    if (result) {
-      setLastPing({
-        command,
-        workingDir: workingDir ?? '',
-        status: result,
-      });
-    }
+    if (result) setLastPing({ command, workingDir: workingDir ?? '', status: result });
   };
 
   const handleStartLocalService = async () => {
     if (!hasLocalCommand) return;
-    if (dirty) {
-      const saved = await onSaveDraftFirst();
-      if (!saved) return;
-    }
+    if (dirty && !(await onSaveDraftFirst())) return;
     await onStartLocalService();
   };
 
   const handleOpenDocs = () => {
-    if (onOpenExternalUrl) {
-      void onOpenExternalUrl(LEFT4FILTERS_DOCS_URL);
-      return;
-    }
-    window.open(LEFT4FILTERS_DOCS_URL, '_blank', 'noopener,noreferrer');
+    if (onOpenExternalUrl) void onOpenExternalUrl(LEFT4FILTERS_DOCS_URL);
+    else window.open(LEFT4FILTERS_DOCS_URL, '_blank', 'noopener,noreferrer');
   };
 
   return (
@@ -124,10 +100,7 @@ export function FilterWorkerCard({
         </Button>
       </div>
 
-      <span
-        className="md-body-small"
-        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-      >
+      <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
         {t('filter.settings.localCommandHint')}
       </span>
 
@@ -162,29 +135,18 @@ export function FilterWorkerCard({
               )}
             </div>
             {localStatus.runningPid && (
-              <span
-                className="md-body-small md-mono"
-                style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-              >
+              <span className="md-body-small md-mono" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
                 PID {localStatus.runningPid}
               </span>
             )}
           </div>
-
           {localStatus.stageMessage && (
-            <span
-              className="md-body-small"
-              style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-            >
+            <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
               {localStatus.stageMessage}
             </span>
           )}
-
           {localStatus.lastError && (
-            <Callout
-              tone="error"
-              icon={<AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />}
-            >
+            <Callout tone="error" icon={<AlertCircle size={14} style={{ flexShrink: 0, marginTop: 2 }} />}>
               <span className="md-body-small selectable">{localStatus.lastError}</span>
             </Callout>
           )}
@@ -197,45 +159,24 @@ export function FilterWorkerCard({
         value={filter.localCommand}
         onChange={(e) => onUpdateFilter((curr) => ({ ...curr, localCommand: e.target.value }))}
       />
-
       <TextField
         label={t('filter.settings.localWorkingDirInput')}
         placeholder={t('filter.settings.localWorkingDirPlaceholder')}
         value={filter.localWorkingDir ?? ''}
-        onChange={(e) =>
-          onUpdateFilter((curr) => ({
-            ...curr,
-            localWorkingDir: e.target.value || null,
-          }))
-        }
+        onChange={(e) => onUpdateFilter((curr) => ({ ...curr, localWorkingDir: e.target.value || null }))}
       />
-
-      <span
-        className="md-body-small"
-        style={{ color: 'var(--md-sys-color-on-surface-variant)' }}
-      >
+      <span className="md-body-small" style={{ color: 'var(--md-sys-color-on-surface-variant)' }}>
         {t('filter.settings.localFlagsTip')}
       </span>
 
-      <SettingRow label={t('filter.settings.autoStartService')}>
-        <Switch
-          checked={filter.autoStartLocalService}
-          label={t('filter.settings.autoStartService')}
-          onChange={(next) =>
-            onUpdateFilter((curr) => ({ ...curr, autoStartLocalService: next }))
-          }
-        />
-      </SettingRow>
+      <SettingSwitchRow
+        label={t('filter.settings.autoStartService')}
+        checked={filter.autoStartLocalService}
+        onChange={(autoStartLocalService) => onUpdateFilter((curr) => ({ ...curr, autoStartLocalService }))}
+      />
 
       {activePingSummary && (
-        <Callout
-          icon={
-            <Check
-              size={14}
-              style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0, marginTop: 2 }}
-            />
-          }
-        >
+        <Callout icon={<Check size={14} style={{ color: 'var(--md-sys-color-primary)', flexShrink: 0, marginTop: 2 }} />}>
           <span className="md-body-small md-mono selectable">
             {t('filter.settings.lastPingOk', { model: activePingSummary })}
           </span>
@@ -252,7 +193,6 @@ export function FilterWorkerCard({
         >
           {t('filter.settings.pingCommandBtn')}
         </Button>
-
         {serviceRunning ? (
           <Button
             variant="outlined"
@@ -275,13 +215,7 @@ export function FilterWorkerCard({
             {t('filter.settings.startServiceBtn')}
           </Button>
         )}
-
-        <Button
-          variant="outlined"
-          size="sm"
-          icon={<ExternalLink size={14} />}
-          onClick={handleOpenDocs}
-        >
+        <Button variant="outlined" size="sm" icon={<ExternalLink size={14} />} onClick={handleOpenDocs}>
           {t('filter.settings.setupDocsBtn')}
         </Button>
       </div>

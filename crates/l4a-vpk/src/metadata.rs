@@ -1,6 +1,6 @@
 use crate::content::detect_vpk_content_tags;
 use crate::kv::{flatten_kv_strings, parse_key_values};
-use crate::reader::{parse_vpk, read_vpk_entry_from_path, VpkEntry};
+use crate::reader::{parse_vpk, VpkArchive, VpkEntry};
 use l4a_protocol::MapEntry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -69,6 +69,18 @@ pub fn decode_vpk_text(bytes: &[u8]) -> String {
     text
 }
 
+fn is_vpk_subdir_ext(key: &str, subdir: &str, ext: &str) -> bool {
+    let lower = key.to_ascii_lowercase();
+    lower.ends_with(ext)
+        && (lower.starts_with(&format!("{subdir}/"))
+            || lower.contains(&format!("/{subdir}/"))
+            || lower.contains(&format!("\\{subdir}\\")))
+}
+
+fn short_sha256(input: &str) -> String {
+    hex::encode(Sha256::digest(input.as_bytes()))[..16].to_string()
+}
+
 pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     vpk_path: P,
     cache_dir: Q,
@@ -87,19 +99,15 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     result.files_count = archive.entries.len();
 
     let mut addoninfo_content = String::new();
-    let addoninfo_key = archive.find_entry_by_basename(&["addoninfo.txt"]);
-
-    if let Some(key) = addoninfo_key {
-        if let Some(entry) = archive.entries.get(&key) {
-            if let Ok(bytes) = read_vpk_entry_from_path(vpk_path, &mut archive.file, entry) {
-                let text = decode_vpk_text(&bytes);
-                let kv = parse_key_values(&text);
-                result.addon_info = flatten_kv_strings(&kv);
-                result.raw_addon_info = kv;
-                // Keep fingerprints stable for existing addon IDs and dummy VPKs.
-                addoninfo_content = String::from_utf8_lossy(&bytes).into_owned();
-            }
-        }
+    if let Some(bytes) = archive
+        .find_entry_by_basename(&["addoninfo.txt"])
+        .and_then(|key| archive.read_entry_bytes(vpk_path, &key))
+    {
+        let kv = parse_key_values(&decode_vpk_text(&bytes));
+        result.addon_info = flatten_kv_strings(&kv);
+        result.raw_addon_info = kv;
+        // Keep fingerprints stable for existing addon IDs and dummy VPKs.
+        addoninfo_content = String::from_utf8_lossy(&bytes).into_owned();
     }
 
     if !crate::dummy::is_dummy_addon_info(&result.addon_info) {
@@ -109,42 +117,30 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     result.content_hash = compute_content_fingerprint(&archive.entries, &addoninfo_content);
 
     let file_stem_key = normalize_vpk_cache_stem(vpk_path);
-    let cover_hash = hex::encode(Sha256::digest(
-        format!("{}:{}", file_stem_key, result.content_hash).as_bytes(),
-    ));
-    let cover_filename = format!("{}_cover.jpg", &cover_hash[..16]);
-
-    let addonimage_raw_key =
-        archive.find_entry_by_basename(&["addonimage.jpg", "addonimage.jpeg", "addonimage.png"]);
-    let addonimage_vtf_key = archive.find_entry_by_basename(&["addonimage.vtf"]);
-
-    try_save_cover_image(
-        vpk_path,
-        &mut archive,
-        cache_dir,
-        &cover_filename,
-        addonimage_raw_key.as_deref(),
-        &mut result,
+    let cover_filename = format!(
+        "{}_cover.jpg",
+        short_sha256(&format!("{file_stem_key}:{}", result.content_hash))
     );
-    try_save_cover_image(
-        vpk_path,
-        &mut archive,
-        cache_dir,
-        &cover_filename,
-        addonimage_vtf_key.as_deref(),
-        &mut result,
-    );
+
+    for candidates in [
+        &["addonimage.jpg", "addonimage.jpeg", "addonimage.png"][..],
+        &["addonimage.vtf"][..],
+    ] {
+        let key = archive.find_entry_by_basename(candidates);
+        try_save_cover_image(
+            vpk_path,
+            &mut archive,
+            cache_dir,
+            &cover_filename,
+            key.as_deref(),
+            &mut result,
+        );
+    }
 
     let mission_keys: Vec<String> = archive
         .entries
         .keys()
-        .filter(|key| {
-            let lower = key.to_ascii_lowercase();
-            (lower.starts_with("missions/")
-                || lower.contains("/missions/")
-                || lower.contains("\\missions\\"))
-                && lower.ends_with(".txt")
-        })
+        .filter(|key| is_vpk_subdir_ext(key, "missions", ".txt"))
         .cloned()
         .collect();
 
@@ -159,22 +155,19 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     let mut map_names: HashMap<String, String> = HashMap::new();
 
     for key in &mission_keys {
-        if let Some(entry) = archive.entries.get(key) {
-            if let Ok(bytes) = read_vpk_entry_from_path(vpk_path, &mut archive.file, entry) {
-                let text = decode_vpk_text(&bytes);
-                let kv = parse_key_values(&text);
-                extract_map_names_from_kv(&kv, &mut map_names);
-                let (parsed_maps, hint) = extract_mission_info_from_kv(&kv);
-                if cover_hint.is_none() {
-                    cover_hint = hint;
-                }
-                for m in parsed_maps {
-                    if !mission_maps
-                        .iter()
-                        .any(|x| x.code.eq_ignore_ascii_case(&m.code))
-                    {
-                        mission_maps.push(m);
-                    }
+        if let Some(bytes) = archive.read_entry_bytes(vpk_path, key) {
+            let kv = parse_key_values(&decode_vpk_text(&bytes));
+            extract_map_names_from_kv(&kv, &mut map_names);
+            let (parsed_maps, hint) = extract_mission_info_from_kv(&kv);
+            if cover_hint.is_none() {
+                cover_hint = hint;
+            }
+            for m in parsed_maps {
+                if !mission_maps
+                    .iter()
+                    .any(|x| x.code.eq_ignore_ascii_case(&m.code))
+                {
+                    mission_maps.push(m);
                 }
             }
         }
@@ -226,11 +219,7 @@ pub fn extract_addon_metadata<P: AsRef<Path>, Q: AsRef<Path>>(
     let mut bsp_keys: Vec<String> = archive
         .entries
         .keys()
-        .filter(|key| {
-            let lower = key.to_ascii_lowercase();
-            (lower.starts_with("maps/") || lower.contains("/maps/") || lower.contains("\\maps\\"))
-                && lower.ends_with(".bsp")
-        })
+        .filter(|key| is_vpk_subdir_ext(key, "maps", ".bsp"))
         .cloned()
         .collect();
     bsp_keys.sort();
@@ -303,7 +292,7 @@ fn normalize_vpk_cache_stem(path: &Path) -> String {
 
 fn try_save_cover_image(
     vpk_path: &Path,
-    archive: &mut crate::reader::VpkArchive,
+    archive: &mut VpkArchive,
     cache_dir: &Path,
     cover_filename: &str,
     entry_key: Option<&str>,
@@ -315,14 +304,7 @@ fn try_save_cover_image(
     let Some(key) = entry_key else {
         return false;
     };
-    if save_archive_image(
-        vpk_path,
-        &mut archive.file,
-        &archive.entries,
-        key,
-        cache_dir,
-        cover_filename,
-    ) {
+    if save_archive_image(vpk_path, archive, key, cache_dir, cover_filename) {
         result.has_image = true;
         result.image_path = Some(cover_filename.to_string());
         true
@@ -333,7 +315,7 @@ fn try_save_cover_image(
 
 fn cache_map_image(
     vpk_path: &Path,
-    archive: &mut crate::reader::VpkArchive,
+    archive: &mut VpkArchive,
     cache_dir: &Path,
     file_stem_key: &str,
     content_hash: &str,
@@ -341,36 +323,23 @@ fn cache_map_image(
     image_key: Option<String>,
 ) -> Option<String> {
     let key = image_key?;
-    let map_hash = hex::encode(Sha256::digest(
-        format!("{file_stem_key}:{content_hash}:{map_code_lower}").as_bytes(),
-    ));
-    let cache_name = format!("{}_map.jpg", &map_hash[..16]);
-    save_archive_image(
-        vpk_path,
-        &mut archive.file,
-        &archive.entries,
-        &key,
-        cache_dir,
-        &cache_name,
-    )
-    .then_some(cache_name)
+    let cache_name = format!(
+        "{}_map.jpg",
+        short_sha256(&format!("{file_stem_key}:{content_hash}:{map_code_lower}"))
+    );
+    save_archive_image(vpk_path, archive, &key, cache_dir, &cache_name).then_some(cache_name)
 }
 
 fn save_archive_image(
     archive_path: &Path,
-    file: &mut File,
-    entries: &BTreeMap<String, VpkEntry>,
+    archive: &mut VpkArchive,
     entry_key: &str,
     cache_dir: &Path,
     cache_filename: &str,
 ) -> bool {
-    let Some(entry) = entries.get(entry_key) else {
+    let Some(bytes) = archive.read_entry_bytes(archive_path, entry_key) else {
         return false;
     };
-    let Ok(bytes) = read_vpk_entry_from_path(archive_path, file, entry) else {
-        return false;
-    };
-
     if std::fs::create_dir_all(cache_dir).is_err() {
         return false;
     }
@@ -387,10 +356,9 @@ fn save_archive_image(
             .save_with_format(&dest, image::ImageFormat::Jpeg)
             .is_ok()
     } else {
-        let Ok(mut out) = File::create(&dest) else {
-            return false;
-        };
-        out.write_all(&bytes).is_ok()
+        File::create(&dest)
+            .and_then(|mut out| out.write_all(&bytes))
+            .is_ok()
     }
 }
 

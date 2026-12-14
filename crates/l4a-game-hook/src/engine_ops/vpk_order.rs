@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use l4a_protocol::{head_mounted_vpks, HotplugVpkScope};
 
 use super::{
-    normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend, EngineObservation,
-    HookStateMachine,
+    contains_vpk_path, normalize_win_path, vpk_match_key, vpk_paths_equivalent, EngineBackend,
+    EngineObservation, HookStateMachine,
 };
 
 /// Matches `engine.dll!ShouldLoadAddons` VPK path casing (`g:\steamlibrary\...\left4dead2\addons\File.vpk`):
@@ -29,11 +29,7 @@ pub(super) fn dedup_normalized_paths(paths: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(paths.len());
     for raw in paths {
         let norm = normalize_win_path(raw);
-        if norm.is_empty() {
-            continue;
-        }
-        let key = vpk_match_key(&norm);
-        if seen.insert(key) {
+        if !norm.is_empty() && seen.insert(vpk_match_key(&norm)) {
             out.push(norm);
         }
     }
@@ -48,10 +44,7 @@ impl<B: EngineBackend> HookStateMachine<B> {
                 matches!(
                     self.vpk_scopes.get(&vpk_match_key(path)),
                     Some(HotplugVpkScope::Global | HotplugVpkScope::Mode)
-                ) && self
-                    .hotplug_override_vpks
-                    .iter()
-                    .any(|saved| vpk_paths_equivalent(saved, path))
+                ) && contains_vpk_path(&self.hotplug_override_vpks, path)
             })
             .cloned()
             .collect()
@@ -66,21 +59,14 @@ impl<B: EngineBackend> HookStateMachine<B> {
             .mounted_vpks
             .iter()
             .filter(|path| {
+                if contains_vpk_path(&self.session_unmounted_vpks, path) {
+                    return true;
+                }
                 let scope = self.vpk_scopes.get(&vpk_match_key(path));
-                let disabled = self
-                    .session_unmounted_vpks
-                    .iter()
-                    .any(|saved| vpk_paths_equivalent(saved, path));
                 let restricted_mount = restricted
                     && (scope == Some(&HotplugVpkScope::Global)
                         || (obs.sv_pure_level >= 2 && scope == Some(&HotplugVpkScope::Mode))
-                        || self
-                            .hotplug_override_vpks
-                            .iter()
-                            .any(|saved| vpk_paths_equivalent(saved, path)));
-                if disabled {
-                    return true;
-                }
+                        || contains_vpk_path(&self.hotplug_override_vpks, path));
                 if !restricted_mount {
                     return false;
                 }

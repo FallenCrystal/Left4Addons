@@ -111,18 +111,25 @@ fn malformed_multibyte_utf8_data_urls_rejected_without_panicking() {
     }
 }
 
+fn eval_target(target_key: &str, title: &str) -> FilterEvaluationTarget {
+    FilterEvaluationTarget {
+        target_key: target_key.into(),
+        addon_id: None,
+        workshop_id: None,
+        title: title.into(),
+        description: None,
+        tags: vec![],
+        image_sources: vec![],
+        revision_hint: None,
+        bypass_cache: false,
+    }
+}
+
 #[test]
 fn compute_content_signature_skips_empty_image_sources_before_max_images() {
     let base = FilterEvaluationTarget {
-        target_key: "ws:1".into(),
-        addon_id: None,
-        workshop_id: None,
-        title: "Sample".into(),
-        description: None,
-        tags: vec![],
         image_sources: vec!["".into(), "  https://example.com/a.jpg  ".into()],
-        revision_hint: None,
-        bypass_cache: false,
+        ..eval_target("ws:1", "Sample")
     };
     let mut changed = base.clone();
     changed.image_sources = vec!["".into(), "https://example.com/b.jpg".into()];
@@ -156,15 +163,9 @@ fn modality_subdivision_honors_backfilled_description() {
     };
 
     let target_no_local_desc = FilterEvaluationTarget {
-        target_key: "addon:ws:100".into(),
         addon_id: Some(l4a_protocol::AddonId("ws:100".into())),
         workshop_id: Some(l4a_protocol::WorkshopId(100)),
-        title: "Benign Local Title".into(),
-        description: None,
-        tags: vec![],
-        image_sources: vec![],
-        revision_hint: None,
-        bypass_cache: false,
+        ..eval_target("addon:ws:100", "Benign Local Title")
     };
     let probs_backfilled_desc = FilterProbabilities {
         prob: 0.91,
@@ -189,4 +190,49 @@ fn modality_subdivision_honors_backfilled_description() {
         "backfilled description_prob >= m_t must set description_sensitive"
     );
     assert!(!img_s);
+}
+
+#[test]
+fn collect_addon_image_sources_puts_local_cover_first_when_remote_cover_is_blank() {
+    use l4a_protocol::{AddonId, AddonSummary, InstallState, MapEntry};
+
+    let addon = AddonSummary {
+        id: AddonId("local:camp".into()),
+        workshop_id: None,
+        title: "Local Campaign".into(),
+        addon_title: None,
+        workshop_title: None,
+        author: None,
+        version: None,
+        install_state: InstallState::Installed,
+        primary_dir: None,
+        enabled: true,
+        current_file_name: Some("camp.vpk".into()),
+        current_path: None,
+        content_hash: None,
+        file_size: 0,
+        files_count: 0,
+        cover_image: Some("   ".into()),
+        local_cover_image: Some("local_cover.jpg".into()),
+        categories: vec![],
+        content_tags: vec![],
+        maps: vec![MapEntry {
+            code: "c1m1".into(),
+            name: "Chapter 1".into(),
+            image_path: Some("map1.jpg".into()),
+            image_hint: None,
+        }],
+        addon_info: Default::default(),
+        has_dummy_bypass: false,
+        remote_status: Default::default(),
+        update_available: false,
+        local_time_updated: None,
+        remote_time_updated: None,
+        dependencies: vec![],
+    };
+
+    assert_eq!(
+        collect_addon_image_sources(&addon),
+        vec!["local_cover.jpg".to_string(), "map1.jpg".to_string()]
+    );
 }
