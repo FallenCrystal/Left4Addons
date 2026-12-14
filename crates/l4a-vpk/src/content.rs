@@ -125,6 +125,8 @@ impl Tag {
     }
 }
 
+const _: () = assert!(CANONICAL_TAG_ORDER.len() <= u128::BITS as usize);
+
 #[derive(Default, Copy, Clone)]
 struct TagSet(u128);
 

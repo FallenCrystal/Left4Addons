@@ -4715,4 +4715,36 @@ describe('Left4Addons v2 Material 3 frontend', () => {
       within(detailSheet).queryByRole('button', { name: 'Filter by tag: Pump Shotgun' }),
     ).toBeNull();
   });
+
+  it('clears stale content tag filter when navigating to Organize via folder badge and opening another bundle in Library', async () => {
+    setAppLanguage('en');
+    render(<App />);
+
+    const workspace = within(screen.getByRole('main'));
+    expect(await workspace.findByText('Local Custom Soundboard')).toBeTruthy();
+    expect(workspace.getByText('Chernobyl: Chapter One')).toBeTruthy();
+
+    // Open Local Custom Soundboard detail sheet and trigger content tag filter (`survivor:rochelle`).
+    fireEvent.click(workspace.getByRole('button', { name: 'Local Custom Soundboard' }));
+    const detailSheet = await screen.findByRole('dialog', { name: 'Local Custom Soundboard' });
+    fireEvent.click(within(detailSheet).getByRole('button', { name: 'Filter by tag: Rochelle' }));
+
+    await waitFor(() => expect(workspace.queryByText('Chernobyl: Chapter One')).toBeNull());
+    expect(workspace.getByText('Local Custom Soundboard')).toBeTruthy();
+
+    // Leave Library via the card's folder badge (non-NavRail navigation to Organize).
+    fireEvent.click(workspace.getByRole('button', { name: /Audio & Atmosphere/i }));
+
+    // Open Bundles view in Organize and click "Open in Library" on Chernobyl: Chapter One.
+    fireEvent.click(await workspace.findByRole('button', { name: /^Bundles/i }));
+    const openInLibraryBtns = await workspace.findAllByRole('button', { name: 'Open in Library' });
+    fireEvent.click(openInLibraryBtns[0]);
+
+    // Stale Rochelle tag request must be cleared so Chernobyl bundle parts render instead of empty.
+    expect(await workspace.findByText('Chernobyl Assets Pack')).toBeTruthy();
+    const titles = Array.from(document.querySelectorAll('.l4a-addon-title')).map(
+      (el) => el.textContent,
+    );
+    expect(titles).toContain('Chernobyl: Chapter One');
+  });
 });

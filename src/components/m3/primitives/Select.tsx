@@ -38,6 +38,9 @@ export function Select<T extends string>({
   className = '',
 }: SelectProps<T>) {
   const [open, setOpen] = useState(false);
+  if (disabled && open) {
+    setOpen(false);
+  }
   const isOpen = open && !disabled;
   const selectedIndex = options.findIndex((opt) => opt.value === value);
   const [activeIndex, setActiveIndex] = useState<number>(() => Math.max(0, selectedIndex));
@@ -206,7 +209,11 @@ export function Select<T extends string>({
       aria-label={ariaLabel}
       className="md-select-menu"
       style={menuStyle}
-      onMouseDown={(e) => e.preventDefault()}
+      onMouseDown={(e) => {
+        if (e.target !== e.currentTarget) {
+          e.preventDefault();
+        }
+      }}
     >
       {options.map((opt, idx) => {
         const isSelected = opt.value === value;

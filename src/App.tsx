@@ -101,7 +101,10 @@ export function App() {
   } | null>(null);
   const [externalUrl, setExternalUrl] = useState<string | null>(null);
 
-  const openReconcile = useCallback(() => setDestination('reconcile'), []);
+  const openReconcile = useCallback(() => {
+    setLibraryContentTagReq(null);
+    setDestination('reconcile');
+  }, []);
   const ctrl = useAppController(openReconcile);
   const flushGameDraftRef = useRef<(() => Promise<boolean>) | null>(null);
   const registerFlushGameDraft = useCallback((fn: (() => Promise<boolean>) | null) => {
@@ -301,16 +304,19 @@ export function App() {
   }, [ctrl.liveDownloads, ctrl.snapshot, uniqueMissingDeps.length]);
 
   const openFilterSettings = useCallback(() => {
+    setLibraryContentTagReq(null);
     setSettingsSection('filter');
     setDestination('settings');
   }, []);
 
   const openGameSettings = useCallback(() => {
+    setLibraryContentTagReq(null);
     setSettingsSection('game');
     setDestination('settings');
   }, []);
 
   const openLoadPriority = useCallback(() => {
+    setLibraryContentTagReq(null);
     setOrganizeSelectionReq((prev) => ({
       selection: { kind: 'priority' },
       nonce: prev.nonce + 1,
@@ -517,6 +523,7 @@ export function App() {
             onUpdateItem={(wid, title) => void ctrl.updateWorkshopItem(wid, title)}
             onOpenInFileManager={handleOpenInFileManager}
             onOpenFolderInOrganize={(folderId) => {
+              setLibraryContentTagReq(null);
               setOrganizeSelectionReq((prev) => ({
                 selection: { kind: 'folder', id: folderId },
                 nonce: prev.nonce + 1,
@@ -587,6 +594,7 @@ export function App() {
             onSelectContentTag={handleFilterByContentTag}
             onOpenInFileManager={handleOpenInFileManager}
             onOpenFilterInLibrary={(filter) => {
+              setLibraryContentTagReq(null);
               setExternalFilter(filter);
               setDestination('library');
             }}
