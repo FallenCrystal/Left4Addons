@@ -1,11 +1,50 @@
 import type { ReactNode } from 'react';
-import { useEffect, useState } from 'react';
+import { useEffect, useState, useSyncExternalStore } from 'react';
 import { useTranslation } from 'react-i18next';
 import { M3LoadingIndicator } from '@alerix/m3-loading-indicator/react';
 import { X } from 'lucide-react';
 import { IconButton } from './actions';
 
 const LOADING_SIZE_PX = { sm: 18, md: 28, lg: 48 } as const;
+// Match the pre-refactor SVG viewBox ratio (~38/48 = 0.79) and contained 12.5% padding (0.75 * 0.79 ~= 0.60).
+const LOADING_SIZE_RATIO = { default: 0.79, contained: 0.6 } as const;
+
+const themeTokenListeners = new Set<() => void>();
+let themeTokenObserver: MutationObserver | null = null;
+
+function subscribeThemeTokens(listener: () => void): () => void {
+  if (typeof document === 'undefined' || typeof MutationObserver === 'undefined') {
+    return () => {};
+  }
+  themeTokenListeners.add(listener);
+  if (!themeTokenObserver) {
+    themeTokenObserver = new MutationObserver(() => {
+      themeTokenListeners.forEach((fn) => fn());
+    });
+    themeTokenObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ['data-theme', 'data-seed', 'class', 'style'],
+    });
+  }
+  return () => {
+    themeTokenListeners.delete(listener);
+    if (themeTokenListeners.size === 0 && themeTokenObserver) {
+      themeTokenObserver.disconnect();
+      themeTokenObserver = null;
+    }
+  };
+}
+
+function readLoadingColor(contained: boolean): string {
+  const fallback = contained ? '#002114' : '#246a4d';
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return fallback;
+  }
+  // Canvas 2D fillStyle does not reliably resolve `currentColor` from inherited stylesheet vars in Chromium/WebView2.
+  const token = contained ? '--md-sys-color-on-primary-container' : '--md-sys-color-primary';
+  const resolved = window.getComputedStyle(document.documentElement).getPropertyValue(token).trim();
+  return resolved || fallback;
+}
 
 export function LoadingIndicator({
   size = 'md',
@@ -16,6 +55,11 @@ export function LoadingIndicator({
   contained?: boolean;
   label?: string;
 }) {
+  const color = useSyncExternalStore(
+    subscribeThemeTokens,
+    () => readLoadingColor(contained),
+    () => (contained ? '#002114' : '#246a4d'),
+  );
   const paused =
     typeof window !== 'undefined' &&
     typeof window.matchMedia === 'function' &&
@@ -31,8 +75,8 @@ export function LoadingIndicator({
     >
       <M3LoadingIndicator
         size={LOADING_SIZE_PX[size]}
-        sizeRatio={contained ? 0.79 : 0.92}
-        color="currentColor"
+        sizeRatio={contained ? LOADING_SIZE_RATIO.contained : LOADING_SIZE_RATIO.default}
+        color={color}
         paused={paused}
         aria-hidden="true"
         aria-label={undefined}
