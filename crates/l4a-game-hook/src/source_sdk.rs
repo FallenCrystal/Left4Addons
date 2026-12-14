@@ -127,20 +127,20 @@ type ServerThiscallVoidFn = unsafe extern "thiscall" fn(*mut c_void);
 macro_rules! vcall {
     (try $obj:expr, $slot:expr, ($($arg:expr => $arg_ty:ty),* $(,)?) -> $ret:ty) => {{
         let obj: *mut c_void = $obj;
-        let raw_fn = vtable_fn(obj, $slot);
-        if raw_fn.is_null() {
-            None
-        } else {
-            let f: unsafe extern "thiscall" fn(*mut c_void, $($arg_ty),*) -> $ret =
-                core::mem::transmute(raw_fn);
-            Some(f(obj, $($arg),*))
+        match vtable_fn(obj, $slot) {
+            Some(raw_fn) => {
+                let f: unsafe extern "thiscall" fn(*mut c_void, $($arg_ty),*) -> $ret =
+                    core::mem::transmute(raw_fn.as_ptr());
+                Some(f(obj, $($arg),*))
+            }
+            None => None,
         }
     }};
     ($obj:expr, $slot:expr, ($($arg:expr => $arg_ty:ty),* $(,)?) -> $ret:ty) => {{
         let obj: *mut c_void = $obj;
-        let raw_fn = vtable_fn(obj, $slot);
+        let raw_fn = vtable_fn(obj, $slot).expect("vtable slot must be non-null");
         let f: unsafe extern "thiscall" fn(*mut c_void, $($arg_ty),*) -> $ret =
-            core::mem::transmute(raw_fn);
+            core::mem::transmute(raw_fn.as_ptr());
         f(obj, $($arg),*)
     }};
 }
@@ -269,12 +269,15 @@ unsafe fn resolve_tier0_mem_alloc() -> Option<*mut c_void> {
 }
 
 #[inline]
-unsafe fn vtable_fn(instance: *mut c_void, slot: usize) -> *const c_void {
-    let vtable = unsafe { *(instance as *const *const *const c_void) };
-    if vtable.is_null() {
-        return ptr::null();
+unsafe fn vtable_fn(instance: *mut c_void, slot: usize) -> Option<core::ptr::NonNull<c_void>> {
+    if instance.is_null() {
+        return None;
     }
-    unsafe { *vtable.add(slot) }
+    let vtable = unsafe { *(instance as *const *const *mut c_void) };
+    if vtable.is_null() {
+        return None;
+    }
+    core::ptr::NonNull::new(unsafe { *vtable.add(slot) })
 }
 
 unsafe fn find_concommand_callback(
@@ -428,11 +431,11 @@ unsafe fn decode_e8_call_target(call_addr: usize, bounds: (usize, usize)) -> Opt
     if !addr_in_bounds(call_addr, 5, bounds) {
         return None;
     }
-    let op = unsafe { *(call_addr as *const u8) };
-    if op != 0xE8 {
+    let bytes = unsafe { core::slice::from_raw_parts(call_addr as *const u8, 5) };
+    if bytes[0] != 0xE8 {
         return None;
     }
-    let rel = unsafe { core::ptr::read_unaligned((call_addr + 1) as *const i32) };
+    let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
     let target = (call_addr as u32).wrapping_add(5).wrapping_add(rel as u32) as usize;
     addr_in_bounds(target, 8, bounds).then_some(target)
 }
@@ -446,11 +449,8 @@ unsafe fn resolve_pure_whitelist_introspection(
     cvar: *mut c_void,
     engine_bounds: (usize, usize),
 ) -> Option<PureWhitelistIntrospection> {
-    if engine_client.is_null() {
-        return None;
-    }
-    let slot26 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_IN_GAME) } as usize;
-    let slot27 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_CONNECTED) } as usize;
+    let slot26 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_IN_GAME) }?.as_ptr() as usize;
+    let slot27 = unsafe { vtable_fn(engine_client, ENGINE_SLOT_IS_CONNECTED) }?.as_ptr() as usize;
     let get_cl = unsafe { decode_e8_call_target(slot26, engine_bounds) }?;
     if unsafe { decode_e8_call_target(slot27, engine_bounds) } != Some(get_cl) {
         return None;
@@ -523,19 +523,18 @@ unsafe fn verify_fs_whitelist_ptr_layout(file_system: *mut c_void) -> bool {
     let Some(fs_bounds) = (unsafe { query_pe32_image_bounds("filesystem_stdio.dll") }) else {
         return false;
     };
-    let slot_fn = unsafe { vtable_fn(file_system, FS_SLOT_REGISTER_FILE_WHITELIST) } as usize;
+    let Some(slot_ptr) = (unsafe { vtable_fn(file_system, FS_SLOT_REGISTER_FILE_WHITELIST) })
+    else {
+        return false;
+    };
+    let slot_fn = slot_ptr.as_ptr() as usize;
     if !addr_in_bounds(slot_fn, 0x30, fs_bounds) {
         return false;
     }
-    for off in 0..0x2Cusize {
-        let p = (slot_fn + off) as *const u8;
-        if unsafe {
-            *p == 0x8B && *p.add(1) == 0x7E && *p.add(2) == (FS_WHITELIST_PTR_OFFSET as u8)
-        } {
-            return true;
-        }
-    }
-    false
+    let code = unsafe { core::slice::from_raw_parts(slot_fn as *const u8, 0x30) };
+    code[..0x2E]
+        .windows(3)
+        .any(|w| w == [0x8B, 0x7E, FS_WHITELIST_PTR_OFFSET as u8])
 }
 
 /// Enumerates committed, initialized, non-executable, non-discardable PE32 data sections
@@ -786,7 +785,8 @@ unsafe fn resolve_server_anim_introspection() -> Option<ServerAnimIntrospection>
         )
     }?;
 
-    let inv_fn = unsafe { vtable_fn(server_game_dll, SERVER_SLOT_INVALIDATE_MDL_CACHE) } as usize;
+    let inv_fn =
+        unsafe { vtable_fn(server_game_dll, SERVER_SLOT_INVALIDATE_MDL_CACHE) }?.as_ptr() as usize;
     if !addr_in_bounds(inv_fn, 0x60, server_bounds) {
         return None;
     }
@@ -1159,16 +1159,16 @@ impl SourceEngineBackend {
             if !is_readable_range(net_chan as usize, 4) {
                 return None;
             }
-            let reg_fn = unsafe { vtable_fn(net_chan, NETCHAN_SLOT_REGISTER_MESSAGE) } as usize;
+            let reg_fn =
+                unsafe { vtable_fn(net_chan, NETCHAN_SLOT_REGISTER_MESSAGE) }?.as_ptr() as usize;
             if !addr_in_bounds(reg_fn, 0x60, bounds) {
                 return None;
             }
-            for off in 0..0x5Ausize {
-                let p = (reg_fn + off) as *const u8;
+            let code = unsafe { core::slice::from_raw_parts(reg_fn as *const u8, 0x60) };
+            for w in code[..0x5F].windows(6) {
                 // `lea ecx, [ebx + disp32]` (`8D 8B <disp32>`, `engine.dll+0x1BA36E` -> `0x4210`)
-                if unsafe { *p == 0x8D && *p.add(1) == 0x8B } {
-                    let disp =
-                        unsafe { core::ptr::read_unaligned(p.add(2).cast::<u32>()) } as usize;
+                if w[0] == 0x8D && w[1] == 0x8B {
+                    let disp = u32::from_le_bytes([w[2], w[3], w[4], w[5]]) as usize;
                     if (0x100..=0x10_000).contains(&disp) && disp.is_multiple_of(4) {
                         return Some(disp);
                     }
@@ -1287,17 +1287,16 @@ impl SourceEngineBackend {
         {
             return;
         }
-        let get_ent_raw = unsafe {
+        let Some(get_ent_raw) = (unsafe {
             vtable_fn(
                 self.client_entity_list,
                 CLIENT_ENTLIST_SLOT_GET_CLIENT_ENTITY,
             )
-        };
-        if get_ent_raw.is_null() {
+        }) else {
             return;
-        }
+        };
         let get_ent: unsafe extern "thiscall" fn(*mut c_void, i32) -> *mut c_void =
-            unsafe { core::mem::transmute(get_ent_raw) };
+            unsafe { core::mem::transmute(get_ent_raw.as_ptr()) };
 
         for entnum in 0..CLIENT_ENTLIST_NUM_ENTRIES {
             let ent = unsafe { get_ent(self.client_entity_list, entnum) };
