@@ -7,7 +7,7 @@ pub use config::McpConfig;
 
 use crate::{
     config::{CatalogConfigStore, ConfigUpdateError},
-    hybrid_search::HybridSearchService,
+    search_service::CatalogSearchService,
 };
 use anyhow::Result;
 use axum::{
@@ -43,7 +43,7 @@ struct McpRuntimeSlot {
 
 pub struct McpService {
     config_store: Arc<CatalogConfigStore>,
-    search: Arc<HybridSearchService>,
+    search: Arc<CatalogSearchService>,
     image_fetcher: Arc<image::McpImageFetcher>,
     image_slots: Arc<Semaphore>,
     slot: RwLock<McpRuntimeSlot>,
@@ -52,7 +52,7 @@ pub struct McpService {
 impl McpService {
     pub fn new(
         config_store: Arc<CatalogConfigStore>,
-        search: Arc<HybridSearchService>,
+        search: Arc<CatalogSearchService>,
     ) -> Arc<Self> {
         let svc = Arc::new(Self {
             config_store,
@@ -108,7 +108,6 @@ impl McpService {
             Arc::clone(&self.search),
             Arc::clone(&self.image_fetcher),
             Arc::clone(&self.image_slots),
-            cfg.allow_hybrid,
             cfg.allow_images,
             cfg.max_results,
             cfg.max_page,

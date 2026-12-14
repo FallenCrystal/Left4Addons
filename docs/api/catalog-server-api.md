@@ -24,19 +24,26 @@
 ```
 响应：返回命中的 `items`（含已下架条目的墓碑状态）以及未能解析的 `missingIds`。
 
-### `GET /api/v1/items/search?q=&tag=&status=&sort=&page=1&pageSize=30&lang=&searchTarget=&fileType=`
-公开检索接口默认启用 **SteamKit CM + 本地 SQLite FTS5 混合搜索**（可在 `catalog.toml` `[search]` 配置关闭）。响应头 `X-L4A-Search-Mode` 会标明本次执行模式：`hybrid`、`local` 或 `local-fallback`（Steam CM 超时或失败时的优雅降级）。
+### `GET /api/v1/items/search?q=&tag=&status=&sort=&page=1&pageSize=30&lang=&searchTarget=&fileType=&source=`
+公开检索接口支持两个独立的单源搜索通道：**`steam`**（SteamKit CM 实时搜索）与 **`catalog`**（本地 SQLite FTS5 索引），不再执行混合合并搜索。默认搜索源由 `catalog.toml` 的 `[search].default_source` 决定，调用方可通过可选查询参数 `source`（别名 `searchSource` / `search_source`）显式覆盖。
 
-- **混合检索与网页端一致性**：向 Steam CM `PublishedFile.QueryFiles` 发起检索时**不限制 `creator_appid`**（兼容《求生之路 2》Authoring Tools `563` 上传的绝大部分战役与地图），从而在服务端直接复刻创意工坊网页端的搜索相关性与 `file_url` / 依赖 / 画廊返回，无需爬取网页 HTML。
-- **多语言检索 (`lang` / `Accept-Language`)**：按 `lang` 查询参数 → HTTP `Accept-Language` 请求头（按 `q` 权重）→ 配置项 `search.default_language` 的优先级映射 Steam `ELanguage`（如 `en`/`english`→`0`、`zh-CN`/`schinese`→`6`、`zh-TW`/`tchinese`→`7`、`ja`→`10`、`ko`→`4`、`ru`→`8`），复刻 Steam 网页端随语言切换搜索结果的体验。
+响应头：
+- `X-L4A-Search-Source`：实际生效的搜索源（`steam` 或 `catalog`）；
+- `X-L4A-Search-Mode`：本次执行模式，取值为 `steam`、`catalog` 或 `catalog-fallback`（仅在未显式传 `source`、默认源为 `steam` 且 Steam CM 失败/超时时触发降级）。
+
+- **显式指定 vs 默认降级语义**：
+  - **显式 `source=steam`（严格模式）**：仅查询 Steam CM，不做本地回退。Steam CM 超时或失败返回 `503 Service Unavailable`；仅本地支持的排序（`updated_asc`、`title`，精确 `#ID`/链接查询除外）或非 `active` 状态筛选返回 `400 Bad Request`。
+  - **省略 `source` 且 `default_source = "steam"`**：单页直查 Steam CM，保留 Steam 原生排序、分页与总数；遇到本地专用排序（`updated_asc`/`title`）或非 `active` 状态时自动改走 `catalog`；Steam 失败或超时时自动降级到 `catalog-fallback`（其中 REST 的 `trend`/`toprated` 在降级到 `catalog-fallback` 时退化为本地 `subscriptions` 排序并返回 `200`，而显式 `source=catalog` 会直接拒绝并返回 `400`）。
+  - **`source=catalog`（或 `default_source = "catalog"`）**：纯本地 SQLite FTS5 检索，不触发任何 Steam CM 请求；传入 Steam 专属排序（`trend`、`toprated`，精确 `#ID`/链接查询除外）返回 `400 Bad Request`。
+- **Steam 实时搜索与网页端一致性**：向 Steam CM `PublishedFile.QueryFiles` 发起检索时**不限制 `creator_appid`**（兼容《求生之路 2》Authoring Tools `563` 上传的绝大部分战役与地图），单页直查复刻创意工坊网页端的搜索相关性、`file_url`、依赖与画廊返回，无需爬取网页 HTML。
+- **多语言检索 (`lang` / `Accept-Language`)**：在 `steam` 通道下，按 `lang` 查询参数 → HTTP `Accept-Language` 请求头（按 `q` 权重）→ 配置项 `search.default_language` 的优先级映射 Steam `ELanguage`（如 `en`/`english`→`0`、`zh-CN`/`schinese`→`6`、`zh-TW`/`tchinese`→`7`、`ja`→`10`、`ko`→`4`、`ru`→`8`）。
 - **扩展筛选与排序**：
   - `searchTarget`：支持 `all`（默认，全字段）、`title`（仅标题）、`description`（仅简介）；
   - `fileType`：支持 `item`（组件，默认）与 `collection`（合集）；
-  - `sort`：支持 `relevance`、`trend`、`toprated`、`subscriptions`（及 `totalprofiles` / `popular`）、`updated`、`newest`、`updated_asc`、`title`（后两项及 `removed` / `private_or_unavailable` 状态自动走本地索引 `local` 模式）。
-- **本地能力增强与隔离保护**：本地 SQLite FTS5 索引（中英文分词、驼峰/忽略空格复合词、中文标题拼音、`AdminOverride` 人工覆写与直链、下架墓碑）会与 Steam CM 结果智能去重融合；按需搜索暖缓存（英文走 `RefreshUnindexedCache`，非英文走 `InsertOnlyCache`）仅写入按 ID 缓存而不纳入公开目录，本地已知未列出 (`is_listed = 0`) 条目不会从公开搜索泄露，私密 (`private_or_unavailable`) 条目仅在本地墓碑中保留脱敏占位信息（不泄露原始私密标题、简介或直链），且 Steam 实时搜索中的私密/未列出条目会被过滤。
-- **精确 ID / 链接查询**：开启 `sync.enable_read_through` 后，传入 Steam Workshop 链接或 6 位以上纯数字 ID 时，若本地未收录且未在本地标记为受限/覆写，会自动通过 `GetDetails` 穿透补全公开条目。
-
-常规混合检索在去重后计算总数和分页。普通查询的 Steam 命中数超过 800 时，整次查询使用 Steam 的排序、分页和总数，并继续应用本地覆写及可见性过滤。支持精确 ID 匹配的数字查询沿用 2400 条合并上限。超过这个上限时，若省略 `fileType` 且精确命中公开合集，则返回该合集与本地匹配结果。Steam 超时或失败时仍可回退到本地目录。
+  - `sort`：支持 `relevance`、`trend`、`toprated`、`subscriptions`（及 `totalprofiles` / `popular`）、`updated`、`newest`、`updated_asc`、`title`。
+  - `source`（可选，别名 `searchSource` / `search_source`）：支持 `steam`、`catalog`；非法值返回 `400 Bad Request`。
+- **本地覆写叠加与隔离保护**：在 `steam` 通道返回结果前，会按 ID 叠加本地 SQLite 状态——应用 `AdminOverride` 人工覆写（含状态、标题、直链与依赖）、剔除本地已知未列出 (`is_listed = 0`) 或非 `active` 墓碑条目、为非覆写条目在缺失时补全本地缓存的 `creatorName`，并过滤 Steam 返回的私密/未列出条目；按需搜索暖缓存（英文走 `RefreshUnindexedCache`，非英文走 `InsertOnlyCache`）仅写入按 ID 缓存而不纳入公开目录。在 `catalog` 通道下，支持中英文分词、驼峰/忽略空格复合词、中文标题拼音、`AdminOverride` 与墓碑筛选。
+- **精确 ID / 链接查询**：开启 `sync.enable_read_through` 后，在 `steam` 通道下传入 Steam Workshop 链接、`#ID` 或 6 位以上纯数字 ID 时，会按 `GetDetails` 穿透补全公开条目（在 `catalog` 通道下仅查本地公开目录，不触发上游请求）。
 
 > `GET /api/v1/admin/items/search` 保持**纯本地 SQLite 缓存检索**，供管理员检视已缓存条目与墓碑，不触发上游 Steam CM 请求。
 
@@ -72,7 +79,7 @@
 
 ### MCP 接入管理
 - `GET /api/v1/admin/mcp/status` — 获取统一 `[mcp]` 配置、运行状态、MCP 端点地址以及内置默认全局指引和工具描述 (`CatalogMcpStatus`)
-- `PATCH /api/v1/admin/config/mcp` — 更新 `[mcp]` 开关、公开 `origin`、服务显示名称、AI 全局引导 (`instructions`) 与工具描述 (`toolDescriptions`)，以及 `allowHybrid`、`allowImages`、`maxResults`、`maxPage`、`imageMaxBytes`，持久化至 `catalog.toml` 并立即热生效。请求的 `If-Match` 需使用编辑所依据的 MCP 状态中的 `configRevision`（含引号）。缺失时返回 `428`，配置已变更时返回 `412`
+- `PATCH /api/v1/admin/config/mcp` — 更新 `[mcp]` 开关、公开 `origin`、服务显示名称、AI 全局引导 (`instructions`) 与工具描述 (`toolDescriptions`)，以及 `allowImages`、`maxResults`、`maxPage`、`imageMaxBytes`，持久化至 `catalog.toml` 并立即热生效。请求的 `If-Match` 需使用编辑所依据的 MCP 状态中的 `configRevision`（含引号）。缺失时返回 `428`，配置已变更时返回 `412`
 
 ### SteamKit CM 账号会话
 - `GET /api/v1/admin/steam/status` — 查看当前 CM 连接详情与进行中的认证流状态

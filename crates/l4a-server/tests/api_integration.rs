@@ -22,7 +22,7 @@ use l4a_server::{
         WorkshopQueryPage, MATCHING_FILE_TYPE_COLLECTIONS, MATCHING_FILE_TYPE_ITEMS,
         QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE, QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
         QUERY_TYPE_RANKED_BY_TEXT_SEARCH, QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-        QUERY_TYPE_RANKED_BY_TREND, QUERY_TYPE_RANKED_BY_VOTE,
+        QUERY_TYPE_RANKED_BY_TREND,
     },
     ServerState,
 };
@@ -109,9 +109,17 @@ fn sample_item(id: u64, title: &str, updated: i64, file_url: Option<&str>) -> Wo
     }
 }
 
+fn catalog_default_state(state: ServerState) -> ServerState {
+    state
+        .config_store
+        .update(|cfg| cfg.search.default_source = l4a_protocol::SearchSource::Catalog)
+        .unwrap();
+    state
+}
+
 #[tokio::test]
 async fn search_items_supports_catalog_sorts_and_title_relevance() {
-    let state = ServerState::in_memory("test-admin-password").unwrap();
+    let state = catalog_default_state(ServerState::in_memory("test-admin-password").unwrap());
     for (id, title, description, created, updated, subscriptions) in [
         (9001, "MISSION_", None, Some(6), Some(20), None),
         (9002, "mission_ Zulu", None, Some(60), Some(50), Some(8)),
@@ -232,7 +240,7 @@ async fn search_items_supports_catalog_sorts_and_title_relevance() {
 
 #[tokio::test]
 async fn search_keeps_camel_case_aliases_and_validates_polyphonic_readings() {
-    let state = ServerState::in_memory("test-admin-password").unwrap();
+    let state = catalog_default_state(ServerState::in_memory("test-admin-password").unwrap());
     for (id, title, description) in [
         (41, "[L4D2] Left4Dead2Remastered", None),
         (42, "Fixture A", Some("[b]DayBreak[/b]")),
@@ -268,7 +276,7 @@ async fn search_keeps_camel_case_aliases_and_validates_polyphonic_readings() {
 
 #[tokio::test]
 async fn description_fallback_checks_only_visible_text() {
-    let state = ServerState::in_memory("test-admin-password").unwrap();
+    let state = catalog_default_state(ServerState::in_memory("test-admin-password").unwrap());
     for (id, title, description) in [
         (
             41,
@@ -308,7 +316,7 @@ async fn description_fallback_checks_only_visible_text() {
 
 #[tokio::test]
 async fn workshop_links_are_exact_and_numeric_search_merges_distinct_candidates() {
-    let state = ServerState::in_memory("test-admin-password").unwrap();
+    let state = catalog_default_state(ServerState::in_memory("test-admin-password").unwrap());
     for (id, title) in [(42, "Fixture 42"), (421, "Fixture A"), (88, "Another 42")] {
         let mut item = sample_item(id, title, 100, None);
         item.description = None;
@@ -376,7 +384,7 @@ async fn search_result_ids(app: &axum::Router, params: &str) -> (u64, Vec<u64>) 
 
 #[tokio::test]
 async fn search_handles_spaceless_compounds_pinyin_and_avoids_description_noise() {
-    let state = ServerState::in_memory("test-admin-password").unwrap();
+    let state = catalog_default_state(ServerState::in_memory("test-admin-password").unwrap());
     let insert = |id: u64,
                   title: &str,
                   creator: Option<&str>,
@@ -1492,7 +1500,9 @@ async fn config_write_failure_preserves_password_settings_and_sessions() {
 #[tokio::test]
 async fn restricted_details_stay_out_of_public_item_and_search_responses() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state = ServerState::in_memory_with_upstream("admin-password", upstream.clone()).unwrap();
+    let state = catalog_default_state(
+        ServerState::in_memory_with_upstream("admin-password", upstream.clone()).unwrap(),
+    );
     let app = build_router(state.clone());
     let public = sample_item(8201, "Public title", 100, None);
     state.repo.upsert_item(&public, false, true).unwrap();
@@ -1785,8 +1795,9 @@ fn empty_steam_gallery_replaces_cached_previews_and_dependency_order_is_ignored(
 #[tokio::test]
 async fn public_search_keeps_indexed_items_past_ttl_and_excludes_read_through_and_unlisted() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    let state = catalog_default_state(
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap(),
+    );
     let app = build_router(state.clone());
 
     // 1. An indexed catalog item older than item_ttl_secs stays visible in public homepage & search.
@@ -1953,8 +1964,9 @@ async fn public_search_keeps_indexed_items_past_ttl_and_excludes_read_through_an
 #[tokio::test]
 async fn listing_recheck_hides_restricted_metadata_without_incremental_sync() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    let state = catalog_default_state(
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap(),
+    );
     state
         .config_store
         .update(|cfg| {
@@ -2069,7 +2081,11 @@ async fn migration_keeps_legacy_rows_cache_only_until_rediscovered_by_a_feed() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let repo = Arc::new(ServerRepo::open(&path).unwrap());
     let store = Arc::new(CatalogConfigStore::new(None, CatalogConfig::default()));
-    let state = ServerState::with_components(store, repo.clone(), upstream.clone());
+    let state = catalog_default_state(ServerState::with_components(
+        store,
+        repo.clone(),
+        upstream.clone(),
+    ));
     let app = build_router(state.clone());
     assert_eq!(search_result_ids(&app, "").await, (1, vec![9103]));
     assert_eq!(
@@ -2109,8 +2125,9 @@ async fn migration_keeps_legacy_rows_cache_only_until_rediscovered_by_a_feed() {
 #[tokio::test]
 async fn backfill_counts_membership_only_promotions_with_its_cursor() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    let state = catalog_default_state(
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap(),
+    );
     let app = build_router(state.clone());
     let repo = &state.repo;
 
@@ -2382,6 +2399,18 @@ async fn search_with_mode(
         .get("x-l4a-search-mode")
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
+    let source = resp_headers
+        .get("x-l4a-search-source")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    if let Some(ref m) = mode {
+        let expected_source = if m == "steam" { "steam" } else { "catalog" };
+        assert_eq!(
+            source.as_deref(),
+            Some(expected_source),
+            "X-L4A-Search-Source mismatch for mode={m} uri={uri}"
+        );
+    }
     let body: SearchResponse = serde_json::from_slice(&bytes).unwrap();
     (status, mode, body)
 }
@@ -2432,7 +2461,7 @@ fn insert_steam_search_results(
 }
 
 #[tokio::test]
-async fn hybrid_search_replicates_steam_relevance_promotes_local_pinyin_and_paginates_cleanly() {
+async fn steam_and_catalog_sources_paginate_independently_without_hybrid_merging() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -2489,7 +2518,7 @@ async fn hybrid_search_replicates_steam_relevance_promotes_local_pinyin_and_pagi
         ],
     );
 
-    // For pinyin "guangzhou", Steam only has weak description hits while local has 广州增城 (tier 4).
+    // For "guangzhou", Steam only has 3 hits while local catalog has 广州增城 (pinyin).
     let weak_steam = |id: u64, title: &str| {
         let mut item = sample_item(id, title, 400, None);
         item.description = Some("Map set near guangzhou".into());
@@ -2515,7 +2544,7 @@ async fn hybrid_search_replicates_steam_relevance_promotes_local_pinyin_and_pagi
 
     let app = build_router(state);
 
-    // 1. Steam Early Days ordering preserved; local description noise stays behind Steam pages.
+    // 1. Default source (steam) returns pure Steam pages without appending local description noise.
     let (status, mode, p1) = search_with_mode(
         &app,
         "/api/v1/items/search?q=Early%20Days&page=1&pageSize=4",
@@ -2523,8 +2552,8 @@ async fn hybrid_search_replicates_steam_relevance_promotes_local_pinyin_and_pagi
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("hybrid"));
-    assert_eq!(p1.total, 7);
+    assert_eq!(mode.as_deref(), Some("steam"));
+    assert_eq!(p1.total, 6);
     assert_eq!(
         p1.items.iter().map(|i| i.workshop_id.0).collect::<Vec<_>>(),
         vec![3560883926, 3561257025, 3560889923, 3560888138]
@@ -2537,55 +2566,66 @@ async fn hybrid_search_replicates_steam_relevance_promotes_local_pinyin_and_pagi
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
+    assert_eq!(p2.total, 6);
     assert_eq!(
         p2.items.iter().map(|i| i.workshop_id.0).collect::<Vec<_>>(),
-        vec![3560886975, 3560886114, 3832010631]
+        vec![3560886975, 3560886114]
     );
 
-    // 2. Pinyin local strong hit promotes ahead of weak Steam hits, straddling pages cleanly.
+    // 2. Steam source does NOT promote local pinyin hits; explicit source=catalog finds local pinyin hits.
     let (_, mode, gz_p1) = search_with_mode(
         &app,
         "/api/v1/items/search?q=guangzhou&page=1&pageSize=2",
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
-    assert_eq!(gz_p1.total, 4);
+    assert_eq!(mode.as_deref(), Some("steam"));
+    assert_eq!(gz_p1.total, 3);
     assert_eq!(
         gz_p1
             .items
             .iter()
             .map(|i| i.workshop_id.0)
             .collect::<Vec<_>>(),
-        vec![2396847377, 7001]
+        vec![7001, 7002]
     );
 
-    let (_, mode, gz_p2) = search_with_mode(
+    let steam_calls_before_catalog = upstream.recorded_searches().len();
+    let (_, cat_mode, gz_cat) = search_with_mode(
         &app,
-        "/api/v1/items/search?q=guangzhou&page=2&pageSize=2",
+        "/api/v1/items/search?q=guangzhou&source=catalog",
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(cat_mode.as_deref(), Some("catalog"));
+    assert_eq!(gz_cat.total, 1);
+    assert_eq!(gz_cat.items[0].workshop_id, WorkshopId(2396847377));
     assert_eq!(
-        gz_p2
-            .items
-            .iter()
-            .map(|i| i.workshop_id.0)
-            .collect::<Vec<_>>(),
-        vec![7002, 7003]
+        upstream.recorded_searches().len(),
+        steam_calls_before_catalog
     );
 
-    // 3. Spaceless compound query where Steam returns empty delegates to local matches.
-    let (_, mode, db_res) = search_with_mode(&app, "/api/v1/items/search?q=DayBreak", vec![]).await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
-    assert_eq!(db_res.total, 1);
-    assert_eq!(db_res.items[0].workshop_id, WorkshopId(2750097524));
+    // 3. Spaceless compound query matches in source=catalog (camelCase/FTS5), while source=steam returns pure Steam (0 hits).
+    let (_, db_cat_mode, db_cat) = search_with_mode(
+        &app,
+        "/api/v1/items/search?q=DayBreak&searchSource=CATALOG",
+        vec![],
+    )
+    .await;
+    assert_eq!(db_cat_mode.as_deref(), Some("catalog"));
+    assert_eq!(db_cat.total, 1);
+    assert_eq!(db_cat.items[0].workshop_id, WorkshopId(2750097524));
+
+    let (_, db_steam_mode, db_steam) =
+        search_with_mode(&app, "/api/v1/items/search?q=DayBreak&source=steam", vec![]).await;
+    assert_eq!(db_steam_mode.as_deref(), Some("steam"));
+    assert_eq!(db_steam.total, 0);
+    assert!(db_steam.items.is_empty());
 }
 
 #[tokio::test]
-async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_modes() {
+async fn search_propagates_language_target_filetype_sorts_and_explicit_source_rules() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -2612,24 +2652,29 @@ async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_
     steam_low.subscriptions = Some(10_000);
     steam_low.time_created = Some(4000);
 
-    for sort_qt in [
-        QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-        QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
-        QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+    for (sort_qt, order) in [
+        (
+            QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
+            vec![steam_high.clone(), steam_low.clone()],
+        ),
+        (
+            QUERY_TYPE_RANKED_BY_LAST_UPDATED_DATE,
+            vec![steam_low.clone(), steam_high.clone()],
+        ),
+        (
+            QUERY_TYPE_RANKED_BY_PUBLICATION_DATE,
+            vec![steam_low.clone(), steam_high.clone()],
+        ),
     ] {
         upstream.insert_search_page(
             steam_req(sort_qt, MATCHING_FILE_TYPE_ITEMS, 1, 10, None, None, 0),
             WorkshopQueryPage {
                 total: 2,
                 next_cursor: None,
-                outcomes: vec![
-                    WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                        item: steam_high.clone(),
-                    }),
-                    WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                        item: steam_low.clone(),
-                    }),
-                ],
+                outcomes: order
+                    .into_iter()
+                    .map(|item| WorkshopObservation::from(WorkshopFetchOutcome::Found { item }))
+                    .collect(),
             },
         );
     }
@@ -2677,20 +2722,20 @@ async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_
         Some(SteamSearchTarget::Title)
     );
 
-    // Deterministic merge sorts across Steam + local items
+    // Steam sorts return pure Steam items (no local items merged in)
     let (_, mode, subs) = search_with_mode(
         &app,
         "/api/v1/items/search?sort=subscriptions&pageSize=10",
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
     assert_eq!(
         subs.items
             .iter()
             .map(|i| i.workshop_id.0)
             .collect::<Vec<_>>(),
-        vec![9501, 9601, 9502, 9602, 9503]
+        vec![9601, 9602]
     );
 
     let (_, _, upd) = search_with_mode(
@@ -2704,7 +2749,7 @@ async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_
             .iter()
             .map(|i| i.workshop_id.0)
             .collect::<Vec<_>>(),
-        vec![9602, 9502, 9601, 9501, 9503]
+        vec![9602, 9601]
     );
 
     let (_, _, newest) =
@@ -2715,11 +2760,28 @@ async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_
             .iter()
             .map(|i| i.workshop_id.0)
             .collect::<Vec<_>>(),
-        vec![9602, 9502, 9601, 9501, 9503]
+        vec![9602, 9601]
     );
 
-    // Local-only modes do not call upstream search_files
+    // Explicit source=catalog returns pure local items without calling upstream
     let count_before = upstream.recorded_searches().len();
+    let (_, cat_mode, cat_subs) = search_with_mode(
+        &app,
+        "/api/v1/items/search?source=catalog&sort=subscriptions&pageSize=10",
+        vec![],
+    )
+    .await;
+    assert_eq!(cat_mode.as_deref(), Some("catalog"));
+    assert_eq!(
+        cat_subs
+            .items
+            .iter()
+            .map(|i| i.workshop_id.0)
+            .collect::<Vec<_>>(),
+        vec![9501, 9502, 9503]
+    );
+
+    // Default (omitted source) routes local-only sorts/status to catalog without calling upstream
     for uri in [
         "/api/v1/items/search?sort=title",
         "/api/v1/items/search?sort=updated_asc",
@@ -2727,8 +2789,22 @@ async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_
     ] {
         let (status, mode, _) = search_with_mode(&app, uri, vec![]).await;
         assert_eq!(status, StatusCode::OK, "{uri}");
-        assert_eq!(mode.as_deref(), Some("local"), "{uri}");
+        assert_eq!(mode.as_deref(), Some("catalog"), "{uri}");
     }
+
+    // Explicit incompatible source/sort/status combinations and invalid source values return 400 Bad Request
+    for bad_uri in [
+        "/api/v1/items/search?source=steam&sort=title",
+        "/api/v1/items/search?source=steam&sort=updated_asc",
+        "/api/v1/items/search?source=steam&status=removed",
+        "/api/v1/items/search?source=catalog&sort=trend",
+        "/api/v1/items/search?source=catalog&sort=toprated",
+        "/api/v1/items/search?source=hybrid",
+    ] {
+        let (status, _) = json_request(&app, "GET", bad_uri, vec![], None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad_uri}");
+    }
+
     let (status, bytes) = json_request(
         &app,
         "GET",
@@ -2744,7 +2820,7 @@ async fn hybrid_search_propagates_language_target_filetype_sorts_and_local_only_
 }
 
 #[tokio::test]
-async fn hybrid_search_respects_admin_overrides_privacy_creator_enrichment_and_cache_warming() {
+async fn steam_search_respects_admin_overrides_privacy_creator_enrichment_and_cache_warming() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -2865,7 +2941,7 @@ async fn hybrid_search_respects_admin_overrides_privacy_creator_enrichment_and_c
     let (status, mode, res) =
         search_with_mode(&app, "/api/v1/items/search?q=Test&lang=zh-CN", vec![]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
 
     let ids: Vec<u64> = res.items.iter().map(|i| i.workshop_id.0).collect();
     assert_eq!(ids, vec![5101, 5105, 5106, 5107]);
@@ -2893,8 +2969,10 @@ async fn hybrid_search_respects_admin_overrides_privacy_creator_enrichment_and_c
         Some("https://cdn.steamusercontent.com/ugc/5106.vpk")
     );
 
-    // 5106 was CacheOnly-warmed so it does NOT leak onto empty public browse; 5107 kept its canonical English title!
-    let (_, _, browse) = search_with_mode(&app, "/api/v1/items/search", vec![]).await;
+    // 5106 was CacheOnly-warmed so it does NOT leak onto public catalog browse; 5107 kept its canonical English title!
+    let (_, browse_mode, browse) =
+        search_with_mode(&app, "/api/v1/items/search?source=catalog", vec![]).await;
+    assert_eq!(browse_mode.as_deref(), Some("catalog"));
     let browse_ids: Vec<u64> = browse.items.iter().map(|i| i.workshop_id.0).collect();
     assert!(!browse_ids.contains(&5106));
     assert_eq!(
@@ -2910,7 +2988,7 @@ async fn hybrid_search_respects_admin_overrides_privacy_creator_enrichment_and_c
 }
 
 #[tokio::test]
-async fn hybrid_search_direct_url_long_id_fallback_timeout_and_cache_dedup() {
+async fn search_direct_url_long_id_fallback_strict_steam_timeout_and_cache_dedup() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -2978,7 +3056,7 @@ async fn hybrid_search_direct_url_long_id_fallback_timeout_and_cache_dedup() {
         },
     );
 
-    let app = build_router(state);
+    let app = build_router(state.clone());
 
     // 1. Direct URL lookup via fetch_details
     let (_, mode, url_res) = search_with_mode(
@@ -2987,7 +3065,7 @@ async fn hybrid_search_direct_url_long_id_fallback_timeout_and_cache_dedup() {
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
     assert_eq!(url_res.total, 1);
     assert_eq!(url_res.items[0].workshop_id, WorkshopId(6101));
 
@@ -3009,39 +3087,80 @@ async fn hybrid_search_direct_url_long_id_fallback_timeout_and_cache_dedup() {
     assert_eq!(blocked_priv.total, 0);
     assert_eq!(upstream.fetch_count(WorkshopId(6103)), 0);
 
-    // 2. 6+ digit ID lookup prepends tier-0 exact hit
+    // 2. 6+ digit ID lookup prepends exact hit on page 1
     let (_, mode, num_res) = search_with_mode(&app, "/api/v1/items/search?q=610400", vec![]).await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
     assert_eq!(num_res.total, 1);
     assert_eq!(num_res.items[0].workshop_id, WorkshopId(610400));
 
-    // 3. Repeated identical search hits in-memory cache (1 Steam RPC)
+    // 3. Repeated identical search hits in-memory cache (1 Steam RPC, pure Steam item without local merge)
     let before = upstream.recorded_searches().len();
     let (_, mode1, r1) = search_with_mode(&app, "/api/v1/items/search?q=Survival", vec![]).await;
     let (_, mode2, r2) = search_with_mode(&app, "/api/v1/items/search?q=Survival", vec![]).await;
-    assert_eq!(mode1.as_deref(), Some("hybrid"));
-    assert_eq!(mode2.as_deref(), Some("hybrid"));
-    assert_eq!(r1.items.len(), 2);
-    assert_eq!(r2.items.len(), 2);
+    assert_eq!(mode1.as_deref(), Some("steam"));
+    assert_eq!(mode2.as_deref(), Some("steam"));
+    assert_eq!(r1.items.len(), 1);
+    assert_eq!(r1.items[0].workshop_id, WorkshopId(6201));
+    assert_eq!(r2.items.len(), 1);
     assert_eq!(upstream.recorded_searches().len() - before, 1);
 
-    // 4. Steam search failure falls back gracefully to local catalog
+    // 4. Steam search failure: default source falls back gracefully, explicit source=steam returns 503
     upstream.set_fail_searches(true);
     let (status, mode, fb) = search_with_mode(&app, "/api/v1/items/search?q=Local", vec![]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("local-fallback"));
+    assert_eq!(mode.as_deref(), Some("catalog-fallback"));
     assert_eq!(fb.total, 1);
     assert_eq!(fb.items[0].workshop_id, WorkshopId(6200));
 
-    // 5. Steam search timeout falls back gracefully to local catalog
+    let (strict_status, _) = json_request(
+        &app,
+        "GET",
+        "/api/v1/items/search?q=Local&source=steam",
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(strict_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 5. Steam search timeout: default source falls back gracefully, explicit source=steam returns 503
     upstream.set_fail_searches(false);
     upstream.set_search_delay(Some(std::time::Duration::from_millis(800)));
     let (status, mode, to_fb) =
         search_with_mode(&app, "/api/v1/items/search?q=Local", vec![]).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("local-fallback"));
+    assert_eq!(mode.as_deref(), Some("catalog-fallback"));
     assert_eq!(to_fb.total, 1);
     assert_eq!(to_fb.items[0].workshop_id, WorkshopId(6200));
+
+    let (strict_to_status, _) = json_request(
+        &app,
+        "GET",
+        "/api/v1/items/search?q=Local&source=steam",
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(strict_to_status, StatusCode::SERVICE_UNAVAILABLE);
+
+    // 6. Changing config default_source to catalog makes omitted source purely local, while explicit source=steam still queries Steam
+    upstream.set_search_delay(None);
+    state
+        .config_store
+        .update(|cfg| cfg.search.default_source = l4a_protocol::SearchSource::Catalog)
+        .unwrap();
+    let count_before_cat_default = upstream.recorded_searches().len();
+    let (status, mode, cat_default) =
+        search_with_mode(&app, "/api/v1/items/search?q=Survival", vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mode.as_deref(), Some("catalog"));
+    assert_eq!(cat_default.items[0].workshop_id, WorkshopId(6200));
+    assert_eq!(upstream.recorded_searches().len(), count_before_cat_default);
+
+    let (status, mode, steam_override) =
+        search_with_mode(&app, "/api/v1/items/search?q=Survival&source=steam", vec![]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(mode.as_deref(), Some("steam"));
+    assert_eq!(steam_override.items[0].workshop_id, WorkshopId(6201));
 }
 
 #[tokio::test]
@@ -3088,7 +3207,7 @@ async fn exact_search_checks_the_consumer_app_of_public_detail_cache_rows() {
 }
 
 #[tokio::test]
-async fn catalog_backend_provider_search_forwards_language_target_and_file_type() {
+async fn catalog_backend_provider_search_forwards_language_target_file_type_and_source() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let mut col = sample_item(7701, "Coop Collection", 300, None);
     col.file_type = WorkshopFileType::Collection;
@@ -3115,6 +3234,11 @@ async fn catalog_backend_provider_search_forwards_language_target_and_file_type(
     );
 
     let state = ServerState::in_memory_with_upstream("admin-key-123", upstream.clone()).unwrap();
+    let mut local_col = sample_item(7799, "Local Coop Collection", 200, None);
+    local_col.file_type = WorkshopFileType::Collection;
+    local_col.tags = vec!["Campaigns".into()];
+    state.repo.upsert_item(&local_col, false, true).unwrap();
+
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let app = build_router(state);
@@ -3135,6 +3259,7 @@ async fn catalog_backend_provider_search_forwards_language_target_and_file_type(
             language: Some("zh-CN".into()),
             search_target: Some("title".into()),
             file_type: Some(WorkshopFileType::Collection),
+            search_source: Some(l4a_protocol::SearchSource::Steam),
         })
         .await
         .unwrap();
@@ -3150,10 +3275,30 @@ async fn catalog_backend_provider_search_forwards_language_target_and_file_type(
         recorded[0].search_text_target,
         Some(SteamSearchTarget::Title)
     );
+
+    // Explicit Catalog source returns local collection with zero extra Steam RPCs
+    let cat_resp = provider
+        .search(&l4a_protocol::SearchQuery {
+            query: Some("Coop".into()),
+            tag: Some("Campaigns".into()),
+            status: None,
+            sort: None,
+            page: 1,
+            page_size: 24,
+            language: Some("zh-CN".into()),
+            search_target: Some("title".into()),
+            file_type: Some(WorkshopFileType::Collection),
+            search_source: Some(l4a_protocol::SearchSource::Catalog),
+        })
+        .await
+        .unwrap();
+    assert_eq!(cat_resp.total, 1);
+    assert_eq!(cat_resp.items[0].workshop_id, WorkshopId(7799));
+    assert_eq!(upstream.recorded_searches().len(), 1);
 }
 
 #[tokio::test]
-async fn hybrid_search_suppresses_cached_steam_hit_after_newer_restriction_or_removal() {
+async fn steam_search_suppresses_cached_steam_hit_after_newer_restriction_or_removal() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -3201,7 +3346,7 @@ async fn hybrid_search_suppresses_cached_steam_hit_after_newer_restriction_or_re
 
     let app = build_router(state.clone());
     let (_, mode1, first) = search_with_mode(&app, "/api/v1/items/search?q=Later", vec![]).await;
-    assert_eq!(mode1.as_deref(), Some("hybrid"));
+    assert_eq!(mode1.as_deref(), Some("steam"));
     assert_eq!(first.items.len(), 2);
 
     // 9101 becomes negative-cached PrivateOrUnavailable without a SQLite row; 9102 becomes Removed in SQLite.
@@ -3234,111 +3379,13 @@ async fn hybrid_search_suppresses_cached_steam_hit_after_newer_restriction_or_re
 
     // Cached Steam page must now suppress both items.
     let (_, mode2, second) = search_with_mode(&app, "/api/v1/items/search?q=Later", vec![]).await;
-    assert_eq!(mode2.as_deref(), Some("hybrid"));
+    assert_eq!(mode2.as_deref(), Some("steam"));
     assert!(second.items.is_empty());
     assert_eq!(upstream.recorded_searches().len(), 1);
 }
 
 #[tokio::test]
-async fn hybrid_search_keeps_deterministic_sort_offsets_across_response_pages() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-
-    let mut local = sample_item(9200, "Local Top Sub", 100, None);
-    local.subscriptions = Some(90_000);
-    state.repo.upsert_item(&local, false, true).unwrap();
-
-    let outcomes: Vec<_> = (1..=13)
-        .map(|index| {
-            let id = 9200 + index;
-            let mut item = sample_item(id, &format!("Steam Item {id}"), 200, None);
-            item.subscriptions = Some(80_000 - 1000 * index);
-            WorkshopObservation::from(WorkshopFetchOutcome::Found { item })
-        })
-        .collect();
-    insert_steam_search_results(
-        &upstream,
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            1,
-            None,
-            None,
-            0,
-        ),
-        &outcomes,
-    );
-    let app = build_router(state);
-    let mut collected = Vec::new();
-    for page in 1..=14 {
-        let (_, mode, resp) = search_with_mode(
-            &app,
-            &format!("/api/v1/items/search?page={page}&pageSize=1"),
-            vec![],
-        )
-        .await;
-        assert_eq!(mode.as_deref(), Some("hybrid"));
-        assert_eq!(resp.total, 14);
-        assert_eq!(resp.items.len(), 1);
-        collected.push(resp.items[0].workshop_id.0);
-    }
-    assert_eq!(collected, (9200..=9213).collect::<Vec<_>>());
-}
-
-#[tokio::test]
-async fn hybrid_search_uses_large_scan_pages_on_both_sides_of_the_old_cutoff() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-    state
-        .config_store
-        .update(|cfg| cfg.search.cache_steam_results = false)
-        .unwrap();
-    let app = build_router(state);
-
-    for (query, total) in [("ScanA", 576_u64), ("ScanB", 577), ("ScanLimit", 800)] {
-        let outcomes: Vec<_> = (100_000..100_000 + total)
-            .map(|id| {
-                WorkshopFetchOutcome::Found {
-                    item: sample_item(id, "Steam scan result", 100, None),
-                }
-                .into()
-            })
-            .collect();
-        insert_steam_search_results(
-            &upstream,
-            steam_req(
-                QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-                MATCHING_FILE_TYPE_ITEMS,
-                1,
-                24,
-                Some(query),
-                None,
-                0,
-            ),
-            &outcomes,
-        );
-        let page = total.div_ceil(24);
-        let start = 100_000 + (page - 1) * 24;
-        assert_eq!(
-            search_result_ids(&app, &format!("q={query}&page={page}&pageSize=24")).await,
-            (total, (start..100_000 + total).collect()),
-        );
-        let searches: Vec<_> = upstream
-            .recorded_searches()
-            .into_iter()
-            .filter(|req| req.search_text.as_deref() == Some(query))
-            .collect();
-        assert_eq!(searches.len() as u64, 1 + total.div_ceil(100));
-        assert_eq!(searches[0].num_per_page, 24);
-        assert!(searches[1..].iter().all(|req| req.num_per_page == 100));
-    }
-}
-
-#[tokio::test]
-async fn hybrid_search_uses_native_paging_above_the_merge_limit() {
+async fn steam_search_uses_single_page_native_paging() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -3376,7 +3423,7 @@ async fn hybrid_search_uses_native_paging_above_the_merge_limit() {
         )
         .await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(mode.as_deref(), Some("hybrid"));
+        assert_eq!(mode.as_deref(), Some("steam"));
         assert_eq!(resp.total, 801);
         assert_eq!(resp.items.len(), 1);
         assert_eq!(resp.items[0].workshop_id.0, id);
@@ -3385,267 +3432,7 @@ async fn hybrid_search_uses_native_paging_above_the_merge_limit() {
 }
 
 #[tokio::test]
-async fn hybrid_search_preserves_exact_collections_with_broad_steam_results() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-    state
-        .config_store
-        .update(|cfg| cfg.search.cache_steam_results = false)
-        .unwrap();
-
-    let mut collection = sample_item(610801, "Exact Steam Collection", 200, None);
-    collection.file_type = WorkshopFileType::Collection;
-    upstream.insert_item(collection);
-    let outcomes: Vec<_> = (12000..12801)
-        .map(|id| {
-            WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                item: sample_item(id, "Steam text result", 100, None),
-            })
-        })
-        .collect();
-    insert_steam_search_results(
-        &upstream,
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            2,
-            Some("610801"),
-            None,
-            0,
-        ),
-        &outcomes,
-    );
-
-    let mut indexed_collection = sample_item(610802, "Exact Indexed Collection", 200, None);
-    indexed_collection.file_type = WorkshopFileType::Collection;
-    state
-        .repo
-        .upsert_item(&indexed_collection, false, true)
-        .unwrap();
-    upstream.insert_search_page(
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            2,
-            Some("610802"),
-            None,
-            0,
-        ),
-        WorkshopQueryPage {
-            total: 2401,
-            next_cursor: None,
-            outcomes: outcomes[..2].to_vec(),
-        },
-    );
-
-    let app = build_router(state);
-    for (params, total, ids) in [
-        ("q=610801&pageSize=2", 802, vec![610801, 12000]),
-        ("q=610801&pageSize=2&page=2", 802, vec![12001, 12002]),
-        ("q=610802&pageSize=2", 1, vec![610802]),
-        ("q=610802&pageSize=2&page=1500", 1, vec![]),
-        (
-            "q=610802&pageSize=2&fileType=item",
-            2401,
-            vec![12000, 12001],
-        ),
-    ] {
-        assert_eq!(
-            search_result_ids(&app, params).await,
-            (total, ids),
-            "{params}"
-        );
-    }
-    assert!(upstream.fetch_count(WorkshopId(610801)) > 0);
-    assert_eq!(upstream.fetch_count(WorkshopId(610802)), 0);
-}
-
-#[tokio::test]
-async fn hybrid_search_paginates_relevance_after_deduping_promotions_and_first_page_matches() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-
-    for id in [9301, 9302] {
-        let item = sample_item(id, "ExactTitle", 100, None);
-        state.repo.upsert_item(&item, false, true).unwrap();
-    }
-
-    let outcomes: Vec<_> = (9301..=9313)
-        .map(|id| {
-            WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                item: sample_item(id, &format!("Steam Map {id}"), 200, None),
-            })
-        })
-        .collect();
-    insert_steam_search_results(
-        &upstream,
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            1,
-            Some("ExactTitle"),
-            None,
-            0,
-        ),
-        &outcomes,
-    );
-
-    let app = build_router(state);
-    let expected = [9302, 9301].into_iter().chain(9303..=9313);
-    for (idx, id) in expected.enumerate() {
-        let (_, mode, resp) = search_with_mode(
-            &app,
-            &format!(
-                "/api/v1/items/search?q=ExactTitle&pageSize=1&page={}",
-                idx + 1
-            ),
-            vec![],
-        )
-        .await;
-        assert_eq!(mode.as_deref(), Some("hybrid"));
-        assert_eq!(resp.total, 13);
-        assert_eq!(resp.items.len(), 1);
-        assert_eq!(resp.items[0].workshop_id.0, id);
-    }
-}
-
-#[tokio::test]
-async fn hybrid_search_deduplicates_a_large_steam_order_result_set_before_the_local_tail() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-
-    for id in [10000, 10150, 11000] {
-        let item = sample_item(id, &format!("Overlap Map {id}"), 100, None);
-        state.repo.upsert_item(&item, false, true).unwrap();
-    }
-
-    let insert_page = |page, size| {
-        let start = 10000 + u64::from((page - 1) * size);
-        let end = (start + u64::from(size)).min(10241);
-        upstream.insert_search_page(
-            steam_req(
-                QUERY_TYPE_RANKED_BY_VOTE,
-                MATCHING_FILE_TYPE_ITEMS,
-                page,
-                size,
-                Some("Overlap"),
-                None,
-                0,
-            ),
-            WorkshopQueryPage {
-                total: 241,
-                next_cursor: None,
-                outcomes: (start..end)
-                    .map(|id| {
-                        WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                            item: sample_item(id, &format!("Overlap Map {id}"), 200, None),
-                        })
-                    })
-                    .collect(),
-            },
-        );
-    };
-    insert_page(1, 10);
-    for page in 1..=3 {
-        insert_page(page, 100);
-    }
-
-    let app = build_router(state);
-    for (page, expected) in [
-        (1, (10000..10010).collect()),
-        (25, vec![10240, 11000]),
-        (26, Vec::new()),
-    ] {
-        assert_eq!(
-            search_result_ids(
-                &app,
-                &format!("q=Overlap&sort=toprated&page={page}&pageSize=10"),
-            )
-            .await,
-            (242, expected),
-        );
-    }
-}
-
-#[tokio::test]
-async fn hybrid_search_deduplicates_deep_local_matches_before_paging() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-
-    for idx in 0..612u64 {
-        let mut item = sample_item(
-            80_000 + idx,
-            &format!("Other Campaign {idx}"),
-            1_700_000_000 + idx as i64,
-            None,
-        );
-        item.description = Some("DeepReach supplemental".into());
-        item.subscriptions = Some(1_000 - idx);
-        state.repo.upsert_item(&item, false, true).unwrap();
-    }
-
-    upstream.insert_search_page(
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            24,
-            Some("DeepReach"),
-            None,
-            0,
-        ),
-        WorkshopQueryPage {
-            total: 2,
-            next_cursor: None,
-            outcomes: vec![
-                WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                    item: sample_item(89_001, "DeepReach Steam One", 2_000, None),
-                }),
-                WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                    item: sample_item(80_600, "DeepReach Steam Two", 2_000, None),
-                }),
-            ],
-        },
-    );
-    let app = build_router(state);
-    let (_, mode1, p1) = search_with_mode(
-        &app,
-        "/api/v1/items/search?q=DeepReach&page=1&pageSize=24",
-        vec![],
-    )
-    .await;
-    assert_eq!(mode1.as_deref(), Some("hybrid"));
-    assert_eq!(p1.total, 613);
-    assert_eq!(p1.items.len(), 24);
-
-    let (_, mode, resp) = search_with_mode(
-        &app,
-        "/api/v1/items/search?q=DeepReach&page=26&pageSize=24",
-        vec![],
-    )
-    .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
-    assert_eq!(resp.total, 613);
-    assert_eq!(
-        resp.items
-            .iter()
-            .map(|item| item.workshop_id.0)
-            .collect::<Vec<_>>(),
-        (80_598..80_612)
-            .filter(|&id| id != 80_600)
-            .collect::<Vec<_>>()
-    );
-}
-
-#[tokio::test]
-async fn hybrid_search_persists_confirmed_restrictions_without_cache_warming() {
+async fn steam_search_persists_confirmed_restrictions_without_cache_warming() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -3719,14 +3506,14 @@ async fn hybrid_search_persists_confirmed_restrictions_without_cache_warming() {
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
-    assert_eq!(resp.total, 2);
+    assert_eq!(mode.as_deref(), Some("steam"));
+    assert_eq!(resp.total, 1);
     assert_eq!(
         resp.items
             .iter()
             .map(|i| i.workshop_id.0)
             .collect::<Vec<_>>(),
-        vec![9402, 9404]
+        vec![9402]
     );
     assert!(state.repo.get_item(WorkshopId(9402)).unwrap().is_none());
     assert_eq!(
@@ -3750,7 +3537,7 @@ async fn hybrid_search_persists_confirmed_restrictions_without_cache_warming() {
 
     upstream.set_fail_searches(true);
     let (_, mode, fallback) = search_with_mode(&app, "/api/v1/items/search?q=Became", vec![]).await;
-    assert_eq!(mode.as_deref(), Some("local-fallback"));
+    assert_eq!(mode.as_deref(), Some("catalog-fallback"));
     assert_eq!(fallback.total, 0);
     assert_eq!(
         search_result_ids(&app, "q=Became&sort=title").await,
@@ -3763,166 +3550,7 @@ async fn hybrid_search_persists_confirmed_restrictions_without_cache_warming() {
 }
 
 #[tokio::test]
-async fn hybrid_search_shares_single_timeout_budget_across_multi_page_fetches() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-    state
-        .config_store
-        .update(|cfg| cfg.search.steam_timeout_ms = 800)
-        .unwrap();
-
-    let mut local = sample_item(9450, "Budget Local Item", 100, None);
-    local.subscriptions = Some(500);
-    state.repo.upsert_item(&local, false, true).unwrap();
-
-    for p in 1..=3u32 {
-        let mut item = sample_item(9450 + u64::from(p), &format!("Steam P{p}"), 200, None);
-        item.subscriptions = Some(10_000 - u64::from(p) * 100);
-        upstream.insert_search_page(
-            steam_req(
-                QUERY_TYPE_RANKED_BY_TOTAL_UNIQUE_SUBSCRIPTIONS,
-                MATCHING_FILE_TYPE_ITEMS,
-                p,
-                1,
-                None,
-                None,
-                0,
-            ),
-            WorkshopQueryPage {
-                total: 3,
-                next_cursor: None,
-                outcomes: vec![WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                    item,
-                })],
-            },
-        );
-    }
-
-    upstream.set_search_delay(Some(std::time::Duration::from_millis(500)));
-    let app = build_router(state);
-    let started = std::time::Instant::now();
-    let (status, mode, resp) = search_with_mode(
-        &app,
-        "/api/v1/items/search?sort=subscriptions&page=3&pageSize=1",
-        vec![],
-    )
-    .await;
-    let elapsed = started.elapsed();
-
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("local-fallback"));
-    assert!(
-        upstream.recorded_searches().len() >= 2,
-        "expected page 1 to complete and subsequent pages to share the same budget"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_millis(1400),
-        "expected shared timeout budget around 800ms, took {elapsed:?}"
-    );
-    assert_eq!(resp.total, 1);
-}
-
-#[tokio::test]
-async fn hybrid_search_falls_back_when_required_steam_page_fails() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-
-    state
-        .repo
-        .upsert_item(
-            &sample_item(9471, "MultiPage Fallback A", 200, None),
-            false,
-            true,
-        )
-        .unwrap();
-    state
-        .repo
-        .upsert_item(
-            &sample_item(9472, "MultiPage Fallback B", 100, None),
-            false,
-            true,
-        )
-        .unwrap();
-
-    let first_page = WorkshopQueryPage {
-        total: 101,
-        next_cursor: None,
-        outcomes: vec![WorkshopObservation::from(
-            WorkshopFetchOutcome::PrivateOrUnavailable {
-                workshop_id: WorkshopId(9471),
-                source: MetadataSource::SteamKit,
-                observed_at: Utc::now() + chrono::Duration::seconds(30),
-                reason: None,
-            },
-        )],
-    };
-    for size in [1, 100] {
-        upstream.insert_search_page(
-            steam_req(
-                QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-                MATCHING_FILE_TYPE_ITEMS,
-                1,
-                size,
-                Some("MultiPage"),
-                None,
-                0,
-            ),
-            first_page.clone(),
-        );
-    }
-    upstream.fail_search_request(steam_req(
-        QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-        MATCHING_FILE_TYPE_ITEMS,
-        2,
-        100,
-        Some("MultiPage"),
-        None,
-        0,
-    ));
-
-    let app = build_router(state);
-    let (status, mode, resp) = search_with_mode(
-        &app,
-        "/api/v1/items/search?q=MultiPage&page=1&pageSize=1",
-        vec![],
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(mode.as_deref(), Some("local-fallback"));
-    assert_eq!(resp.total, 1);
-    assert_eq!(resp.items[0].workshop_id, WorkshopId(9472));
-}
-
-#[tokio::test]
-async fn hybrid_search_checks_indexed_exact_id_independently_of_the_requested_page() {
-    let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
-    let exact = sample_item(610400, "Indexed exact ID", 200, None);
-    state.repo.upsert_item(&exact, false, true).unwrap();
-    upstream.insert_item(exact);
-    let mut prefix_match = sample_item(6104001, "Popular prefix match", 100, None);
-    prefix_match.subscriptions = Some(10_000);
-    state.repo.upsert_item(&prefix_match, false, true).unwrap();
-
-    let app = build_router(state);
-    for (page, expected) in [(1, 6104001), (2, 610400)] {
-        assert_eq!(
-            search_result_ids(
-                &app,
-                &format!("q=610400&sort=subscriptions&page={page}&pageSize=1"),
-            )
-            .await,
-            (2, vec![expected]),
-        );
-    }
-    assert_eq!(upstream.fetch_count(WorkshopId(610400)), 0);
-}
-
-#[tokio::test]
-async fn hybrid_search_keeps_steam_hits_with_localized_tag_display_names() {
+async fn steam_search_keeps_steam_hits_with_localized_tag_display_names() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -3955,13 +3583,13 @@ async fn hybrid_search_keeps_steam_hits_with_localized_tag_display_names() {
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
     assert_eq!(resp.total, 1);
     assert_eq!(resp.items[0].workshop_id, WorkshopId(9491));
 }
 
 #[tokio::test]
-async fn hybrid_search_respects_enable_read_through_switch_for_exact_lookups() {
+async fn steam_search_respects_enable_read_through_switch_for_exact_lookups() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -4003,10 +3631,21 @@ async fn hybrid_search_respects_enable_read_through_switch_for_exact_lookups() {
         vec![],
     )
     .await;
-    assert_eq!(url_mode.as_deref(), Some("local"));
+    assert_eq!(url_mode.as_deref(), Some("catalog"));
     assert_eq!(url_resp.total, 0);
     assert_eq!(upstream.fetch_count(WorkshopId(6501)), 0);
     assert!(state.repo.get_item(WorkshopId(6501)).unwrap().is_none());
+
+    let (strict_status, _) = json_request(
+        &app,
+        "GET",
+        "/api/v1/items/search?q=%236501&source=steam",
+        vec![],
+        None,
+    )
+    .await;
+    assert_eq!(strict_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(upstream.fetch_count(WorkshopId(6501)), 0);
 
     let (_, _, num_resp) = search_with_mode(&app, "/api/v1/items/search?q=650100", vec![]).await;
     assert_eq!(num_resp.total, 0);
@@ -4014,13 +3653,13 @@ async fn hybrid_search_respects_enable_read_through_switch_for_exact_lookups() {
 
     let (_, text_mode, text_resp) =
         search_with_mode(&app, "/api/v1/items/search?q=TextAllowed", vec![]).await;
-    assert_eq!(text_mode.as_deref(), Some("hybrid"));
+    assert_eq!(text_mode.as_deref(), Some("steam"));
     assert_eq!(text_resp.total, 1);
     assert_eq!(text_resp.items[0].workshop_id, WorkshopId(6502));
 }
 
 #[tokio::test]
-async fn hybrid_search_omitting_file_type_excludes_indexed_collections() {
+async fn search_omitting_file_type_excludes_indexed_collections_in_steam_and_catalog() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -4058,15 +3697,13 @@ async fn hybrid_search_omitting_file_type_excludes_indexed_collections() {
 
     let app = build_router(state);
     let (_, mode, items_only) = search_with_mode(&app, "/api/v1/items/search?q=Coop", vec![]).await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
-    let hybrid_ids: Vec<u64> = items_only.items.iter().map(|i| i.workshop_id.0).collect();
-    assert!(!hybrid_ids.contains(&9701));
-    assert!(hybrid_ids.contains(&9702));
-    assert!(hybrid_ids.contains(&9703));
+    assert_eq!(mode.as_deref(), Some("steam"));
+    let steam_ids: Vec<u64> = items_only.items.iter().map(|i| i.workshop_id.0).collect();
+    assert_eq!(steam_ids, vec![9703]);
 
     upstream.set_fail_searches(true);
     let (_, fb_mode, fb) = search_with_mode(&app, "/api/v1/items/search?q=Coop", vec![]).await;
-    assert_eq!(fb_mode.as_deref(), Some("local-fallback"));
+    assert_eq!(fb_mode.as_deref(), Some("catalog-fallback"));
     assert_eq!(
         fb.items.iter().map(|i| i.workshop_id.0).collect::<Vec<_>>(),
         vec![9702]
@@ -4089,7 +3726,7 @@ async fn hybrid_search_omitting_file_type_excludes_indexed_collections() {
 }
 
 #[tokio::test]
-async fn hybrid_search_sets_vary_accept_language_while_preserving_cors() {
+async fn search_sets_vary_accept_language_while_preserving_cors() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -4128,8 +3765,7 @@ async fn hybrid_search_sets_vary_accept_language_while_preserving_cors() {
 }
 
 #[tokio::test]
-async fn hybrid_search_native_page_keeps_steam_results_with_exact_id_and_skips_out_of_range_pages()
-{
+async fn steam_search_exact_id_prepends_on_page_one_and_uses_native_pages() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -4168,11 +3804,11 @@ async fn hybrid_search_native_page_keeps_steam_results_with_exact_id_and_skips_o
         vec![],
     )
     .await;
-    assert_eq!(mode1.as_deref(), Some("hybrid"));
+    assert_eq!(mode1.as_deref(), Some("steam"));
     assert_eq!(p1.total, 2500);
     assert_eq!(
         p1.items.iter().map(|i| i.workshop_id.0).collect::<Vec<_>>(),
-        vec![9901, 9902]
+        vec![610999, 9901]
     );
 
     let (_, mode2, p2) = search_with_mode(
@@ -4181,28 +3817,16 @@ async fn hybrid_search_native_page_keeps_steam_results_with_exact_id_and_skips_o
         vec![],
     )
     .await;
-    assert_eq!(mode2.as_deref(), Some("hybrid"));
+    assert_eq!(mode2.as_deref(), Some("steam"));
     assert_eq!(p2.total, 2500);
     assert_eq!(
         p2.items.iter().map(|i| i.workshop_id.0).collect::<Vec<_>>(),
         vec![610999, 9903]
     );
-
-    let searches_before = upstream.recorded_searches().len();
-    let (_, mode_oob, oob) = search_with_mode(
-        &app,
-        "/api/v1/items/search?q=610999&page=5000&pageSize=2",
-        vec![],
-    )
-    .await;
-    assert_eq!(mode_oob.as_deref(), Some("hybrid"));
-    assert_eq!(oob.total, 2500);
-    assert!(oob.items.is_empty());
-    assert_eq!(upstream.recorded_searches().len(), searches_before);
 }
 
 #[tokio::test]
-async fn hybrid_search_admin_override_rescues_restricted_items_and_blocks_private_overrides() {
+async fn steam_search_admin_override_rescues_restricted_items_and_blocks_private_overrides() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -4258,67 +3882,40 @@ async fn hybrid_search_admin_override_rescues_restricted_items_and_blocks_privat
         )
         .unwrap();
 
-    // Complete mode: Steam returns 9801 as Removed and 9802 as Active
-    upstream.insert_search_page(
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            30,
-            Some("Rescued"),
-            None,
-            0,
-        ),
-        WorkshopQueryPage {
-            total: 2,
-            next_cursor: None,
-            outcomes: vec![
-                WorkshopObservation::from(WorkshopFetchOutcome::Removed {
-                    workshop_id: WorkshopId(9801),
-                    source: MetadataSource::SteamKit,
-                    observed_at: Utc::now() + chrono::Duration::seconds(30),
-                    reason: None,
-                }),
-                WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                    item: sample_item(9802, "Leaked Steam 9802", 200, None),
-                }),
-            ],
-        },
-    );
-
-    // NativePage mode: a broad query with the same observations
-    upstream.insert_search_page(
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            30,
-            Some("NativeOverride"),
-            None,
-            0,
-        ),
-        WorkshopQueryPage {
-            total: 2500,
-            next_cursor: None,
-            outcomes: vec![
-                WorkshopObservation::from(WorkshopFetchOutcome::Removed {
-                    workshop_id: WorkshopId(9801),
-                    source: MetadataSource::SteamKit,
-                    observed_at: Utc::now() + chrono::Duration::seconds(30),
-                    reason: None,
-                }),
-                WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                    item: sample_item(9802, "Leaked Steam 9802", 200, None),
-                }),
-            ],
-        },
-    );
+    for (q, total) in [("Rescued", 2_u64), ("NativeOverride", 2500)] {
+        upstream.insert_search_page(
+            steam_req(
+                QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
+                MATCHING_FILE_TYPE_ITEMS,
+                1,
+                30,
+                Some(q),
+                None,
+                0,
+            ),
+            WorkshopQueryPage {
+                total,
+                next_cursor: None,
+                outcomes: vec![
+                    WorkshopObservation::from(WorkshopFetchOutcome::Removed {
+                        workshop_id: WorkshopId(9801),
+                        source: MetadataSource::SteamKit,
+                        observed_at: Utc::now() + chrono::Duration::seconds(30),
+                        reason: None,
+                    }),
+                    WorkshopObservation::from(WorkshopFetchOutcome::Found {
+                        item: sample_item(9802, "Leaked Steam 9802", 200, None),
+                    }),
+                ],
+            },
+        );
+    }
 
     let app = build_router(state);
     for q in ["Rescued", "NativeOverride"] {
         let (_, mode, resp) =
             search_with_mode(&app, &format!("/api/v1/items/search?q={q}"), vec![]).await;
-        assert_eq!(mode.as_deref(), Some("hybrid"));
+        assert_eq!(mode.as_deref(), Some("steam"));
         assert_eq!(
             resp.items.iter().map(|i| i.workshop_id.0).collect::<Vec<_>>(),
             vec![9801],
@@ -4330,7 +3927,7 @@ async fn hybrid_search_admin_override_rescues_restricted_items_and_blocks_privat
 }
 
 #[tokio::test]
-async fn hybrid_search_restrictions_preserve_canonical_english_and_skip_inserting_unknown_unlisted()
+async fn steam_search_restrictions_preserve_canonical_english_and_skip_inserting_unknown_unlisted()
 {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
@@ -4389,7 +3986,7 @@ async fn hybrid_search_restrictions_preserve_canonical_english_and_skip_insertin
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("hybrid"));
+    assert_eq!(mode.as_deref(), Some("steam"));
     assert!(resp.items.is_empty());
 
     let updated = state.repo.get_item(WorkshopId(9811)).unwrap().unwrap();
@@ -4399,8 +3996,7 @@ async fn hybrid_search_restrictions_preserve_canonical_english_and_skip_insertin
 }
 
 #[tokio::test]
-async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_trend_and_promoted_freshness(
-) {
+async fn search_handles_empty_params_unknown_status_exact_collection_and_trend() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -4410,7 +4006,7 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
     unknown_item.status = WorkshopItemStatus::Unknown;
     state.repo.upsert_item(&unknown_item, false, true).unwrap();
 
-    // 2. Local item for deterministic local_with_exact sort check
+    // 2. Local items for catalog fallback ordering check
     let mut prefix_popular = sample_item(6106001, "Popular Prefix Match", 100, None);
     prefix_popular.subscriptions = Some(50_000);
     state
@@ -4419,7 +4015,10 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
         .unwrap();
     let mut exact_low_subs = sample_item(610600, "Exact Low Subs", 200, None);
     exact_low_subs.subscriptions = Some(10);
-    upstream.insert_item(exact_low_subs);
+    state
+        .repo
+        .upsert_item(&exact_low_subs, false, true)
+        .unwrap();
 
     // 3. Description-only numeric lookup must skip exact GetDetails
     upstream.insert_item(sample_item(610500, "Title Only 610500", 200, None));
@@ -4429,7 +4028,7 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
     col.file_type = WorkshopFileType::Collection;
     upstream.insert_item(col);
 
-    // 5. Empty-query sort=trend must not append old local items
+    // 5. Empty-query sort=trend uses native Steam results without appending local items
     let mut steam_trend = sample_item(9825, "Trending Map", 400, None);
     steam_trend.subscriptions = Some(1_000);
     upstream.insert_search_page(
@@ -4453,38 +4052,12 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
         },
     );
 
-    // 6. A promoted match beyond the first response page keeps its localized Steam metadata.
-    state
-        .repo
-        .upsert_item(&sample_item(9832, "PromoFresh", 100, None), false, true)
-        .unwrap();
-    insert_steam_search_results(
-        &upstream,
-        steam_req(
-            QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
-            MATCHING_FILE_TYPE_ITEMS,
-            1,
-            1,
-            Some("PromoFresh"),
-            None,
-            6,
-        ),
-        &[
-            WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                item: sample_item(9831, "Steam First Page", 200, None),
-            }),
-            WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                item: sample_item(9832, "中文新鲜标题", 300, None),
-            }),
-        ],
-    );
-
     let app = build_router(state);
 
     // Empty documented query params succeed with 200 OK
     let (status, _, _) = search_with_mode(
         &app,
-        "/api/v1/items/search?q=&tag=&status=&sort=&page=&pageSize=&lang=&searchTarget=&fileType=",
+        "/api/v1/items/search?q=&tag=&status=&sort=&page=&pageSize=&lang=&searchTarget=&fileType=&source=",
         vec![],
     )
     .await;
@@ -4502,10 +4075,10 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
     .await;
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
 
-    // status=unknown routes to local mode
+    // status=unknown routes to catalog mode under default_source = steam
     let (_, unk_mode, unk_resp) =
         search_with_mode(&app, "/api/v1/items/search?status=unknown", vec![]).await;
-    assert_eq!(unk_mode.as_deref(), Some("local"));
+    assert_eq!(unk_mode.as_deref(), Some("catalog"));
     assert_eq!(
         unk_resp
             .items
@@ -4534,7 +4107,7 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
     // Empty-query sort=trend uses native Steam results without appending local DB
     let (_, trend_mode, trend_resp) =
         search_with_mode(&app, "/api/v1/items/search?sort=trend", vec![]).await;
-    assert_eq!(trend_mode.as_deref(), Some("hybrid"));
+    assert_eq!(trend_mode.as_deref(), Some("steam"));
     assert_eq!(trend_resp.total, 1);
     assert_eq!(
         trend_resp
@@ -4545,18 +4118,7 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
         vec![9825]
     );
 
-    // The promoted local hit keeps the fresh localized Steam title.
-    let (_, promo_mode, promo_resp) = search_with_mode(
-        &app,
-        "/api/v1/items/search?q=PromoFresh&page=1&pageSize=1&lang=zh-CN",
-        vec![],
-    )
-    .await;
-    assert_eq!(promo_mode.as_deref(), Some("hybrid"));
-    assert_eq!(promo_resp.items[0].workshop_id, WorkshopId(9832));
-    assert_eq!(promo_resp.items[0].title, "中文新鲜标题");
-
-    // Deterministic sort on local_with_exact orders by subscriptions instead of forcing exact first
+    // Deterministic sort on catalog fallback orders by subscriptions instead of forcing exact first
     upstream.set_fail_searches(true);
     let (_, fb_mode, fb_resp) = search_with_mode(
         &app,
@@ -4564,7 +4126,7 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
         vec![],
     )
     .await;
-    assert_eq!(fb_mode.as_deref(), Some("local-fallback"));
+    assert_eq!(fb_mode.as_deref(), Some("catalog-fallback"));
     assert_eq!(
         fb_resp
             .items
@@ -4576,70 +4138,54 @@ async fn hybrid_search_handles_empty_params_unknown_status_exact_collection_tren
 }
 
 #[tokio::test]
-async fn hybrid_search_coalesces_concurrent_requests_and_isolates_leader_timeout() {
+async fn steam_search_coalesces_concurrent_identical_requests() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
     state
         .config_store
-        .update(|cfg| cfg.search.steam_timeout_ms = 1000)
+        .update(|cfg| cfg.search.steam_timeout_ms = 2000)
         .unwrap();
 
-    let outcomes: Vec<_> = (9851..=9951)
-        .map(|id| {
-            WorkshopObservation::from(WorkshopFetchOutcome::Found {
-                item: sample_item(id, &format!("Coalesce {id}"), 200, None),
-            })
-        })
-        .collect();
-    insert_steam_search_results(
-        &upstream,
+    upstream.insert_search_page(
         steam_req(
             QUERY_TYPE_RANKED_BY_TEXT_SEARCH,
             MATCHING_FILE_TYPE_ITEMS,
             1,
-            100,
+            30,
             Some("Coalesce"),
             None,
             0,
         ),
-        &outcomes,
+        WorkshopQueryPage {
+            total: 1,
+            next_cursor: None,
+            outcomes: vec![WorkshopObservation::from(WorkshopFetchOutcome::Found {
+                item: sample_item(9851, "Coalesce 9851", 200, None),
+            })],
+        },
     );
 
-    // 600ms per RPC with a 1000ms budget: Request A spends 600ms on page 1, leaving only ~400ms
-    // when it starts page 2. Request B waits deterministically until page 2 enters upstream
-    // (guaranteeing page 1 is cached and page 2 is inflight) and joins page 2.
-    // Because the leader runs with the full 1000ms steam_timeout (not A's ~400ms remainder), B succeeds!
-    let page2_started = upstream.notify_on_search_page_start(2);
-    upstream.set_search_delay(Some(std::time::Duration::from_millis(600)));
+    let page1_started = upstream.notify_on_search_page_start(1);
+    upstream.set_search_delay(Some(std::time::Duration::from_millis(300)));
     let app = build_router(state);
 
     let app_a = app.clone();
     let app_b = app.clone();
     let task_a = tokio::spawn(async move {
-        search_with_mode(
-            &app_a,
-            "/api/v1/items/search?q=Coalesce&page=1&pageSize=100",
-            vec![],
-        )
-        .await
+        search_with_mode(&app_a, "/api/v1/items/search?q=Coalesce", vec![]).await
     });
     let task_b = tokio::spawn(async move {
-        page2_started.notified().await;
-        search_with_mode(
-            &app_b,
-            "/api/v1/items/search?q=Coalesce&page=2&pageSize=100",
-            vec![],
-        )
-        .await
+        page1_started.notified().await;
+        search_with_mode(&app_b, "/api/v1/items/search?q=Coalesce", vec![]).await
     });
 
-    let ((_, mode_a, _), (_, mode_b, resp_b)) = tokio::try_join!(task_a, task_b).unwrap();
-    assert_eq!(mode_a.as_deref(), Some("local-fallback"));
-    assert_eq!(mode_b.as_deref(), Some("hybrid"));
-    assert_eq!(resp_b.total, 101);
-    assert_eq!(resp_b.items[0].workshop_id, WorkshopId(9951));
-    assert_eq!(upstream.recorded_searches().len(), 2);
+    let ((_, mode_a, resp_a), (_, mode_b, resp_b)) = tokio::try_join!(task_a, task_b).unwrap();
+    assert_eq!(mode_a.as_deref(), Some("steam"));
+    assert_eq!(mode_b.as_deref(), Some("steam"));
+    assert_eq!(resp_a.items[0].workshop_id, WorkshopId(9851));
+    assert_eq!(resp_b.items[0].workshop_id, WorkshopId(9851));
+    assert_eq!(upstream.recorded_searches().len(), 1);
 }
 
 #[tokio::test]
@@ -4685,7 +4231,7 @@ async fn unlisted_observations_for_unknown_items_suppress_cached_search_hits_wit
     // 1. Prime the Steam page cache without inserting 9901 into SQLite.
     let (_, mode1, first) =
         search_with_mode(&app, "/api/v1/items/search?q=CachedPublicHit", vec![]).await;
-    assert_eq!(mode1.as_deref(), Some("hybrid"));
+    assert_eq!(mode1.as_deref(), Some("steam"));
     assert_eq!(first.items.len(), 1);
     assert!(state.repo.get_item(WorkshopId(9901)).unwrap().is_none());
 
@@ -4729,7 +4275,7 @@ async fn unlisted_observations_for_unknown_items_suppress_cached_search_hits_wit
     // 3. Re-querying the cached first page must now suppress 9901 via the search-only marker.
     let (_, mode3, cached_after_unlisted) =
         search_with_mode(&app, "/api/v1/items/search?q=CachedPublicHit", vec![]).await;
-    assert_eq!(mode3.as_deref(), Some("hybrid"));
+    assert_eq!(mode3.as_deref(), Some("steam"));
     assert!(cached_after_unlisted.items.is_empty());
     assert_eq!(upstream.recorded_searches().len(), 2);
 
@@ -5007,10 +4553,11 @@ async fn bare_collection_id_stays_searchable_after_indexing_and_title_only_numer
 
     let app = build_router(state);
 
-    // 1. Bare 6+ digit collection ID matches after indexing in both hybrid and local-only sorts,
+    // 1. Bare 6+ digit collection ID matches after indexing in Steam (exact hit) and Catalog (exact + prefix item),
     //    without widening numeric prefix search to prefix_col (3499002).
+    assert_eq!(search_result_ids(&app, "q=349900").await, (1, vec![349900]));
     assert_eq!(
-        search_result_ids(&app, "q=349900").await,
+        search_result_ids(&app, "q=349900&source=catalog").await,
         (2, vec![349900, 3499001])
     );
     assert_eq!(
@@ -5019,8 +4566,12 @@ async fn bare_collection_id_stays_searchable_after_indexing_and_title_only_numer
     );
     // Explicit fileType=item still excludes the collection!
     assert_eq!(
-        search_result_ids(&app, "q=349900&fileType=item").await,
+        search_result_ids(&app, "q=349900&fileType=item&source=catalog").await,
         (1, vec![3499001])
+    );
+    assert_eq!(
+        search_result_ids(&app, "q=349900&fileType=item").await,
+        (0, vec![])
     );
     // Explicit tag mismatch still excludes the collection!
     assert_eq!(
@@ -5028,9 +4579,9 @@ async fn bare_collection_id_stays_searchable_after_indexing_and_title_only_numer
         (0, vec![])
     );
 
-    // 2. searchTarget=title skips bare-ID GetDetails injection while matching titles with the number.
+    // 2. searchTarget=title skips bare-ID GetDetails injection while matching titles with the number in Catalog.
     assert_eq!(
-        search_result_ids(&app, "q=610700&searchTarget=title").await,
+        search_result_ids(&app, "q=610700&searchTarget=title&source=catalog").await,
         (1, vec![610701])
     );
     assert_eq!(
@@ -5054,8 +4605,9 @@ async fn bare_collection_id_stays_searchable_after_indexing_and_title_only_numer
 #[tokio::test]
 async fn backfill_advances_across_empty_pages_and_stops_on_terminal_or_stalled_cursors() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
-    let state =
-        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
+    let state = catalog_default_state(
+        ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap(),
+    );
 
     // Page 1 at "*" has 0 outcomes but supplies a valid new continuation cursor.
     upstream.insert_query_page(
@@ -5182,7 +4734,7 @@ fn upgraded_v2_database_migrates_browse_expression_indexes_without_temp_btree_so
 }
 
 #[tokio::test]
-async fn search_preserves_terms_beyond_sixteen_across_hybrid_and_local_fallback() {
+async fn search_preserves_terms_beyond_sixteen_across_catalog_and_fallback() {
     let upstream = Arc::new(MockWorkshopUpstream::new());
     let state =
         ServerState::in_memory_with_upstream("test-admin-password", upstream.clone()).unwrap();
@@ -5206,8 +4758,11 @@ async fn search_preserves_terms_beyond_sixteen_across_hybrid_and_local_fallback(
         .append_pair("q", &full_20)
         .finish();
 
-    // Hybrid search (empty Steam results -> local supplementation) excludes 9951 and keeps 9952.
-    assert_eq!(search_result_ids(&app, &encoded_q).await, (1, vec![9952]));
+    // Explicit catalog search excludes 9951 and keeps 9952.
+    assert_eq!(
+        search_result_ids(&app, &format!("{encoded_q}&source=catalog")).await,
+        (1, vec![9952])
+    );
 
     // Local fallback when Steam fails also excludes 9951 and keeps 9952.
     upstream.set_fail_searches(true);
@@ -5217,7 +4772,7 @@ async fn search_preserves_terms_beyond_sixteen_across_hybrid_and_local_fallback(
         vec![],
     )
     .await;
-    assert_eq!(mode.as_deref(), Some("local-fallback"));
+    assert_eq!(mode.as_deref(), Some("catalog-fallback"));
     assert_eq!(
         fb_resp
             .items

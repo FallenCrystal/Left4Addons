@@ -580,6 +580,8 @@ export interface WorkshopItemRecord {
   fetchedAt: string;
 }
 
+export type SearchSource = 'steam' | 'catalog';
+
 export interface SearchQuery {
   query?: string;
   tag?: string;
@@ -590,6 +592,7 @@ export interface SearchQuery {
   language?: string;
   searchTarget?: 'all' | 'title' | 'description';
   fileType?: WorkshopFileType;
+  searchSource?: SearchSource;
 }
 
 export interface SearchResponse {

@@ -1,6 +1,7 @@
 use crate::credentials::write_private_file;
 use l4a_protocol::{
-    CatalogSyncConfigDto, CatalogSyncConfigPatch, SteamAuthMode, DEFAULT_LISTING_RECHECK_TTL_SECS,
+    CatalogSyncConfigDto, CatalogSyncConfigPatch, SearchSource, SteamAuthMode,
+    DEFAULT_LISTING_RECHECK_TTL_SECS,
 };
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -154,7 +155,7 @@ impl SyncSection {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SearchSection {
-    pub enable_hybrid_search: bool,
+    pub default_source: SearchSource,
     pub default_language: String,
     pub steam_timeout_ms: u64,
     pub cache_ttl_secs: u64,
@@ -164,7 +165,7 @@ pub struct SearchSection {
 impl Default for SearchSection {
     fn default() -> Self {
         Self {
-            enable_hybrid_search: true,
+            default_source: SearchSource::Steam,
             default_language: "english".to_string(),
             steam_timeout_ms: 4_500,
             cache_ttl_secs: 60,
@@ -184,6 +185,16 @@ impl CatalogConfig {
             let raw = fs::read_to_string(path)?;
             let mut document: toml::Table = toml::from_str(&raw)?;
             let mut parsed: Self = toml::Value::Table(document.clone()).try_into()?;
+            if let Some(search_table) = document.get("search").and_then(toml::Value::as_table) {
+                if !search_table.contains_key("default_source")
+                    && search_table
+                        .get("enable_hybrid_search")
+                        .and_then(toml::Value::as_bool)
+                        == Some(false)
+                {
+                    parsed.search.default_source = SearchSource::Catalog;
+                }
+            }
             if document
                 .get("sync")
                 .and_then(toml::Value::as_table)
@@ -203,6 +214,19 @@ impl CatalogConfig {
             let generated_password = !admin.contains_key("password");
             if generated_password {
                 admin.insert("password".into(), parsed.admin.password.clone().into());
+                if let Some(search_table) = document
+                    .get_mut("search")
+                    .and_then(toml::Value::as_table_mut)
+                {
+                    if search_table.remove("enable_hybrid_search").is_some()
+                        && !search_table.contains_key("default_source")
+                    {
+                        search_table.insert(
+                            "default_source".into(),
+                            parsed.search.default_source.as_str().into(),
+                        );
+                    }
+                }
                 write_private_file(path, toml::to_string_pretty(&document)?.as_bytes())?;
             }
             Ok((parsed, generated_password))
@@ -421,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_mcp_config_sections_are_safely_ignored_on_upgrade() {
+    fn legacy_mcp_and_search_config_sections_upgrade_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let legacy_path = dir.path().join("legacy.toml");
         let sha = "a".repeat(64);
@@ -431,11 +455,14 @@ mod tests {
                 r#"
                 [admin]
                 password = "fixture-password"
+                [search]
+                enable_hybrid_search = false
                 [mcp]
                 enabled = true
                 origin = "https://catalog.example.com"
                 server_name = "Legacy Catalog"
                 instructions = "Prefer newer mods."
+                allow_hybrid = true
                 allow_dynamic_client_registration = false
                 trusted_proxy_ips = ["127.0.0.1"]
                 [mcp.public]
@@ -455,6 +482,7 @@ mod tests {
         .unwrap();
 
         let (loaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert_eq!(loaded.search.default_source, SearchSource::Catalog);
         assert!(loaded.mcp.enabled);
         assert_eq!(
             loaded.mcp.origin.as_deref(),
@@ -465,7 +493,6 @@ mod tests {
             loaded.mcp.instructions.as_deref(),
             Some("Prefer newer mods.")
         );
-        assert!(loaded.mcp.allow_hybrid);
         assert!(!loaded.mcp.allow_images);
 
         let store = CatalogConfigStore::new(Some(legacy_path.clone()), loaded);
@@ -476,6 +503,23 @@ mod tests {
             .unwrap();
 
         let (reloaded, _) = CatalogConfig::load_or_init(&legacy_path).unwrap();
+        assert_eq!(reloaded.search.default_source, SearchSource::Catalog);
         assert!(reloaded.mcp.allow_images);
+
+        // Explicit default_source wins over legacy enable_hybrid_search = false
+        let override_path = dir.path().join("explicit.toml");
+        fs::write(
+            &override_path,
+            r#"
+            [admin]
+            password = "fixture-password"
+            [search]
+            enable_hybrid_search = false
+            default_source = "steam"
+            "#,
+        )
+        .unwrap();
+        let (explicit, _) = CatalogConfig::load_or_init(&override_path).unwrap();
+        assert_eq!(explicit.search.default_source, SearchSource::Steam);
     }
 }

@@ -14,8 +14,8 @@ use l4a_core::workshop::{
     WorkshopError, WorkshopProvider, WorkshopResolver,
 };
 use l4a_protocol::{
-    MetadataSource, SearchQuery, WorkshopDependency, WorkshopFetchOutcome, WorkshopFileType,
-    WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
+    MetadataSource, SearchQuery, SearchSource, WorkshopDependency, WorkshopFetchOutcome,
+    WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -325,7 +325,7 @@ async fn catalog_backend_search_deadline_accommodates_steam_timeout_and_sqlite_f
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-l4a-search-mode",
-                HeaderValue::from_static("local-fallback"),
+                HeaderValue::from_static("catalog-fallback"),
             );
             (
                 headers,
@@ -546,7 +546,7 @@ async fn resolver_search_resolves_workshop_ids_and_links_via_sdk_and_web_api_wit
         get(|| async { (StatusCode::BAD_GATEWAY, "catalog offline") }),
     );
     let broken_catalog_url = start_router(broken_catalog).await;
-    let hybrid_resolver = WorkshopResolver::new(
+    let fallback_resolver = WorkshopResolver::new(
         vec![
             Arc::new(CatalogBackendProvider::new(
                 broken_catalog_url,
@@ -559,7 +559,7 @@ async fn resolver_search_resolves_workshop_ids_and_links_via_sdk_and_web_api_wit
         ],
         SourceRoutingPolicy::default(),
     );
-    let (fallback_resp, fallback_warnings) = hybrid_resolver
+    let (fallback_resp, fallback_warnings) = fallback_resolver
         .search(&SearchQuery {
             query: Some("2814104912".into()),
             ..SearchQuery::default()
@@ -749,4 +749,231 @@ async fn resolver_supplements_catalog_200_empty_direct_queries_and_distinguishes
             .await,
         Err(WorkshopError::Provider(_))
     ));
+}
+
+#[tokio::test]
+async fn catalog_backend_provider_forwards_explicit_search_source_and_omits_default() {
+    let seen_sources = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+    let seen_clone = Arc::clone(&seen_sources);
+    let app = Router::new().route(
+        "/api/v1/items/search",
+        get(move |Query(params): Query<HashMap<String, String>>| {
+            let seen = Arc::clone(&seen_clone);
+            async move {
+                seen.lock().unwrap().push(params.get("source").cloned());
+                Json(json!({
+                    "items": [],
+                    "total": 0,
+                    "page": 1,
+                    "pageSize": 24,
+                    "source": "catalog_server"
+                }))
+            }
+        }),
+    );
+
+    let url = start_router(app).await;
+    let provider = CatalogBackendProvider::new(url, Arc::new(MirrorRouter::empty()));
+
+    provider
+        .search(&SearchQuery {
+            query: Some("yama".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    provider
+        .search(&SearchQuery {
+            query: Some("yama".into()),
+            search_source: Some(SearchSource::Steam),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    provider
+        .search(&SearchQuery {
+            query: Some("yama".into()),
+            search_source: Some(SearchSource::Catalog),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(
+        seen_sources.lock().unwrap().as_slice(),
+        &[None, Some("steam".to_owned()), Some("catalog".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn resolver_search_respects_explicit_search_source_and_extracts_json_errors() {
+    let sdk = Arc::new(MockSteamBridge::new(true));
+    let steam_only_id = WorkshopId::new(888000111).unwrap();
+    sdk.insert_item(WorkshopItemRecord {
+        workshop_id: steam_only_id,
+        file_type: WorkshopFileType::Item,
+        status: WorkshopItemStatus::Active,
+        title: "Steam Only Direct Item".into(),
+        description: None,
+        creator_steam_id: None,
+        creator_name: None,
+        preview_url: None,
+        previews: Vec::new(),
+        file_url: None,
+        file_size: None,
+        time_created: None,
+        time_updated: None,
+        tags: vec!["Campaigns".into()],
+        dependencies: Vec::new(),
+        collection_children: Vec::new(),
+        subscriptions: None,
+        favorites: None,
+        source: MetadataSource::SteamworksSdk,
+        fetched_at: Utc::now(),
+    });
+
+    // 1. Catalog returns 200 empty -> explicit Catalog source must NOT supplement from Steam SDK.
+    let empty_catalog = Router::new().route(
+        "/api/v1/items/search",
+        get(|| async {
+            Json(json!({
+                "items": [],
+                "total": 0,
+                "page": 1,
+                "pageSize": 24,
+                "source": "catalog_server"
+            }))
+        }),
+    );
+    let empty_catalog_url = start_router(empty_catalog).await;
+    let empty_resolver = WorkshopResolver::new(
+        vec![
+            Arc::new(CatalogBackendProvider::new(
+                empty_catalog_url,
+                Arc::new(MirrorRouter::empty()),
+            )),
+            Arc::new(SteamBridgeProvider::new(sdk.clone())),
+        ],
+        SourceRoutingPolicy::default(),
+    );
+
+    let (cat_resp, _) = empty_resolver
+        .search(&SearchQuery {
+            query: Some("#888000111".into()),
+            search_source: Some(SearchSource::Catalog),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        cat_resp.items.is_empty(),
+        "explicit SearchSource::Catalog must not supplement from Steam providers"
+    );
+
+    // 2. Catalog returns JSON 503/400 -> explicit Catalog, explicit Steam, and 4xx errors must NOT fall back to SDK,
+    //    and JSON {"error": "..."} is unwrapped cleanly into WorkshopError::HttpStatus.body.
+    let err_catalog = Router::new().route(
+        "/api/v1/items/search",
+        get(|Query(params): Query<HashMap<String, String>>| async move {
+            match params.get("source").map(String::as_str) {
+                Some("steam") => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({ "error": "Steam 搜索暂不可用" })),
+                ),
+                Some("catalog") => (
+                    StatusCode::BAD_GATEWAY,
+                    Json(json!({ "error": "Catalog 暂不可用" })),
+                ),
+                _ => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "error": "不支持该排序" })),
+                ),
+            }
+        }),
+    );
+    let err_catalog_url = start_router(err_catalog).await;
+    let err_resolver = WorkshopResolver::new(
+        vec![
+            Arc::new(CatalogBackendProvider::new(
+                err_catalog_url,
+                Arc::new(MirrorRouter::empty()),
+            )),
+            Arc::new(SteamBridgeProvider::new(sdk.clone())),
+        ],
+        SourceRoutingPolicy::default(),
+    );
+
+    let steam_err = err_resolver
+        .search(&SearchQuery {
+            query: Some("#888000111".into()),
+            search_source: Some(SearchSource::Steam),
+            ..SearchQuery::default()
+        })
+        .await
+        .expect_err("explicit Steam 503 must surface instead of falling back");
+    assert!(
+        matches!(
+            steam_err,
+            WorkshopError::HttpStatus { status: 503, ref body } if body == "Steam 搜索暂不可用"
+        ),
+        "unexpected steam_err: {steam_err:?}"
+    );
+
+    let catalog_err = err_resolver
+        .search(&SearchQuery {
+            query: Some("#888000111".into()),
+            search_source: Some(SearchSource::Catalog),
+            ..SearchQuery::default()
+        })
+        .await
+        .expect_err("explicit Catalog 502 must surface instead of falling back to Steam");
+    assert!(
+        matches!(
+            catalog_err,
+            WorkshopError::HttpStatus { status: 502, ref body } if body == "Catalog 暂不可用"
+        ),
+        "unexpected catalog_err: {catalog_err:?}"
+    );
+
+    let bad_req_err = err_resolver
+        .search(&SearchQuery {
+            query: Some("#888000111".into()),
+            ..SearchQuery::default()
+        })
+        .await
+        .expect_err("400 validation error must surface instead of falling back");
+    assert!(
+        matches!(
+            bad_req_err,
+            WorkshopError::HttpStatus { status: 400, ref body } if body == "不支持该排序"
+        ),
+        "unexpected bad_req_err: {bad_req_err:?}"
+    );
+
+    // 3. Without a search-capable catalog provider, explicit Catalog returns Unsupported even for direct IDs,
+    //    while explicit Steam can still resolve direct IDs via SDK.
+    let sdk_only = WorkshopResolver::new(
+        vec![Arc::new(SteamBridgeProvider::new(sdk))],
+        SourceRoutingPolicy::default(),
+    );
+    assert!(matches!(
+        sdk_only
+            .search(&SearchQuery {
+                query: Some("#888000111".into()),
+                search_source: Some(SearchSource::Catalog),
+                ..SearchQuery::default()
+            })
+            .await,
+        Err(WorkshopError::Unsupported(_))
+    ));
+    let (sdk_steam_resp, _) = sdk_only
+        .search(&SearchQuery {
+            query: Some("#888000111".into()),
+            search_source: Some(SearchSource::Steam),
+            ..SearchQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sdk_steam_resp.total, 1);
+    assert_eq!(sdk_steam_resp.items[0].workshop_id, steam_only_id);
 }

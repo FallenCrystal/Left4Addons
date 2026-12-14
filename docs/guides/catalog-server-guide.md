@@ -58,7 +58,7 @@ backfill_interval_secs = 15
 backfill_batch_size = 50
 
 [search]
-enable_hybrid_search = true
+default_source = "steam" # "steam" | "catalog"
 default_language = "english"
 steam_timeout_ms = 4500
 cache_ttl_secs = 60
@@ -67,11 +67,11 @@ cache_steam_results = true
 
 新建配置使用 `listing_recheck_ttl_secs = 86400`。升级旧配置时，如果缺少该字段，目录可见性复查沿用原有的 `item_ttl_secs`。
 
-`[search]` 配置项控制公开搜索接口 `GET /api/v1/items/search` 的混合检索行为：
+`[search]` 配置项控制公开搜索接口 `GET /api/v1/items/search` 及 MCP 搜索工具的默认检索通道：
 
-- `enable_hybrid_search`：开启后将 Steam CM 实时检索与本地 FTS5 索引混合（支持按请求语言调整结果，并在 Steam 超时或不可达时自动回退至本地索引）。
-- `default_language`：当请求既未传 `?lang=` 也未携带有效的 `Accept-Language` 时使用的 Steam 语言（如 `english`、`schinese`、`tchinese`）。
-- `steam_timeout_ms`：单次混合检索等待 Steam CM 的超时预算（毫秒，范围 `500..=15000`）。
+- `default_source`：公开搜索与 MCP 在调用方未显式传入 `source` 时使用的默认搜索源，支持 `"steam"`（默认，单页直查 Steam CM 并在失败/超时时回退 `catalog-fallback`）或 `"catalog"`（纯本地 SQLite FTS5 索引）。调用方始终可按需传入 `source=steam` 或 `source=catalog` 覆盖默认值。升级旧配置时，若存在 `enable_hybrid_search = false` 且未设置 `default_source`，启动加载会自动映射为 `default_source = "catalog"`，旧键会在下次保存配置时清理。
+- `default_language`：当 `steam` 通道请求既未传 `?lang=` 也未携带有效的 `Accept-Language` 时使用的 Steam 语言（如 `english`、`schinese`、`tchinese`）。
+- `steam_timeout_ms`：单次 Steam 检索等待 Steam CM 的超时预算（毫秒，范围 `500..=15000`）。
 - `cache_ttl_secs`：Steam 搜索结果页在内存中的短缓存 TTL（秒，范围 `0..=3600`；`0` 表示禁用）。
 - `cache_steam_results` 控制公开条目的异步暖缓存，加快后续 `GET /items/{id}` 与下载解析。写入 Steam 确认的可见性限制始终生效。
 
@@ -137,7 +137,7 @@ catalog.example.com {
 
 ### Catalog MCP（可选）
 
-最省心的方式是直接登录 Web 管理控制台（`/admin/` -> **MCP 接入**），在界面里开启服务、自动带入当前 HTTPS 域名、决定是否开放看图与混合搜索、自定义 AI 指引并复制客户端配置——**保存后立即热生效，无需重启服务**。
+最省心的方式是直接登录 Web 管理控制台（`/admin/` -> **MCP 接入**），在界面里开启服务、自动带入当前 HTTPS 域名、决定是否开放看图工具、自定义 AI 指引并复制客户端配置——**保存后立即热生效，无需重启服务**。
 
 MCP 作为公开 Catalog API 的轻量工具包装暴露在 `/mcp` 上：**不再要求鉴权、不签发专用 Token、也不再弹出 OAuth 授权确认页**。对于要求走 OAuth 流程的 MCP 客户端（如 Gemini / Claude / Cursor / VS Code 等），服务端会通过无状态 OAuth 短路（Discovery + `/mcp/oauth/register` + `/mcp/oauth/authorize` 直接 303 重定向 + `/mcp/oauth/token`）自动完成握手。
 
@@ -150,14 +150,13 @@ MCP 作为公开 Catalog API 的轻量工具包装暴露在 `/mcp` 上：**不�
    [mcp]
    enabled = true
    origin = "https://catalog.example.com"
-   allow_hybrid = true   # 是否允许 catalog_search 使用 Steam Hybrid 实时排序
    allow_images = false  # 是否暴露 catalog_get_image 看图工具
    max_results = 20      # 单页最多返回条数（1..=100）
    max_page = 20         # 最大翻页页码（> 0）
    image_max_bytes = 2097152 # 单张图片大小上限（默认 2 MiB）
    ```
 
-   （若升级自旧版本，残留的 `[mcp.public]`、`[mcp.clients.*]`、`[mcp.tokens.*]`、`allow_dynamic_client_registration` 等字段会在启动加载时被安全忽略。）
+   （若升级自旧版本，残留的 `allow_hybrid`、`[mcp.public]`、`[mcp.clients.*]`、`[mcp.tokens.*]`、`allow_dynamic_client_registration` 等字段会在启动加载时被安全忽略，并在下次保存配置时自动清理。）
 
 2. **在 AI 客户端里接入**：
    - **OAuth / 远程 URL 客户端**：直接填写远程 MCP 地址 `https://catalog.example.com/mcp`，若客户端要求填写 OAuth 参数，将 `Client ID` 和 `Client Secret` 留空即可自动完成动态注册与无感短路重定向。
@@ -184,7 +183,7 @@ MCP 作为公开 Catalog API 的轻量工具包装暴露在 `/mcp` 上：**不�
 #### 工具能力与 OAuth 兼容说明
 
 - **无状态兼容**：`ANY /mcp` 对任何直连或携带任意 `Authorization` 请求头的客户端一视同仁（会在内部剥离请求中的 `Authorization` 与 `Cookie`）；`POST /mcp/oauth/register` 接收合法的 HTTPS 或回环 HTTP `redirect_uris` 返回 `201 Created`；`GET /mcp/oauth/authorize` 在校验安全的 `redirect_uri` 后立即 `303 See Other` 重定向回客户端并附带 `Referrer-Policy: no-referrer`；`POST /mcp/oauth/token` 无状态返回临时 `access_token`。
-- **工具行为**：`catalog_search` 与 `catalog_get_item` 查询公开目录（`catalog_get_item` 返回受信任的 Steam CDN 封面 `previewUrl` 与画廊 `galleryUrls`）；`trend` 与 `toprated` 排序依赖 Steam 实时排名，仅在 `[mcp].allow_hybrid = true`、`search.enable_hybrid_search = true` 且上游可用时生效，否则返回 `sort_unavailable`。仅当 `[mcp].allow_images = true` 时才向工具列表暴露 `catalog_get_image`（支持按 `workshopId` + `imageIndex` 或直接传 Steam CDN `url` 从 Steam 拉取图片返回），默认单图上限 `2 MiB`（可在 `1 B..=16 MiB` 间配置）。
+- **工具行为**：`catalog_search`、`catalog_get_item` 与 `catalog_get_image` 均遵循 `[search].default_source`，且都支持传入可选参数 `source`（`"steam"` 或 `"catalog"`，别名 `searchSource`）按需指定本次搜索源。`catalog_search` 会在结构化响应中返回实际执行的 `source` 与 `mode`；`trend` 与 `toprated` 排序要求走 `steam` 通道且上游可用，否则返回 `sort_unavailable`；显式指定 `source: "steam"` 时若 Steam 不可用会严格返回 `search_unavailable` / `lookup_unavailable` 而不回退本地。仅当 `[mcp].allow_images = true` 时才向工具列表暴露 `catalog_get_image`（支持按 `workshopId` + `imageIndex` 或直接传 Steam CDN `url` 从 Steam 拉取图片返回），默认单图上限 `2 MiB`（可在 `1 B..=16 MiB` 间配置）。
 
 ---
 
@@ -197,7 +196,7 @@ MCP 作为公开 Catalog API 的轻量工具包装暴露在 `/mcp` 上：**不�
 1. **总览与同步引擎**：查看缓存命中/下架统计、按 Workshop ID 或链接手动预热抓取、立即触发增量同步、开启或重置全量工坊游标回填、在线调整 TTL 与轮询间隔（自动写回 `catalog.toml`）。
 2. **SteamKit 账号会话**：支持通过 **Steam 手机令牌扫码**、**账号密码 + Steam Guard** 或 **Refresh Token** 登录普通 Steam 账号，登录态自动持久化为 `refresh_token`，也可随时一键切回匿名会话。
 3. **工坊缓存库与人工覆写**：按关键词/标签/状态检索缓存、查看画廊与历史版本时间线、强制从 Steam CM 重刷单条直链，或对已下架模组配置人工覆写与锁定保护。
-4. **MCP 接入与 AI 引导**：在线开关 MCP 服务、自动带入当前 HTTPS 域名、统一配置是否暴露看图 (`allow_images`) 与启用 Hybrid 搜索 (`allow_hybrid`)、调整每页条数/最大页码/图片体积上限、自定义服务名 / 全局引导 (`instructions`) / 工具描述，并一键复制客户端 JSON 与反代配置片段，所有改动立即热生效并记录审计日志。
+4. **MCP 接入与 AI 引导**：在线开关 MCP 服务、自动带入当前 HTTPS 域名、统一配置是否暴露看图 (`allow_images`)、调整每页条数/最大页码/图片体积上限、自定义服务名 / 全局引导 (`instructions`) / 工具描述，并一键复制客户端 JSON 与反代配置片段，所有改动立即热生效并记录审计日志。
 5. **安全与审计**：在线修改控制台管理员密码、审阅下架墓碑与人工操作审计记录。
 
 ---

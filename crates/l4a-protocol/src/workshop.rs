@@ -155,6 +155,41 @@ impl WorkshopFetchOutcome {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSource {
+    #[default]
+    Steam,
+    Catalog,
+}
+
+impl SearchSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Steam => "steam",
+            Self::Catalog => "catalog",
+        }
+    }
+}
+
+impl std::fmt::Display for SearchSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for SearchSource {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "steam" => Ok(Self::Steam),
+            "catalog" => Ok(Self::Catalog),
+            other => Err(format!("无效的搜索源: {other}（仅支持 steam 或 catalog）")),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchQuery {
@@ -176,6 +211,8 @@ pub struct SearchQuery {
     pub search_target: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_type: Option<WorkshopFileType>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_source: Option<SearchSource>,
 }
 
 impl Default for SearchQuery {
@@ -190,6 +227,7 @@ impl Default for SearchQuery {
             language: None,
             search_target: None,
             file_type: None,
+            search_source: None,
         }
     }
 }
@@ -226,5 +264,29 @@ mod tests {
             let parsed: MetadataSource = serde_json::from_str(raw).unwrap();
             assert_eq!(parsed, MetadataSource::CatalogServer);
         }
+    }
+
+    #[test]
+    fn search_source_serializes_and_parses_steam_and_catalog() {
+        assert_eq!(
+            serde_json::to_string(&SearchSource::Steam).unwrap(),
+            r#""steam""#
+        );
+        assert_eq!(
+            serde_json::to_string(&SearchSource::Catalog).unwrap(),
+            r#""catalog""#
+        );
+        assert_eq!(
+            "steam".parse::<SearchSource>().unwrap(),
+            SearchSource::Steam
+        );
+        assert_eq!(
+            "CATALOG".parse::<SearchSource>().unwrap(),
+            SearchSource::Catalog
+        );
+        assert!("hybrid".parse::<SearchSource>().is_err());
+
+        let q: SearchQuery = serde_json::from_str(r#"{"searchSource":"catalog"}"#).unwrap();
+        assert_eq!(q.search_source, Some(SearchSource::Catalog));
     }
 }

@@ -25,6 +25,7 @@ import {
   type DependencyCheckResult,
   type SearchQuery,
   type SearchResponse,
+  type SearchSource,
   type TrackedCollectionRecord,
   type WorkshopFileType,
   type WorkshopItemRecord,
@@ -69,6 +70,11 @@ import {
   Select,
   SideSheet,
 } from '../m3/primitives';
+
+type WorkshopSearchSourceOption = 'default' | SearchSource;
+
+const STEAM_ONLY_SORTS = new Set(['trend', 'toprated']);
+const CATALOG_ONLY_SORTS = new Set(['updated_asc', 'title']);
 
 const WORKSHOP_TAGS = [
   'Campaigns',
@@ -147,6 +153,7 @@ export function WorkshopView({
   const [searchParams, setSearchParams] = useState<{
     query: string;
     fileType: WorkshopFileType;
+    searchSource?: SearchSource;
     untypedDirect: boolean;
     tag?: string;
     sort: string;
@@ -155,6 +162,7 @@ export function WorkshopView({
   }>({
     query: '',
     fileType: 'item',
+    searchSource: undefined,
     untypedDirect: false,
     tag: undefined,
     sort: 'relevance',
@@ -233,6 +241,7 @@ export function WorkshopView({
       pageSize: 24,
       language: searchLanguage,
       fileType: effectiveQueryFileType,
+      searchSource: searchParams.searchSource,
     })
       .then((res) => {
         if (!active || seq !== searchSeqRef.current) return;
@@ -273,7 +282,7 @@ export function WorkshopView({
   } = filterCtx;
   const [showingFilteredCards, setShowingFilteredCards] = useState(false);
 
-  const filterResetKey = `${searchParams.query}|${searchParams.fileType}|${searchParams.untypedDirect}|${searchParams.tag ?? ''}|${searchParams.sort}|${searchParams.page}`;
+  const filterResetKey = `${searchParams.query}|${searchParams.fileType}|${searchParams.searchSource ?? ''}|${searchParams.untypedDirect}|${searchParams.tag ?? ''}|${searchParams.sort}|${searchParams.page}`;
   const [trackedFilterResetKey, setTrackedFilterResetKey] = useState(filterResetKey);
   if (trackedFilterResetKey !== filterResetKey) {
     setTrackedFilterResetKey(filterResetKey);
@@ -718,14 +727,25 @@ export function WorkshopView({
           onChange={(next) =>
             setSearchParams((prev) => ({ ...prev, sort: next, page: 1 }))
           }
-          options={[
-            { value: 'relevance', label: t('workshop.sort.relevance') },
-            { value: 'updated', label: t('workshop.sort.updated') },
-            { value: 'updated_asc', label: t('workshop.sort.updated_asc') },
-            { value: 'subscriptions', label: t('workshop.sort.subscriptions') },
-            { value: 'newest', label: t('workshop.sort.newest') },
-            { value: 'title', label: t('workshop.sort.title') },
-          ]}
+          options={
+            searchParams.searchSource === 'steam'
+              ? [
+                  { value: 'relevance', label: t('workshop.sort.relevance') },
+                  { value: 'trend', label: t('workshop.sort.trend') },
+                  { value: 'toprated', label: t('workshop.sort.toprated') },
+                  { value: 'subscriptions', label: t('workshop.sort.subscriptions') },
+                  { value: 'updated', label: t('workshop.sort.updated') },
+                  { value: 'newest', label: t('workshop.sort.newest') },
+                ]
+              : [
+                  { value: 'relevance', label: t('workshop.sort.relevance') },
+                  { value: 'updated', label: t('workshop.sort.updated') },
+                  { value: 'updated_asc', label: t('workshop.sort.updated_asc') },
+                  { value: 'subscriptions', label: t('workshop.sort.subscriptions') },
+                  { value: 'newest', label: t('workshop.sort.newest') },
+                  { value: 'title', label: t('workshop.sort.title') },
+                ]
+          }
         />
 
         <Button
@@ -752,6 +772,31 @@ export function WorkshopView({
           options={[
             { value: 'item', label: t('workshop.type.item') },
             { value: 'collection', label: t('workshop.type.collection') },
+          ]}
+        />
+        <SegmentedButton<WorkshopSearchSourceOption>
+          ariaLabel={t('workshop.searchSource')}
+          value={searchParams.searchSource ?? 'default'}
+          onChange={(next) => {
+            const nextSource: SearchSource | undefined = next === 'default' ? undefined : next;
+            setSearchParams((prev) => {
+              if (prev.searchSource === nextSource) return prev;
+              const incompatibleSort =
+                nextSource === 'steam'
+                  ? CATALOG_ONLY_SORTS.has(prev.sort)
+                  : STEAM_ONLY_SORTS.has(prev.sort);
+              return {
+                ...prev,
+                searchSource: nextSource,
+                sort: incompatibleSort ? 'relevance' : prev.sort,
+                page: 1,
+              };
+            });
+          }}
+          options={[
+            { value: 'default', label: t('workshop.searchSources.default') },
+            { value: 'steam', label: t('workshop.searchSources.steam') },
+            { value: 'catalog', label: t('workshop.searchSources.catalog') },
           ]}
         />
         <div className="md-chip-row">
@@ -832,6 +877,21 @@ export function WorkshopView({
                     }
                   >
                     {t('common.retry')}
+                  </Button>
+                )}
+                {!searchError.unsupported && searchParams.searchSource === 'steam' && (
+                  <Button
+                    variant="tonal"
+                    onClick={() =>
+                      setSearchParams((prev) => ({
+                        ...prev,
+                        searchSource: 'catalog',
+                        sort: STEAM_ONLY_SORTS.has(prev.sort) ? 'relevance' : prev.sort,
+                        page: 1,
+                      }))
+                    }
+                  >
+                    {t('workshop.switchToCatalog')}
                   </Button>
                 )}
                 <Button

@@ -128,9 +128,21 @@ describe('v2 IPC client wrapper', () => {
       items: [{ issueId: 'overwritten_888', action: 'adopt_workshop_update' }],
     });
 
-    await searchWorkshop({ query: 'yama', tag: 'Campaigns', page: 2, pageSize: 24 });
+    await searchWorkshop({
+      query: 'yama',
+      tag: 'Campaigns',
+      page: 2,
+      pageSize: 24,
+      searchSource: 'catalog',
+    });
     expect(invokeMock).toHaveBeenCalledWith('search_workshop', {
-      query: { query: 'yama', tag: 'Campaigns', page: 2, pageSize: 24 },
+      query: {
+        query: 'yama',
+        tag: 'Campaigns',
+        page: 2,
+        pageSize: 24,
+        searchSource: 'catalog',
+      },
     });
 
     await fetchWorkshopItem('2814104912');

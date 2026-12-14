@@ -183,7 +183,7 @@ impl ServerRepo {
         })
     }
 
-    /// Persist restrictions observed during hybrid search without overwriting canonical metadata or inserting unknown unlisted items.
+    /// Persist restrictions observed during Steam search without overwriting canonical metadata or inserting unknown unlisted items.
     pub(crate) fn persist_confirmed_restrictions(
         &self,
         observations: &[WorkshopObservation],

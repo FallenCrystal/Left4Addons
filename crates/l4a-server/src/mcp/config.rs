@@ -110,7 +110,6 @@ pub struct McpConfig {
     pub server_name: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub instructions: Option<String>,
-    pub allow_hybrid: bool,
     pub allow_images: bool,
     pub max_results: u32,
     pub max_page: u32,
@@ -126,7 +125,6 @@ impl Default for McpConfig {
             origin: None,
             server_name: None,
             instructions: None,
-            allow_hybrid: true,
             allow_images: false,
             max_results: 20,
             max_page: 20,
@@ -258,7 +256,6 @@ impl McpConfig {
             server_name: self.server_name.clone(),
             instructions: self.instructions.clone(),
             tool_descriptions: self.tool_descriptions.to_dto(),
-            allow_hybrid: self.allow_hybrid,
             allow_images: self.allow_images,
             max_results: self.max_results,
             max_page: self.max_page,
@@ -336,7 +333,6 @@ impl McpConfig {
         next.server_name = server_name;
         next.instructions = instructions;
         next.tool_descriptions = tool_descriptions;
-        next.allow_hybrid = dto.allow_hybrid;
         next.allow_images = dto.allow_images;
         next.max_results = dto.max_results;
         next.max_page = dto.max_page;
@@ -417,7 +413,6 @@ mod tests {
             origin: Some("https://catalog.example.com:8443/".to_owned()),
             server_name: Some("My Catalog".to_owned()),
             instructions: None,
-            allow_hybrid: true,
             allow_images: true,
             max_results: 20,
             max_page: 20,

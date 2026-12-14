@@ -46,15 +46,16 @@ impl Drop for Fixture {
 }
 
 impl Fixture {
-    async fn start(enabled: bool, allow_hybrid: bool, allow_images: bool) -> Self {
+    async fn start(enabled: bool, default_source: &str, allow_images: bool) -> Self {
         let config: CatalogConfig = toml::from_str(&format!(
             r#"
             [admin]
             password = "{FIXTURE_ADMIN}"
+            [search]
+            default_source = "{default_source}"
             [mcp]
             enabled = {enabled}
             origin = "{ORIGIN}"
-            allow_hybrid = {allow_hybrid}
             allow_images = {allow_images}
             max_results = 1
             max_page = 20
@@ -186,7 +187,7 @@ async fn patch_current_mcp(client: &Client, base: &str, admin: &str) -> reqwest:
 
 #[tokio::test]
 async fn mcp_works_without_auth_and_supports_all_protocol_versions() {
-    let disabled = Fixture::start(false, false, false).await;
+    let disabled = Fixture::start(false, "catalog", false).await;
     assert_eq!(
         disabled
             .rpc(None, "tools/list", json!({}), false)
@@ -195,7 +196,7 @@ async fn mcp_works_without_auth_and_supports_all_protocol_versions() {
         StatusCode::NOT_FOUND
     );
 
-    let fixture = Fixture::start(true, false, false).await;
+    let fixture = Fixture::start(true, "catalog", false).await;
     for version in ["2025-06-18", "2025-11-25"] {
         let initialized = fixture
             .rpc(
@@ -261,7 +262,7 @@ async fn mcp_works_without_auth_and_supports_all_protocol_versions() {
 
 #[tokio::test]
 async fn oauth_endpoints_short_circuit_without_consent_page_or_client_registration() {
-    let fixture = Fixture::start(true, false, false).await;
+    let fixture = Fixture::start(true, "catalog", false).await;
 
     let metadata: Value = fixture
         .client
@@ -436,7 +437,7 @@ async fn oauth_endpoints_short_circuit_without_consent_page_or_client_registrati
 
 #[tokio::test]
 async fn mcp_rejects_disallowed_hosts_and_origins() {
-    let fixture = Fixture::start(true, false, false).await;
+    let fixture = Fixture::start(true, "catalog", false).await;
     for host in ["localhost", "127.0.0.1:8787", "[::1]:8787", "evil.example"] {
         let response = fixture
             .client
@@ -468,8 +469,8 @@ async fn mcp_rejects_disallowed_hosts_and_origins() {
 }
 
 #[tokio::test]
-async fn local_mode_keeps_search_local_and_steam_sorts_unavailable() {
-    let fixture = Fixture::start(true, false, false).await;
+async fn catalog_default_keeps_search_local_and_steam_sorts_unavailable() {
+    let fixture = Fixture::start(true, "catalog", false).await;
     let denied = fixture
         .tool(None, "catalog_get_image", json!({"workshopId":"5123456"}))
         .await;
@@ -483,7 +484,8 @@ async fn local_mode_keeps_search_local_and_steam_sorts_unavailable() {
         )
         .await;
     assert_eq!(result["result"]["structuredContent"]["pageSize"], 1);
-    assert_eq!(result["result"]["structuredContent"]["mode"], "local");
+    assert_eq!(result["result"]["structuredContent"]["source"], "catalog");
+    assert_eq!(result["result"]["structuredContent"]["mode"], "catalog");
     assert_eq!(
         result["result"]["structuredContent"]["items"][0]["workshopId"],
         "5123456"
@@ -549,7 +551,7 @@ async fn local_mode_keeps_search_local_and_steam_sorts_unavailable() {
 
 #[tokio::test]
 async fn steam_ranking_sorts_do_not_return_local_subscription_order() {
-    let fixture = Fixture::start(true, true, false).await;
+    let fixture = Fixture::start(true, "steam", false).await;
     fixture.upstream.set_fail_searches(true);
     let fallback = fixture
         .tool(None, "catalog_search", json!({"sort":"trend"}))
@@ -560,7 +562,7 @@ async fn steam_ranking_sorts_do_not_return_local_subscription_order() {
     );
     assert!(!fixture.upstream.recorded_searches().is_empty());
 
-    let fixture = Fixture::start(true, true, false).await;
+    let fixture = Fixture::start(true, "steam", false).await;
     let empty = fixture
         .tool(
             None,
@@ -569,7 +571,8 @@ async fn steam_ranking_sorts_do_not_return_local_subscription_order() {
         )
         .await;
     assert_eq!(empty["result"]["structuredContent"]["total"], 0);
-    assert_eq!(empty["result"]["structuredContent"]["mode"], "hybrid");
+    assert_eq!(empty["result"]["structuredContent"]["source"], "steam");
+    assert_eq!(empty["result"]["structuredContent"]["mode"], "steam");
 }
 
 #[tokio::test]
@@ -578,7 +581,7 @@ async fn empty_steam_rankings_exclude_local_matches() {
         ("trend", QUERY_TYPE_RANKED_BY_TREND),
         ("toprated", QUERY_TYPE_RANKED_BY_VOTE),
     ] {
-        let fixture = Fixture::start(true, true, false).await;
+        let fixture = Fixture::start(true, "steam", false).await;
         let ranked = fixture
             .tool(
                 None,
@@ -590,7 +593,8 @@ async fn empty_steam_rankings_exclude_local_matches() {
         assert_eq!(result["items"], json!([]), "{sort}: {ranked}");
         assert_eq!(result["total"], 0, "{sort}: {ranked}");
         assert_eq!(result["hasMore"], false, "{sort}: {ranked}");
-        assert_eq!(result["mode"], "hybrid", "{sort}: {ranked}");
+        assert_eq!(result["source"], "steam", "{sort}: {ranked}");
+        assert_eq!(result["mode"], "steam", "{sort}: {ranked}");
         let requests = fixture.upstream.recorded_searches();
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].query_type, query_type);
@@ -603,7 +607,7 @@ async fn steam_ranked_keyword_pages_exclude_local_only_matches() {
         ("trend", QUERY_TYPE_RANKED_BY_TREND, Some(7)),
         ("toprated", QUERY_TYPE_RANKED_BY_VOTE, None),
     ] {
-        let fixture = Fixture::start(true, true, false).await;
+        let fixture = Fixture::start(true, "steam", false).await;
         let item = serde_json::from_value(json!({
             "workshopId":"5123457","title":"Steam fixture","status":"active",
             "source":"steam_kit","fetchedAt":"2026-01-01T00:00:00Z"
@@ -627,6 +631,38 @@ async fn steam_ranked_keyword_pages_exclude_local_only_matches() {
                 outcomes: vec![WorkshopFetchOutcome::Found { item }.into()],
             },
         );
+        fixture.upstream.insert_search_page(
+            SteamSearchRequest {
+                query_type,
+                file_type: MATCHING_FILE_TYPE_ITEMS,
+                page: 2,
+                num_per_page: 1,
+                search_text: Some("fixture".to_owned()),
+                required_tags: vec![],
+                language: 0,
+                days,
+                search_text_target: None,
+            },
+            WorkshopQueryPage {
+                total: 1,
+                next_cursor: None,
+                outcomes: vec![],
+            },
+        );
+
+        let page1 = fixture
+            .tool(
+                None,
+                "catalog_search",
+                json!({"query":"fixture","sort":sort,"page":1,"pageSize":1}),
+            )
+            .await;
+        assert_eq!(
+            page1["result"]["structuredContent"]["items"][0]["workshopId"],
+            "5123457"
+        );
+        assert_eq!(page1["result"]["structuredContent"]["source"], "steam");
+        assert_eq!(page1["result"]["structuredContent"]["mode"], "steam");
 
         let ranked = fixture
             .tool(
@@ -639,9 +675,11 @@ async fn steam_ranked_keyword_pages_exclude_local_only_matches() {
         assert_eq!(result["items"], json!([]), "{sort}: {ranked}");
         assert_eq!(result["total"], 1, "{sort}: {ranked}");
         assert_eq!(result["hasMore"], false, "{sort}: {ranked}");
-        assert_eq!(result["mode"], "hybrid", "{sort}: {ranked}");
+        assert_eq!(result["source"], "steam", "{sort}: {ranked}");
+        assert_eq!(result["mode"], "steam", "{sort}: {ranked}");
 
-        let http: Value = fixture
+        // HTTP search no longer merges local-only items into Steam pages either.
+        let http_resp = fixture
             .client
             .get(format!("{}/api/v1/items/search", fixture.base))
             .query(&[
@@ -654,12 +692,12 @@ async fn steam_ranked_keyword_pages_exclude_local_only_matches() {
             .await
             .unwrap()
             .error_for_status()
-            .unwrap()
-            .json()
-            .await
             .unwrap();
-        assert_eq!(http["total"], 2, "{sort}: {http}");
-        assert_eq!(http["items"][0]["workshopId"], "5123456", "{sort}: {http}");
+        assert_eq!(http_resp.headers()["x-l4a-search-source"], "steam");
+        assert_eq!(http_resp.headers()["x-l4a-search-mode"], "steam");
+        let http: Value = http_resp.json().await.unwrap();
+        assert_eq!(http["total"], 1, "{sort}: {http}");
+        assert_eq!(http["items"], json!([]), "{sort}: {http}");
     }
 }
 
@@ -669,6 +707,7 @@ async fn admin_mcp_api_hot_reloads_config_toolspec_and_image_exposure() {
     let cfg_path = dir.path().join("catalog.toml");
     let mut initial = CatalogConfig::default();
     initial.admin.password = "admin-secret-password".into();
+    initial.search.default_source = l4a_protocol::SearchSource::Catalog;
     initial.mcp.enabled = false;
     let store = Arc::new(CatalogConfigStore::new(Some(cfg_path.clone()), initial));
     let repo = Arc::new(ServerRepo::open_in_memory().unwrap());
@@ -805,7 +844,6 @@ async fn admin_mcp_api_hot_reloads_config_toolspec_and_image_exposure() {
             .json(&json!({
                 "enabled": true,
                 "origin": ORIGIN,
-                "allowHybrid": true,
                 "allowImages": false,
                 "maxResults": 20,
                 "maxPage": 20,
@@ -824,7 +862,6 @@ async fn admin_mcp_api_hot_reloads_config_toolspec_and_image_exposure() {
             "enabled": true,
             "origin": ORIGIN,
             "serverName": "My L4D2 Catalog",
-            "allowHybrid": true,
             "allowImages": false,
             "maxResults": 15,
             "maxPage": 10,
@@ -846,7 +883,6 @@ async fn admin_mcp_api_hot_reloads_config_toolspec_and_image_exposure() {
             .header(header::IF_MATCH, stale_revision)
             .json(&json!({
                 "enabled": false,
-                "allowHybrid": true,
                 "allowImages": false,
                 "maxResults": 20,
                 "maxPage": 20,
@@ -916,7 +952,6 @@ async fn admin_mcp_api_hot_reloads_config_toolspec_and_image_exposure() {
                 "catalogGetItem": "Custom item detail spec.",
                 "catalogGetImage": "Custom image spec."
             },
-            "allowHybrid": true,
             "allowImages": true,
             "maxResults": 10,
             "maxPage": 20,
@@ -965,6 +1000,14 @@ async fn admin_mcp_api_hot_reloads_config_toolspec_and_image_exposure() {
         .unwrap();
     let tools = list_tools["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 3);
+    for tool_name in ["catalog_search", "catalog_get_item", "catalog_get_image"] {
+        let tool = tools.iter().find(|t| t["name"] == tool_name).unwrap();
+        assert_eq!(
+            tool["inputSchema"]["properties"]["source"]["enum"],
+            json!(["steam", "catalog"]),
+            "{tool_name} schema should expose source override"
+        );
+    }
     assert_eq!(
         tools
             .iter()
@@ -1127,10 +1170,11 @@ async fn detail_returns_default_image_urls_and_get_image_follows_config_toggle()
         r#"
         [admin]
         password = "{FIXTURE_ADMIN}"
+        [search]
+        default_source = "steam"
         [mcp]
         enabled = true
         origin = "{ORIGIN}"
-        allow_hybrid = true
         allow_images = false
     "#
     ))
@@ -1255,7 +1299,6 @@ async fn detail_returns_default_image_urls_and_get_image_follows_config_toggle()
         .json(&json!({
             "enabled": true,
             "origin": ORIGIN,
-            "allowHybrid": true,
             "allowImages": true,
             "maxResults": 20,
             "maxPage": 20,
@@ -1266,19 +1309,37 @@ async fn detail_returns_default_image_urls_and_get_image_follows_config_toggle()
         .unwrap();
     assert_eq!(enable_images.status(), StatusCode::OK);
 
-    let hybrid_detail = fixture
-        .tool(None, "catalog_get_item", json!({"workshopId": "8100003"}))
+    // Explicit source="catalog" skips Steam read-through for unindexed Steam-only item.
+    let catalog_only_miss = fixture
+        .tool(
+            None,
+            "catalog_get_item",
+            json!({"workshopId": "8100003", "source": "catalog"}),
+        )
         .await;
-    let hybrid_sc = &hybrid_detail["result"]["structuredContent"];
-    assert_eq!(hybrid_sc["previewUrl"], cover_url);
-    assert_eq!(hybrid_sc["galleryUrls"], json!([gallery_url]));
-    assert_eq!(hybrid_sc["previewCount"], 2);
+    assert_eq!(
+        catalog_only_miss["result"]["structuredContent"]["code"],
+        "not_found"
+    );
+    assert_eq!(fixture.upstream.fetch_count(WorkshopId(8100003)), 0);
+
+    let steam_detail = fixture
+        .tool(
+            None,
+            "catalog_get_item",
+            json!({"workshopId": "8100003", "source": "steam"}),
+        )
+        .await;
+    let steam_sc = &steam_detail["result"]["structuredContent"];
+    assert_eq!(steam_sc["previewUrl"], cover_url);
+    assert_eq!(steam_sc["galleryUrls"], json!([gallery_url]));
+    assert_eq!(steam_sc["previewCount"], 2);
 
     let img_by_id = fixture
         .tool(
             None,
             "catalog_get_image",
-            json!({"workshopId": "8100003", "imageIndex": 0}),
+            json!({"workshopId": "8100003", "imageIndex": 0, "source": "steam"}),
         )
         .await;
     let block0 = &img_by_id["result"]["content"][0];
@@ -1317,4 +1378,132 @@ async fn detail_returns_default_image_urls_and_get_image_follows_config_toggle()
     }
 
     img_task.abort();
+}
+
+#[tokio::test]
+async fn explicit_source_override_controls_search_detail_and_error_semantics() {
+    // 1. Catalog default can be explicitly overridden to Steam (strict, no fallback).
+    let catalog_default = Fixture::start(true, "catalog", false).await;
+    let steam_item = serde_json::from_value(json!({
+        "workshopId": "9100001",
+        "title": "Steam Live Campaign",
+        "status": "active",
+        "source": "steam_kit",
+        "fetchedAt": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    catalog_default.upstream.insert_search_page(
+        SteamSearchRequest {
+            query_type: QUERY_TYPE_RANKED_BY_TREND,
+            file_type: MATCHING_FILE_TYPE_ITEMS,
+            page: 1,
+            num_per_page: 1,
+            search_text: Some("Steam Live".to_owned()),
+            required_tags: vec![],
+            language: 0,
+            days: Some(7),
+            search_text_target: None,
+        },
+        WorkshopQueryPage {
+            total: 1,
+            next_cursor: None,
+            outcomes: vec![WorkshopFetchOutcome::Found { item: steam_item }.into()],
+        },
+    );
+
+    let live_override = catalog_default
+        .tool(
+            None,
+            "catalog_search",
+            json!({"query": "Steam Live", "sort": "trend", "source": "steam"}),
+        )
+        .await;
+    let live_sc = &live_override["result"]["structuredContent"];
+    assert_eq!(live_sc["source"], "steam");
+    assert_eq!(live_sc["mode"], "steam");
+    assert_eq!(live_sc["items"][0]["workshopId"], "9100001");
+
+    // Local-only sorts are rejected under explicit source="steam".
+    for local_sort in ["title", "updated_asc"] {
+        let rejected = catalog_default
+            .tool(
+                None,
+                "catalog_search",
+                json!({"sort": local_sort, "searchSource": "steam"}),
+            )
+            .await;
+        assert_eq!(
+            rejected["result"]["structuredContent"]["code"],
+            "sort_unavailable"
+        );
+    }
+
+    // Invalid source value is rejected cleanly.
+    let invalid = catalog_default
+        .tool(
+            None,
+            "catalog_search",
+            json!({"query": "Catalog", "source": "hybrid"}),
+        )
+        .await;
+    assert_eq!(
+        invalid["result"]["structuredContent"]["code"],
+        "invalid_arguments"
+    );
+
+    // Explicit source="steam" does NOT fall back to catalog when Steam fails.
+    catalog_default.upstream.set_fail_searches(true);
+    let strict_err = catalog_default
+        .tool(
+            None,
+            "catalog_search",
+            json!({"query": "Catalog fixture", "sort": "subscriptions", "source": "steam"}),
+        )
+        .await;
+    assert_eq!(
+        strict_err["result"]["structuredContent"]["code"],
+        "search_unavailable"
+    );
+
+    // Explicit source="steam" on catalog_get_item fails strictly when Steam GetDetails fails.
+    catalog_default.upstream.set_fail_fetches(true);
+    let strict_detail_err = catalog_default
+        .tool(
+            None,
+            "catalog_get_item",
+            json!({"workshopId": "9100002", "source": "steam"}),
+        )
+        .await;
+    assert_eq!(
+        strict_detail_err["result"]["structuredContent"]["code"],
+        "lookup_unavailable"
+    );
+
+    // 2. Steam default can be overridden to catalog (zero Steam calls) and falls back only when source is omitted.
+    let steam_default = Fixture::start(true, "steam", false).await;
+    let explicit_catalog = steam_default
+        .tool(
+            None,
+            "catalog_search",
+            json!({"query": "Catalog", "sort": "title", "source": "catalog"}),
+        )
+        .await;
+    let cat_sc = &explicit_catalog["result"]["structuredContent"];
+    assert_eq!(cat_sc["source"], "catalog");
+    assert_eq!(cat_sc["mode"], "catalog");
+    assert_eq!(cat_sc["items"][0]["workshopId"], "5123456");
+    assert!(steam_default.upstream.recorded_searches().is_empty());
+
+    steam_default.upstream.set_fail_searches(true);
+    let fallback_default = steam_default
+        .tool(
+            None,
+            "catalog_search",
+            json!({"query": "Catalog", "sort": "subscriptions"}),
+        )
+        .await;
+    let fb_sc = &fallback_default["result"]["structuredContent"];
+    assert_eq!(fb_sc["source"], "catalog");
+    assert_eq!(fb_sc["mode"], "catalog-fallback");
+    assert_eq!(fb_sc["items"][0]["workshopId"], "5123456");
 }

@@ -2,6 +2,7 @@ use crate::auth::{build_clear_session_cookie, build_session_cookie, AdminAuthMan
 use crate::config::{CatalogConfigStore, ConfigUpdateError};
 use crate::db::{MigrationProgress, ServerRepo};
 use crate::mcp;
+use crate::search_service::SearchServiceError;
 use crate::sync::with_catalog_source;
 use crate::web_assets;
 use crate::ServerState;
@@ -21,7 +22,7 @@ use l4a_protocol::{
     AdminItemDetailResponse, AdminItemOverrideRequest, AdminLoginRequest, AdminSessionInfo,
     AuditLogEntry, BatchItemsRequest, BatchItemsResponse, CatalogMcpConfigDto, CatalogMcpStatus,
     CatalogOverviewResponse, CatalogStats, CatalogSteamStatus, CatalogSyncConfigPatch,
-    CatalogSyncStatus, SearchQuery, SearchResponse, SetRefreshTokenRequest,
+    CatalogSyncStatus, SearchQuery, SearchResponse, SearchSource, SetRefreshTokenRequest,
     StartCredentialsAuthRequest, SteamAuthFlowStatus, SubmitSteamGuardRequest,
     WorkshopCollectionRecord, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
 };
@@ -477,6 +478,18 @@ fn internal_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
 }
 
 fn search_err(err: anyhow::Error) -> (StatusCode, Json<Value>) {
+    if let Some(service_err) = err
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<SearchServiceError>())
+    {
+        return match service_err {
+            SearchServiceError::UnsupportedForSource(msg) => err_resp(StatusCode::BAD_REQUEST, msg),
+            SearchServiceError::SteamUnavailable(msg) => {
+                tracing::warn!(error = %msg, "Explicit Steam search failed");
+                err_resp(StatusCode::SERVICE_UNAVAILABLE, msg)
+            }
+        };
+    }
     if let Some(aborted) = err
         .chain()
         .find_map(|cause| cause.downcast_ref::<crate::db::QueryAbortedError>())
@@ -579,6 +592,25 @@ where
         .map_err(serde::de::Error::custom)
 }
 
+fn empty_string_as_none_from_str<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: FromStr,
+    T::Err: std::fmt::Display,
+{
+    let opt = Option::<String>::deserialize(deserializer)?;
+    let Some(raw) = opt else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    T::from_str(trimmed)
+        .map(Some)
+        .map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SearchParams {
@@ -602,6 +634,13 @@ struct SearchParams {
         deserialize_with = "empty_string_as_none"
     )]
     file_type: Option<WorkshopFileType>,
+    #[serde(
+        default,
+        alias = "source",
+        alias = "search_source",
+        deserialize_with = "empty_string_as_none_from_str"
+    )]
+    search_source: Option<SearchSource>,
 }
 
 impl From<SearchParams> for SearchQuery {
@@ -616,6 +655,7 @@ impl From<SearchParams> for SearchQuery {
             language: params.lang,
             search_target: params.search_target,
             file_type: params.file_type,
+            search_source: params.search_source,
         }
     }
 }
@@ -665,6 +705,10 @@ async fn search_items(
     resp_headers.insert(
         HeaderName::from_static("x-l4a-search-mode"),
         HeaderValue::from_static(output.mode.as_header_value()),
+    );
+    resp_headers.insert(
+        HeaderName::from_static("x-l4a-search-source"),
+        HeaderValue::from_static(output.mode.effective_source().as_str()),
     );
     Ok((resp_headers, Json(output.response)))
 }
@@ -1266,12 +1310,8 @@ async fn admin_update_mcp_config(
             .map_err(mcp_update_err)?;
         let applied = &status.config;
         let reason = format!(
-            "更新 MCP 配置: enabled={}, hybrid={}, images={}, max_results={}, max_page={}",
-            applied.enabled,
-            applied.allow_hybrid,
-            applied.allow_images,
-            applied.max_results,
-            applied.max_page,
+            "更新 MCP 配置: enabled={}, images={}, max_results={}, max_page={}",
+            applied.enabled, applied.allow_images, applied.max_results, applied.max_page,
         );
         let _ = state
             .db_write(move |repo| {

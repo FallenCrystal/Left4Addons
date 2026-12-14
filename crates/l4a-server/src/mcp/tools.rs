@@ -4,11 +4,11 @@ use super::{
 };
 use crate::{
     config::CatalogConfigStore,
-    hybrid_search::{HybridSearchService, SearchExecutionMode, SearchPolicy},
+    search_service::{CatalogSearchService, SearchExecutionMode, SearchServiceError},
 };
 use base64::{engine::general_purpose::STANDARD, Engine};
 use l4a_protocol::{
-    SearchQuery, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
+    SearchQuery, SearchSource, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
 };
 use rmcp::{model::*, service::RequestContext, ErrorData, RoleServer, ServerHandler};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -26,10 +26,9 @@ const MAX_IMAGE_URL_LEN: usize = 2048;
 #[derive(Clone)]
 pub(super) struct CatalogTools {
     config_store: Arc<CatalogConfigStore>,
-    search: Arc<HybridSearchService>,
+    search: Arc<CatalogSearchService>,
     image_fetcher: Arc<McpImageFetcher>,
     image_slots: Arc<Semaphore>,
-    allow_hybrid: bool,
     allow_images: bool,
     max_results: u32,
     max_page: u32,
@@ -47,6 +46,8 @@ struct SearchArgs {
     file_type: Option<WorkshopFileType>,
     language: Option<String>,
     sort: Option<String>,
+    #[serde(alias = "searchSource")]
+    source: Option<SearchSource>,
     page: Option<u32>,
     page_size: Option<u32>,
 }
@@ -55,6 +56,8 @@ struct SearchArgs {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DetailArgs {
     workshop_id: String,
+    #[serde(alias = "searchSource")]
+    source: Option<SearchSource>,
 }
 
 #[derive(Deserialize)]
@@ -63,10 +66,13 @@ struct ImageArgs {
     workshop_id: Option<String>,
     image_index: Option<usize>,
     url: Option<String>,
+    #[serde(alias = "searchSource")]
+    source: Option<SearchSource>,
 }
 
 fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
     let id = json!({"type":"string","pattern":"^[0-9]{1,20}$","description":"Steam Workshop ID"});
+    let source_schema = json!({"enum":["steam","catalog"],"description":"Optional search source override: 'steam' queries Steam Workshop live (strict, no catalog fallback) and 'catalog' queries only the local indexed SQLite catalog. Omit to use the server's configured [search].default_source."});
     let (name, description, schema) = match name {
         SEARCH => (
             SEARCH,
@@ -77,8 +83,9 @@ fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
                     "tag":{"type":"string","maxLength":128,"description":"Optional exact English Steam Workshop tag (e.g. Campaigns, Weapons, Survivors, Infected, Items, Sounds, Scripts, UI, Models, Textures, Miscellaneous, Co-op, Versus, Survival, Realism, Mutations, or a specific survivor/weapon/infected name). Warning: authors frequently spam or omit tags; prefer query keywords."},
                     "searchTarget":{"enum":["all","title","description"],"description":"Fields to match query against (default: all). Use 'title' to look up a specific mod name without description noise."},
                     "fileType":{"enum":["item","collection"],"description":"Filter by single add-on ('item') or player-curated collection ('collection'). Collections are great for discovering themed mod lists beyond noisy tags."},
-                    "language":{"type":"string","maxLength":32,"description":"Optional Steam search language when hybrid search is enabled (e.g. english, schinese, tchinese)."},
-                    "sort":{"enum":["relevance","trend","toprated","subscriptions","updated","newest","updated_asc","title"],"description":"Sorting order. Note: empty query with relevance falls back to subscriptions (dominated by 2013-2017 classics and multi-part uploads). Trend and toprated require Steam ranking."},
+                    "language":{"type":"string","maxLength":32,"description":"Optional Steam search language when using the 'steam' search source (e.g. english, schinese, tchinese)."},
+                    "sort":{"enum":["relevance","trend","toprated","subscriptions","updated","newest","updated_asc","title"],"description":"Sorting order. Note: empty query with relevance falls back to subscriptions (dominated by 2013-2017 classics and multi-part uploads). 'trend' and 'toprated' require the 'steam' source; 'updated_asc' and 'title' require the 'catalog' source."},
+                    "source": source_schema,
                     "page":{"type":"integer","minimum":1,"default":1,"description":"Page number starting at 1. Use deeper pages (page > 2) when browsing beyond all-time classics."},
                     "pageSize":{"type":"integer","minimum":1,"default":10}
                 }
@@ -88,7 +95,10 @@ fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
             DETAIL,
             spec.detail_description.as_str(),
             json!({
-                "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{"workshopId":id}
+                "type":"object","additionalProperties":false,"required":["workshopId"],"properties":{
+                    "workshopId": id,
+                    "source": source_schema
+                }
             }),
         ),
         IMAGE => (
@@ -98,7 +108,8 @@ fn definition(name: &str, spec: &EffectiveToolSpec) -> Option<Tool> {
                 "type":"object","additionalProperties":false,"properties":{
                     "workshopId":{"type":"string","pattern":"^[0-9]{1,20}$","description":"Steam Workshop ID (provide either url or workshopId)."},
                     "imageIndex":{"type":"integer","minimum":0,"maximum":PREVIEW_LIMIT-1,"default":0,"description":"0-based image index when fetching by workshopId (0 is previewUrl when present, followed by galleryUrls)."},
-                    "url":{"type":"string","maxLength":MAX_IMAGE_URL_LEN,"description":"Trusted Steam CDN image URL (for example previewUrl or an entry from galleryUrls returned by catalog_get_item)."}
+                    "url":{"type":"string","maxLength":MAX_IMAGE_URL_LEN,"description":"Trusted Steam CDN image URL (for example previewUrl or an entry from galleryUrls returned by catalog_get_item)."},
+                    "source": source_schema
                 }
             }),
         ),
@@ -130,11 +141,13 @@ fn tool_error(code: &str, message: &str) -> CallToolResult {
     CallToolResult::structured_error(json!({"code":code,"message":message}))
 }
 
-fn steam_ranking_unavailable() -> CallToolResult {
-    tool_error(
-        "sort_unavailable",
-        "This sort requires Steam ranking. Try again later or use subscriptions.",
-    )
+fn steam_ranking_unavailable(effective_source: SearchSource) -> CallToolResult {
+    let message = if effective_source != SearchSource::Steam {
+        "This sort requires Steam ranking. Pass source='steam' or use another sort such as 'subscriptions'."
+    } else {
+        "This sort requires Steam ranking. Try again later or use source='catalog' with 'subscriptions'."
+    };
+    tool_error("sort_unavailable", message)
 }
 
 fn shorten(value: &str, limit: usize) -> &str {
@@ -401,10 +414,9 @@ impl CatalogTools {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_store: Arc<CatalogConfigStore>,
-        search: Arc<HybridSearchService>,
+        search: Arc<CatalogSearchService>,
         image_fetcher: Arc<McpImageFetcher>,
         image_slots: Arc<Semaphore>,
-        allow_hybrid: bool,
         allow_images: bool,
         max_results: u32,
         max_page: u32,
@@ -417,7 +429,6 @@ impl CatalogTools {
             search,
             image_fetcher,
             image_slots,
-            allow_hybrid,
             allow_images,
             max_results,
             max_page,
@@ -477,12 +488,21 @@ impl CatalogTools {
                     && (parsed.numeric_prefix.is_none()
                         || (allows_hash_exact && parsed.raw_trimmed.starts_with('#')))
             });
+        let effective_source = args
+            .source
+            .unwrap_or_else(|| self.config_store.get().search.default_source);
         let requires_steam_ranking =
             !direct_exact && matches!(args.sort.as_deref(), Some("trend" | "toprated"));
-        if requires_steam_ranking
-            && (!self.allow_hybrid || !self.config_store.get().search.enable_hybrid_search)
-        {
-            return steam_ranking_unavailable();
+        if requires_steam_ranking && effective_source != SearchSource::Steam {
+            return steam_ranking_unavailable(effective_source);
+        }
+        let requires_catalog_sort =
+            !direct_exact && matches!(args.sort.as_deref(), Some("updated_asc" | "title"));
+        if requires_catalog_sort && args.source == Some(SearchSource::Steam) {
+            return tool_error(
+                "sort_unavailable",
+                "This sort is only supported by the catalog search source.",
+            );
         }
         let query = SearchQuery {
             query: args.query,
@@ -494,60 +514,89 @@ impl CatalogTools {
             page,
             page_size: size.min(self.max_results),
             status: Some(WorkshopItemStatus::Active),
+            search_source: args.source,
         };
-        let policy = if requires_steam_ranking {
-            SearchPolicy::SteamRanked
-        } else if self.allow_hybrid {
-            SearchPolicy::Hybrid
-        } else {
-            SearchPolicy::LocalOnly
-        };
-        let Ok(result) = self.search.search_with_policy(&query, None, policy).await else {
-            return tool_error(
-                "search_unavailable",
-                "Catalog search is unavailable. Try again later.",
-            );
+        let result = match self.search.search(&query, None).await {
+            Ok(result) => result,
+            Err(err) => {
+                if let Some(service_err) = err
+                    .chain()
+                    .find_map(|cause| cause.downcast_ref::<SearchServiceError>())
+                {
+                    return match service_err {
+                        SearchServiceError::UnsupportedForSource(_) => {
+                            if requires_steam_ranking {
+                                steam_ranking_unavailable(effective_source)
+                            } else {
+                                tool_error(
+                                    "sort_unavailable",
+                                    "This sort is not supported by the selected search source.",
+                                )
+                            }
+                        }
+                        SearchServiceError::SteamUnavailable(_) if requires_steam_ranking => {
+                            steam_ranking_unavailable(effective_source)
+                        }
+                        SearchServiceError::SteamUnavailable(_) => tool_error(
+                            "search_unavailable",
+                            "Steam search is unavailable. Try again later or pass source='catalog'.",
+                        ),
+                    };
+                }
+                return tool_error(
+                    "search_unavailable",
+                    "Catalog search is unavailable. Try again later.",
+                );
+            }
         };
         let empty_steam_result =
-            result.mode == SearchExecutionMode::Hybrid && result.response.total == 0;
+            result.mode == SearchExecutionMode::Steam && result.response.total == 0;
         if requires_steam_ranking && !result.steam_ranked && !empty_steam_result {
-            return steam_ranking_unavailable();
+            return steam_ranking_unavailable(effective_source);
         }
         let mode = result.mode.as_header_value();
-        tracing::debug!(tool = SEARCH, mode, "MCP search completed");
+        let source = result.mode.effective_source().as_str();
+        tracing::debug!(tool = SEARCH, mode, source, "MCP search completed");
         let response = result.response;
         let has_more = page < self.max_page
             && u64::from(page) * u64::from(response.page_size) < response.total;
         CallToolResult::structured(json!({
             "items":response.items.iter().map(|item| summary(item, true)).collect::<Vec<_>>(),
             "page":response.page,"pageSize":response.page_size,"total":response.total,
-            "hasMore":has_more,"mode":mode
+            "hasMore":has_more,"source":source,"mode":mode
         }))
     }
 
     async fn exact(
         &self,
         id: WorkshopId,
-        hybrid: bool,
+        source: Option<SearchSource>,
     ) -> Result<Option<WorkshopItemRecord>, CallToolResult> {
         let query = SearchQuery {
             query: Some(format!("#{id}")),
             page_size: 1,
             status: Some(WorkshopItemStatus::Active),
+            search_source: source,
             ..Default::default()
         };
-        let policy = if hybrid {
-            SearchPolicy::Hybrid
-        } else {
-            SearchPolicy::LocalOnly
-        };
-        let output = self
-            .search
-            .search_with_policy(&query, None, policy)
-            .await
-            .map_err(|_| tool_error("lookup_unavailable", "Catalog lookup is unavailable."))?;
+        let output = self.search.search(&query, None).await.map_err(|err| {
+            if err.chain().any(|cause| {
+                matches!(
+                    cause.downcast_ref::<SearchServiceError>(),
+                    Some(SearchServiceError::SteamUnavailable(_))
+                )
+            }) {
+                tool_error(
+                    "lookup_unavailable",
+                    "Steam lookup is unavailable. Try again later or pass source='catalog'.",
+                )
+            } else {
+                tool_error("lookup_unavailable", "Catalog lookup is unavailable.")
+            }
+        })?;
         tracing::debug!(
             mode = output.mode.as_header_value(),
+            source = output.mode.effective_source().as_str(),
             "MCP Workshop ID lookup completed"
         );
         Ok(output
@@ -564,7 +613,7 @@ impl CatalogTools {
                 "Specify a positive Workshop ID as a decimal string.",
             );
         };
-        let item = match self.exact(id, self.allow_hybrid).await {
+        let item = match self.exact(id, args.source).await {
             Ok(Some(item)) => item,
             Ok(None) => {
                 return tool_error("not_found", "No public Workshop entry found for this ID.");
@@ -630,7 +679,7 @@ impl CatalogTools {
         let url = match target {
             ImageTarget::DirectUrl(url) => url,
             ImageTarget::ByWorkshopId { id, index } => {
-                let item = match self.exact(id, self.allow_hybrid).await {
+                let item = match self.exact(id, args.source).await {
                     Ok(Some(item)) => item,
                     Ok(None) => {
                         return tool_error(
@@ -850,6 +899,7 @@ mod tests {
                     workshop_id: Some("42".into()),
                     image_index: None,
                     url: None,
+                    source: None,
                 },
                 false,
             )
@@ -865,6 +915,7 @@ mod tests {
                     workshop_id: Some("42".into()),
                     image_index: Some(0),
                     url: Some("http://images.steamusercontent.com/ugc/42/ABC/".into()),
+                    source: None,
                 },
                 false,
             )
@@ -878,26 +929,31 @@ mod tests {
                 workshop_id: None,
                 image_index: None,
                 url: None,
+                source: None,
             },
             ImageArgs {
                 workshop_id: None,
                 image_index: None,
                 url: Some("https://invalid.example/private.png".into()),
+                source: None,
             },
             ImageArgs {
                 workshop_id: Some("42".into()),
                 image_index: Some(2),
                 url: Some("https://images.steamusercontent.com/ugc/42/ABC/".into()),
+                source: None,
             },
             ImageArgs {
                 workshop_id: Some("not-a-number".into()),
                 image_index: None,
                 url: Some("https://images.steamusercontent.com/ugc/42/ABC/".into()),
+                source: None,
             },
             ImageArgs {
                 workshop_id: Some("42".into()),
                 image_index: Some(PREVIEW_LIMIT),
                 url: None,
+                source: None,
             },
         ] {
             assert!(parse_image_target(&bad, false).is_err());

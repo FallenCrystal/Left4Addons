@@ -373,12 +373,21 @@ export const zh = {
     subscribedUpToDate: '订阅均已安装',
     sort: {
       relevance: '相关度',
+      trend: '热门趋势',
+      toprated: '最高评分',
       updated: '最近更新',
       updated_asc: '最早更新',
       subscriptions: '订阅数',
       newest: '最新发布',
       title: '名称',
     },
+    searchSource: '搜索源',
+    searchSources: {
+      default: '默认',
+      steam: 'Steam',
+      catalog: 'Catalog',
+    },
+    switchToCatalog: '切换到 Catalog',
     tags: {
       Campaigns: '战役',
       Maps: '地图',

@@ -5,8 +5,6 @@ mod search_index;
 mod search_query;
 mod upstream_apply;
 
-pub(crate) use search_query::RankedCatalogMatch;
-
 use chrono::{DateTime, Utc};
 use l4a_protocol::{
     CatalogStats, WorkshopFileType, WorkshopId, WorkshopItemRecord, WorkshopItemStatus,
@@ -1321,6 +1319,7 @@ mod tests {
                 language: None,
                 search_target: None,
                 file_type: None,
+                search_source: None,
             };
 
             let cancelled = QueryCancelToken::new();
@@ -1334,13 +1333,8 @@ mod tests {
             );
 
             let bounded = repo.search(&query, true).unwrap();
-            let unbounded = repo
-                .catalog_search_matches_with_exact_untyped(&query, None, &QueryCancelToken::new())
-                .unwrap();
             let bounded_ids: Vec<_> = bounded.items.iter().map(|it| it.workshop_id).collect();
-            let unbounded_ids: Vec<_> = unbounded.iter().map(|m| m.id).collect();
             assert_eq!(bounded_ids.len(), 20, "sort={sort_name}");
-            assert_eq!(bounded_ids, unbounded_ids, "sort={sort_name}");
 
             let mut page2_query = query.clone();
             page2_query.page = 2;
@@ -1348,7 +1342,7 @@ mod tests {
             let page2 = repo.search(&page2_query, true).unwrap();
             let page2_ids: Vec<_> = page2.items.iter().map(|it| it.workshop_id).collect();
             assert_eq!(page2.total, 20, "sort={sort_name}");
-            assert_eq!(page2_ids, unbounded_ids[5..10], "sort={sort_name} page 2");
+            assert_eq!(page2_ids, bounded_ids[5..10], "sort={sort_name} page 2");
         }
     }
 

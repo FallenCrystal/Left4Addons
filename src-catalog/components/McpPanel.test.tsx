@@ -75,7 +75,6 @@ it('saves MCP configuration including image toggle, instructions, and tool descr
     toolDescriptions: {
       catalogSearch: '用于核验具体模组名称或搜索玩家合集',
     },
-    allowHybrid: true,
     allowImages: true,
     maxResults: 20,
     maxPage: 20,
