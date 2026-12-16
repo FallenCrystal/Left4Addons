@@ -1,10 +1,10 @@
 <div align="center">
   <h1>Left4Addons</h1>
   <h3>另一个现代的 求生之路2 (L4D2) 模组管理器</h3>
-  <img src="docs/preview/small_preview.png" alt="实机下最小窗口尺寸的截图, 启用 Hotplug 游玩广州增城 5.12 城中村 ">
   <sub>月宝是阿卡琳姐姐的小宠物喵.. (才不是) 就是怎么了  <br />
   月宝是阿卡琳的喵..小醋坛子怎么了喵..反正只能宠月宝喵 (小孩子兼小宠物怎么了喵)
   </sub>
+  <img src="docs/preview/small_preview.png" alt="实机下最小窗口尺寸的截图, 启用 Hotplug 游玩广州增城 5.12 城中村 ">
 </div>
 <div align="center">
 <p>
